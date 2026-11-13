@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"platform/sensor/internal/observation"
@@ -26,14 +28,17 @@ var _ scheduler.Executor = (*Executor)(nil)
 type ErrorCode string
 
 const (
-	CodeInvalidConfig      ErrorCode = "SNMP_INTEGRATION_INVALID_CONFIG"
-	CodeInvalidResult      ErrorCode = "SNMP_INTEGRATION_INVALID_RESULT"
-	CodeResourceLimit      ErrorCode = "SNMP_INTEGRATION_RESOURCE_LIMIT"
-	CodeStorageProtection  ErrorCode = "SNMP_INTEGRATION_STORAGE_PROTECTION"
-	CodeStorageUnavailable ErrorCode = "SNMP_INTEGRATION_STORAGE_UNAVAILABLE"
-	CodeStorageCorruption  ErrorCode = "SNMP_INTEGRATION_STORAGE_CORRUPTION"
-	CodeCancelled          ErrorCode = "SNMP_INTEGRATION_CANCELLED"
-	CodeDeadline           ErrorCode = "SNMP_INTEGRATION_DEADLINE_EXCEEDED"
+	CodeInvalidConfig        ErrorCode = "SNMP_INTEGRATION_INVALID_CONFIG"
+	CodeInvalidResult        ErrorCode = "SNMP_INTEGRATION_INVALID_RESULT"
+	CodeResourceLimit        ErrorCode = "SNMP_INTEGRATION_RESOURCE_LIMIT"
+	CodeStorageProtection    ErrorCode = "SNMP_INTEGRATION_STORAGE_PROTECTION"
+	CodeStorageUnavailable   ErrorCode = "SNMP_INTEGRATION_STORAGE_UNAVAILABLE"
+	CodeStorageCorruption    ErrorCode = "SNMP_INTEGRATION_STORAGE_CORRUPTION"
+	CodeCancelled            ErrorCode = "SNMP_INTEGRATION_CANCELLED"
+	CodeDeadline             ErrorCode = "SNMP_INTEGRATION_DEADLINE_EXCEEDED"
+	CodeInvalidScope         ErrorCode = "SNMP_INTEGRATION_INVALID_SCOPE"
+	CodeSecurityViolation    ErrorCode = "SNMP_INTEGRATION_SECURITY_VIOLATION"
+	CodeConcurrencyLimit     ErrorCode = "SNMP_INTEGRATION_CONCURRENCY_LIMIT"
 )
 
 type Error struct {
@@ -63,9 +68,11 @@ func CodeOf(err error) ErrorCode {
 }
 
 type Config struct {
-	SensorID           string
-	MaxSNMPResultBytes int
-	MaxEnvelopeBytes   int
+	SensorID             string
+	MaxSNMPResultBytes   int
+	MaxEnvelopeBytes     int
+	MaxInFlightPerTarget int
+	MaxTrackedSeries     int
 }
 
 func (c Config) validate() error {
@@ -75,14 +82,66 @@ func (c Config) validate() error {
 	if c.MaxSNMPResultBytes <= 0 || c.MaxEnvelopeBytes <= 0 {
 		return &Error{Code: CodeInvalidConfig, Message: "SNMP result and envelope bounds must be explicitly positive"}
 	}
+	if c.MaxInFlightPerTarget < 0 {
+		return &Error{Code: CodeInvalidConfig, Message: "maximum in-flight per target must not be negative"}
+	}
+	if c.MaxTrackedSeries < 0 {
+		return &Error{Code: CodeInvalidConfig, Message: "maximum tracked series must not be negative"}
+	}
 	return nil
 }
 
+type targetLimiter struct {
+	mu          sync.Mutex
+	inFlight    map[string]int
+	maxInFlight int
+}
+
+func newTargetLimiter(max int) *targetLimiter {
+	if max <= 0 {
+		max = 2
+	}
+	return &targetLimiter{
+		inFlight:    make(map[string]int),
+		maxInFlight: max,
+	}
+}
+
+func (l *targetLimiter) TryAcquire(target string) bool {
+	if l == nil || target == "" {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	current := l.inFlight[target]
+	if current >= l.maxInFlight {
+		return false
+	}
+	l.inFlight[target] = current + 1
+	return true
+}
+
+func (l *targetLimiter) Release(target string) {
+	if l == nil || target == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	current := l.inFlight[target]
+	if current > 1 {
+		l.inFlight[target] = current - 1
+	} else {
+		delete(l.inFlight, target)
+	}
+}
+
 type Executor struct {
-	base      scheduler.Executor
-	sink      observation.Sink
-	cfg       Config
-	component *Component
+	base           scheduler.Executor
+	sink           observation.Sink
+	cfg            Config
+	component      *Component
+	limiter        *targetLimiter
+	counterTracker *CounterTracker
 }
 
 func NewExecutor(base scheduler.Executor, sink observation.Sink, cfg Config) (*Executor, error) {
@@ -95,7 +154,13 @@ func NewExecutor(base scheduler.Executor, sink observation.Sink, cfg Config) (*E
 	if sink.MaxPayloadBytes() <= 0 {
 		return nil, &Error{Code: CodeInvalidConfig, Message: "observation sink must expose a positive payload bound"}
 	}
-	exec := &Executor{base: base, sink: sink, cfg: cfg}
+	exec := &Executor{
+		base:           base,
+		sink:           sink,
+		cfg:            cfg,
+		limiter:        newTargetLimiter(cfg.MaxInFlightPerTarget),
+		counterTracker: newCounterTracker(cfg.MaxTrackedSeries),
+	}
 	exec.component = newComponent(exec)
 	return exec, nil
 }
@@ -107,6 +172,13 @@ func (e *Executor) Component() *Component {
 	return e.component
 }
 
+func (e *Executor) CounterTracker() *CounterTracker {
+	if e == nil {
+		return nil
+	}
+	return e.counterTracker
+}
+
 func (e *Executor) Execute(ctx context.Context, job scheduler.Job) (scheduler.ExecutionResult, error) {
 	if e == nil || e.base == nil || e.sink == nil || e.component == nil {
 		return scheduler.ExecutionResult{}, scheduler.Permanent(&Error{Code: CodeInvalidConfig, Message: "SNMP integration executor is not initialized"})
@@ -115,7 +187,54 @@ func (e *Executor) Execute(ctx context.Context, job scheduler.Job) (scheduler.Ex
 		err := &Error{Code: CodeInvalidConfig, Message: "SNMP integration requires NETWORK_POLL class and SNMP job kind"}
 		return scheduler.ExecutionResult{}, scheduler.Permanent(err)
 	}
+
+	// 1. Mandatory Tenant and Device Scope Validation
+	tenantID := strings.TrimSpace(string(job.TenantID))
+	if tenantID == "" || len(tenantID) > 256 {
+		err := &Error{Code: CodeInvalidScope, Message: "job tenant ID must be non-empty and <= 256 bytes"}
+		e.component.recordScopeViolation(string(CodeInvalidScope))
+		return scheduler.ExecutionResult{}, scheduler.Permanent(err)
+	}
+	entityID := strings.TrimSpace(string(job.EntityID))
+	if entityID == "" || len(entityID) > 256 {
+		err := &Error{Code: CodeInvalidScope, Message: "job entity ID must be non-empty and <= 256 bytes"}
+		e.component.recordScopeViolation(string(CodeInvalidScope))
+		return scheduler.ExecutionResult{}, scheduler.Permanent(err)
+	}
+	assignmentKey := strings.TrimSpace(string(job.AssignmentKey))
+	if assignmentKey == "" || len(assignmentKey) > 256 {
+		err := &Error{Code: CodeInvalidScope, Message: "job assignment key must be non-empty and <= 256 bytes"}
+		e.component.recordScopeViolation(string(CodeInvalidScope))
+		return scheduler.ExecutionResult{}, scheduler.Permanent(err)
+	}
+	if job.AssignmentVersion == 0 {
+		err := &Error{Code: CodeInvalidScope, Message: "job assignment version must be greater than zero"}
+		e.component.recordScopeViolation(string(CodeInvalidScope))
+		return scheduler.ExecutionResult{}, scheduler.Permanent(err)
+	}
+
+	// 2. Mandatory Target Scope and Network Boundary Security
+	target := extractTarget(job.Payload)
+	if target != "" && isProhibitedTarget(target) {
+		err := &Error{Code: CodeSecurityViolation, Message: fmt.Sprintf("SNMP target %q violates network boundary security policy", target)}
+		e.component.recordSecurityViolation(string(CodeSecurityViolation))
+		return scheduler.ExecutionResult{}, scheduler.Permanent(err)
+	}
+
+	// 3. Bounded Concurrency per Target IP
+	if target != "" && e.limiter != nil {
+		if !e.limiter.TryAcquire(target) {
+			err := &Error{Code: CodeConcurrencyLimit, Message: fmt.Sprintf("concurrency limit exceeded for target %q", target)}
+			e.component.recordConcurrencyDrop(string(CodeConcurrencyLimit))
+			return scheduler.ExecutionResult{}, scheduler.Transient(err)
+		}
+		defer e.limiter.Release(target)
+	}
+
 	e.component.recordExecution()
+	done := e.component.startInFlight()
+	defer done()
+
 	if err := contextError(ctx); err != nil {
 		e.component.recordFailure(stableErrorCode(err), false)
 		return scheduler.ExecutionResult{}, err
@@ -135,6 +254,11 @@ func (e *Executor) Execute(ctx context.Context, job scheduler.Job) (scheduler.Ex
 	if err != nil {
 		e.component.recordFailure(stableErrorCode(err), false)
 		return scheduler.ExecutionResult{}, scheduler.Permanent(err)
+	}
+
+	// 4. Bounded Counter Series Tracking and Exact Delta/Rate Derivation (BUILD-042 Integration)
+	if e.counterTracker != nil {
+		e.counterTracker.ProcessObservations(entityID, decoded.Observations)
 	}
 
 	envelope := buildEnvelope(e.cfg.SensorID, job, decoded, result.Payload)
@@ -164,11 +288,40 @@ func (e *Executor) Execute(ctx context.Context, job scheduler.Job) (scheduler.Ex
 		ObservationCount: len(decoded.Observations),
 	})
 	if err != nil {
-		// The durable record is already committed. Do not convert durable success
-		// into a retry that could create another copy; return a payload-less success.
 		return scheduler.ExecutionResult{}, nil
 	}
 	return scheduler.ExecutionResult{Payload: receiptPayload}, nil
+}
+
+func isProhibitedTarget(target string) bool {
+	clean := strings.TrimSpace(target)
+	if clean == "" {
+		return false
+	}
+	ip := net.ParseIP(clean)
+	if ip != nil {
+		if ip.IsUnspecified() {
+			return true // 0.0.0.0 or ::
+		}
+		if ip.IsLinkLocalUnicast() {
+			return true // 169.254.0.0/16 or fe80::/10 (includes cloud metadata 169.254.169.254)
+		}
+		if ip.Equal(net.ParseIP("169.254.169.254")) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTarget(payload []byte) string {
+	if len(payload) == 0 {
+		return ""
+	}
+	var targetExtract struct {
+		Target string `json:"target"`
+	}
+	_ = json.Unmarshal(payload, &targetExtract)
+	return strings.TrimSpace(targetExtract.Target)
 }
 
 type durableReceipt struct {
@@ -379,8 +532,6 @@ func mapSinkError(err error) error {
 	case spool.CodeCorruption, spool.CodeSequence, spool.CodeUnsafePath:
 		return scheduler.Permanent(&Error{Code: CodeStorageCorruption, Message: "durable Sensor spool is corrupt or unsafe", Cause: err})
 	case spool.CodeClosed, spool.CodeInvalidConfig, spool.CodeInvalidRecord, spool.CodeIO:
-		// Conservatively permanent/degraded. Storage errors are not retried unless a
-		// future platform-owned classifier can prove a specific condition transient.
 		return scheduler.Permanent(&Error{Code: CodeStorageUnavailable, Message: "durable Sensor spool is unavailable", Cause: err})
 	default:
 		if observation.CodeOf(err) == observation.CodeResourceLimit {
