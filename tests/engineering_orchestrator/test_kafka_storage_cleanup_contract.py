@@ -1,4 +1,4 @@
-"""Run the Kafka trap and synthetic acquisition against a Docker CLI double."""
+"""Exercise Kafka storage harness cleanup and inventory checks without Docker."""
 
 import json
 import os
@@ -130,6 +130,54 @@ def fake_docker(args):
 
 
 class KafkaStorageCleanupContract(unittest.TestCase):
+    def test_inventory_existence_checks_preserve_pipeline_status(self):
+        source = SCRIPT.read_text()
+        for target in (
+            "issue223-eacces-parent/kafka.log",
+            "issue223-vanish-race.dat",
+            "issue223-dir-vanish/segment.log",
+            "issue223-live-vanish.dat",
+        ):
+            with self.subTest(target=target):
+                expressions = [
+                    line for line in source.splitlines()
+                    if '< "$list" |' in line and f'"{target}"' in line
+                ]
+                self.assertEqual(len(expressions), 1)
+                with tempfile.TemporaryDirectory() as tmp:
+                    inventory = Path(tmp) / "paths"
+                    # Put the match before more data than the pipe can buffer.
+                    tail = b"/synthetic/logs/unrelated-path.dat\0" * 80000
+                    for mode, data, expected in (
+                        ("early match", target.encode() + b"\0" + tail, (0, 0, 0)),
+                        ("absent match", tail, (1, 0, 1)),
+                        ("producer failure", target.encode() + b"\0", (42, 42, 0)),
+                        ("missing inventory", None, (1, 1, 1)),
+                    ):
+                        with self.subTest(mode=mode):
+                            if data is None:
+                                inventory.unlink()
+                            else:
+                                inventory.write_bytes(data)
+                            producer = (
+                                "tr() { command tr \"$@\" && return 42; }\n"
+                                if mode == "producer failure" else ""
+                            )
+                            script = (
+                                "set -euo pipefail\n"
+                                'list=$1\n'
+                                """trap 'printf "%s %s\\n" "$?" "${PIPESTATUS[*]}" >&2' EXIT\n"""
+                                + producer + expressions[0] + "\n"
+                            )
+                            result = subprocess.run(
+                                ["/bin/bash", "-c", script, "bash", str(inventory)],
+                                text=True, capture_output=True, timeout=10,
+                            )
+                            self.assertEqual(
+                                (result.returncode, result.stderr.splitlines()[-1:]),
+                                (expected[0], [" ".join(map(str, expected))]),
+                            )
+
     def run_fixture(self, mode, helper=None):
         source = SCRIPT.read_text()
         # Execute the real traps and the selected acquisition from the owner script.

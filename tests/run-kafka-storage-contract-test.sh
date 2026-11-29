@@ -445,6 +445,7 @@ reject KAFKA_STORAGE_INACCESSIBLE /platform-kafka/guarded-start.sh --inspect
 mutate 'rm /var/lib/kafka/data/logs/issue223-symlink'
 # Parent-dir EACCES must not be mistaken for a vanished mutable file: find may have
 # emitted the leaf while the parent was still traversable; Bash -e/-L are then both false.
+# Drain each inventory so a successful match cannot SIGPIPE tr under pipefail.
 run -c '
   set -euo pipefail
   source /platform-kafka/guarded-start.sh
@@ -454,7 +455,7 @@ run -c '
   echo retained > "$leaf"
   list=/tmp/issue223-eacces-stale-paths
   find "$LOGS" -print0 > "$list"
-  tr "\0" "\n" < "$list" | grep -Fq "issue223-eacces-parent/kafka.log"
+  tr "\0" "\n" < "$list" | grep -F "issue223-eacces-parent/kafka.log" >/dev/null
   chmod 000 "$parent"
   # Leaf-only stale path (Master counterexample): must fail closed, not accept as vanished.
   ! log_path_accessible "$leaf" 1
@@ -484,7 +485,7 @@ run -c '
   touch "$vanish"
   list=/tmp/issue223-stale-paths
   find "$LOGS" -print0 > "$list"
-  tr "\0" "\n" < "$list" | grep -Fq "issue223-vanish-race.dat"
+  tr "\0" "\n" < "$list" | grep -F "issue223-vanish-race.dat" >/dev/null
   rm -f "$vanish"
   timeout 60 bash -o pipefail -c "
     source \"\$1\"
@@ -504,7 +505,7 @@ run -c '
   touch "$leaf"
   list=/tmp/issue223-dir-vanish-paths
   find "$LOGS" -print0 > "$list"
-  tr "\0" "\n" < "$list" | grep -Fq "issue223-dir-vanish/segment.log"
+  tr "\0" "\n" < "$list" | grep -F "issue223-dir-vanish/segment.log" >/dev/null
   rm -rf "$parent"
   timeout 60 bash -o pipefail -c "
     source \"\$1\"
@@ -554,7 +555,7 @@ run -c '
   touch "$vanish"
   list=/tmp/issue223-live-stale-paths
   find "$LOGS" -print0 > "$list"
-  tr "\0" "\n" < "$list" | grep -Fq "issue223-live-vanish.dat"
+  tr "\0" "\n" < "$list" | grep -F "issue223-live-vanish.dat" >/dev/null
   rm -f "$vanish"
   timeout 60 bash -o pipefail -c "
     source \"\$1\"
