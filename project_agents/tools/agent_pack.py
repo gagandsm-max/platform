@@ -908,6 +908,10 @@ def validate_agent_pack(repo: Path) -> list[str]:
         tools = authority["tools"]
         if tools.get("cursor-cloud", {}).get("status") != "prohibited":
             errors.append("tool_authority.json must mark cursor-cloud as prohibited")
+        if tools.get("cursor-cloud", {}).get("mayWriteProductCode") is not False:
+            errors.append("tool_authority.json must deny cursor-cloud product write capability")
+        if "writer" in tools.get("cursor-cloud", {}).get("roles", []):
+            errors.append("tool_authority.json must not grant cursor-cloud the writer role")
         if "cursor-cli" not in set(legal["defaultWriterTools"]):
             errors.append("tool_authority.json must authorize cursor-cli as default writer")
         if "cursor-cli" not in set(legal["writerTools"]):

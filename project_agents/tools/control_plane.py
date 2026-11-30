@@ -155,6 +155,20 @@ def load_tool_authority(path: Path = TOOL_AUTHORITY_PATH) -> dict[str, Any]:
         raise ControlPlaneError(
             "tool_authority.json must not authorize cursor-cloud or github-copilot as writers"
         )
+    for tool_id in never_writers | set(legal.get("prohibitedWriterTools") or []):
+        tool = tools.get(tool_id)
+        if tool is None:
+            raise ControlPlaneError(f"tool_authority.json references unknown restricted tool {tool_id!r}")
+        if tool.get("mayWriteProductCode") is not False or "writer" in tool.get("roles", []):
+            raise ControlPlaneError(
+                f"tool_authority.json restricted tool {tool_id!r} must not have writer capability"
+            )
+    for tool_id in writer_tools:
+        tool = tools.get(tool_id)
+        if tool is None or tool.get("mayWriteProductCode") is not True or tool.get("status") == "prohibited":
+            raise ControlPlaneError(
+                f"tool_authority.json authorized writer {tool_id!r} lacks effective write authority"
+            )
     return data
 
 

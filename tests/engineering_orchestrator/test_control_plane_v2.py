@@ -2198,18 +2198,49 @@ class ToolAuthorityTests(unittest.TestCase):
             )
 
     def test_cursor_cloud_elevation_rejected(self) -> None:
-        with self.assertRaises(control_plane.ControlPlaneError) as ctx:
-            control_plane.validate_task_manifest(
-                _task(
-                    writerTool="cursor-cloud",
-                    writerElevation={
-                        "authorizedBy": "founder",
-                        "reason": "attempt to elevate prohibited cloud writer",
-                        "isolatedWorkspace": True,
-                    },
-                )
+        elevation = {
+            "authorizedBy": "founder", "reason": "attempt to elevate prohibited cloud writer",
+            "isolatedWorkspace": True, "assignedIssue": 309, "assignedHead": SHA_B,
+            "assignedBranch": "feature/control-plane-v2", "assignedWorktree": "/tmp/worktree",
+            "allowedFileScope": ["project_agents/"], "noPush": True,
+            "noMerge": True, "noAutonomousDispatch": True,
+        }
+        for manifest in (
+            _task(writerTool="cursor-cloud"),
+            _task(writerTool="cursor-cloud", writerElevation=elevation),
+        ):
+            with self.subTest(elevation="writerElevation" in manifest), self.assertRaises(
+                control_plane.ControlPlaneError
+            ):
+                control_plane.validate_task_manifest(manifest)
+
+        authority = control_plane.load_tool_authority()
+        self.assertFalse(authority["tools"]["cursor-cloud"]["mayWriteProductCode"])
+        self.assertNotIn("writer", authority["tools"]["cursor-cloud"]["roles"])
+        self.assertIn("cursor-cloud", authority["legalCombinations"]["neverWriterTools"])
+        self.assertIn("cursor-cloud", authority["legalCombinations"]["prohibitedWriterTools"])
+        with self.assertRaisesRegex(control_plane.ControlPlaneError, "prohibited"):
+            control_plane.assert_legal_tool_roles(
+                writer_tool="cursor-cloud", verifier_tool="codex", gatekeeper="founder",
+                status="IMPLEMENTATION", writer_elevation=elevation, authority=authority,
             )
-        self.assertIn("prohibited", str(ctx.exception).lower())
+
+    def test_cursor_cloud_capability_drift_fails_closed_at_authority_load(self) -> None:
+        authority = control_plane.load_tool_authority()
+        authority["tools"]["cursor-cloud"]["mayWriteProductCode"] = True
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tool_authority.json"
+            path.write_text(json.dumps(authority), encoding="utf-8")
+            with self.assertRaisesRegex(control_plane.ControlPlaneError, "restricted tool"):
+                control_plane.load_tool_authority(path)
+
+        authority["tools"]["cursor-cloud"]["mayWriteProductCode"] = False
+        authority["tools"]["cursor-cloud"]["roles"] = ["writer"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tool_authority.json"
+            path.write_text(json.dumps(authority), encoding="utf-8")
+            with self.assertRaisesRegex(control_plane.ControlPlaneError, "restricted tool"):
+                control_plane.load_tool_authority(path)
 
     def test_github_copilot_elevation_rejected(self) -> None:
         with self.assertRaises(control_plane.ControlPlaneError) as ctx:
@@ -2361,6 +2392,8 @@ class ToolAuthorityTests(unittest.TestCase):
     def test_tool_authority_source_present_and_cursor_cloud_prohibited(self) -> None:
         authority = control_plane.load_tool_authority()
         self.assertEqual(authority["tools"]["cursor-cloud"]["status"], "prohibited")
+        self.assertFalse(authority["tools"]["cursor-cloud"]["mayWriteProductCode"])
+        self.assertNotIn("writer", authority["tools"]["cursor-cloud"]["roles"])
         self.assertIn("cursor-cli", authority["legalCombinations"]["defaultWriterTools"])
         self.assertIn("cursor-cli", authority["legalCombinations"]["writerTools"])
         self.assertNotIn("cursor-cloud", authority["legalCombinations"]["writerTools"])
@@ -2377,6 +2410,8 @@ class ToolAuthorityTests(unittest.TestCase):
         self.assertIn("chatgpt-github", authority["legalCombinations"]["writerTools"])
         self.assertIn("antigravity", authority["legalCombinations"]["writerTools"])
         self.assertEqual(authority["tools"]["codex"]["status"], "authorized")
+        self.assertIn("independent verifier of other tool families' candidates", authority["tools"]["codex"]["notes"])
+        self.assertIn("cannot verify or certify its own candidate", authority["tools"]["codex"]["notes"])
         self.assertNotIn("codex", authority["legalCombinations"]["neverWriterTools"])
         self.assertNotIn("codex", authority["legalCombinations"]["prohibitedWriterTools"])
         self.assertIn("cursor-cloud", authority["legalCombinations"]["neverWriterTools"])

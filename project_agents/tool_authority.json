@@ -29,8 +29,8 @@
     "cursor-cloud": {
       "id": "cursor-cloud",
       "displayName": "Cursor Cloud",
-      "roles": ["writer"],
-      "mayWriteProductCode": true,
+      "roles": [],
+      "mayWriteProductCode": false,
       "mayMerge": false,
       "mayCertify": false,
       "defaultWriter": false,
@@ -63,7 +63,7 @@
       "writeAgentSandboxMode": "workspace-write",
       "clientInterfaces": ["codex-cli", "chatgpt-desktop-codex-mode"],
       "status": "authorized",
-      "notes": "Founder-reactivated 2026-10-07 as an approved bounded implementation, test and debugging writer. Codex CLI and Codex Desktop (ChatGPT Desktop App Codex mode) are one Codex authority family — client interfaces to this single authority, not independent writers or independent certification sources from each other. Plain ChatGPT Desktop conversation has no assumed repository filesystem/execution access. Codex cannot independently verify, act as gatekeeper, merge or self-certify, and cannot certify its own candidate. Read-only canonical agents remain read-only; write agents default to workspace-write without implied network or unrestricted host access."
+      "notes": "Founder-reactivated 2026-10-07 as an approved bounded implementation, test and debugging writer and an independent verifier of other tool families' candidates. Codex CLI and Codex Desktop (ChatGPT Desktop App Codex mode) are one Codex authority family — client interfaces to this single authority, not independent writers or independent certification sources from each other. Plain ChatGPT Desktop conversation has no assumed repository filesystem/execution access. Codex cannot verify or certify its own candidate, act as gatekeeper, merge or self-certify. Read-only canonical agents remain read-only; write agents default to workspace-write without implied network or unrestricted host access."
     },
     "github-copilot": {
       "id": "github-copilot",

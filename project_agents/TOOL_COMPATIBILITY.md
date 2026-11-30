@@ -71,16 +71,28 @@ from `.cursor/agents/`. Shared project skills are `.agents/skills/`.
 
 Repository projection:
 
-- Project agents: `.agents/agents/<agent>.md` (generated).
+- Project agents: `.agents/agents/<agent>.md` (generated with a fixed read-only tool allowlist and sandbox command policy).
 - Workspace skills: `.agents/skills/<skill>/SKILL.md` (generated; same files as Cursor).
 
-Programme contract (binary `agy` **not present** on this Cloud VM, so flags were
-not re-executed here):
+Live local CLI inventory on 2026-11-30:
 
-- `--agent` is supported.
-- Platform posture is read-only / adversarial.
-- Independent exact-SHA auditor, negative/failure/security challenger and certification-gate evidence provider (`mayCertify=false`; ChatGPT + GitHub retains final certification).
-- Previously documented read-only planning flag: `--mode plan`.
+- `agy agents` listed only `firestore-rules-author`. The generated
+  `.agents/agents/platform-code-reviewer.md` therefore does **not** establish
+  that a Platform reviewer is installed or selectable. Do not assign that
+  runtime agent based on the repository projection alone.
+- `agy --help` exposed `--sandbox` and `--mode` values `plan`, `accept-edits`
+  and `auto`. A read-only review invocation can use `--sandbox --mode plan`;
+  an explicitly authorized bounded writer invocation can use
+  `--sandbox --mode accept-edits` from its assigned isolated worktree, with
+  the task file allowlist checked after execution. Generated Antigravity
+  adapters remain read-only and are not made write-capable by either mode.
+- These CLI surfaces are mechanism-availability evidence only. No Antigravity
+  review or writer session was launched for this authority correction; exact
+  execution and independent review remain separate evidence.
+- Antigravity's assigned role remains read-only/adversarial by default and an
+  exceptional bounded writer only when authorized by exact task controls. It
+  cannot review/certify its own writes; `mayCertify=false` and ChatGPT + GitHub
+  retains final certification.
 
 ## CHATGPT + GITHUB
 
@@ -106,7 +118,7 @@ Do **not** invent a native ChatGPT filesystem subagent mechanism.
 - Codex may independently review other tool families, but cannot review or accept its own changes, gatekeep, merge or self-certify.
 - Presence of generated adapters does not expand task scope or override one-writer-per-worktree isolation.
 
-## Native binaries on this Cloud VM (2026-09-12)
+## Historical native-binary inventory on the Cloud VM (2026-09-12)
 
 Commands `command -v cursor`, `command -v agy`, and `command -v codex` returned
 empty. Absence of those binaries is why CLI flags are recorded from the
