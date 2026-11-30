@@ -408,8 +408,8 @@ assert_target
 
 log "insert same durable observation twice without insert token"
 ROW="('tenant-a','entity-r','replay.metric','sensor-a','2026-09-20 02:00:00.000',9,1,0,'tenant-a:sensor-a:42:0:replay.metric','snmp')"
-ch "INSERT INTO metric_numeric_raw VALUES ${ROW}"
-ch "INSERT INTO metric_numeric_raw VALUES ${ROW}"
+ch "INSERT INTO metric_numeric_raw (tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol) VALUES ${ROW}"
+ch "INSERT INTO metric_numeric_raw (tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol) VALUES ${ROW}"
 
 RAW_DUPES="$(ch "SELECT count() FROM metric_numeric_raw WHERE metric_id='replay.metric'")"
 CANONICAL="$(ch "SELECT count() FROM metric_numeric WHERE metric_id='replay.metric'")"
