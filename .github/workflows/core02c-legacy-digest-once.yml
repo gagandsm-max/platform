@@ -1,0 +1,102 @@
+name: CORE-02C legacy digest diagnostic
+on:
+  push:
+    branches:
+      - verify/core02c-legacy-digest-20261130
+permissions:
+  contents: read
+concurrency:
+  group: core02c-legacy-digest-${{ github.run_id }}
+  cancel-in-progress: false
+jobs:
+  legacy-digest:
+    name: Legacy digest / ${{ matrix.label }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: frozen-parent
+            source: 3333d39ffa9731439d8d178ad63396de61d344a7
+          - label: current-candidate
+            source: 94485a1db63ae90d4b739f38aad0f1ecfa26bdcf
+    env:
+      SOURCE_SHA: ${{ matrix.source }}
+      TEST_PATH: core/src/test/java/com/platform/core/ingestion/agentingress/LegacyNumericCheckpointDigestCompatibilityTest.java
+      TEST_BLOB: 74e9827daaf5c9e171096b784939b8e7af3ce7f1
+    steps:
+      - name: Checkout bound diagnostic
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact source and isolate identical test
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/verify/core02c-legacy-digest-20261130
+          test "$(git rev-parse HEAD^)" = 94485a1db63ae90d4b739f38aad0f1ecfa26bdcf
+          test "$(git hash-object "$TEST_PATH")" = "$TEST_BLOB"
+          git diff --name-only HEAD^ HEAD > "$RUNNER_TEMP/diagnostic-paths.txt"
+          python3 - "$RUNNER_TEMP/diagnostic-paths.txt" <<'PY'
+          import pathlib,sys
+          actual=set(pathlib.Path(sys.argv[1]).read_text().splitlines())
+          expected={".github/workflows/core02c-legacy-digest-once.yml","core/src/test/java/com/platform/core/ingestion/agentingress/LegacyNumericCheckpointDigestCompatibilityTest.java"}
+          assert actual==expected,(actual,expected)
+          PY
+          git cat-file -e "$SOURCE_SHA^{commit}"
+          mkdir -p "$RUNNER_TEMP/legacy-probe" "$RUNNER_TEMP/legacy-reports" "$RUNNER_TEMP/legacy-maven"
+          git archive "$SOURCE_SHA" core | tar -x -C "$RUNNER_TEMP/legacy-probe"
+          cp "$TEST_PATH" "$RUNNER_TEMP/legacy-probe/$TEST_PATH"
+          test "$(git hash-object "$RUNNER_TEMP/legacy-probe/$TEST_PATH")" = "$TEST_BLOB"
+          printf 'SOURCE_BINDING_OK source=%s tree=%s test_blob=%s\n' "$SOURCE_SHA" "$(git rev-parse "$SOURCE_SHA^{tree}")" "$TEST_BLOB"
+          git diff --exit-code
+      - name: Execute actual canonical digest regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          docker run --rm \
+            -v "$RUNNER_TEMP/legacy-probe/core:/src:ro" \
+            -v "$RUNNER_TEMP/legacy-reports:/reports" \
+            -v "$RUNNER_TEMP/legacy-maven:/root/.m2" \
+            maven:3.9.9-eclipse-temurin-21-alpine \
+            sh -c '
+              set -eu
+              cp -r /src /build
+              cd /build
+              set +e
+              mvn -B -Dtest=LegacyNumericCheckpointDigestCompatibilityTest -DfailIfNoTests=true -DfailIfNoSpecifiedTests=true test
+              result=$?
+              set -e
+              if [ -d target/surefire-reports ]; then cp -r target/surefire-reports/. /reports/; fi
+              exit "$result"
+            '
+          raw_exit=$?
+          printf 'LEGACY_DIGEST_RAW_EXIT=%s SOURCE_SHA=%s\n' "$raw_exit" "$SOURCE_SHA"
+          python3 - "$RUNNER_TEMP/legacy-reports" <<'PY'
+          import pathlib,sys,xml.etree.ElementTree as ET
+          root=pathlib.Path(sys.argv[1])
+          reports=list(root.glob("TEST-*LegacyNumericCheckpointDigestCompatibilityTest.xml"))
+          assert len(reports)==1, "ACCOUNTING_ERROR: expected exact diagnostic XML"
+          suite=ET.parse(reports[0]).getroot()
+          cases=suite.findall("testcase")
+          expected={"frozenLegacyGoldenBytesAndSerializerShapeAreConsistent","actualCanonicalDigestRetainsPersistedLegacyCheckpointAcrossRetryTimes"}
+          assert len(cases)==2 and {c.get("name") for c in cases}==expected, "ACCOUNTING_ERROR: missing or duplicate testcase"
+          assert int(suite.get("tests","0"))==2, "ACCOUNTING_ERROR: wrong test count"
+          assert int(suite.get("skipped","0"))==0, "ACCOUNTING_ERROR: unexpected skip"
+          assert int(suite.get("errors","0"))==0, "ACCOUNTING_ERROR: runtime/setup error is not a digest reproduction"
+          failures=int(suite.get("failures","0"))
+          print("LEGACY_DIGEST_ACCOUNTING tests=2 skipped=0 errors=0 failures="+str(failures))
+          for case in cases:
+              print("CASE",case.get("name"),"FAIL" if case.find("failure") is not None else "PASS")
+              for failure in case.findall("failure"):
+                  print((failure.text or "")[:5000])
+          PY
+          accounting_exit=$?
+          set -e
+          printf 'LEGACY_DIGEST_ACCOUNTING_EXIT=%s\n' "$accounting_exit"
+          if [ "$raw_exit" -ne 0 ]; then exit "$raw_exit"; fi
+          if [ "$accounting_exit" -ne 0 ]; then exit "$accounting_exit"; fi
+          echo LEGACY_DIGEST_SCOPED_PASS_NOT_PRODUCT_CERTIFICATION
