@@ -298,21 +298,26 @@ def assert_legal_tool_roles(
     if tools[writer_tool].get("mayWriteProductCode") is not True:
         raise ControlPlaneError(f"writerTool {writer_tool!r} lacks mayWriteProductCode authority")
 
-    verifier_status = tools[verifier_tool].get("status")
-    if verifier_status == "suspended":
+    verifier_record = tools[verifier_tool]
+    verifier_status = verifier_record.get("status")
+    if verifier_status != "authorized":
         raise ControlPlaneError(
-            f"verifierTool {verifier_tool!r} is suspended by tool_authority.json "
-            "and cannot be selected until Founder reactivation"
+            f"verifierTool {verifier_tool!r} is not effectively authorized by tool_authority.json"
         )
     if verifier_tool in set(legal.get("prohibitedVerifierTools") or []):
         raise ControlPlaneError(
             f"verifierTool {verifier_tool!r} is prohibited by tool_authority.json"
         )
-    if tools[verifier_tool].get("mayVerify") is not True:
+    if "verifier" not in verifier_record.get("roles", []) or verifier_record.get("mayVerify") is not True:
         raise ControlPlaneError(f"verifierTool {verifier_tool!r} lacks independent review authority")
     if verifier_tool not in set(legal["verifierTools"]):
         raise ControlPlaneError(
             f"verifierTool {verifier_tool!r} is not an authorized verifier under tool_authority.json"
+        )
+    gatekeeper_record = tools[gatekeeper]
+    if gatekeeper_record.get("status") != "authorized":
+        raise ControlPlaneError(
+            f"gatekeeper {gatekeeper!r} is not effectively authorized by tool_authority.json"
         )
     if gatekeeper in set(legal.get("prohibitedGatekeepers") or []):
         raise ControlPlaneError(
@@ -322,6 +327,8 @@ def assert_legal_tool_roles(
         raise ControlPlaneError(
             f"gatekeeper {gatekeeper!r} is not an authorized gatekeeper under tool_authority.json"
         )
+    if "gatekeeper" not in gatekeeper_record.get("roles", []) or gatekeeper_record.get("mayCertify") is not True:
+        raise ControlPlaneError(f"gatekeeper {gatekeeper!r} lacks effective gatekeeping authority")
     if writer_tool == "chatgpt-github" and gatekeeper != "founder":
         raise ControlPlaneError("ChatGPT + GitHub-authored changes require Founder as gatekeeper")
     if writer_tool == verifier_tool:
@@ -545,6 +552,12 @@ def assert_legal_transition(
     actor_role: str | None = None,
     machine: Mapping[str, Any] | None = None,
 ) -> None:
+    """Validate transition shape only; actor_role is an unauthenticated claim.
+
+    This helper does not persist state, dispatch work, merge changes, or accept
+    evidence. A caller must not treat a successful result as authenticated
+    protected execution or certification.
+    """
     machine = machine or load_state_machine()
     states = set(authoritative_states(machine))
     if source not in states:
@@ -1229,6 +1242,12 @@ def validate_handoff(
     task_manifest: Mapping[str, Any] | None = None,
     repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
+    """Validate a handoff contract against available evidence and Git state.
+
+    Actor and tool-family fields are caller-supplied claims. This function is
+    a structural validator: it does not authenticate an actor, dispatch a
+    writer, persist a gate transition, merge, or grant acceptance authority.
+    """
     obj = _require_object(handoff, "handoff")
     states = authoritative_states(machine)
     required = {
@@ -1434,6 +1453,12 @@ def validate_handoff(
             raise ControlPlaneError("handoff taskId does not match task manifest taskId")
         if manifest["status"] != source_state:
             raise ControlPlaneError("task manifest status does not match handoff source state")
+        if (
+            repo_root is not None
+            and next_state not in {"POST_MERGE_VERIFY", "COMPLETE"}
+            and manifest["branch"] != observed_branch
+        ):
+            raise ControlPlaneError("task manifest branch does not match the checked-out candidate branch")
     else:
         raise ControlPlaneError("transition requires a complete task manifest")
     assert_legal_transition(source_state, next_state, actor_role=actor_role, machine=machine)

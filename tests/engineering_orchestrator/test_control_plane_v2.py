@@ -106,6 +106,10 @@ def _validate_fixture_handoff(handoff, **kwargs):
                 if claim.get("evidencePointer")
             ],
         )
+        if kwargs.get("repo_root") is not None and "branch" not in partial:
+            complete["branch"] = subprocess.check_output(
+                ["git", "branch", "--show-current"], cwd=kwargs["repo_root"], text=True
+            ).strip()
         complete.update(partial)
         complete["status"] = source
         if handoff.get("nextState") in control_plane.VALIDATION_GATE_STATES and not complete["requiredEvidence"]:
@@ -1926,6 +1930,50 @@ class RepositoryGovernanceTests(unittest.TestCase):
 
 
 class ToolAuthorityTests(unittest.TestCase):
+    def test_effective_verifier_and_gatekeeper_status_capability_and_role_are_enforced(self) -> None:
+        import copy
+
+        base = control_plane.load_tool_authority()
+        cases = (
+            ("verifier", "status", "prohibited"),
+            ("verifier", "status", "suspended"),
+            ("verifier", "mayVerify", False),
+            ("verifier", "roles", ["writer"]),
+            ("gatekeeper", "status", "prohibited"),
+            ("gatekeeper", "status", "suspended"),
+            ("gatekeeper", "mayCertify", False),
+            ("gatekeeper", "roles", ["writer"]),
+        )
+        for kind, key, value in cases:
+            with self.subTest(kind=kind, key=key, value=value):
+                authority = copy.deepcopy(base)
+                tool_id = "chatgpt-github" if kind == "verifier" else "founder"
+                authority["tools"][tool_id][key] = value
+                with self.assertRaises(control_plane.ControlPlaneError):
+                    control_plane.assert_legal_tool_roles(
+                        writer_tool="cursor-cli", verifier_tool="chatgpt-github",
+                        gatekeeper="founder", status="IMPLEMENTATION", authority=authority,
+                    )
+
+    def test_structural_handoff_binds_assigned_branch_to_actual_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = _git_repo(root)
+            def git(*args: str) -> str:
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+            git("checkout", "-qb", "feature/actual")
+            _write(root / "src/candidate.txt", "candidate\n")
+            git("add", ".")
+            git("commit", "-qm", "candidate")
+            candidate = git("rev-parse", "HEAD")
+            task = _public_task(root, base, "feature/claimed", "IMPLEMENTATION")
+            handoff = _public_handoff(
+                task, "IMPLEMENTATION", "LOCAL_VALIDATION", base, candidate,
+                ["src/candidate.txt"],
+            )
+            with self.assertRaisesRegex(control_plane.ControlPlaneError, "branch"):
+                control_plane.validate_handoff(handoff, task_manifest=task, repo_root=root)
+
     def test_antigravity_symlinked_worktree_admission_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             real = Path(tmp) / "real"
