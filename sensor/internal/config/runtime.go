@@ -73,6 +73,9 @@ type RuntimeConfig struct {
 	LogLevel                string
 	EnabledCapabilities     []sensorruntime.Capability
 	StorageWatermarkPercent int
+	FlowUDPPort             int // 0 => production default 2055
+	SyslogUDPPort           int // 0 => production default 514
+	TrapUDPPort             int // 0 => production default 162
 	Scheduler               SchedulerConfig
 	Transport               TransportConfig
 }
@@ -93,6 +96,9 @@ type SafeSnapshot struct {
 	LogLevel                string
 	EnabledCapabilities     []sensorruntime.Capability
 	StorageWatermarkPercent int
+	FlowUDPPort             int
+	SyslogUDPPort           int
+	TrapUDPPort             int
 	Scheduler               SchedulerConfig
 	Transport               TransportConfig
 }
@@ -113,7 +119,8 @@ func (c RuntimeConfig) Snapshot() SafeSnapshot {
 		TLSCertificate: c.TLS.Certificate, TLSPrivateKey: c.TLS.PrivateKey, TLSCA: c.TLS.CA,
 		EnrollmentMode: c.BootstrapToken.Value() != "", ConfigurationVersion: c.ConfigurationVersion,
 		LogLevel: c.LogLevel, EnabledCapabilities: append([]sensorruntime.Capability(nil), c.EnabledCapabilities...),
-		StorageWatermarkPercent: c.StorageWatermarkPercent, Scheduler: cloneScheduler(c.Scheduler), Transport: c.Transport,
+		StorageWatermarkPercent: c.StorageWatermarkPercent, FlowUDPPort: c.FlowUDPPort, SyslogUDPPort: c.SyslogUDPPort, TrapUDPPort: c.TrapUDPPort,
+		Scheduler: cloneScheduler(c.Scheduler), Transport: c.Transport,
 	}
 }
 
@@ -157,6 +164,9 @@ func Diff(oldCfg, newCfg RuntimeConfig) []Change {
 	add("tls", ChangeRestartRequired, oldCfg.TLS != newCfg.TLS)
 	add("bootstrap_token_presence", ChangeRestartRequired, (oldCfg.BootstrapToken.Value() != "") != (newCfg.BootstrapToken.Value() != ""))
 	add("enabled_capabilities", ChangeRestartRequired, !reflect.DeepEqual(oldCfg.EnabledCapabilities, newCfg.EnabledCapabilities))
+	add("flow_udp_port", ChangeRestartRequired, oldCfg.FlowUDPPort != newCfg.FlowUDPPort)
+	add("syslog_udp_port", ChangeRestartRequired, oldCfg.SyslogUDPPort != newCfg.SyslogUDPPort)
+	add("trap_udp_port", ChangeRestartRequired, oldCfg.TrapUDPPort != newCfg.TrapUDPPort)
 	add("scheduler", ChangeRestartRequired, !reflect.DeepEqual(oldCfg.Scheduler, newCfg.Scheduler))
 	add("transport", ChangeRestartRequired, oldCfg.Transport != newCfg.Transport)
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Field < changes[j].Field })
@@ -169,6 +179,7 @@ var allowedKeys = map[string]struct{}{
 	"PLATFORM_SENSOR_TLS_CERT_FILE": {}, "PLATFORM_SENSOR_TLS_KEY_FILE": {}, "PLATFORM_SENSOR_CA_FILE": {},
 	"PLATFORM_SENSOR_BOOTSTRAP_TOKEN": {}, "PLATFORM_SENSOR_CONFIG_VERSION": {}, "PLATFORM_SENSOR_LOG_LEVEL": {},
 	"PLATFORM_SENSOR_ENABLED_CAPABILITIES": {}, "PLATFORM_SENSOR_STORAGE_WATERMARK_PERCENT": {},
+	"PLATFORM_SENSOR_FLOW_UDP_PORT": {}, "PLATFORM_SENSOR_SYSLOG_UDP_PORT": {},
 	"PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS": {}, "PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH": {},
 	"PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS": {}, "PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS": {},
 	"PLATFORM_SENSOR_SCHEDULER_MAX_PAYLOAD_BYTES": {}, "PLATFORM_SENSOR_SCHEDULER_DEFAULT_EXECUTION_TIMEOUT": {},
@@ -213,6 +224,15 @@ func LoadMap(values map[string]string) (RuntimeConfig, error) {
 	if cfg.EnabledCapabilities, err = parseCapabilities(get("PLATFORM_SENSOR_ENABLED_CAPABILITIES")); err != nil { return RuntimeConfig{}, err }
 	if raw := get("PLATFORM_SENSOR_STORAGE_WATERMARK_PERCENT"); raw != "" && raw != strconv.Itoa(StorageProtectionWatermarkPercent) {
 		return RuntimeConfig{}, fmt.Errorf("SENSOR_CONFIG_STORAGE_PROTECTION_FIXED: Sensor watermark must remain %d%%", StorageProtectionWatermarkPercent)
+	}
+	if cfg.FlowUDPPort, err = parseOptionalUDPPort(get("PLATFORM_SENSOR_FLOW_UDP_PORT"), "flow UDP port"); err != nil {
+		return RuntimeConfig{}, err
+	}
+	if cfg.SyslogUDPPort, err = parseOptionalUDPPort(get("PLATFORM_SENSOR_SYSLOG_UDP_PORT"), "syslog UDP port"); err != nil {
+		return RuntimeConfig{}, err
+	}
+	if cfg.TrapUDPPort, err = parseOptionalUDPPort(get("PLATFORM_SENSOR_TRAP_UDP_PORT"), "trap UDP port"); err != nil {
+		return RuntimeConfig{}, err
 	}
 	if cfg.Scheduler, err = parseScheduler(values); err != nil { return RuntimeConfig{}, err }
 	if cfg.Transport, err = parseTransport(values); err != nil { return RuntimeConfig{}, err }
@@ -315,6 +335,17 @@ func validateTransport(c TransportConfig) error {
 }
 
 func parsePositiveInt(raw, name string) (int, error) { v, err := strconv.Atoi(strings.TrimSpace(raw)); if err != nil || v <= 0 { return 0, fmt.Errorf("SENSOR_CONFIG_VALUE_INVALID: %s must be a positive integer", name) }; return v, nil }
+func parseOptionalUDPPort(raw, name string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 1 || v > 65535 {
+		return 0, fmt.Errorf("SENSOR_CONFIG_VALUE_INVALID: %s must be 1..65535", name)
+	}
+	return v, nil
+}
 func parseUint64(raw, name string) (uint64, error) { v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64); if err != nil || v == 0 { return 0, fmt.Errorf("SENSOR_CONFIG_VALUE_INVALID: %s must be a positive integer", name) }; return v, nil }
 func parsePositiveDuration(raw, name string) (time.Duration, error) { v, err := time.ParseDuration(strings.TrimSpace(raw)); if err != nil || v <= 0 { return 0, fmt.Errorf("SENSOR_CONFIG_VALUE_INVALID: %s must be a positive duration", name) }; return v, nil }
 func parseFraction(raw, name string) (float64, error) { v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64); if err != nil || v < 0 || v > 1 { return 0, fmt.Errorf("SENSOR_CONFIG_VALUE_INVALID: %s must be between 0 and 1", name) }; return v, nil }

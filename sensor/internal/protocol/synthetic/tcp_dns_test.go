@@ -57,6 +57,9 @@ func TestTCPConnectionRefusedClassification(t *testing.T) {
 func TestTCPTimeoutAndCancellation(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		c := newTestCollector(t)
+		c.hostLookup = func(context.Context, string) ([]net.IP, error) {
+			return []net.IP{net.ParseIP("192.0.2.10")}, nil
+		}
 		c.tcpDial = func(ctx context.Context, _ string, _ string) (net.Conn, error) { <-ctx.Done(); return nil, ctx.Err() }
 		_, err := c.TCP(context.Background(), TCPRequest{Target: "example.test", Port: 443, Timeout: 20 * time.Millisecond})
 		if CodeOf(err) != CodeTimeout || !IsTransient(err) {
@@ -148,6 +151,10 @@ func TestDNSResolverAddressValidation(t *testing.T) {
 func TestTCPHostnameIPv4IPv6AddressConstruction(t *testing.T) {
 	c := newTestCollector(t)
 	var got []string
+	c.hostLookup = func(context.Context, string) ([]net.IP, error) {
+		// SEC-SEN-002: hostnames dial the permitted resolved address, not the raw name.
+		return []net.IP{net.ParseIP("127.0.0.1")}, nil
+	}
 	c.tcpDial = func(ctx context.Context, network, address string) (net.Conn, error) {
 		got = append(got, address)
 		return &fakeConn{}, nil
@@ -157,7 +164,7 @@ func TestTCPHostnameIPv4IPv6AddressConstruction(t *testing.T) {
 			t.Fatalf("request=%+v err=%v", tc, err)
 		}
 	}
-	want := []string{"localhost:443", "192.0.2.10:443", "[2001:db8::10]:443"}
+	want := []string{"127.0.0.1:443", "192.0.2.10:443", "[2001:db8::10]:443"}
 	if len(got) != len(want) {
 		t.Fatalf("got=%v", got)
 	}
