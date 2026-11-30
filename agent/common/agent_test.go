@@ -7,9 +7,12 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"platform/agent/common/collector"
 	"platform/agent/common/config"
 	"platform/agent/common/identity"
+	"platform/agent/common/scheduler"
 )
 
 func TestAgentServiceLifecycle(t *testing.T) {
@@ -74,9 +78,9 @@ func TestAgentServiceLifecycle(t *testing.T) {
 	// the next flush cadence. Observe the durable queue itself within that
 	// configuration-derived bound; collector invocation alone is insufficient.
 	queueAdmissionBound := 2*cfg.CollectionInterval + cfg.CollectionTimeout
-	if !waitForActiveQueueRecord(func() int { return svc.QueueStats().ActiveCount }, queueAdmissionBound) {
+	if !waitForDurableQueueRecord(func() scheduler.AdmissionStatus { return svc.SchedulerStatus().Admission }, func() int { return svc.QueueStats().ActiveCount }, queueAdmissionBound) {
 		qStats = svc.QueueStats()
-		t.Fatalf("timed out waiting for durable queue admission; expected at least 1 record buffered in queue, got %d", qStats.ActiveCount)
+		t.Fatalf("timed out waiting for successful durable scheduler admission and retained queue data; active records=%d admission=%+v", qStats.ActiveCount, svc.SchedulerStatus().Admission)
 	}
 	qStats = svc.QueueStats()
 	if qStats.ActiveCount < 1 {
@@ -101,8 +105,9 @@ func TestAgentServiceLifecycle(t *testing.T) {
 	}
 }
 
-func waitForActiveQueueRecord(activeCount func() int, bound time.Duration) bool {
-	if activeCount() > 0 {
+func waitForDurableQueueRecord(admission func() scheduler.AdmissionStatus, activeCount func() int, bound time.Duration) bool {
+	observed := func() bool { return hasDurableQueueAdmission(admission(), activeCount()) }
+	if observed() {
 		return true
 	}
 	timer := time.NewTimer(bound)
@@ -112,19 +117,109 @@ func waitForActiveQueueRecord(activeCount func() int, bound time.Duration) bool 
 	for {
 		select {
 		case <-ticker.C:
-			if activeCount() > 0 {
+			if observed() {
 				return true
 			}
 		case <-timer.C:
-			return activeCount() > 0
+			return observed()
 		}
 	}
 }
 
+func hasDurableQueueAdmission(admission scheduler.AdmissionStatus, activeCount int) bool {
+	return activeCount > 0 &&
+		admission.DurableFragments > 0 && admission.DurableObservations > 0 &&
+		admission.UncertainObservations == 0 && admission.UncertainErrors == 0 &&
+		!admission.RecoveryRequired
+}
+
 func TestWaitForActiveQueueRecordRejectsMissingAdmission(t *testing.T) {
-	if waitForActiveQueueRecord(func() int { return 0 }, 0) {
+	if waitForDurableQueueRecord(func() scheduler.AdmissionStatus { return scheduler.AdmissionStatus{} }, func() int { return 0 }, 0) {
 		t.Fatal("wait reported durable admission when the queue remained empty")
 	}
+}
+
+func TestWaitForActiveQueueRecordDistinguishesUncertainAndSuccessfulAdmission(t *testing.T) {
+	tests := []struct {
+		name      string
+		admission scheduler.AdmissionStatus
+		active    int
+		want      bool
+	}{
+		{name: "retained uncertain custody", admission: scheduler.AdmissionStatus{UncertainObservations: 1, RecoveryRequired: true}, active: 1},
+		{name: "recovery required despite durable count", admission: scheduler.AdmissionStatus{DurableFragments: 1, DurableObservations: 1, RecoveryRequired: true}, active: 1},
+		{name: "uncertainty despite durable count", admission: scheduler.AdmissionStatus{DurableFragments: 1, DurableObservations: 1, UncertainErrors: 1}, active: 1},
+		{name: "successful admission and retained queue data", admission: scheduler.AdmissionStatus{DurableFragments: 1, DurableObservations: 1}, active: 1, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := waitForDurableQueueRecord(func() scheduler.AdmissionStatus { return tt.admission }, func() int { return tt.active }, 0)
+			if got != tt.want {
+				t.Fatalf("durable admission predicate=%t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestAgentServiceLifecycleEarlyFailureCleanup(t *testing.T) {
+	const markerEnv = "PLATFORM_LIFECYCLE_CLEANUP_CHILD_MARKER"
+	if marker := os.Getenv(markerEnv); marker != "" {
+		tempDir := t.TempDir()
+		cfg := &config.Config{
+			TenantID: "tenant-test", SensorURL: "https://sensor.platform.local:8443", StateDir: tempDir,
+			QueueDir: filepath.Join(tempDir, "queue"), HealthAddress: "127.0.0.1:0",
+			CollectionInterval: time.Hour, CollectionTimeout: 500 * time.Millisecond,
+			DeliveryTimeout: 500 * time.Millisecond, RetryBase: 10 * time.Millisecond,
+			RetryMax: 50 * time.Millisecond, MaxBufferRecords: 100, MaxBufferBytes: 1024 * 1024,
+			MaxRecordBytes: 64 * 1024, MaxBatchRecords: 10, MaxBatchBytes: 1024 * 1024, MaxFilesystems: 8,
+		}
+		ident := &identity.AgentIdentity{AgentID: "agent-cleanup-child", TenantID: "tenant-test", HostID: "host-cleanup-child", Hostname: "node-test", OS: "linux", Arch: "amd64"}
+		svc, err := NewAgentService(cfg, ident, client.NewUnavailableTransport("SENSOR_UNAVAILABLE_TEST"), nil)
+		if err != nil {
+			t.Fatalf("construct AgentService: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		if err := svc.Start(ctx); err != nil {
+			cancel()
+			t.Fatalf("start AgentService: %v", err)
+		}
+		t.Cleanup(func() {
+			cancel()
+			stopErr := svc.Stop()
+			result := fmt.Sprintf("state=%s stop_error=%t", svc.LifecycleState(), stopErr != nil)
+			if writeErr := os.WriteFile(marker, []byte(result), 0600); writeErr != nil {
+				t.Errorf("write cleanup receipt: %v", writeErr)
+			}
+			if stopErr != nil {
+				t.Errorf("cleanup Stop failed: %v", stopErr)
+			}
+		})
+		t.Fatalf("intentional early assertion failure for cleanup control")
+	}
+
+	marker := filepath.Join(t.TempDir(), "cleanup-receipt.txt")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAgentServiceLifecycleEarlyFailureCleanup$")
+	cmd.Env = append(os.Environ(), markerEnv+"="+marker)
+	output, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("expected-failing child exceeded bounded cleanup: %v; output=%s", ctx.Err(), output)
+	}
+	if err == nil {
+		t.Fatalf("expected child assertion failure, got success; output=%s", output)
+	}
+	if !strings.Contains(string(output), "intentional early assertion failure for cleanup control") {
+		t.Fatalf("child failed for an unexpected reason: %v; output=%s", err, output)
+	}
+	receipt, readErr := os.ReadFile(marker)
+	if readErr != nil {
+		t.Fatalf("child did not complete cleanup receipt: %v; child exit=%v; output=%s", readErr, err, output)
+	}
+	if got := string(receipt); got != "state=STOPPED stop_error=false" {
+		t.Fatalf("early assertion cleanup did not finish Stop: %q", got)
+	}
+	t.Logf("expected child assertion exit=%v; cleanup receipt=%s", err, receipt)
 }
 
 func TestAgentServiceWiresHTTPSTransport(t *testing.T) {
