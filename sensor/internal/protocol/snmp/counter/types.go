@@ -57,6 +57,7 @@ const (
 // must not be computed across incompatible or incomplete identities.
 //
 // Minimum complete canonical counter-stream identity:
+//   - TenantID (non-empty; tenant-scoped series authority)
 //   - SourceEntity (non-empty)
 //   - MetricOID (non-empty)
 //   - ContextID (non-empty; use DefaultContextID for default SNMP context)
@@ -65,6 +66,7 @@ const (
 // stream; when present on either sample it must match exactly.
 // ObservationGeneration, when present on either sample, must match exactly.
 type Identity struct {
+	TenantID              string
 	MetricOID             string
 	SourceEntity          string
 	ContextID             string

@@ -25,6 +25,8 @@ func testLimits() Limits {
 		MaxResponseBytes: 4096, MaxExpectedStatuses: 8, MaxExpectedContentBytes: 1024,
 		MaxHeaders: 16, MaxHeaderNameBytes: 128, MaxHeaderValueBytes: 1024,
 		MaxCABundleBytes: 32 << 10, MaxCertificateChain: 4, MaxSANs: 16, MaxDiagnosticTextBytes: 1024,
+		// Local TLS/TCP fixture listeners bind loopback; production bootstrap leaves this false.
+		AllowLoopbackTargets: true,
 	}
 }
 

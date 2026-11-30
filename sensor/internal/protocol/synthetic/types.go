@@ -38,6 +38,10 @@ type Limits struct {
 	MaxCertificateChain      int
 	MaxSANs                  int
 	MaxDiagnosticTextBytes   int
+	// AllowLoopbackTargets explicitly authorizes loopback connect targets for
+	// governed lab / fixture listeners (SEC-SEN-002). Link-local and unspecified
+	// destinations remain prohibited even when this flag is set.
+	AllowLoopbackTargets bool
 }
 
 type TCPRequest struct {

@@ -141,9 +141,10 @@ func TestRealSNMPPipelineE2E(t *testing.T) {
 
 	// 4. Scheduler / Integration Executor
 	integrationExec, err := NewExecutor(baseExecutor, sink, Config{
-		SensorID:           expectedSensor,
-		MaxSNMPResultBytes: 1024 * 1024,
-		MaxEnvelopeBytes:   1024 * 1024,
+		SensorID:             expectedSensor,
+		MaxSNMPResultBytes:   1024 * 1024,
+		MaxEnvelopeBytes:     1024 * 1024,
+		AllowLoopbackTargets: true, // governed local UDP SNMP simulator
 	})
 	if err != nil {
 		t.Fatalf("failed to create integration executor: %v", err)
@@ -175,14 +176,15 @@ func TestRealSNMPPipelineE2E(t *testing.T) {
 	}
 
 	job := scheduler.Job{
-		JobID:         "job-snmp-1",
-		AssignmentKey: "assignment-snmp-1",
-		TenantID:      scheduler.TenantID(expectedTenant),
-		EntityID:      scheduler.EntityID(expectedEntity),
-		Kind:          protocolsnmp.SchedulerJobKind,
-		Class:         scheduler.ClassNetworkPoll,
-		Payload:       payload,
-		Attempt:       1,
+		JobID:             "job-snmp-1",
+		AssignmentKey:     "assignment-snmp-1",
+		TenantID:          scheduler.TenantID(expectedTenant),
+		EntityID:          scheduler.EntityID(expectedEntity),
+		Kind:              protocolsnmp.SchedulerJobKind,
+		Class:             scheduler.ClassNetworkPoll,
+		AssignmentVersion: 1,
+		Payload:           payload,
+		Attempt:           1,
 	}
 
 	execResult, err := integrationExec.Execute(context.Background(), job)

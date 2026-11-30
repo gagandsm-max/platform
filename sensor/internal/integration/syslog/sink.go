@@ -2,9 +2,12 @@ package syslogintegration
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"platform/sensor/internal/observation"
 	protocolsyslog "platform/sensor/internal/protocol/syslog"
@@ -19,17 +22,17 @@ type SpoolAppender interface {
 
 type SinkConfig struct {
 	SensorID         string
-	TenantID         string
 	MaxEventBytes    int
 	MaxEnvelopeBytes int
+	Bindings         *BindingRegistry
 }
 
 func (c SinkConfig) Validate() error {
 	if strings.TrimSpace(c.SensorID) == "" || len(c.SensorID) > 256 {
 		return &Error{Code: CodeInvalidConfig, Message: "Syslog Sensor ID is required and must be within envelope bounds"}
 	}
-	if strings.TrimSpace(c.TenantID) == "" || len(c.TenantID) > 256 {
-		return &Error{Code: CodeInvalidConfig, Message: "Syslog tenant ID is required and must be within envelope bounds"}
+	if c.Bindings == nil {
+		return &Error{Code: CodeInvalidConfig, Message: "Syslog source binding registry is required"}
 	}
 	if c.MaxEventBytes <= 0 || c.MaxEnvelopeBytes <= 0 || c.MaxEnvelopeBytes <= c.MaxEventBytes {
 		return &Error{Code: CodeInvalidConfig, Message: "Syslog event and envelope bounds are invalid"}
@@ -40,15 +43,19 @@ func (c SinkConfig) Validate() error {
 type SinkSnapshot struct {
 	Degraded      bool
 	LastErrorCode ErrorCode
+	Quarantined   uint64
+	Accepted      uint64
 }
 
 type DurableSink struct {
-	cfg      SinkConfig
-	parser   protocolsyslog.ParserConfig
-	spool    SpoolAppender
-	mu       sync.RWMutex
-	degraded bool
-	lastErr  ErrorCode
+	cfg         SinkConfig
+	parser      protocolsyslog.ParserConfig
+	spool       SpoolAppender
+	mu          sync.RWMutex
+	degraded    bool
+	lastErr     ErrorCode
+	quarantined atomic.Uint64
+	accepted    atomic.Uint64
 }
 
 func NewDurableSink(cfg SinkConfig, parser protocolsyslog.ParserConfig, durable SpoolAppender) (*DurableSink, error) {
@@ -70,7 +77,10 @@ func (s *DurableSink) Snapshot() SinkSnapshot {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return SinkSnapshot{Degraded: s.degraded, LastErrorCode: s.lastErr}
+	return SinkSnapshot{
+		Degraded: s.degraded, LastErrorCode: s.lastErr,
+		Quarantined: s.quarantined.Load(), Accepted: s.accepted.Load(),
+	}
 }
 
 func (s *DurableSink) Accept(ctx context.Context, event protocolsyslog.Event) error {
@@ -79,6 +89,11 @@ func (s *DurableSink) Accept(ctx context.Context, event protocolsyslog.Event) er
 	}
 	if err := contextError(ctx); err != nil {
 		return err
+	}
+	lookup := lookupFromSourceAddress(s.cfg.SensorID, event.Source.Address)
+	resolution, err := s.cfg.Bindings.Resolve(lookup)
+	if err != nil {
+		return s.quarantine(ctx, event, lookup, err)
 	}
 	eventPayload, err := protocolsyslog.EncodeEvent(event, s.cfg.MaxEventBytes, s.parser)
 	if err != nil {
@@ -91,8 +106,11 @@ func (s *DurableSink) Accept(ctx context.Context, event protocolsyslog.Event) er
 		SchemaVersion: observation.EventEnvelopeSchemaVersion,
 		ReceivedAt:    event.ReceivedAt,
 		EventTime:     event.EventTime,
-		Source:        observation.EventSource{SensorID: s.cfg.SensorID, TenantID: s.cfg.TenantID, Transport: string(event.Source.Transport), SourceAddress: event.Source.Address},
-		Protocol:      "SYSLOG", Format: string(event.Format), Quality: string(event.Quality), StatusCode: string(event.StatusCode),
+		Source: observation.EventSource{
+			SensorID: s.cfg.SensorID, TenantID: resolution.TenantID,
+			Transport: string(event.Source.Transport), SourceAddress: event.Source.Address,
+		},
+		Protocol: "SYSLOG", Format: string(event.Format), Quality: string(event.Quality), StatusCode: string(event.StatusCode),
 		PayloadSchemaVersion: event.SchemaVersion, Payload: eventPayload,
 	}
 	encoded, err := observation.EncodeEventEnvelope(env, s.cfg.MaxEnvelopeBytes, s.cfg.MaxEventBytes)
@@ -112,6 +130,53 @@ func (s *DurableSink) Accept(ctx context.Context, event protocolsyslog.Event) er
 		s.setFailure(CodeOf(mapped))
 		return mapped
 	}
+	s.accepted.Add(1)
+	s.clearFailure()
+	return nil
+}
+
+func (s *DurableSink) quarantine(ctx context.Context, event protocolsyslog.Event, lookup BindingLookup, resolveErr error) error {
+	if err := contextError(ctx); err != nil {
+		return err
+	}
+	code := CodeOf(resolveErr)
+	qType := RecordTypeQuarantineUnbound
+	if code == CodeSourceAmbiguous {
+		qType = RecordTypeQuarantineAmbiguous
+	} else if code == "" {
+		code = CodeSourceUnbound
+	}
+	createdAt := event.ReceivedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	env := map[string]any{
+		"schemaVersion": 1,
+		"disposition":   "QUARANTINE",
+		"reasonCode":    string(code),
+		"sensorId":      s.cfg.SensorID,
+		"sourceAddr":    lookup.SourceAddr.String(),
+		"sourcePort":    lookup.SourcePort,
+		"sourceAddress": event.Source.Address,
+		"transport":     string(event.Source.Transport),
+		"receivedAt":    createdAt.UTC().Format(time.RFC3339Nano),
+	}
+	encoded, err := json.Marshal(env)
+	if err != nil {
+		return &Error{Code: CodeInternal, Message: "Syslog quarantine envelope could not be encoded", Cause: err}
+	}
+	if len(encoded) > s.cfg.MaxEnvelopeBytes {
+		return &Error{Code: CodeResourceLimit, Message: "encoded Syslog quarantine envelope exceeds configured bound"}
+	}
+	_, err = s.spool.Append(spool.AppendRequest{
+		Class: spool.ClassOperational, Type: qType, Payload: encoded, CreatedAt: createdAt,
+	})
+	if err != nil {
+		mapped := mapSpoolError(err)
+		s.setFailure(CodeOf(mapped))
+		return mapped
+	}
+	s.quarantined.Add(1)
 	s.clearFailure()
 	return nil
 }

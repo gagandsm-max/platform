@@ -24,6 +24,10 @@ type Logger interface {
 type session interface {
 	Connect() error
 	Close() error
+	// Interrupt unblocks an in-flight Get/Walk without calling Close from a
+	// second goroutine (gosnmp Close races receive). Close remains deferred
+	// on the collector attempt goroutine only.
+	Interrupt()
 	Get(oids []string) (*gosnmp.SnmpPacket, error)
 	GetNext(oids []string) (*gosnmp.SnmpPacket, error)
 	GetBulk(oids []string, nonRepeaters uint8, maxRepetitions uint32) (*gosnmp.SnmpPacket, error)
@@ -179,7 +183,8 @@ func (c *Collector) collectAttempt(ctx context.Context, req Request) (Collection
 		defer c.stats.activeWatchers.Add(-1)
 		select {
 		case <-ctx.Done():
-			closeSession()
+			// Deadline-interrupt only — never Close concurrently with Get/Walk.
+			s.Interrupt()
 		case <-stopWatcher:
 		}
 	}()
@@ -438,6 +443,12 @@ func newGoSNMPSession(ctx context.Context, req Request) (session, error) {
 
 func (s *goSNMPSession) Connect() error { return s.client.Connect() }
 func (s *goSNMPSession) Close() error   { return s.client.Close() }
+func (s *goSNMPSession) Interrupt() {
+	if s == nil || s.client == nil || s.client.Conn == nil {
+		return
+	}
+	_ = s.client.Conn.SetDeadline(time.Now())
+}
 func (s *goSNMPSession) Get(oids []string) (*gosnmp.SnmpPacket, error) {
 	return s.client.Get(oids)
 }
