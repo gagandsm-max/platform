@@ -561,4 +561,4 @@ grep -Fxq '[ch-migrate-v004] ERROR: pre-V004 state missing platform_v004_empty.m
   || fail "V004-alone failed for a reason other than the required missing prerequisite"
 [[ "$(ch_raw "SELECT count() FROM system.tables WHERE database='platform_v004_empty' AND name IN ('metric_numeric_raw','metric_counter_raw','metric_numeric','metric_counter')")" == "0" ]] \
   || fail "V004-alone manufactured tables or views on empty prerequisites"
-log "PASS: V004 existing data, labels, idempotence and empty-prerequisite refusal"
+log "V004 data, labels, idempotence and prerequisite checks complete; cleanup pending"
