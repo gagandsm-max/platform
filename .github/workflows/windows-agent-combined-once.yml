@@ -1,0 +1,224 @@
+# Combined Windows Agent native engineering verification (one-shot, 24x7 public runner).
+name: Windows Agent combined native verification (one-shot)
+
+on:
+  push:
+    branches:
+      - verify/windows-combined-win02-20261130
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-windows-combined-win02-20261130
+  cancel-in-progress: false
+
+jobs:
+  windows-native-verification:
+    name: Windows Server 2025 native Agent verification
+    if: >-
+      github.event.created == true &&
+      github.run_attempt == '1' &&
+      github.repository == 'gagandsm-max/platform' &&
+      github.ref == 'refs/heads/verify/windows-combined-win02-20261130'
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GOTOOLCHAIN: local
+      GOWORK: 'off'
+      GOFLAGS: -mod=readonly
+      CGO_ENABLED: '0'
+      EXPECTED_MAIN_SHA: 3333d39ffa9731439d8d178ad63396de61d344a7
+      EXPECTED_SOURCE_COMMIT: c6a450856387f564854e9c6f9773193de39a7b2a
+      EXPECTED_CODE_TREE: 83562cca05cc43a41f0cc98ec80dc2075b308ea8
+      WORKFLOW_PATH: .github/workflows/windows-agent-combined-once.yml
+    steps:
+      - name: Checkout exact verification commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify exact source ancestry, tree lock and privacy
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ($env:GITHUB_REPOSITORY -cne 'gagandsm-max/platform') { throw 'STOP=REPOSITORY_MISMATCH' }
+          if ($env:GITHUB_REF -cne 'refs/heads/verify/windows-combined-win02-20261130') { throw 'STOP=REF_MISMATCH' }
+          if (Test-Path -LiteralPath 'project_documentation/AmrudAi_Test') { throw 'STOP=CONFIDENTIAL_TEST_BUNDLE_PRESENT' }
+
+          function GitVal([string[]]$ArgsList) {
+            $out = @(& git @ArgsList)
+            if ($LASTEXITCODE -ne 0) { throw "STOP=GIT_CMD_FAILED:$($ArgsList -join '_')" }
+            return ($out -join "`n").Trim()
+          }
+
+          if ((GitVal @('rev-parse', 'HEAD')) -cne $env:GITHUB_SHA) { throw 'STOP=HEAD_SHA_MISMATCH' }
+          if ((GitVal @('rev-parse', 'HEAD^')) -cne $env:EXPECTED_SOURCE_COMMIT) { throw 'STOP=SOURCE_PARENT_MISMATCH' }
+          if ((GitVal @('rev-parse', 'HEAD^^{tree}')) -cne $env:EXPECTED_CODE_TREE) { throw 'STOP=CODE_TREE_MISMATCH' }
+          if ((GitVal @('merge-base', $env:EXPECTED_MAIN_SHA, 'HEAD')) -cne $env:EXPECTED_MAIN_SHA) { throw 'STOP=MAIN_ANCESTRY_DRIFT' }
+          $parentDelta = @((GitVal @('diff', '--name-only', 'HEAD^', 'HEAD')) -split "`n" | Where-Object { $_ })
+          if ($parentDelta.Count -ne 1 -or $parentDelta[0] -cne $env:WORKFLOW_PATH) { throw "STOP=PARENT_WORKFLOW_DELTA:$($parentDelta -join ',')" }
+          $treeDelta = @((GitVal @('diff', '--name-only', $env:EXPECTED_CODE_TREE, 'HEAD')) -split "`n" | Where-Object { $_ })
+          if ($treeDelta.Count -ne 1 -or $treeDelta[0] -cne $env:WORKFLOW_PATH) { throw "STOP=TREE_DELTA:$($treeDelta -join ',')" }
+          if (GitVal @('status', '--porcelain')) { throw 'STOP=DIRTY_CHECKOUT' }
+          Write-Output "SOURCE_BINDING_OK head=$env:GITHUB_SHA parent=$env:EXPECTED_SOURCE_COMMIT code_tree=$env:EXPECTED_CODE_TREE main_base=$env:EXPECTED_MAIN_SHA"
+
+      - name: Set up pinned Go 1.27.1 (cache disabled)
+        uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00
+        with:
+          go-version: '1.27.1'
+          cache: false
+
+      - name: Record explicit native Windows runner identity
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $goVer = (& go version)
+          if ($LASTEXITCODE -ne 0 -or $goVer -notmatch 'go1\.27\.1 windows/amd64') { throw "STOP=NONNATIVE_GO:$goVer" }
+          $goEnv = @(& go env GOOS GOARCH)
+          if ($LASTEXITCODE -ne 0 -or $goEnv.Count -ne 2 -or $goEnv[0] -cne 'windows' -or $goEnv[1] -cne 'amd64') { throw 'STOP=WRONG_GO_TARGET' }
+          $ev = Join-Path $env:RUNNER_TEMP 'win-evidence'
+          New-Item -ItemType Directory -Force -Path $ev | Out-Null
+          $os = Get-CimInstance Win32_OperatingSystem
+          $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          $isAdmin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          $tempDrive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($env:RUNNER_TEMP))
+          @(
+            "utc_timestamp=$((Get-Date).ToUniversalTime().ToString('o'))"
+            "git_head=$(git rev-parse HEAD)"
+            "git_source_parent=$(git rev-parse HEAD^)"
+            "git_code_tree=$(git rev-parse 'HEAD^^{tree}')"
+            "runner_os=$($env:RUNNER_OS)"
+            "runner_arch=$($env:RUNNER_ARCH)"
+            "image_os=$($env:ImageOS)"
+            "image_version=$($env:ImageVersion)"
+            "os_caption=$($os.Caption)"
+            "os_version=$($os.Version)"
+            "os_build=$($os.BuildNumber)"
+            "logical_processors=$([Environment]::ProcessorCount)"
+            "whoami=$(whoami)"
+            "is_admin=$isAdmin"
+            "temp_fs=$($tempDrive.DriveFormat)"
+            "go_version=$goVer"
+          ) | Out-File -FilePath (Join-Path $ev 'runner_identity.txt') -Encoding utf8
+          Get-Content -LiteralPath (Join-Path $ev 'runner_identity.txt')
+
+      - name: Verify Go modules, vet and build Windows Agent binary
+        working-directory: agent
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ev = Join-Path $env:RUNNER_TEMP 'win-evidence'
+          & go mod verify
+          if ($LASTEXITCODE -ne 0) { throw "STOP=GO_MOD_VERIFY_FAILED:$LASTEXITCODE" }
+          $pkgs = @('./windows/cmd','./common/collector','./common/queue','./common/scheduler','./common/delivery','./common/telemetry','./common/client')
+          & go vet @pkgs
+          if ($LASTEXITCODE -ne 0) { throw "STOP=GO_VET_FAILED:$LASTEXITCODE" }
+          $exe = Join-Path $ev 'AmrudAiAgent.exe'
+          & go build -trimpath -o "$exe" ./windows/cmd
+          if ($LASTEXITCODE -ne 0) { throw "STOP=GO_BUILD_FAILED:$LASTEXITCODE" }
+          Get-FileHash -LiteralPath "$exe" -Algorithm SHA256 | Format-List
+
+      - name: Execute native Windows tests with explicit applicability and evidence
+        working-directory: agent
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ev = Join-Path $env:RUNNER_TEMP 'win-evidence'
+          $pkgs = @('./windows/cmd','./common/collector','./common/queue','./common/scheduler','./common/delivery','./common/telemetry','./common/client')
+          $expected = @('platform/agent/windows/cmd','platform/agent/common/collector','platform/agent/common/queue','platform/agent/common/scheduler','platform/agent/common/delivery','platform/agent/common/telemetry','platform/agent/common/client')
+          $linuxSkips = @('platform/agent/common/collector::TestCollectorsExecution','platform/agent/common/collector::TestCollectorContextCancellation','platform/agent/common/collector::TestSoftwareInventoryNotInDefaultRegistry','platform/agent/common/collector::TestLiveDPKGSmoke')
+          $rpm = 'platform/agent/common/collector::TestLiveRPMSmokeOrNotRun'
+          $required = @('platform/agent/common/collector::TestWindowsCollectorEmitsSupportedHostScalars','platform/agent/common/collector::TestWIN02_WindowsCPUUtilizationScenarios')
+          $raw = Join-Path $ev 'go_test_events.jsonl'
+          & go test -v -json -count=1 -timeout=15m @pkgs | Out-File -FilePath $raw -Encoding utf8
+          $testExit = $LASTEXITCODE
+          Write-Output "RAW_TEST_EXIT=$testExit"
+          $events = @(Get-Content -LiteralPath $raw | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_ | ConvertFrom-Json -ErrorAction Stop })
+          $terms = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+          $pkgTerms = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+          $started = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          $notRun = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+          $rpmOk = $false
+          $errors = [System.Collections.Generic.List[string]]::new()
+          foreach ($e in $events) {
+            if ($null -eq $e -or [string]::IsNullOrWhiteSpace([string]$e.Package) -or [string]::IsNullOrWhiteSpace([string]$e.Action)) { throw 'STOP=INVALID_TEST_EVENT_SCHEMA' }
+            if ($expected -cnotcontains [string]$e.Package) { throw "STOP=UNEXPECTED_PACKAGE:$($e.Package)" }
+            if ($e.Test) {
+              $id = "$($e.Package)::$($e.Test)"
+              if ($e.Action -ceq 'run') { if (-not $started.Add($id)) { $errors.Add("DUPLICATE_START:$id") } }
+              if ($e.Action -cin @('pass','fail','skip')) {
+                if ($terms.ContainsKey($id)) { $errors.Add("DUPLICATE_TERMINAL:$id") } else { $terms.Add($id,[string]$e.Action) }
+                Write-Output "$id | action=$($e.Action) | elapsed=$($e.Elapsed)"
+              }
+              if ($e.Action -ceq 'output') {
+                if ($e.Output -cmatch '\bLIVE_[A-Z0-9_]*NOT_RUN\b|\bNOT_RUN\b(:|\s|$)') { [void]$notRun.Add($id) }
+                if ($id -ceq $rpm -and $e.Output -cmatch '\bLIVE_RPM_OK\b') { $rpmOk = $true }
+              }
+            } elseif ($e.Action -cin @('pass','fail','skip','build-fail')) {
+              if ($pkgTerms.ContainsKey([string]$e.Package)) { $errors.Add("DUPLICATE_PACKAGE:$($e.Package)") } else { $pkgTerms.Add([string]$e.Package,[string]$e.Action) }
+              Write-Output "$($e.Package) | package_terminal=$($e.Action)"
+            }
+          }
+          foreach ($id in $started) { if (-not $terms.ContainsKey($id)) { $errors.Add("MISSING_TERMINAL:$id") } }
+          foreach ($id in $terms.Keys) { if (-not $started.Contains($id)) { $errors.Add("MISSING_START:$id") } }
+          $na = [System.Collections.Generic.List[string]]::new()
+          $nativePassed = 0
+          $failed = 0
+          foreach ($id in ($terms.Keys | Sort-Object)) {
+            $action = $terms[$id]
+            if ($action -ceq 'fail') { $failed++; continue }
+            if ($linuxSkips -ccontains $id) {
+              if ($action -cne 'skip') { $errors.Add("EXPECTED_LINUX_SKIP:$id") } else { $na.Add($id) }
+              continue
+            }
+            if ($id -ceq $rpm) {
+              if ($action -cne 'pass' -or -not $notRun.Contains($id) -or $rpmOk) { $errors.Add("RPM_EXCLUSION_INCONSISTENT:$id") } else { $na.Add($id) }
+              continue
+            }
+            if ($action -ceq 'skip') { $errors.Add("UNEXPECTED_SKIP:$id"); continue }
+            if ($notRun.Contains($id)) { $errors.Add("UNEXPECTED_NOT_RUN:$id"); continue }
+            if ($action -ceq 'pass') { $nativePassed++ }
+          }
+          foreach ($id in $notRun) { if (-not $terms.ContainsKey($id)) { $errors.Add("NOT_RUN_WITHOUT_TERMINAL:$id") } }
+          foreach ($id in $linuxSkips) { if (-not $terms.ContainsKey($id) -or $terms[$id] -cne 'skip') { $errors.Add("MISSING_EXPECTED_SKIP:$id") } }
+          foreach ($id in @($rpm) + $required) { if (-not $terms.ContainsKey($id) -or $terms[$id] -cne 'pass') { $errors.Add("REQUIRED_TEST_NOT_PASS:$id") } }
+          foreach ($p in $expected) { if (-not $pkgTerms.ContainsKey($p) -or $pkgTerms[$p] -cne 'pass') { $errors.Add("PACKAGE_NOT_PASS:$p") } }
+          $summary = "TEST_EXIT=$testExit NATIVE_COVERAGE_PASSED=$nativePassed FAILED=$failed EXPECTED_NOT_APPLICABLE=$($na.Count) ACCOUNTING_ERRORS=$($errors.Count)"
+          Write-Output $summary
+          $errors | ForEach-Object { Write-Output $_ }
+          $events | Where-Object { $_.Action -ceq 'output' -and $_.Test -and $terms.ContainsKey("$($_.Package)::$($_.Test)") -and $terms["$($_.Package)::$($_.Test)"] -ceq 'fail' } | ForEach-Object { Write-Output $_.Output }
+          $evidenceError = $null
+          try {
+            $summary | Out-File -FilePath (Join-Path $ev 'test_accounting.txt') -Encoding utf8
+            $na | Out-File -FilePath (Join-Path $ev 'not_applicable_tests.txt') -Encoding utf8
+            $na | ForEach-Object { Write-Output "NOT_APPLICABLE_WINDOWS=$_" }
+            @(
+              'INSTALLED_SERVICE_TOKEN=NOT_TESTED'
+              'NTFS_REPARSE_AND_SHARING_VIOLATION=NOT_TESTED'
+              'CPU_GT64_GROUP_HARDWARE=NOT_TESTED'
+              'DEF_WIN_001_COUNTER64_COLLECTOR=NOT_TESTED_IN_BASELINE'
+              'DEF_WIN_002_CPU_GT64=NOT_TESTED_IN_BASELINE'
+              'DEF_WIN_003_LOOPBACK_FILTER=NOT_TESTED_IN_BASELINE'
+              'MSI_INSTALL_UPGRADE_REBOOT=NOT_IMPLEMENTED'
+              'E2E_SENSOR_CORE_CH=NOT_TESTED'
+              'LINUX_COLLECTORS_AND_INVENTORY_OBLIGATIONS=PRESERVED_IN_LINUX_GATES'
+            ) | Out-File -FilePath (Join-Path $ev 'explicit_gaps.txt') -Encoding utf8
+            Get-Content -LiteralPath (Join-Path $ev 'explicit_gaps.txt')
+            $lines = @(Get-ChildItem -File -LiteralPath $ev | Where-Object { $_.Name -cne 'evidence_sha256.txt' } | Sort-Object Name | ForEach-Object {
+              $h = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$h  $($_.Name)  $($_.Length)"
+            })
+            $lines | Out-File -FilePath (Join-Path $ev 'evidence_sha256.txt') -Encoding utf8
+            $lines | ForEach-Object { Write-Output $_ }
+          } catch { $evidenceError = $_.Exception.Message; Write-Warning "EVIDENCE_ERROR=$evidenceError" }
+          $dirty = @(& git status --porcelain)
+          if ($LASTEXITCODE -ne 0 -or $dirty.Count -ne 0) { throw 'STOP=SOURCE_CHANGED' }
+          if ($testExit -ne 0 -or $failed -gt 0) { throw "STOP=GO_TEST_FAILED:$testExit" }
+          if ($nativePassed -le 0 -or $na.Count -ne 5 -or $errors.Count -gt 0) { throw 'STOP=TEST_ACCOUNTING_FAILED' }
+          if ($evidenceError) { throw "STOP=EVIDENCE_FAILED:$evidenceError" }
+          Write-Output 'WINDOWS_COMBINED_NATIVE_BASELINE_PASS_NOT_CERTIFICATION'
