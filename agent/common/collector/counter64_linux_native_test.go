@@ -9,6 +9,8 @@ import (
 	"errors"
 	"io"
 	"math"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -80,6 +82,279 @@ func TestNativeBlockCounter64SamplesRemainExactOnWire(t *testing.T) {
 		}
 	}
 	t.Fatal("expected in-progress gauge sample")
+}
+
+func TestNativeNetworkCollectReportsMalformedEligibleRows(t *testing.T) {
+	const source = "" +
+		"Inter-| Receive | Transmit\n" +
+		" face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n" +
+		" eth0: 101 2 3 4 0 0 0 0 201 5 6 7 0 0 0 0\n" +
+		" ethbad: 1 malformed 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n" +
+		" ethoverflow: 18446744073709551616 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n"
+	samples := collectNativeNetworkFixture(t, source)
+	assertInvalidRowsQuality(t, samples, "system.network.collection.invalid_rows", 2)
+	assertNativeCounterSamples(t, samples, map[string]uint64{
+		"system.network.rx.bytes":   101,
+		"system.network.tx.bytes":   201,
+		"system.network.rx.packets": 2,
+		"system.network.tx.packets": 5,
+		"system.network.rx.errors":  3,
+		"system.network.tx.errors":  6,
+		"system.network.rx.dropped": 4,
+		"system.network.tx.dropped": 7,
+	}, "interface", "eth0")
+	assertNoCounterForInterface(t, samples, "ethbad")
+	assertNoCounterForInterface(t, samples, "ethoverflow")
+}
+
+func TestNativeNetworkCollectAllInvalidAndNoApplicableAreDistinct(t *testing.T) {
+	allInvalid := collectNativeNetworkFixture(t, "ethbad: invalid 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n")
+	assertInvalidRowsQuality(t, allInvalid, "system.network.collection.invalid_rows", 1)
+	assertNoNetworkCounters(t, allInvalid)
+
+	noApplicable := collectNativeNetworkFixture(t, "Inter-| Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\nlo: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n")
+	if len(noApplicable) != 0 {
+		t.Fatalf("header-only/excluded-only input must remain a legitimate empty collection, got %+v", noApplicable)
+	}
+}
+
+func TestNativeDiskCollectReportsMalformedEligibleRows(t *testing.T) {
+	const source = "" +
+		"8 0 sda 1 0 2 3 4 0 5 6 0 7 8\n" +
+		"8 1 sdb invalid 0 1 1 1 0 1 1 0 1 1\n" +
+		"8 2 sdc 1 0 18446744073709551616 1 1 0 1 1 0 1 1\n" +
+		"7 0 loop0 1 0 2 3 4 0 5 6 0 7 8\n"
+	samples := collectNativeDiskFixture(t, source)
+	assertInvalidRowsQuality(t, samples, "system.disk.collection.invalid_rows", 2)
+	assertNativeCounterSamples(t, samples, map[string]uint64{
+		"system.disk.read.operations":  1,
+		"system.disk.read.bytes":       1024,
+		"system.disk.write.operations": 4,
+		"system.disk.read.time":        3,
+		"system.disk.write.time":       6,
+		"system.disk.io.time":          7,
+		"system.disk.io.weighted_time": 8,
+		"system.disk.write.bytes":      2560,
+	}, "device", "sda")
+	assertNoDiskCounters(t, samples, "sdb")
+	assertNoDiskCounters(t, samples, "sdc")
+}
+
+func TestNativeDiskCollectAllInvalidAndNoApplicableAreDistinct(t *testing.T) {
+	allInvalid := collectNativeDiskFixture(t, "8 0 sda invalid 0 1 1 1 0 1 1 0 1 1\n")
+	assertInvalidRowsQuality(t, allInvalid, "system.disk.collection.invalid_rows", 1)
+	assertNoDiskCounters(t, allInvalid, "sda")
+
+	noApplicable := collectNativeDiskFixture(t, "7 0 loop0 1 0 2 3 4 0 5 6 0 7 8\n")
+	if len(noApplicable) != 0 {
+		t.Fatalf("excluded-only input must remain a legitimate empty collection, got %+v", noApplicable)
+	}
+}
+
+func TestNativeNetworkCollectPreservesHeaderNamedInterfaces(t *testing.T) {
+	const source = "" +
+		"Inter-| Receive | Transmit\n" +
+		" face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n" +
+		" face0: 11 12 13 14 0 0 0 0 21 22 23 24 0 0 0 0\n" +
+		" Inter-x: 31 32 33 34 0 0 0 0 41 42 43 44 0 0 0 0\n" +
+		" eth0: 51 52 53 54 0 0 0 0 61 62 63 64 0 0 0 0\n"
+	samples := collectNativeNetworkFixture(t, source)
+	for _, item := range []struct {
+		iface string
+		rx    uint64
+		tx    uint64
+	}{{"face0", 11, 21}, {"Inter-x", 31, 41}, {"eth0", 51, 61}} {
+		assertInterfaceCounterSamples(t, samples, item.iface, map[string]uint64{
+			"system.network.rx.bytes": item.rx,
+			"system.network.tx.bytes": item.tx,
+		})
+	}
+}
+
+func TestNativeDiskCollectSectorByteBoundary(t *testing.T) {
+	const maxSectors = "36028797018963967" // floor(MaxUint64/512)
+	const nextSectors = "36028797018963968"
+	samples := collectNativeDiskFixture(t, ""+
+		"8 0 boundary "+"1 0 "+maxSectors+" 1 1 0 1 1 0 1 1\n"+
+		"8 1 overflow 1 0 "+nextSectors+" 1 1 0 1 1 0 1 1\n")
+	assertDeviceCounterSamples(t, samples, "boundary", map[string]uint64{
+		"system.disk.read.operations":  1,
+		"system.disk.read.bytes":       18446744073709551104,
+		"system.disk.read.time":        1,
+		"system.disk.write.operations": 1,
+		"system.disk.write.bytes":      512,
+		"system.disk.write.time":       1,
+		"system.disk.io.time":          1,
+		"system.disk.io.weighted_time": 1,
+	})
+	overflowSeen := false
+	for _, sample := range samples {
+		if sample.Labels["device"] == "overflow" && sample.MetricKey == "system.disk.read.bytes" {
+			t.Fatalf("unrepresentable sector count emitted wrapped bytes: %+v", sample)
+		}
+		if sample.Labels["device"] == "overflow" && sample.MetricKey == "system.disk.counter_overflow" {
+			overflowSeen = true
+			if sample.Value != 1 {
+				t.Fatalf("overflow accounting=%+v, want one rejected derived field", sample)
+			}
+		}
+	}
+	if !overflowSeen {
+		t.Fatalf("next sector value after MaxUint64/512 must emit bounded overflow evidence: %+v", samples)
+	}
+}
+
+func TestNativeLiveCounter64ProductionConstructors(t *testing.T) {
+	if os.Getenv("PLATFORM_RUN_NATIVE_COUNTER64_LIVE") != "1" {
+		t.Skip("live /proc source observation runs only when explicitly enabled")
+	}
+	ident := &identity.AgentIdentity{AgentID: "agent-live-counter64", TenantID: "tenant-live-counter64", HostID: "host-live-counter64"}
+	for _, item := range []struct {
+		name      string
+		collector HostCollector
+		source    string
+	}{{"net", NewNetCollector(), "/proc/net/dev"}, {"diskio", NewDiskIOCollector(), "/proc/diskstats"}} {
+		samples, err := item.collector.Collect(context.Background())
+		if err != nil {
+			t.Fatalf("production %s Collect from %s: %v", item.name, item.source, err)
+		}
+		count := 0
+		for _, sample := range samples {
+			if sample.Counter64 == nil {
+				continue
+			}
+			count++
+			observation, err := telemetry.Normalize(ident, item.name, time.Now(), sample)
+			if err != nil {
+				t.Fatalf("Normalize %s sample %+v: %v", item.name, sample, err)
+			}
+			wire, err := json.Marshal(observation)
+			if err != nil {
+				t.Fatalf("marshal %s observation: %v", item.name, err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(wire, &fields); err != nil {
+				t.Fatalf("decode %s observation: %v", item.name, err)
+			}
+			var got string
+			want := strconv.FormatUint(*sample.Counter64, 10)
+			if err := json.Unmarshal(fields["counterValue"], &got); err != nil || got != want {
+				t.Fatalf("%s source=%s metric=%s wire counter=%q err=%v want=%s", item.name, item.source, sample.MetricKey, got, err, want)
+			}
+		}
+		if count == 0 {
+			t.Fatalf("production %s Collect from %s emitted no Counter64 samples", item.name, item.source)
+		}
+		t.Logf("live_source_verified os=%s/%s source=%s counter64_samples=%d", runtime.GOOS, runtime.GOARCH, item.source, count)
+	}
+}
+
+func collectNativeNetworkFixture(t *testing.T, source string) []telemetry.Sample {
+	t.Helper()
+	c := NewNetCollector()
+	c.openNetDev = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(source)), nil }
+	c.operstateReader = func(string) string { return "up" }
+	samples, err := c.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("production NetCollector.Collect: %v", err)
+	}
+	return samples
+}
+
+func collectNativeDiskFixture(t *testing.T, source string) []telemetry.Sample {
+	t.Helper()
+	c := NewDiskIOCollector()
+	c.openDiskstats = func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(source)), nil }
+	samples, err := c.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("production DiskIOCollector.Collect: %v", err)
+	}
+	return samples
+}
+
+func assertInvalidRowsQuality(t *testing.T, samples []telemetry.Sample, key string, want float64) {
+	t.Helper()
+	found := 0
+	for _, sample := range samples {
+		if sample.MetricKey == key {
+			found++
+			if sample.Value != want || sample.Unit != "count" || sample.Counter64 != nil || len(sample.Labels) != 1 || sample.Labels["quality"] != "PARTIAL" {
+				t.Fatalf("invalid-row quality sample=%+v want count=%v, quality=PARTIAL", sample, want)
+			}
+			ident := &identity.AgentIdentity{TenantID: "tenant-quality", AgentID: "agent-quality", HostID: "host-quality"}
+			if _, err := telemetry.Normalize(ident, "collector-quality", time.Unix(1, 0), sample); err != nil {
+				t.Fatalf("Normalize invalid-row quality evidence: %v", err)
+			}
+		}
+	}
+	if found != 1 {
+		t.Fatalf("bounded invalid-row quality sample count=%d want=1 for %q in %+v", found, key, samples)
+	}
+}
+
+func assertNoCounterForInterface(t *testing.T, samples []telemetry.Sample, iface string) {
+	t.Helper()
+	for _, sample := range samples {
+		if sample.Labels["interface"] == iface && strings.HasPrefix(sample.MetricKey, "system.network.") {
+			t.Fatalf("invalid interface row fabricated a metric: %+v", sample)
+		}
+	}
+}
+
+func assertInterfaceCounterSamples(t *testing.T, samples []telemetry.Sample, iface string, want map[string]uint64) {
+	t.Helper()
+	for key, expected := range want {
+		found := false
+		for _, sample := range samples {
+			if sample.MetricKey != key || sample.Labels["interface"] != iface {
+				continue
+			}
+			if sample.Counter64 == nil || *sample.Counter64 != expected || sample.Value != 0 {
+				t.Fatalf("interface=%s metric=%s sample=%+v want exact Counter64=%d", iface, key, sample, expected)
+			}
+			found = true
+		}
+		if !found {
+			t.Fatalf("missing metric=%s for interface=%s; samples=%+v", key, iface, samples)
+		}
+	}
+}
+
+func assertDeviceCounterSamples(t *testing.T, samples []telemetry.Sample, device string, want map[string]uint64) {
+	t.Helper()
+	for key, expected := range want {
+		found := false
+		for _, sample := range samples {
+			if sample.MetricKey != key || sample.Labels["device"] != device {
+				continue
+			}
+			if sample.Counter64 == nil || *sample.Counter64 != expected || sample.Value != 0 {
+				t.Fatalf("device=%s metric=%s sample=%+v want exact Counter64=%d", device, key, sample, expected)
+			}
+			found = true
+		}
+		if !found {
+			t.Fatalf("missing metric=%s for device=%s; samples=%+v", key, device, samples)
+		}
+	}
+}
+
+func assertNoNetworkCounters(t *testing.T, samples []telemetry.Sample) {
+	t.Helper()
+	for _, sample := range samples {
+		if strings.HasPrefix(sample.MetricKey, "system.network.rx.") || strings.HasPrefix(sample.MetricKey, "system.network.tx.") {
+			t.Fatalf("invalid-only source fabricated a network counter: %+v", sample)
+		}
+	}
+}
+
+func assertNoDiskCounters(t *testing.T, samples []telemetry.Sample, device string) {
+	t.Helper()
+	for _, sample := range samples {
+		if sample.Labels["device"] == device && strings.HasPrefix(sample.MetricKey, "system.disk.") {
+			t.Fatalf("invalid disk row fabricated a metric: %+v", sample)
+		}
+	}
 }
 
 func assertNativeCounterSamples(t *testing.T, samples []telemetry.Sample, want map[string]uint64, labelKey, labelValue string) {

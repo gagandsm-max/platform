@@ -228,13 +228,16 @@ func (c *DiskIOCollector) Collect(ctx context.Context) ([]telemetry.Sample, erro
 	if err != nil {
 		return nil, err
 	}
-	devices, err := parseDiskstats(strings.NewReader(string(data)))
+	devices, invalidRows, err := parseDiskstatsWithQuality(strings.NewReader(string(data)))
 	if err != nil {
 		return nil, err
 	}
 	devices = selectDiskDevices(devices, maxDiskIODevices)
 
 	var samples []telemetry.Sample
+	if invalidRows > 0 {
+		samples = append(samples, invalidRowsQualitySample("system.disk.collection.invalid_rows", invalidRows))
+	}
 	for _, d := range devices {
 		select {
 		case <-ctx.Done():
@@ -260,17 +263,28 @@ type diskstatsDevice struct {
 }
 
 func parseDiskstats(r io.Reader) ([]diskstatsDevice, error) {
+	devices, _, err := parseDiskstatsWithQuality(r)
+	return devices, err
+}
+
+func parseDiskstatsWithQuality(r io.Reader) ([]diskstatsDevice, int, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 1024), procTokenLimit)
 	var out []diskstatsDevice
+	invalidRows := 0
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		// major minor name + at least 11 I/O fields (through weighted time).
-		if len(fields) < 14 {
+		// Without a device token, a row cannot be classified as applicable.
+		if len(fields) < 3 {
 			continue
 		}
 		name := fields[2]
 		if !isEmittableBlockDevice(name) {
+			continue
+		}
+		// major minor name + at least 11 I/O fields (through weighted time).
+		if len(fields) < 14 {
+			invalidRows++
 			continue
 		}
 		vals := make([]uint64, 11)
@@ -284,6 +298,7 @@ func parseDiskstats(r io.Reader) ([]diskstatsDevice, error) {
 			vals[i] = v
 		}
 		if !ok {
+			invalidRows++
 			continue
 		}
 		out = append(out, diskstatsDevice{
@@ -300,9 +315,9 @@ func parseDiskstats(r io.Reader) ([]diskstatsDevice, error) {
 		})
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("DISKSTATS_SCAN_FAILED: %w", err)
+		return nil, 0, fmt.Errorf("DISKSTATS_SCAN_FAILED: %w", err)
 	}
-	return out, nil
+	return out, invalidRows, nil
 }
 
 func isEmittableBlockDevice(name string) bool {
@@ -421,7 +436,7 @@ func (c *NetCollector) Collect(ctx context.Context) ([]telemetry.Sample, error) 
 	if err != nil {
 		return nil, err
 	}
-	ifaces, err := parseNetDev(strings.NewReader(string(data)))
+	ifaces, invalidRows, err := parseNetDevWithQuality(strings.NewReader(string(data)))
 	if err != nil {
 		return nil, err
 	}
@@ -433,6 +448,9 @@ func (c *NetCollector) Collect(ctx context.Context) ([]telemetry.Sample, error) 
 	}
 
 	var samples []telemetry.Sample
+	if invalidRows > 0 {
+		samples = append(samples, invalidRowsQualitySample("system.network.collection.invalid_rows", invalidRows))
+	}
 	for _, iface := range ifaces {
 		select {
 		case <-ctx.Done():
@@ -458,12 +476,18 @@ type netDevIface struct {
 }
 
 func parseNetDev(r io.Reader) ([]netDevIface, error) {
+	ifaces, _, err := parseNetDevWithQuality(r)
+	return ifaces, err
+}
+
+func parseNetDevWithQuality(r io.Reader) ([]netDevIface, int, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 1024), procTokenLimit)
 	var out []netDevIface
+	invalidRows := 0
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "Inter-") || strings.HasPrefix(line, "face") {
+		if line == "" || isNetDevHeader(line) {
 			continue
 		}
 		// "eth0: 1 2 3 ..." — split name from counters.
@@ -477,6 +501,7 @@ func parseNetDev(r io.Reader) ([]netDevIface, error) {
 		}
 		fields := strings.Fields(line[colon+1:])
 		if len(fields) < 16 {
+			invalidRows++
 			continue
 		}
 		vals := make([]uint64, 16)
@@ -490,6 +515,7 @@ func parseNetDev(r io.Reader) ([]netDevIface, error) {
 			vals[i] = v
 		}
 		if !ok {
+			invalidRows++
 			continue
 		}
 		out = append(out, netDevIface{
@@ -505,9 +531,25 @@ func parseNetDev(r io.Reader) ([]netDevIface, error) {
 		})
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("NETDEV_SCAN_FAILED: %w", err)
+		return nil, 0, fmt.Errorf("NETDEV_SCAN_FAILED: %w", err)
 	}
-	return out, nil
+	return out, invalidRows, nil
+}
+
+func isNetDevHeader(line string) bool {
+	if strings.Contains(line, ":") {
+		return false
+	}
+	return strings.HasPrefix(line, "Inter-|") || strings.HasPrefix(line, "face |")
+}
+
+func invalidRowsQualitySample(metricKey string, count int) telemetry.Sample {
+	return telemetry.Sample{
+		MetricKey: metricKey,
+		Value:     float64(count),
+		Unit:      "count",
+		Labels:    map[string]string{"quality": "PARTIAL"},
+	}
 }
 
 func isEmittableInterface(name string) bool {
