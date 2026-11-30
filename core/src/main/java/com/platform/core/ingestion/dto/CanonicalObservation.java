@@ -38,6 +38,7 @@ public record CanonicalObservation(
         String correlationId,
         @JsonFormat(shape = JsonFormat.Shape.STRING)
         Instant ingestTime,
+        @JsonInclude(JsonInclude.Include.NON_EMPTY)
         Map<String, String> labels
 ) {
     public CanonicalObservation {

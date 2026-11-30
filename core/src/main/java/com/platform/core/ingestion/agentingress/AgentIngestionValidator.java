@@ -653,7 +653,8 @@ public class AgentIngestionValidator {
                         authoritativeSensorId,
                         recordTenantId,
                         ingestTime,
-                        batch.correlationId()
+                        batch.correlationId(),
+                        true
                 );
                 results.addAll(extracted.numeric());
                 counterResults.addAll(extracted.counters());
@@ -671,6 +672,23 @@ public class AgentIngestionValidator {
     /** Exact validated retry including exact Counter64 observations. */
     public ValidatedBatch extractValidatedBatch(
             AgentTelemetryBatchRequest batch, SensorScope scope, List<PendingCanonicalBindingV1> bindings) {
+        return extractValidatedBatch(batch, scope, bindings, true);
+    }
+
+    /**
+     * Reconstruct the pre-label canonical effect, not a new authorization decision.
+     * The service may publish this reconstruction only when it contains no counters
+     * and its complete binding digest equals the exact persisted authority checkpoint.
+     * Old extraction ignored labels, including keys outside the new allowlist.
+     */
+    ValidatedBatch extractLegacyValidatedBatch(
+            AgentTelemetryBatchRequest batch, SensorScope scope, List<PendingCanonicalBindingV1> bindings) {
+        return extractValidatedBatch(batch, scope, bindings, false);
+    }
+
+    private ValidatedBatch extractValidatedBatch(
+            AgentTelemetryBatchRequest batch, SensorScope scope, List<PendingCanonicalBindingV1> bindings,
+            boolean preserveLabels) {
         if (bindings == null || bindings.size() != batch.records().size()) {
             throw new IngestionException(HttpStatus.SERVICE_UNAVAILABLE,
                     "ERR_AGENT_AUTHORITY_CHECKPOINT_UNAVAILABLE", "Validated entity snapshot is incomplete");
@@ -699,7 +717,7 @@ public class AgentIngestionValidator {
             for (JsonNode delivery : ingress.records()) {
                 ExtractedDelivery extracted = extractFromDeliveryRecord(delivery, binding.entityId(), false,
                         binding.hostId(), ingress, scope.sensorId(), scope.tenantId(), ingestTime,
-                        batch.correlationId());
+                        batch.correlationId(), preserveLabels);
                 results.addAll(extracted.numeric());
                 counters.addAll(extracted.counters());
             }
@@ -943,7 +961,8 @@ public class AgentIngestionValidator {
             String authoritativeSensorId,
             UUID tenantId,
             Instant ingestTime,
-            String batchCorrelationId
+            String batchCorrelationId,
+            boolean preserveLabels
     ) {
         if (deliveryRecord == null || !deliveryRecord.isObject()) {
             throw new IngestionException(HttpStatus.BAD_REQUEST,
@@ -1026,7 +1045,7 @@ public class AgentIngestionValidator {
                     + ordinal + ":"
                     + metricId;
 
-            Map<String, String> labels = extractApprovedLabels(obs, ordinal);
+            Map<String, String> labels = preserveLabels ? extractApprovedLabels(obs, ordinal) : Map.of();
 
             if (isCounter64Observation(obs)) {
                 BigInteger exact = parseAgentCounter64(obs, ordinal);

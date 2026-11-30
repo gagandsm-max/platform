@@ -96,6 +96,8 @@ class AgentIngestionServiceTest {
                         "AUTHORITY_VALIDATED", List.of(binding(8)),
                         CanonicalBindingDigest.combine(tenantId, "sensor-infra-01", PENDING_ID,
                                 "d".repeat(64), List.of(binding(8)))));
+        when(validator.extractLegacyValidatedBatch(request, scope, List.of(binding(8))))
+                .thenReturn(new AgentIngestionValidator.ValidatedBatch(obs(), List.of(binding(8))));
         when(validator.extractValidatedBatch(request, scope, List.of(binding(8))))
                 .thenReturn(new AgentIngestionValidator.ValidatedBatch(obs(), List.of(binding(8))));
 
@@ -117,6 +119,8 @@ class AgentIngestionServiceTest {
                 8L, 8L, "chk-validated", "batch-1", "corr-1", BODY_SHA))
                 .thenReturn(ReplayReservation.retryPending(7, PENDING_ID,
                         "AUTHORITY_VALIDATED", List.of(binding(8)), "e".repeat(64)));
+        when(validator.extractLegacyValidatedBatch(request, scope, List.of(binding(8))))
+                .thenReturn(new AgentIngestionValidator.ValidatedBatch(obs(), List.of(binding(8))));
         when(validator.extractValidatedBatch(request, scope, List.of(binding(8))))
                 .thenReturn(new AgentIngestionValidator.ValidatedBatch(obs(), List.of(binding(8))));
         IngestionException failure = assertThrows(IngestionException.class, () ->
