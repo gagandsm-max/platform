@@ -1,0 +1,185 @@
+name: One-shot foundation race verification 2026-11-30
+
+# Diagnostic branch only. This is not a proposed production workflow.
+on:
+  push:
+    branches: [verify/foundations-race-20261130]
+
+permissions:
+  contents: read
+
+jobs:
+  race:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/verify/foundations-race-20261130'
+    name: Foundation race — ${{ matrix.component }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: sensor
+            sha: c0e38943c62870f984ae10ae179962a7d83ee5c3
+            tree: b6b7b7c82b16a3bf3d692ca5b983e256cb9679ac
+          - component: agent
+            sha: 49555cdbc4ef4654a8539f6fc0496dd4565d78a1
+            tree: d3fb70ad820b8b4dd2587375c354749cc0934557
+    env:
+      FOUNDATION_COMPONENT: ${{ matrix.component }}
+      FOUNDATION_SOURCE_SHA: ${{ matrix.sha }}
+      FOUNDATION_SOURCE_TREE: ${{ matrix.tree }}
+      FOUNDATION_BASE_SHA: 70bb53a17b587fe3d12d6cee3f931a3d6c593c59
+      FOUNDATION_BASE_TREE: 29755c6e6534e4edb58a20a362091b4e2d0e6a4d
+      FOUNDATION_BASE_IMAGE: golang:1.27.1-alpine3.24
+
+    steps:
+      - name: Checkout this diagnostic commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: diagnostic
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Checkout immutable product source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.sha }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify exact source and diagnostic base
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe_dir="$RUNNER_TEMP/foundations-race-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$FOUNDATION_COMPONENT"
+          mkdir -p "$probe_dir/evidence" "$probe_dir/image" "$probe_dir/cache/go-build" "$probe_dir/cache/go-mod" "$probe_dir/cache/go-tmp" "$probe_dir/cache/gopath"
+          test "$(git -C diagnostic rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C diagnostic rev-parse HEAD^)" = "$FOUNDATION_BASE_SHA"
+          test "$(git -C diagnostic rev-parse HEAD^^{tree})" = "$FOUNDATION_BASE_TREE"
+          test "$(git -C source rev-parse HEAD)" = "$FOUNDATION_SOURCE_SHA"
+          test "$(git -C source rev-parse HEAD^{tree})" = "$FOUNDATION_SOURCE_TREE"
+          test -z "$(git -C source status --porcelain)"
+          {
+            printf 'diagnostic_sha=%s\nbase_sha=%s\nbase_tree=%s\n' "$GITHUB_SHA" "$FOUNDATION_BASE_SHA" "$FOUNDATION_BASE_TREE"
+            printf 'component=%s\nsource_sha=%s\nsource_tree=%s\n' "$FOUNDATION_COMPONENT" "$FOUNDATION_SOURCE_SHA" "$FOUNDATION_SOURCE_TREE"
+            git -C diagnostic diff --stat HEAD^ HEAD
+            sha256sum diagnostic/.github/diagnostics/foundation_race_accounting.py diagnostic/.github/workflows/foundations-race-20261130.yml
+          } > "$probe_dir/evidence/source-provenance.log"
+          if python3 diagnostic/.github/diagnostics/foundation_race_accounting.py --self-test > "$probe_dir/evidence/accounting-self-test.log" 2>&1; then
+            self_test_exit=0
+          else
+            self_test_exit=$?
+          fi
+          printf '%s\n' "$self_test_exit" > "$probe_dir/evidence/accounting-self-test.exit"
+          cat "$probe_dir/evidence/accounting-self-test.log"
+          exit "$self_test_exit"
+
+      - name: Build disposable CGO race image from approved Go image
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe_dir="$RUNNER_TEMP/foundations-race-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$FOUNDATION_COMPONENT"
+          docker pull "$FOUNDATION_BASE_IMAGE" 2>&1 | tee "$probe_dir/evidence/base-image-pull.log"
+          docker image inspect "$FOUNDATION_BASE_IMAGE" > "$probe_dir/evidence/base-image-inspect.json"
+          base_digest=$(docker image inspect "$FOUNDATION_BASE_IMAGE" --format '{{index .RepoDigests 0}}')
+          [[ "$base_digest" =~ golang@sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "$base_digest" > "$probe_dir/evidence/base-image-digest.txt"
+          cat > "$probe_dir/image/Dockerfile" <<'DOCKERFILE'
+          ARG FOUNDATION_BASE_IMAGE
+          FROM ${FOUNDATION_BASE_IMAGE}
+          RUN apk add --no-cache gcc musl-dev
+          DOCKERFILE
+          docker build --pull=false \
+            --build-arg "FOUNDATION_BASE_IMAGE=$base_digest" \
+            --iidfile "$probe_dir/image.id" \
+            "$probe_dir/image" 2>&1 | tee "$probe_dir/evidence/race-image-build.log"
+          docker image inspect "$(cat "$probe_dir/image.id")" > "$probe_dir/evidence/race-image-inspect.json"
+
+      - name: Run bounded race tests and Agent vet
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe_dir="$RUNNER_TEMP/foundations-race-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$FOUNDATION_COMPONENT"
+          image_id=$(cat "$probe_dir/image.id")
+          container=(
+            docker run --rm --read-only
+            --user "$(id -u):$(id -g)"
+            --cap-drop=ALL --security-opt=no-new-privileges
+            --mount "type=bind,src=$GITHUB_WORKSPACE/source/$FOUNDATION_COMPONENT,dst=/src,readonly"
+            --mount "type=bind,src=$probe_dir/cache,dst=/cache"
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=1073741824,mode=1777
+            --workdir /src
+            --env CGO_ENABLED=1 --env GOTOOLCHAIN=local
+            --env GOFLAGS=-mod=readonly
+            --env GOCACHE=/cache/go-build --env GOMODCACHE=/cache/go-mod
+            --env GOTMPDIR=/cache/go-tmp --env GOPATH=/cache/gopath
+            --env TMPDIR=/tmp
+          )
+          # Evidence is host-only; the source/test container cannot rewrite it.
+          capture() {
+            local label="$1" format="$2" command_exit
+            shift 2
+            printf '%s\n' "$@" > "$probe_dir/evidence/$label.argv"
+            if "${container[@]}" "$image_id" "$@" > "$probe_dir/evidence/$label.$format" 2> "$probe_dir/evidence/$label.stderr.log"; then
+              command_exit=0
+            else
+              command_exit=$?
+            fi
+            printf '%s\n' "$command_exit" > "$probe_dir/evidence/$label.exit"
+            printf '%s exit=%s\n' "$label" "$command_exit"
+            return "$command_exit"
+          }
+          capture runtime log sh -c '
+            set -eu
+            test "$(id -u)" -ne 0
+            go version
+            go env GOVERSION GOOS GOARCH CGO_ENABLED GOTOOLCHAIN GOCACHE GOMODCACHE GOTMPDIR GOFLAGS
+            gcc --version
+            apk info -v gcc musl-dev
+            df -Pk /tmp
+            df -Pk /tmp | awk "NR == 2 { if (\$2 != 1048576) exit 1 }"
+            printf "#!/bin/sh\nexit 0\n" > /tmp/foundation-exec-probe
+            chmod 0700 /tmp/foundation-exec-probe
+            /tmp/foundation-exec-probe
+            rm /tmp/foundation-exec-probe
+          '
+          if [ "$FOUNDATION_COMPONENT" = sensor ]; then
+            capture sensor-race jsonl go test -race -count=1 -json -timeout=8m \
+              ./internal/integration/snmp ./internal/protocol/snmp \
+              ./internal/protocol/synthetic ./internal/integration/icmp
+          elif [ "$FOUNDATION_COMPONENT" = agent ]; then
+            capture agent-race-telemetry-client jsonl go test -race -count=1 -json -timeout=8m \
+              ./common/telemetry ./common/client
+            capture agent-race-scheduler jsonl go test -race -count=1 -json -timeout=4m \
+              -run '^TestAgentSchedulerPersistsExactOneWithOrdinaryScalar$' ./common
+            capture agent-vet log go vet ./common/telemetry ./common/client ./common
+          else
+            printf 'Unexpected component\n' >&2
+            exit 1
+          fi
+
+      - name: Require complete named-test and package accounting
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe_dir="$RUNNER_TEMP/foundations-race-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$FOUNDATION_COMPONENT"
+          python3 diagnostic/.github/diagnostics/foundation_race_accounting.py \
+            --component "$FOUNDATION_COMPONENT" --evidence "$probe_dir/evidence"
+
+      - name: Preserve raw diagnostic evidence in hosted job logs
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe_dir="$RUNNER_TEMP/foundations-race-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$FOUNDATION_COMPONENT"
+          test -d "$probe_dir/evidence"
+          for evidence_file in "$probe_dir/evidence"/*; do
+            test -f "$evidence_file"
+            printf '\nBEGIN RAW EVIDENCE %s\n' "$(basename "$evidence_file")"
+            sha256sum "$evidence_file"
+            cat "$evidence_file"
+            printf '\nEND RAW EVIDENCE %s\n' "$(basename "$evidence_file")"
+          done
