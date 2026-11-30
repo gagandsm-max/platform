@@ -4,6 +4,7 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"io"
 	"math"
 	"strings"
@@ -16,7 +17,10 @@ import (
 
 func TestParsePSI_SomeAndFull(t *testing.T) {
 	in := "some avg10=1.25 avg60=2.50 avg300=3.75 total=1000\nfull avg10=0.10 avg60=0.20 avg300=0.30 total=50\n"
-	data, ok := parsePSI(strings.NewReader(in))
+	data, ok, err := parsePSI(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !ok {
 		t.Fatal("expected parse success")
 	}
@@ -34,7 +38,10 @@ func TestParsePSI_SomeAndFull(t *testing.T) {
 
 func TestParsePSI_MissingFull(t *testing.T) {
 	in := "some avg10=0.00 avg60=0.00 avg300=0.00 total=42\n"
-	data, ok := parsePSI(strings.NewReader(in))
+	data, ok, err := parsePSI(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !ok || !data.some.present || data.full.present {
 		t.Fatalf("expected some-only parse, got %+v ok=%v", data, ok)
 	}
@@ -62,8 +69,8 @@ func TestParsePSI_Malformed(t *testing.T) {
 		"some avg10=1 avg60=0 avg300=-nan total=1\n",
 	}
 	for _, in := range cases {
-		if _, ok := parsePSI(strings.NewReader(in)); ok {
-			t.Fatalf("expected parse failure for %q", in)
+		if _, ok, err := parsePSI(strings.NewReader(in)); err != nil || ok {
+			t.Fatalf("expected parse failure for %q (ok=%v err=%v)", in, ok, err)
 		}
 	}
 }
@@ -154,14 +161,64 @@ func TestMeminfoZeroSwap(t *testing.T) {
 	}
 }
 
+func TestMeminfoMissingSwapDoesNotFabricateOrSuppressMemory(t *testing.T) {
+	absent := "MemTotal: 1000 kB\nMemAvailable: 500 kB\n"
+	info, err := parseMeminfo(strings.NewReader(absent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples, err := meminfoSamples(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]float64{}
+	for _, s := range samples {
+		byKey[s.MetricKey] = s.Value
+	}
+	if byKey["system.memory.total"] != 1000*1024 {
+		t.Fatalf("memory must remain: %+v", byKey)
+	}
+	for _, k := range []string{"system.memory.swap.total", "system.memory.swap.available", "system.memory.swap.used", "system.memory.swap.utilization"} {
+		if _, ok := byKey[k]; ok {
+			t.Fatalf("absent swap must not fabricate %s", k)
+		}
+	}
+
+	partial := "MemTotal: 1000 kB\nMemAvailable: 500 kB\nSwapTotal: 100 kB\n"
+	info, err = parseMeminfo(strings.NewReader(partial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples, err = meminfoSamples(info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey = map[string]float64{}
+	for _, s := range samples {
+		byKey[s.MetricKey] = s.Value
+	}
+	if byKey["system.memory.total"] != 1000*1024 {
+		t.Fatalf("incomplete swap must not suppress memory: %+v", byKey)
+	}
+	if _, ok := byKey["system.memory.swap.total"]; ok {
+		t.Fatal("incomplete swap must omit swap total")
+	}
+	if byKey["system.memory.swap.evidence"] != 0 {
+		t.Fatalf("incomplete swap evidence flag=%v", byKey["system.memory.swap.evidence"])
+	}
+}
+
 func TestVmstatPresentMissingMalformed(t *testing.T) {
-	present := parseVmstatSamples(strings.NewReader("" +
+	present, err := parseVmstatSamples(strings.NewReader("" +
 		"nr_free_pages 1\n" +
 		"pgfault 100\n" +
 		"pgmajfault 10\n" +
 		"pswpin 2\n" +
 		"pswpout 3\n" +
 		"oom_kill 0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(present) != 5 {
 		t.Fatalf("expected 5 vmstat samples, got %d", len(present))
 	}
@@ -188,7 +245,10 @@ func TestVmstatPresentMissingMalformed(t *testing.T) {
 		}
 	}
 
-	partial := parseVmstatSamples(strings.NewReader("pgfault 9\nignored 1\n"))
+	partial, err := parseVmstatSamples(strings.NewReader("pgfault 9\nignored 1\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(partial) != 1 || partial[0].MetricKey != "system.memory.page.faults" {
 		t.Fatalf("missing optional fields must not invent zeros: %+v", partial)
 	}
@@ -196,7 +256,10 @@ func TestVmstatPresentMissingMalformed(t *testing.T) {
 		t.Fatalf("pgfault unit=%q want count", partial[0].Unit)
 	}
 
-	malformed := parseVmstatSamples(strings.NewReader("pgfault notanumber\npswpin\n"))
+	malformed, err := parseVmstatSamples(strings.NewReader("pgfault notanumber\npswpin\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(malformed) != 0 {
 		t.Fatalf("malformed lines must be skipped, got %+v", malformed)
 	}
@@ -239,7 +302,10 @@ func TestDiskstatsParserValidMalformedOverflowCardinality(t *testing.T) {
 	valid := "   8       0 sda 10 0 20 30 40 0 50 60 1 70 80\n" +
 		"   8       1 sda1 1 0 2 3 4 0 5 6 0 7 8\n" +
 		"   7       0 loop0 1 0 2 3 4 0 5 6 0 7 8\n"
-	devs := parseDiskstats(strings.NewReader(valid))
+	devs, err := parseDiskstats(strings.NewReader(valid))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(devs) != 2 {
 		t.Fatalf("expected loop excluded, got %+v", deviceNames(devs))
 	}
@@ -262,7 +328,10 @@ func TestDiskstatsParserValidMalformedOverflowCardinality(t *testing.T) {
 		t.Fatalf("sector bytes mismatch: %+v", byKey)
 	}
 
-	malformed := parseDiskstats(strings.NewReader("8 0 sdb bad\n8 0 sdc 1 2\n"))
+	malformed, err := parseDiskstats(strings.NewReader("8 0 sdb bad\n8 0 sdc 1 2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(malformed) != 0 {
 		t.Fatalf("malformed must be skipped: %+v", malformed)
 	}
@@ -307,7 +376,10 @@ func TestNetDevParserValidMalformedCardinalityAndLoopback(t *testing.T) {
   eth0: 200 3 1 2 0 0 0 0 300 4 5 6 0 0 0 0
   eth1: 10 1 0 0 0 0 0 0 20 2 0 0 0 0 0 0
 `
-	ifaces := parseNetDev(strings.NewReader(in))
+	ifaces, err := parseNetDev(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(ifaces) != 2 {
 		t.Fatalf("loopback must be excluded, got %+v", ifaceNames(ifaces))
 	}
@@ -324,7 +396,10 @@ func TestNetDevParserValidMalformedCardinalityAndLoopback(t *testing.T) {
 		t.Fatalf("%+v", byKey)
 	}
 
-	malformed := parseNetDev(strings.NewReader("ethX: 1 2\nbadline\n"))
+	malformed, err := parseNetDev(strings.NewReader("ethX: 1 2\nbadline\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(malformed) != 0 {
 		t.Fatalf("malformed must skip: %+v", malformed)
 	}
@@ -407,7 +482,10 @@ func (c *countingReader) Read(p []byte) (int, error) {
 
 func TestOSFactsParser(t *testing.T) {
 	in := "cpu 1 2 3\nbtime 1700000000\nprocs_running 4\nprocs_blocked 1\nintr 9\n"
-	facts, ok := parseOSFacts(strings.NewReader(in))
+	facts, ok, err := parseOSFacts(strings.NewReader(in))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !ok || facts.btime != 1700000000 || facts.procsRunning != 4 || facts.procsBlocked != 1 {
 		t.Fatalf("parse failed: %+v ok=%v", facts, ok)
 	}
@@ -416,17 +494,17 @@ func TestOSFactsParser(t *testing.T) {
 		t.Fatalf("samples=%d", len(samples))
 	}
 
-	if _, ok := parseOSFacts(strings.NewReader("btime 1\nprocs_running 2\n")); ok {
+	if _, ok, err := parseOSFacts(strings.NewReader("btime 1\nprocs_running 2\n")); err != nil || ok {
 		t.Fatal("missing procs_blocked must fail")
 	}
-	if _, ok := parseOSFacts(strings.NewReader("btime bad\nprocs_running 1\nprocs_blocked 0\n")); ok {
+	if _, ok, err := parseOSFacts(strings.NewReader("btime bad\nprocs_running 1\nprocs_blocked 0\n")); err != nil || ok {
 		t.Fatal("malformed btime must fail completeness")
 	}
 }
 
 func TestDefaultRegistryContainsNewCollectorsOnce(t *testing.T) {
 	collectors := NewDefaultCollectors(8)
-	want := []string{"cpu", "memory", "filesystem", "pressure", "diskio", "net", "osfacts"}
+	want := []string{"cpu", "memory", "filesystem", "pressure", "diskio", "net", "osfacts", "tcp", "hostidentity", "timesync", "thermal"}
 	if len(collectors) != len(want) {
 		t.Fatalf("len=%d want %d", len(collectors), len(want))
 	}
@@ -462,6 +540,10 @@ func TestScalarCollectorsContextCancellation(t *testing.T) {
 		NewOSFactsCollector(),
 		NewMemoryCollector(),
 		NewFilesystemCollector(4),
+		NewTCPCollector(),
+		NewHostIdentityCollector(),
+		NewTimeSyncCollector(),
+		NewThermalCollector(),
 	} {
 		if _, err := c.Collect(ctx); err == nil {
 			t.Fatalf("%s: expected cancelled context error", c.Name())
@@ -539,4 +621,58 @@ func ifaceNames(ifaces []netDevIface) []string {
 		out[i] = iface.name
 	}
 	return out
+}
+
+func TestOSFactsParserLargeProcStatAndLongInterruptLine(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("cpu 1 2 3 4 5 6 7 8\n")
+	for i := 0; i < 2000; i++ {
+		b.WriteString("cpu")
+		b.WriteString(itoa(i))
+		b.WriteString(" 1 1 1 1 1 1 1 1\n")
+	}
+	b.WriteString("intr ")
+	b.WriteString(strings.Repeat("1 ", 70*1024))
+	b.WriteString("\n")
+	b.WriteString("btime 1700000000\nprocs_running 4\nprocs_blocked 1\n")
+	facts, ok, err := parseOSFacts(strings.NewReader(b.String()))
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if !ok || facts.btime != 1700000000 || facts.procsRunning != 4 || facts.procsBlocked != 1 {
+		t.Fatalf("unexpected facts=%+v ok=%v", facts, ok)
+	}
+}
+
+func TestParseNetDevLargeInterfaceInventory(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("Inter-|   Receive                                                |  Transmit\n")
+	b.WriteString(" face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n")
+	for i := 0; i < 1500; i++ {
+		b.WriteString("eth")
+		b.WriteString(itoa(i))
+		b.WriteString(": 1 1 0 0 0 0 0 0 2 1 0 0 0 0 0 0\n")
+	}
+	ifaces, err := parseNetDev(strings.NewReader(b.String()))
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if len(ifaces) != 1500 {
+		t.Fatalf("expected 1500 interfaces, got %d", len(ifaces))
+	}
+}
+
+type errReader struct{}
+
+func (e *errReader) Read(_ []byte) (int, error) {
+	return 0, errors.New("boom")
+}
+
+func TestReadBoundedErrorsAndLimits(t *testing.T) {
+	if _, err := readBounded(&errReader{}, 128, "TEST"); err == nil || !strings.Contains(err.Error(), "READ_FAILED") {
+		t.Fatalf("expected read failure, got %v", err)
+	}
+	if _, err := readBounded(strings.NewReader(strings.Repeat("x", 2048)), 1024, "TEST"); err == nil || !strings.Contains(err.Error(), "INPUT_LIMIT_EXCEEDED") {
+		t.Fatalf("expected limit failure, got %v", err)
+	}
 }

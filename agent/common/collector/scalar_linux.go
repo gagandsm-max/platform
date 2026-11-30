@@ -19,12 +19,23 @@ import (
 
 // Engineering safety ceilings for Slice 2 scalar collectors — not customer sizing.
 const (
-	maxDiskIODevices   = 64
-	maxNetInterfaces   = 64
-	maxDeviceNameLen   = 64
+	maxDiskIODevices    = 64
+	maxNetInterfaces    = 64
+	maxDeviceNameLen    = 64
 	maxInterfaceNameLen = 64
-	diskSectorBytes    = 512
-	procReadLimit      = 64 * 1024
+	diskSectorBytes     = 512
+	// Engineering safety ceilings for /proc scalar sources — not customer sizing.
+	// Large multi-CPU / multi-NIC hosts need multi-MiB headroom; exceedances fail closed.
+	procReadLimit  = 4 * 1024 * 1024
+	procTokenLimit = 512 * 1024
+	// Small bounded sources: PSI/meminfo/loadavg stay well under these values.
+	psiReadLimit     = 16 * 1024
+	meminfoReadLimit = 256 * 1024
+	vmstatReadLimit  = 1024 * 1024
+	mountsReadLimit  = 2 * 1024 * 1024
+	snmpReadLimit    = 256 * 1024
+	osReleaseLimit   = 16 * 1024
+	unameReadLimit   = 4 * 1024
 )
 
 // -----------------------------------------------------------------------------
@@ -58,8 +69,15 @@ func (c *PressureCollector) Collect(ctx context.Context) ([]telemetry.Sample, er
 			samples = append(samples, pressureAvailableSample(resource, false))
 			continue
 		}
-		parsed, ok := parsePSI(io.LimitReader(f, procReadLimit))
+		data, readErr := readBounded(f, psiReadLimit, "PSI")
 		_ = f.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		parsed, ok, parseErr := parsePSI(strings.NewReader(string(data)))
+		if parseErr != nil {
+			return nil, parseErr
+		}
 		if !ok {
 			samples = append(samples, pressureAvailableSample(resource, false))
 			continue
@@ -80,8 +98,9 @@ type psiData struct {
 	some, full psiScope
 }
 
-func parsePSI(r io.Reader) (psiData, bool) {
+func parsePSI(r io.Reader) (psiData, bool, error) {
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 1024), procTokenLimit)
 	var data psiData
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
@@ -104,8 +123,11 @@ func parsePSI(r io.Reader) (psiData, bool) {
 			data.full = s
 		}
 	}
+	if err := scanner.Err(); err != nil {
+		return psiData{}, false, fmt.Errorf("PSI_SCAN_FAILED: %w", err)
+	}
 	// Canonical requirement: at least one valid some/full scope.
-	return data, data.some.present || data.full.present
+	return data, data.some.present || data.full.present, nil
 }
 
 func parsePSIField(fields []string, prefix string) (float64, bool) {
@@ -194,7 +216,14 @@ func (c *DiskIOCollector) Collect(ctx context.Context) ([]telemetry.Sample, erro
 	}
 	defer f.Close()
 
-	devices := parseDiskstats(io.LimitReader(f, procReadLimit))
+	data, err := readBounded(f, procReadLimit, "DISKSTATS")
+	if err != nil {
+		return nil, err
+	}
+	devices, err := parseDiskstats(strings.NewReader(string(data)))
+	if err != nil {
+		return nil, err
+	}
 	devices = selectDiskDevices(devices, maxDiskIODevices)
 
 	var samples []telemetry.Sample
@@ -222,8 +251,9 @@ type diskstatsDevice struct {
 	weightedTicks  uint64
 }
 
-func parseDiskstats(r io.Reader) []diskstatsDevice {
+func parseDiskstats(r io.Reader) ([]diskstatsDevice, error) {
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 1024), procTokenLimit)
 	var out []diskstatsDevice
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
@@ -261,7 +291,10 @@ func parseDiskstats(r io.Reader) []diskstatsDevice {
 			weightedTicks:   vals[10],
 		})
 	}
-	return out
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("DISKSTATS_SCAN_FAILED: %w", err)
+	}
+	return out, nil
 }
 
 func isEmittableBlockDevice(name string) bool {
@@ -288,33 +321,44 @@ func selectDiskDevices(in []diskstatsDevice, limit int) []diskstatsDevice {
 
 func diskIOSamples(d diskstatsDevice) []telemetry.Sample {
 	labels := map[string]string{"device": d.name}
-	samples := []telemetry.Sample{
-		{MetricKey: "system.disk.read.operations", Value: float64(d.readsCompleted), Unit: "count", Labels: labels},
-		{MetricKey: "system.disk.write.operations", Value: float64(d.writesCompleted), Unit: "count", Labels: labels},
-		{MetricKey: "system.disk.read.time", Value: float64(d.readTicks), Unit: "ms", Labels: labels},
-		{MetricKey: "system.disk.write.time", Value: float64(d.writeTicks), Unit: "ms", Labels: labels},
-		{MetricKey: "system.disk.io.in_progress", Value: float64(d.ioInProgress), Unit: "count", Labels: labels},
-		{MetricKey: "system.disk.io.time", Value: float64(d.ioTicks), Unit: "ms", Labels: labels},
-		{MetricKey: "system.disk.io.weighted_time", Value: float64(d.weightedTicks), Unit: "ms", Labels: labels},
+	var samples []telemetry.Sample
+	var precisionLoss int
+	appendExact := func(key, unit string, raw uint64) {
+		if s, ok := exactCounterSample(key, unit, raw, labels); ok {
+			samples = append(samples, s)
+			return
+		}
+		precisionLoss++
 	}
-	if readBytes, ok := sectorsToBytes(d.readSectors); ok {
-		samples = append(samples, telemetry.Sample{
-			MetricKey: "system.disk.read.bytes", Value: readBytes, Unit: "bytes", Labels: labels,
-		})
+	appendExact("system.disk.read.operations", "count", d.readsCompleted)
+	appendExact("system.disk.write.operations", "count", d.writesCompleted)
+	appendExact("system.disk.read.time", "ms", d.readTicks)
+	appendExact("system.disk.write.time", "ms", d.writeTicks)
+	appendExact("system.disk.io.in_progress", "count", d.ioInProgress)
+	appendExact("system.disk.io.time", "ms", d.ioTicks)
+	appendExact("system.disk.io.weighted_time", "ms", d.weightedTicks)
+	if bytes, ok := sectorsToBytesUint(d.readSectors); ok {
+		appendExact("system.disk.read.bytes", "bytes", bytes)
 	}
-	if writeBytes, ok := sectorsToBytes(d.writeSectors); ok {
+	if bytes, ok := sectorsToBytesUint(d.writeSectors); ok {
+		appendExact("system.disk.write.bytes", "bytes", bytes)
+	}
+	if precisionLoss > 0 {
 		samples = append(samples, telemetry.Sample{
-			MetricKey: "system.disk.write.bytes", Value: writeBytes, Unit: "bytes", Labels: labels,
+			MetricKey: "system.disk.counter_precision_loss",
+			Value:     float64(precisionLoss),
+			Unit:      "count",
+			Labels:    labels,
 		})
 	}
 	return samples
 }
 
-func sectorsToBytes(sectors uint64) (float64, bool) {
+func sectorsToBytesUint(sectors uint64) (uint64, bool) {
 	if sectors > (^uint64(0))/diskSectorBytes {
 		return 0, false
 	}
-	return float64(sectors * diskSectorBytes), true
+	return sectors * diskSectorBytes, true
 }
 
 // -----------------------------------------------------------------------------
@@ -345,7 +389,14 @@ func (c *NetCollector) Collect(ctx context.Context) ([]telemetry.Sample, error) 
 	}
 	defer f.Close()
 
-	ifaces := parseNetDev(io.LimitReader(f, procReadLimit))
+	data, err := readBounded(f, procReadLimit, "NETDEV")
+	if err != nil {
+		return nil, err
+	}
+	ifaces, err := parseNetDev(strings.NewReader(string(data)))
+	if err != nil {
+		return nil, err
+	}
 	ifaces = selectNetInterfaces(ifaces, maxNetInterfaces)
 
 	reader := c.operstateReader
@@ -378,8 +429,9 @@ type netDevIface struct {
 	txDropped  uint64
 }
 
-func parseNetDev(r io.Reader) []netDevIface {
+func parseNetDev(r io.Reader) ([]netDevIface, error) {
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 1024), procTokenLimit)
 	var out []netDevIface
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -424,7 +476,10 @@ func parseNetDev(r io.Reader) []netDevIface {
 			txDropped: vals[11],
 		})
 	}
-	return out
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("NETDEV_SCAN_FAILED: %w", err)
+	}
+	return out, nil
 }
 
 func isEmittableInterface(name string) bool {
@@ -451,16 +506,32 @@ func selectNetInterfaces(in []netDevIface, limit int) []netDevIface {
 
 func netCounterSamples(iface netDevIface) []telemetry.Sample {
 	labels := map[string]string{"interface": iface.name}
-	return []telemetry.Sample{
-		{MetricKey: "system.network.rx.bytes", Value: float64(iface.rxBytes), Unit: "bytes", Labels: labels},
-		{MetricKey: "system.network.tx.bytes", Value: float64(iface.txBytes), Unit: "bytes", Labels: labels},
-		{MetricKey: "system.network.rx.packets", Value: float64(iface.rxPackets), Unit: "count", Labels: labels},
-		{MetricKey: "system.network.tx.packets", Value: float64(iface.txPackets), Unit: "count", Labels: labels},
-		{MetricKey: "system.network.rx.errors", Value: float64(iface.rxErrors), Unit: "count", Labels: labels},
-		{MetricKey: "system.network.tx.errors", Value: float64(iface.txErrors), Unit: "count", Labels: labels},
-		{MetricKey: "system.network.rx.dropped", Value: float64(iface.rxDropped), Unit: "count", Labels: labels},
-		{MetricKey: "system.network.tx.dropped", Value: float64(iface.txDropped), Unit: "count", Labels: labels},
+	var samples []telemetry.Sample
+	var precisionLoss int
+	appendExact := func(key, unit string, raw uint64) {
+		if s, ok := exactCounterSample(key, unit, raw, labels); ok {
+			samples = append(samples, s)
+			return
+		}
+		precisionLoss++
 	}
+	appendExact("system.network.rx.bytes", "bytes", iface.rxBytes)
+	appendExact("system.network.tx.bytes", "bytes", iface.txBytes)
+	appendExact("system.network.rx.packets", "count", iface.rxPackets)
+	appendExact("system.network.tx.packets", "count", iface.txPackets)
+	appendExact("system.network.rx.errors", "count", iface.rxErrors)
+	appendExact("system.network.tx.errors", "count", iface.txErrors)
+	appendExact("system.network.rx.dropped", "count", iface.rxDropped)
+	appendExact("system.network.tx.dropped", "count", iface.txDropped)
+	if precisionLoss > 0 {
+		samples = append(samples, telemetry.Sample{
+			MetricKey: "system.network.counter_precision_loss",
+			Value:     float64(precisionLoss),
+			Unit:      "count",
+			Labels:    labels,
+		})
+	}
+	return samples
 }
 
 func netStateSample(iface, rawState string) telemetry.Sample {
@@ -550,7 +621,14 @@ func (c *OSFactsCollector) Collect(ctx context.Context) ([]telemetry.Sample, err
 	}
 	defer f.Close()
 
-	facts, ok := parseOSFacts(io.LimitReader(f, procReadLimit))
+	data, err := readBounded(f, procReadLimit, "PROCSTAT")
+	if err != nil {
+		return nil, err
+	}
+	facts, ok, err := parseOSFacts(strings.NewReader(string(data)))
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
 		return nil, fmt.Errorf("PROCSTAT_PARSE_FAILED: required osfacts fields missing")
 	}
@@ -566,8 +644,9 @@ type osFacts struct {
 	hasBlocked   bool
 }
 
-func parseOSFacts(r io.Reader) (osFacts, bool) {
+func parseOSFacts(r io.Reader) (osFacts, bool, error) {
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 1024), procTokenLimit)
 	var facts osFacts
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
@@ -590,7 +669,24 @@ func parseOSFacts(r io.Reader) (osFacts, bool) {
 			facts.hasBlocked = true
 		}
 	}
-	return facts, facts.hasBtime && facts.hasRunning && facts.hasBlocked
+	if err := scanner.Err(); err != nil {
+		return osFacts{}, false, fmt.Errorf("PROCSTAT_SCAN_FAILED: %w", err)
+	}
+	return facts, facts.hasBtime && facts.hasRunning && facts.hasBlocked, nil
+}
+
+func readBounded(r io.Reader, limit int64, resource string) ([]byte, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("%s_LIMIT_INVALID: %d", resource, limit)
+	}
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("%s_READ_FAILED: %w", resource, err)
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("%s_INPUT_LIMIT_EXCEEDED: %d>%d", resource, len(data), limit)
+	}
+	return data, nil
 }
 
 func osfactsSamples(facts osFacts) []telemetry.Sample {
