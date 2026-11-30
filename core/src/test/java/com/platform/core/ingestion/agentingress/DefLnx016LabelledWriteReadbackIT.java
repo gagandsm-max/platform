@@ -12,7 +12,6 @@ import com.platform.core.telemetry.read.MetricObservationPage;
 import com.platform.core.telemetry.read.MetricObservationQuery;
 import com.platform.core.telemetry.read.MetricObservationRow;
 import com.platform.core.telemetry.read.MetricValueKind;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -32,6 +31,7 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -43,10 +43,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class DefLnx016LabelledWriteReadbackIT {
 
     private static final Instant TS = Instant.parse("2026-11-30T12:00:00Z");
-    private static final UUID TENANT_A = UUID.fromString("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa");
-    private static final UUID TENANT_B = UUID.fromString("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb");
-    private static final UUID ENTITY_1 = UUID.fromString("11111111-1111-1111-1111-111111111111");
-    private static final UUID ENTITY_2 = UUID.fromString("22222222-2222-2222-2222-222222222222");
+    // Fresh identities prevent an earlier execution's rows from satisfying this run.
+    private final UUID tenantA = UUID.randomUUID();
+    private final UUID tenantB = UUID.randomUUID();
+    private final UUID entity1 = UUID.randomUUID();
+    private final UUID entity2 = UUID.randomUUID();
 
     private String host;
     private int httpPort;
@@ -59,7 +60,7 @@ class DefLnx016LabelledWriteReadbackIT {
     @BeforeEach
     void setUp() {
         host = System.getenv().getOrDefault("CLICKHOUSE_HOST", "");
-        Assumptions.assumeFalse(host.isBlank(), "CLICKHOUSE_HOST not set — skip labelled CH IT");
+        assertFalse(host.isBlank(), "Mandatory labelled CH IT requires CLICKHOUSE_HOST");
         httpPort = Integer.parseInt(System.getenv().getOrDefault("CLICKHOUSE_HTTP_PORT", "8123"));
         user = System.getenv().getOrDefault("CLICKHOUSE_USER", "platform_app");
         password = System.getenv().getOrDefault("CLICKHOUSE_PASSWORD", "platform_dev_ch_password_change_in_prod");
@@ -68,35 +69,35 @@ class DefLnx016LabelledWriteReadbackIT {
         mapper.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
         writer = new ClickHouseClient(host, httpPort, user, password, mapper, new IngestionMetrics());
         reader = new ClickHouseMetricObservationReader(host, httpPort, user, password, mapper);
-        Assumptions.assumeTrue(ping(), "ClickHouse HTTP not reachable at " + host + ":" + httpPort);
+        assertTrue(ping(), "Mandatory ClickHouse HTTP not reachable at " + host + ":" + httpPort);
     }
 
     @Test
     @Timeout(value = 90, unit = TimeUnit.SECONDS)
     void labelledWriteReadbackPreservesDimensionsCounterAndTenantIsolation() throws Exception {
-        String run = Long.toHexString(System.nanoTime());
+        String run = UUID.randomUUID().toString();
 
         String maxU64 = "18446744073709551615";
         String midU64 = "9007199254740993"; // > 2^53 exact Counter64
 
         // Same entity, different interfaces (Counter64 producer key)
-        CanonicalCounterObservation eth0 = counter(TENANT_A, ENTITY_1, "system.network.rx.bytes",
+        CanonicalCounterObservation eth0 = counter(tenantA, entity1, "system.network.rx.bytes",
                 "seq-if-eth0-" + run, Map.of("interface", "eth0"), maxU64);
-        CanonicalCounterObservation eth1 = counter(TENANT_A, ENTITY_1, "system.network.rx.bytes",
+        CanonicalCounterObservation eth1 = counter(tenantA, entity1, "system.network.rx.bytes",
                 "seq-if-eth1-" + run, Map.of("interface", "eth1"), midU64);
 
         // Same entity, different block devices / filesystems
-        CanonicalObservation sda = gauge(TENANT_A, ENTITY_1, "system.filesystem.utilization",
+        CanonicalObservation sda = gauge(tenantA, entity1, "system.filesystem.utilization",
                 "seq-fs-sda-" + run, Map.of("device", "sda", "mount", "/"), 40.0);
-        CanonicalObservation sdb = gauge(TENANT_A, ENTITY_1, "system.filesystem.utilization",
+        CanonicalObservation sdb = gauge(tenantA, entity1, "system.filesystem.utilization",
                 "seq-fs-sdb-" + run, Map.of("device", "sdb", "mount", "/data"), 55.0);
 
         // Identical dimension names across different entities
-        CanonicalCounterObservation e2 = counter(TENANT_A, ENTITY_2, "system.network.rx.bytes",
+        CanonicalCounterObservation e2 = counter(tenantA, entity2, "system.network.rx.bytes",
                 "seq-e2-eth0-" + run, Map.of("interface", "eth0"), "42");
 
         // Overlapping entity identifiers across tenants
-        CanonicalCounterObservation otherTenant = counter(TENANT_B, ENTITY_1, "system.network.rx.bytes",
+        CanonicalCounterObservation otherTenant = counter(tenantB, entity1, "system.network.rx.bytes",
                 "seq-tb-eth0-" + run, Map.of("interface", "eth0"), "99");
 
         writer.insertNumericBatch(List.of(sda, sdb));
@@ -106,32 +107,40 @@ class DefLnx016LabelledWriteReadbackIT {
         writer.insertCounterBatch(List.of(eth0));
         writer.insertNumericBatch(List.of(sda));
 
-        MetricObservationPage ifaces = read(TENANT_A, ENTITY_1, "system.network.rx.bytes", MetricValueKind.COUNTER64);
+        MetricObservationPage ifaces = read(tenantA, entity1, "system.network.rx.bytes", MetricValueKind.COUNTER64);
         assertEquals(2, ifaces.observations().stream()
                 .filter(r -> r.sequenceId().contains(run)).count());
         assertTrue(ifaces.observations().stream().anyMatch(r ->
-                "eth0".equals(r.labels().get("interface")) && maxU64.equals(r.counterValue())));
+                r.sequenceId().equals("seq-if-eth0-" + run)
+                        && "eth0".equals(r.labels().get("interface")) && maxU64.equals(r.counterValue())));
         assertTrue(ifaces.observations().stream().anyMatch(r ->
-                "eth1".equals(r.labels().get("interface")) && midU64.equals(r.counterValue())));
+                r.sequenceId().equals("seq-if-eth1-" + run)
+                        && "eth1".equals(r.labels().get("interface")) && midU64.equals(r.counterValue())));
 
-        MetricObservationPage filesystems = read(TENANT_A, ENTITY_1, "system.filesystem.utilization", MetricValueKind.NUMERIC);
+        MetricObservationPage filesystems = read(tenantA, entity1, "system.filesystem.utilization", MetricValueKind.NUMERIC);
+        assertEquals(2, filesystems.observations().size());
         assertTrue(filesystems.observations().stream().anyMatch(r ->
-                "sda".equals(r.labels().get("device")) && "/".equals(r.labels().get("mount"))));
+                r.sequenceId().equals("seq-fs-sda-" + run)
+                        && Double.valueOf(40.0).equals(r.numericValue())
+                        && "sda".equals(r.labels().get("device")) && "/".equals(r.labels().get("mount"))));
         assertTrue(filesystems.observations().stream().anyMatch(r ->
-                "sdb".equals(r.labels().get("device")) && "/data".equals(r.labels().get("mount"))));
+                r.sequenceId().equals("seq-fs-sdb-" + run)
+                        && Double.valueOf(55.0).equals(r.numericValue())
+                        && "sdb".equals(r.labels().get("device")) && "/data".equals(r.labels().get("mount"))));
 
-        MetricObservationPage entity2 = read(TENANT_A, ENTITY_2, "system.network.rx.bytes", MetricValueKind.COUNTER64);
-        assertTrue(entity2.observations().stream().anyMatch(r ->
-                "eth0".equals(r.labels().get("interface")) && "42".equals(r.counterValue())));
+        MetricObservationPage secondEntity = read(tenantA, entity2, "system.network.rx.bytes", MetricValueKind.COUNTER64);
+        assertTrue(secondEntity.observations().stream().anyMatch(r ->
+                r.sequenceId().equals("seq-e2-eth0-" + run)
+                        && "eth0".equals(r.labels().get("interface")) && "42".equals(r.counterValue())));
 
         // Cross-tenant isolation on overlapping entity UUID
         assertTrue(ifaces.observations().stream()
                 .filter(r -> r.sequenceId().contains(run))
                 .noneMatch(r -> "99".equals(r.counterValue())));
-        MetricObservationPage tenantB = read(TENANT_B, ENTITY_1, "system.network.rx.bytes", MetricValueKind.COUNTER64);
-        assertTrue(tenantB.observations().stream().anyMatch(r ->
-                r.sequenceId().contains(run) && "99".equals(r.counterValue())));
-        assertTrue(tenantB.observations().stream()
+        MetricObservationPage otherTenantPage = read(tenantB, entity1, "system.network.rx.bytes", MetricValueKind.COUNTER64);
+        assertTrue(otherTenantPage.observations().stream().anyMatch(r ->
+                r.sequenceId().equals("seq-tb-eth0-" + run) && "99".equals(r.counterValue())));
+        assertTrue(otherTenantPage.observations().stream()
                 .filter(r -> r.sequenceId().contains(run))
                 .noneMatch(r -> maxU64.equals(r.counterValue())));
 
@@ -141,12 +150,13 @@ class DefLnx016LabelledWriteReadbackIT {
         assertEquals(1, eth0Hits);
 
         // Missing / partial evidence: empty labels allowed
-        CanonicalObservation bare = gauge(TENANT_A, ENTITY_1, "system.cpu.utilization",
+        CanonicalObservation bare = gauge(tenantA, entity1, "system.cpu.utilization",
                 "seq-bare-" + run, Map.of(), 1.5);
         writer.insertNumericBatch(List.of(bare));
-        MetricObservationPage barePage = read(TENANT_A, ENTITY_1, "system.cpu.utilization", MetricValueKind.NUMERIC);
+        MetricObservationPage barePage = read(tenantA, entity1, "system.cpu.utilization", MetricValueKind.NUMERIC);
         assertTrue(barePage.observations().stream().anyMatch(r ->
-                r.sequenceId().equals("seq-bare-" + run) && r.labels().isEmpty()));
+                r.sequenceId().equals("seq-bare-" + run)
+                        && Double.valueOf(1.5).equals(r.numericValue()) && r.labels().isEmpty()));
     }
 
     private static CanonicalCounterObservation counter(
