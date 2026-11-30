@@ -26,6 +26,10 @@ func NewDefaultCollectors(maxFilesystems int) []HostCollector {
 		NewDiskIOCollector(),
 		NewNetCollector(),
 		NewOSFactsCollector(),
+		NewTCPCollector(),
+		NewHostIdentityCollector(),
+		NewTimeSyncCollector(),
+		NewThermalCollector(),
 	}
 }
 
@@ -37,10 +41,15 @@ type CPUCollector struct {
 	mu        sync.Mutex
 	prevTotal uint64
 	prevIdle  uint64
+	openStat  func() (io.ReadCloser, error)
+	readFile  func(string) ([]byte, error)
 }
 
 func NewCPUCollector() *CPUCollector {
-	return &CPUCollector{}
+	return &CPUCollector{
+		openStat: func() (io.ReadCloser, error) { return os.Open("/proc/stat") },
+		readFile: os.ReadFile,
+	}
 }
 
 func (c *CPUCollector) Name() string { return "cpu" }
@@ -54,96 +63,120 @@ func (c *CPUCollector) Collect(ctx context.Context) ([]telemetry.Sample, error) 
 
 	var samples []telemetry.Sample
 
-	// 1. Read /proc/stat
-	statFile, err := os.Open("/proc/stat")
-	if err == nil {
-		defer statFile.Close()
-		scanner := bufio.NewScanner(io.LimitReader(statFile, 64*1024))
-		cpuCount := 0
-		var curTotal, curIdle uint64
+	openStat := c.openStat
+	if openStat == nil {
+		openStat = func() (io.ReadCloser, error) { return os.Open("/proc/stat") }
+	}
+	statFile, err := openStat()
+	if err != nil {
+		return nil, fmt.Errorf("PROCSTAT_OPEN_FAILED: %w", err)
+	}
+	defer statFile.Close()
 
-		for scanner.Scan() {
-			line := scanner.Text()
-			fields := strings.Fields(line)
-			if len(fields) < 2 {
-				continue
-			}
+	statData, readErr := readBounded(statFile, procReadLimit, "PROCSTAT")
+	if readErr != nil {
+		return nil, readErr
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(statData)))
+	scanner.Buffer(make([]byte, 0, 1024), procTokenLimit)
+	cpuCount := 0
+	var curTotal, curIdle uint64
 
-			if fields[0] == "cpu" {
-				// cpu user nice system idle iowait irq softirq steal [guest guest_nice]
-				// guest/guest_nice are already included in user/nice; do not double-count.
-				var vals []uint64
-				limit := len(fields) - 1
-				if limit > 8 {
-					limit = 8
-				}
-				for i := 1; i <= limit; i++ {
-					v, err := strconv.ParseUint(fields[i], 10, 64)
-					if err != nil {
-						vals = nil
-						curTotal = 0
-						break
-					}
-					vals = append(vals, v)
-					curTotal += v
-				}
-				if len(vals) >= 4 {
-					curIdle = vals[3] // idle
-					if len(vals) >= 5 {
-						curIdle += vals[4] // iowait (idle for utilization purposes)
-					}
-				}
-			} else if strings.HasPrefix(fields[0], "cpu") && len(fields[0]) > 3 {
-				if _, err := strconv.Atoi(fields[0][3:]); err == nil {
-					cpuCount++
-				}
-			}
+	for scanner.Scan() {
+		line := scanner.Text()
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
 		}
 
-		if curTotal > 0 {
-			c.mu.Lock()
-			prevTotal := c.prevTotal
-			prevIdle := c.prevIdle
-			c.prevTotal = curTotal
-			c.prevIdle = curIdle
-			c.mu.Unlock()
-
-			// First sample only seeds counters; since-boot ratio is not interval utilization.
-			if prevTotal > 0 && curTotal >= prevTotal {
-				deltaTotal := curTotal - prevTotal
-				var deltaIdle uint64
-				if curIdle >= prevIdle {
-					deltaIdle = curIdle - prevIdle
+		if fields[0] == "cpu" {
+			// cpu user nice system idle iowait irq softirq steal [guest guest_nice]
+			// guest/guest_nice are already included in user/nice; do not double-count.
+			var vals []uint64
+			limit := len(fields) - 1
+			if limit > 8 {
+				limit = 8
+			}
+			for i := 1; i <= limit; i++ {
+				v, err := strconv.ParseUint(fields[i], 10, 64)
+				if err != nil {
+					vals = nil
+					curTotal = 0
+					break
 				}
-				if deltaTotal > 0 {
-					util := 100.0 * (1.0 - (float64(deltaIdle) / float64(deltaTotal)))
-					if util < 0 {
-						util = 0
-					}
-					if util > 100 {
-						util = 100
-					}
-					samples = append(samples, telemetry.Sample{
-						MetricKey: "system.cpu.utilization",
-						Value:     util,
-						Unit:      "%",
-					})
+				vals = append(vals, v)
+				curTotal += v
+			}
+			if len(vals) >= 4 {
+				curIdle = vals[3] // idle
+				if len(vals) >= 5 {
+					curIdle += vals[4] // iowait (idle for utilization purposes)
 				}
 			}
+		} else if strings.HasPrefix(fields[0], "cpu") && len(fields[0]) > 3 {
+			if _, err := strconv.Atoi(fields[0][3:]); err == nil {
+				cpuCount++
+			}
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("PROCSTAT_SCAN_FAILED: %w", err)
+	}
 
-		if cpuCount > 0 {
-			samples = append(samples, telemetry.Sample{
-				MetricKey: "system.cpu.count",
-				Value:     float64(cpuCount),
-				Unit:      "count",
-			})
+	if curTotal > 0 {
+		c.mu.Lock()
+		prevTotal := c.prevTotal
+		prevIdle := c.prevIdle
+		c.prevTotal = curTotal
+		c.prevIdle = curIdle
+		c.mu.Unlock()
+
+		// First sample only seeds counters; since-boot ratio is not interval utilization.
+		if prevTotal > 0 && curTotal >= prevTotal {
+			deltaTotal := curTotal - prevTotal
+			var deltaIdle uint64
+			if curIdle >= prevIdle {
+				deltaIdle = curIdle - prevIdle
+			}
+			if deltaTotal > 0 {
+				util := 100.0 * (1.0 - (float64(deltaIdle) / float64(deltaTotal)))
+				if util < 0 {
+					util = 0
+				}
+				if util > 100 {
+					util = 100
+				}
+				samples = append(samples, telemetry.Sample{
+					MetricKey: "system.cpu.utilization",
+					Value:     util,
+					Unit:      "%",
+				})
+			}
 		}
 	}
 
-	// 2. Read /proc/loadavg
-	loadBytes, err := os.ReadFile("/proc/loadavg")
-	if err == nil {
+	if cpuCount > 0 {
+		samples = append(samples, telemetry.Sample{
+			MetricKey: "system.cpu.count",
+			Value:     float64(cpuCount),
+			Unit:      "count",
+		})
+	}
+
+	readFile := c.readFile
+	if readFile == nil {
+		readFile = os.ReadFile
+	}
+
+	// 2. Read /proc/loadavg — optional enrichment; open failure is explicit quality, not silent ignore.
+	loadBytes, err := readFile("/proc/loadavg")
+	if err != nil {
+		samples = append(samples, telemetry.Sample{
+			MetricKey: "system.load.available",
+			Value:     0,
+			Unit:      "bool",
+		})
+	} else {
 		fields := strings.Fields(string(loadBytes))
 		if len(fields) >= 3 {
 			if l1, err := strconv.ParseFloat(fields[0], 64); err == nil {
@@ -167,21 +200,49 @@ func (c *CPUCollector) Collect(ctx context.Context) ([]telemetry.Sample, error) 
 					Unit:      "load",
 				})
 			}
+			samples = append(samples, telemetry.Sample{
+				MetricKey: "system.load.available",
+				Value:     1,
+				Unit:      "bool",
+			})
+		} else {
+			samples = append(samples, telemetry.Sample{
+				MetricKey: "system.load.available",
+				Value:     0,
+				Unit:      "bool",
+			})
 		}
 	}
 
-	// 3. Read /proc/uptime
-	upBytes, err := os.ReadFile("/proc/uptime")
-	if err == nil {
+	// 3. Read /proc/uptime — optional enrichment with explicit availability.
+	upBytes, err := readFile("/proc/uptime")
+	if err != nil {
+		samples = append(samples, telemetry.Sample{
+			MetricKey: "system.uptime.available",
+			Value:     0,
+			Unit:      "bool",
+		})
+	} else {
 		fields := strings.Fields(string(upBytes))
 		if len(fields) >= 1 {
 			if uptime, err := strconv.ParseFloat(fields[0], 64); err == nil {
+				samples = append(samples,
+					telemetry.Sample{MetricKey: "system.uptime", Value: uptime, Unit: "s"},
+					telemetry.Sample{MetricKey: "system.uptime.available", Value: 1, Unit: "bool"},
+				)
+			} else {
 				samples = append(samples, telemetry.Sample{
-					MetricKey: "system.uptime",
-					Value:     uptime,
-					Unit:      "s",
+					MetricKey: "system.uptime.available",
+					Value:     0,
+					Unit:      "bool",
 				})
 			}
+		} else {
+			samples = append(samples, telemetry.Sample{
+				MetricKey: "system.uptime.available",
+				Value:     0,
+				Unit:      "bool",
+			})
 		}
 	}
 
@@ -192,10 +253,16 @@ func (c *CPUCollector) Collect(ctx context.Context) ([]telemetry.Sample, error) 
 // Memory Collector
 // -----------------------------------------------------------------------------
 
-type MemoryCollector struct{}
+type MemoryCollector struct {
+	openMeminfo func() (io.ReadCloser, error)
+	openVmstat  func() (io.ReadCloser, error)
+}
 
 func NewMemoryCollector() *MemoryCollector {
-	return &MemoryCollector{}
+	return &MemoryCollector{
+		openMeminfo: func() (io.ReadCloser, error) { return os.Open("/proc/meminfo") },
+		openVmstat:  func() (io.ReadCloser, error) { return os.Open("/proc/vmstat") },
+	}
 }
 
 func (c *MemoryCollector) Name() string { return "memory" }
@@ -207,13 +274,21 @@ func (c *MemoryCollector) Collect(ctx context.Context) ([]telemetry.Sample, erro
 	default:
 	}
 
-	memFile, err := os.Open("/proc/meminfo")
+	openMeminfo := c.openMeminfo
+	if openMeminfo == nil {
+		openMeminfo = func() (io.ReadCloser, error) { return os.Open("/proc/meminfo") }
+	}
+	memFile, err := openMeminfo()
 	if err != nil {
-		return nil, fmt.Errorf("MEMINFO_READ_FAILED: %w", err)
+		return nil, fmt.Errorf("MEMINFO_OPEN_FAILED: %w", err)
 	}
 	defer memFile.Close()
 
-	info, err := parseMeminfo(io.LimitReader(memFile, 64*1024))
+	memData, err := readBounded(memFile, meminfoReadLimit, "MEMINFO")
+	if err != nil {
+		return nil, err
+	}
+	info, err := parseMeminfo(strings.NewReader(string(memData)))
 	if err != nil {
 		return nil, err
 	}
@@ -229,11 +304,35 @@ func (c *MemoryCollector) Collect(ctx context.Context) ([]telemetry.Sample, erro
 	default:
 	}
 
-	vmFile, err := os.Open("/proc/vmstat")
-	if err == nil {
-		defer vmFile.Close()
-		samples = append(samples, parseVmstatSamples(io.LimitReader(vmFile, 64*1024))...)
+	openVmstat := c.openVmstat
+	if openVmstat == nil {
+		openVmstat = func() (io.ReadCloser, error) { return os.Open("/proc/vmstat") }
 	}
+	vmFile, err := openVmstat()
+	if err != nil {
+		// Optional enrichment: do not suppress valid meminfo; make unavailability observable.
+		samples = append(samples, telemetry.Sample{
+			MetricKey: "system.memory.vmstat.available",
+			Value:     0,
+			Unit:      "bool",
+		})
+		return samples, nil
+	}
+	defer vmFile.Close()
+	vmData, vmErr := readBounded(vmFile, vmstatReadLimit, "VMSTAT")
+	if vmErr != nil {
+		return nil, vmErr
+	}
+	vmSamples, vmErr := parseVmstatSamples(strings.NewReader(string(vmData)))
+	if vmErr != nil {
+		return nil, vmErr
+	}
+	samples = append(samples, vmSamples...)
+	samples = append(samples, telemetry.Sample{
+		MetricKey: "system.memory.vmstat.available",
+		Value:     1,
+		Unit:      "bool",
+	})
 
 	return samples, nil
 }
@@ -243,12 +342,15 @@ type meminfoValues struct {
 	availKB  uint64
 	swapTot  uint64
 	swapFree uint64
+	hasSwapTotal bool
+	hasSwapFree  bool
 }
 
 func parseMeminfo(r io.Reader) (meminfoValues, error) {
 	scanner := bufio.NewScanner(r)
 	var totalKB, availKB, freeKB, buffersKB, cachedKB, swapTot, swapFree uint64
 	var hasAvail bool
+	var hasSwapTotal, hasSwapFree bool
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -280,9 +382,14 @@ func parseMeminfo(r io.Reader) (meminfoValues, error) {
 			cachedKB = val
 		case "SwapTotal":
 			swapTot = val
+			hasSwapTotal = true
 		case "SwapFree":
 			swapFree = val
+			hasSwapFree = true
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		return meminfoValues{}, fmt.Errorf("MEMINFO_SCAN_FAILED: %w", err)
 	}
 
 	if totalKB == 0 {
@@ -304,6 +411,8 @@ func parseMeminfo(r io.Reader) (meminfoValues, error) {
 		availKB:  availKB,
 		swapTot:  swapTot,
 		swapFree: swapFree,
+		hasSwapTotal: hasSwapTotal,
+		hasSwapFree:  hasSwapFree,
 	}, nil
 }
 
@@ -333,10 +442,15 @@ func meminfoSamples(info meminfoValues) ([]telemetry.Sample, error) {
 		{MetricKey: "system.memory.utilization", Value: util, Unit: "%"},
 	}
 
-	swapTotal, okTot := kbToBytes(info.swapTot)
-	swapAvail, okAvail := kbToBytes(info.swapFree)
-	swapUsed, okUsed := kbToBytes(info.swapTot - info.swapFree)
-	if okTot && okAvail && okUsed {
+	// Swap is optional evidence. Missing both fields: omit swap metrics (never fabricate zero).
+	// Exactly one field present: incomplete/contradictory — omit swap, keep memory samples.
+	if info.hasSwapTotal && info.hasSwapFree {
+		swapTotal, okTot := kbToBytes(info.swapTot)
+		swapAvail, okAvail := kbToBytes(info.swapFree)
+		swapUsed, okUsed := kbToBytes(info.swapTot - info.swapFree)
+		if !(okTot && okAvail && okUsed) {
+			return nil, errors.New("MEMINFO_OVERFLOW: swap exceeds convertible byte range")
+		}
 		swapUtil := 0.0
 		if swapTotal > 0 {
 			swapUtil = (swapUsed / swapTotal) * 100.0
@@ -346,7 +460,14 @@ func meminfoSamples(info meminfoValues) ([]telemetry.Sample, error) {
 			telemetry.Sample{MetricKey: "system.memory.swap.available", Value: swapAvail, Unit: "bytes"},
 			telemetry.Sample{MetricKey: "system.memory.swap.used", Value: swapUsed, Unit: "bytes"},
 			telemetry.Sample{MetricKey: "system.memory.swap.utilization", Value: swapUtil, Unit: "%"},
+			telemetry.Sample{MetricKey: "system.memory.swap.evidence", Value: 1, Unit: "bool"},
 		)
+	} else if info.hasSwapTotal || info.hasSwapFree {
+		samples = append(samples, telemetry.Sample{
+			MetricKey: "system.memory.swap.evidence",
+			Value:     0,
+			Unit:      "bool",
+		})
 	}
 	return samples, nil
 }
@@ -358,8 +479,9 @@ func kbToBytes(kb uint64) (float64, bool) {
 	return float64(kb * 1024), true
 }
 
-func parseVmstatSamples(r io.Reader) []telemetry.Sample {
+func parseVmstatSamples(r io.Reader) ([]telemetry.Sample, error) {
 	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 0, 1024), procTokenLimit)
 	var samples []telemetry.Sample
 	seen := make(map[string]struct{}, 5)
 
@@ -381,13 +503,15 @@ func parseVmstatSamples(r io.Reader) []telemetry.Sample {
 			continue
 		}
 		seen[metric] = struct{}{}
-		samples = append(samples, telemetry.Sample{
-			MetricKey: metric,
-			Value:     float64(val),
-			Unit:      unit,
-		})
+		if s, ok := exactCounterSample(metric, unit, val, nil); ok {
+			samples = append(samples, s)
+		}
+		// Values above float64ExactMax are omitted rather than rounded (DEF-LNX-013).
 	}
-	return samples
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("VMSTAT_SCAN_FAILED: %w", err)
+	}
+	return samples, nil
 }
 
 func vmstatMetric(key string) (metric string, unit string, ok bool) {
@@ -413,13 +537,21 @@ func vmstatMetric(key string) (metric string, unit string, ok bool) {
 
 type FilesystemCollector struct {
 	maxMounts int
+	openMounts func() (io.ReadCloser, error)
+	statfs     func(string, *syscall.Statfs_t) error
 }
 
 func NewFilesystemCollector(maxMounts int) *FilesystemCollector {
 	if maxMounts <= 0 {
 		maxMounts = 32
 	}
-	return &FilesystemCollector{maxMounts: maxMounts}
+	return &FilesystemCollector{
+		maxMounts: maxMounts,
+		openMounts: func() (io.ReadCloser, error) {
+			return os.Open("/proc/mounts")
+		},
+		statfs: syscall.Statfs,
+	}
 }
 
 func (c *FilesystemCollector) Name() string { return "filesystem" }
@@ -454,16 +586,27 @@ func (c *FilesystemCollector) Collect(ctx context.Context) ([]telemetry.Sample, 
 	default:
 	}
 
-	mountsFile, err := os.Open("/proc/mounts")
+	openMounts := c.openMounts
+	if openMounts == nil {
+		openMounts = func() (io.ReadCloser, error) { return os.Open("/proc/mounts") }
+	}
+	mountsFile, err := openMounts()
 	if err != nil {
 		return nil, fmt.Errorf("MOUNTS_READ_FAILED: %w", err)
 	}
 	defer mountsFile.Close()
 
-	scanner := bufio.NewScanner(io.LimitReader(mountsFile, 64*1024))
+	mountData, err := readBounded(mountsFile, mountsReadLimit, "MOUNTS")
+	if err != nil {
+		return nil, err
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(mountData)))
+	scanner.Buffer(make([]byte, 0, 1024), procTokenLimit)
 	var samples []telemetry.Sample
 	seenMounts := make(map[string]bool)
 	mountCount := 0
+	failedMounts := 0
+	eligibleMounts := 0
 
 	for scanner.Scan() {
 		if mountCount >= c.maxMounts {
@@ -491,18 +634,33 @@ func (c *FilesystemCollector) Collect(ctx context.Context) ([]telemetry.Sample, 
 		if len(mountPoint) > 128 || len(fsType) > 64 {
 			continue
 		}
+		eligibleMounts++
 		seenMounts[mountPoint] = true
 
+		statfsFn := c.statfs
+		if statfsFn == nil {
+			statfsFn = syscall.Statfs
+		}
 		var stat syscall.Statfs_t
-		if err := syscall.Statfs(mountPoint, &stat); err != nil {
+		if err := statfsFn(mountPoint, &stat); err != nil {
+			failedMounts++
 			continue
 		}
 
-		blockSize := uint64(stat.Bsize)
+		blockSize := uint64(stat.Frsize)
+		if blockSize == 0 {
+			blockSize = uint64(stat.Bsize)
+		}
 		if blockSize == 0 || stat.Blocks == 0 {
 			continue
 		}
 		if stat.Blocks > ^uint64(0)/blockSize {
+			continue
+		}
+		if stat.Bfree > ^uint64(0)/blockSize {
+			continue
+		}
+		if stat.Bavail > ^uint64(0)/blockSize {
 			continue
 		}
 
@@ -533,6 +691,15 @@ func (c *FilesystemCollector) Collect(ctx context.Context) ([]telemetry.Sample, 
 		)
 		samples = append(samples, inodeSamples(stat.Files, stat.Ffree, labels)...)
 		mountCount++
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("MOUNTS_SCAN_FAILED: %w", err)
+	}
+	if failedMounts > 0 {
+		samples = append(samples,
+			telemetry.Sample{MetricKey: "system.filesystem.mounts.failed", Value: float64(failedMounts), Unit: "count"},
+			telemetry.Sample{MetricKey: "system.filesystem.mounts.eligible", Value: float64(eligibleMounts), Unit: "count"},
+		)
 	}
 
 	return samples, nil
