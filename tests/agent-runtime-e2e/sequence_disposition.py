@@ -15,18 +15,30 @@ import uuid
 
 # Exact exception/error class tokens in Kafka consumer stderr.
 _KAFKA_EXC_TOKEN = re.compile(r"(?:[A-Za-z0-9_]+\.)*[A-Za-z0-9]+(?:Exception|Error)")
+# Normal apache/kafka:3.8.0 idle-timeout ERROR wrapper, with its standard logger.
+_KAFKA_IDLE_ERROR_LINE = re.compile(
+    r"(?:\[[^\]\r\n]+\]\s+)?ERROR Error processing message, terminating consumer process:\s+"
+    r"\(org\.apache\.kafka\.tools\.consumer\.ConsoleConsumer\)\s*"
+)
 
 
 def _stderr_only_idle_timeout(stderr: str) -> bool:
     """True only when every Exception/Error class token is TimeoutException.
 
     Substring presence of TimeoutException must not mask other exception classes
+    or additional ERROR/FATAL lines. Retain the pinned ConsoleConsumer idle wrapper
     (DEF-LNX-012-R1 / PY_06).
     """
     tokens = _KAFKA_EXC_TOKEN.findall(stderr or "")
     if not tokens:
         return False
-    return all(tok.rsplit(".", 1)[-1] == "TimeoutException" for tok in tokens)
+    if any(tok.rsplit(".", 1)[-1] != "TimeoutException" for tok in tokens):
+        return False
+    return all(
+        not re.search(r"\b(?:ERROR|FATAL)\b", line, re.IGNORECASE)
+        or _KAFKA_IDLE_ERROR_LINE.fullmatch(line)
+        for line in stderr.splitlines()
+    )
 
 from binding_history_activation import (
     COMMITTED_LEGITIMATE,
@@ -316,7 +328,7 @@ class Matrix:
                 raise RuntimeError(
                     f"KAFKA_OBS_CONSUMER_STDERR partition={partition}: {stderr[-500:]}"
                 )
-            if stderr and ("ERROR" in stderr or "Exception" in stderr) \
+            if stderr and re.search(r"ERROR|FATAL|Exception", stderr, re.IGNORECASE) \
                     and not _stderr_only_idle_timeout(stderr):
                 raise RuntimeError(
                     f"KAFKA_OBS_CONSUMER_STDERR partition={partition}: {stderr[-500:]}"
@@ -338,7 +350,12 @@ class Matrix:
                     raise RuntimeError(
                         f"KAFKA_OBS_MALFORMED_JSON partition={partition}: {payload[:80]}"
                     ) from exc
-                if obj.get("metricId") == metric:
+                metric_id = obj.get("metricId") if isinstance(obj, dict) else None
+                if not isinstance(metric_id, str) or not metric_id.strip():
+                    raise RuntimeError(
+                        f"KAFKA_OBS_INVALID_METRIC_ID partition={partition}: {payload[:80]}"
+                    )
+                if metric_id == metric:
                     hits.append(obj)
             partitions_observed += 1
         if partitions_observed != 3:

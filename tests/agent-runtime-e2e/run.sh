@@ -196,8 +196,14 @@ _kafka_obs_validate_record_line() {
         printf 'KAFKA_OBS_MALFORMED_RECORD non_json=%s\n' "${payload:0:80}" >&2
         return 2
     fi
-    if ! printf '%s' "${payload}" | python3 -c 'import json,sys; json.load(sys.stdin)'; then
-        printf 'KAFKA_OBS_MALFORMED_JSON payload=%s\n' "${payload:0:80}" >&2
+    if ! printf '%s' "${payload}" | python3 -c '
+import json, sys
+record = json.load(sys.stdin)
+metric_id = record.get("metricId") if isinstance(record, dict) else None
+if not isinstance(metric_id, str) or not metric_id.strip():
+    sys.exit("KAFKA_OBS_INVALID_METRIC_ID")
+'; then
+        printf 'KAFKA_OBS_MALFORMED_RECORD invalid_json_or_metric_id=%s\n' "${payload:0:80}" >&2
         return 2
     fi
     return 0
@@ -208,7 +214,10 @@ _kafka_obs_validate_record_line() {
 # or any other ERROR/Exception (DEF-LNX-012-R1 / SH_12 / PY_06).
 _kafka_obs_stderr_only_idle_timeout() {
     local err_file="$1"
-    local tokens base
+    local tokens base line
+    # apache/kafka:3.8.0 logs this ERROR wrapper on normal idle termination.
+    # Other ERROR/FATAL lines cannot be excused by a TimeoutException elsewhere.
+    local idle_error='^(\[[^]]+\][[:space:]]+)?ERROR Error processing message, terminating consumer process:[[:space:]]+\(org\.apache\.kafka\.tools\.consumer\.ConsoleConsumer\)[[:space:]]*$'
     tokens="$(grep -Eo '([A-Za-z0-9_]+\.)*[A-Za-z0-9]+(Exception|Error)' "${err_file}" || true)"
     if [[ -z "${tokens}" ]]; then
         return 1
@@ -220,6 +229,12 @@ _kafka_obs_stderr_only_idle_timeout() {
             return 1
         fi
     done <<< "${tokens}"
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        if printf '%s\n' "${line}" | grep -Eiq '(^|[^[:alnum:]_])(ERROR|FATAL)($|[^[:alnum:]_])' \
+            && [[ ! "${line}" =~ ${idle_error} ]]; then
+            return 1
+        fi
+    done < "${err_file}"
     return 0
 }
 
@@ -269,7 +284,7 @@ consume_since_offsets() {
                 rm -f "${part_out}" "${part_err}"
                 return 1
             fi
-            if grep -Eiq 'ERROR|Exception' "${part_err}" \
+            if grep -Eiq 'ERROR|FATAL|Exception' "${part_err}" \
                 && ! _kafka_obs_stderr_only_idle_timeout "${part_err}"; then
                 cat "${part_err}" >&2 || true
                 printf 'KAFKA_OBS_CONSUMER_STDERR topic=%s part=%s\n' "${topic}" "${part}" >&2
