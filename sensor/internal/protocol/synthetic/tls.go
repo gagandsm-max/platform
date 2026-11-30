@@ -41,9 +41,16 @@ func (c *Collector) TLS(parent context.Context, r TLSRequest) (TLSResult, error)
 		c.record(err)
 		return result, err
 	}
+	dialHost, resolveErr := c.resolvePermittedDialHost(ctx, r.Target)
+	if resolveErr != nil {
+		result.ErrorCode = CodeOf(resolveErr)
+		result.CompletedAt = c.now().UTC()
+		c.record(resolveErr)
+		return result, resolveErr
+	}
 	dialer := tls.Dialer{NetDialer: &net.Dialer{}, Config: cfg}
 	begin := time.Now()
-	conn, dialErr := dialer.DialContext(ctx, "tcp", joinAddress(strings.TrimSpace(r.Target), r.Port))
+	conn, dialErr := dialer.DialContext(ctx, "tcp", joinAddress(dialHost, r.Port))
 	elapsed := time.Since(begin)
 	result.DurationMicros = elapsed.Microseconds()
 	result.CompletedAt = c.now().UTC()
@@ -119,14 +126,17 @@ func (c *Collector) TLS(parent context.Context, r TLSRequest) (TLSResult, error)
 }
 
 func (c *Collector) validateTLS(r TLSRequest) error {
-	if err := validateHost(r.Target, c.limits.MaxTargetBytes); err != nil {
+	if err := validateConnectTarget(r.Target, c.limits.MaxTargetBytes, c.limits.AllowLoopbackTargets); err != nil {
 		return err
 	}
 	if err := validatePort(r.Port); err != nil {
 		return err
 	}
 	if r.ServerName != "" {
-		if err := validateHost(r.ServerName, c.limits.MaxTargetBytes); err != nil {
+		if err := validateConnectTarget(r.ServerName, c.limits.MaxTargetBytes, c.limits.AllowLoopbackTargets); err != nil {
+			if CodeOf(err) == CodeSecurityViolation {
+				return err
+			}
 			return newError(CodeInvalidRequest, "TLS server name is invalid", nil, false)
 		}
 	}

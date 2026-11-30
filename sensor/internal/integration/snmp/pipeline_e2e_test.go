@@ -141,9 +141,10 @@ func TestRealSNMPPipelineE2E(t *testing.T) {
 
 	// 4. Scheduler / Integration Executor
 	integrationExec, err := NewExecutor(baseExecutor, sink, Config{
-		SensorID:           expectedSensor,
-		MaxSNMPResultBytes: 1024 * 1024,
-		MaxEnvelopeBytes:   1024 * 1024,
+		SensorID:             expectedSensor,
+		MaxSNMPResultBytes:   1024 * 1024,
+		MaxEnvelopeBytes:     1024 * 1024,
+		AllowLoopbackTargets: true, // governed local UDP SNMP simulator
 	})
 	if err != nil {
 		t.Fatalf("failed to create integration executor: %v", err)

@@ -15,6 +15,7 @@ type ErrorCode string
 
 const (
 	CodeInvalidRequest     ErrorCode = "SYNTHETIC_INVALID_REQUEST"
+	CodeSecurityViolation  ErrorCode = "SYNTHETIC_SECURITY_VIOLATION"
 	CodeDNSFailure         ErrorCode = "SYNTHETIC_DNS_FAILURE"
 	CodeTimeout            ErrorCode = "SYNTHETIC_TIMEOUT"
 	CodeConnectionRefused  ErrorCode = "SYNTHETIC_CONNECTION_REFUSED"

@@ -22,16 +22,18 @@ import (
 )
 
 type fakeBase struct {
-	mu     sync.Mutex
-	result scheduler.ExecutionResult
-	err    error
-	calls  int
-	block  bool
+	mu       sync.Mutex
+	result   scheduler.ExecutionResult
+	err      error
+	calls    int
+	block    bool
+	payloads [][]byte
 }
 
 func (f *fakeBase) Execute(ctx context.Context, job scheduler.Job) (scheduler.ExecutionResult, error) {
 	f.mu.Lock()
 	f.calls++
+	f.payloads = append(f.payloads, append([]byte(nil), job.Payload...))
 	block := f.block
 	res := f.result
 	err := f.err
@@ -41,6 +43,15 @@ func (f *fakeBase) Execute(ctx context.Context, job scheduler.Job) (scheduler.Ex
 		return scheduler.ExecutionResult{}, ctx.Err()
 	}
 	return res, err
+}
+
+func (f *fakeBase) lastPayload() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.payloads) == 0 {
+		return ""
+	}
+	return string(f.payloads[len(f.payloads)-1])
 }
 
 type perJobBase struct{}

@@ -8,6 +8,7 @@ import (
 
 func fuzzIdentity(width Width) Identity {
 	return Identity{
+		TenantID:     "fuzz-tenant",
 		MetricOID:    "1.3.6.1.2.1.2.2.1.10.1",
 		SourceEntity: "fuzz-entity",
 		ContextID:    DefaultContextID,

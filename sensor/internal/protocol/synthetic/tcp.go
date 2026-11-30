@@ -2,7 +2,6 @@ package synthetic
 
 import (
 	"context"
-	"strings"
 	"time"
 )
 
@@ -28,8 +27,15 @@ func (c *Collector) TCP(parent context.Context, r TCPRequest) (TCPResult, error)
 		return result, err
 	}
 	defer cancel()
+	dialHost, resolveErr := c.resolvePermittedDialHost(ctx, r.Target)
+	if resolveErr != nil {
+		result.ErrorCode = CodeOf(resolveErr)
+		result.CompletedAt = c.now().UTC()
+		c.record(resolveErr)
+		return result, resolveErr
+	}
 	begin := time.Now()
-	conn, dialErr := c.tcpDial(ctx, "tcp", joinAddress(strings.TrimSpace(r.Target), r.Port))
+	conn, dialErr := c.tcpDial(ctx, "tcp", joinAddress(dialHost, r.Port))
 	elapsed := time.Since(begin)
 	if dialErr != nil {
 		err = classifyTransport(parent, ctx, dialErr)
@@ -54,7 +60,7 @@ func (c *Collector) TCP(parent context.Context, r TCPRequest) (TCPResult, error)
 }
 
 func (c *Collector) validateTCP(r TCPRequest) error {
-	if err := validateHost(r.Target, c.limits.MaxTargetBytes); err != nil {
+	if err := validateConnectTarget(r.Target, c.limits.MaxTargetBytes, c.limits.AllowLoopbackTargets); err != nil {
 		return err
 	}
 	if err := validatePort(r.Port); err != nil {

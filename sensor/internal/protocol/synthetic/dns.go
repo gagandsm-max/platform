@@ -42,6 +42,10 @@ func (c *Collector) DNS(parent context.Context, r DNSRequest) (DNSResult, error)
 	if lookupErr != nil {
 		if ce := contextError(parent, ctx); ce != nil {
 			err = ce
+		} else if CodeOf(lookupErr) == CodeSecurityViolation || CodeOf(lookupErr) == CodeInvalidRequest || CodeOf(lookupErr) == CodeResourceLimit {
+			// Preserve destination-policy / request errors from resolver dial binding.
+			err = lookupErr
+			result.Status = DNSStatusFailed
 		} else {
 			var dnsErr *net.DNSError
 			if errors.As(lookupErr, &dnsErr) && dnsErr.IsNotFound {
@@ -94,7 +98,8 @@ func (c *Collector) DNS(parent context.Context, r DNSRequest) (DNSResult, error)
 }
 
 func (c *Collector) validateDNS(r DNSRequest) error {
-	if err := validateHost(r.Hostname, c.limits.MaxTargetBytes); err != nil {
+	// Query names are shape-checked only; destination policy applies to the resolver.
+	if err := validateHostShape(r.Hostname, c.limits.MaxTargetBytes); err != nil {
 		return err
 	}
 	if net.ParseIP(strings.TrimSpace(r.Hostname)) != nil {
@@ -117,7 +122,10 @@ func (c *Collector) validateDNS(r DNSRequest) error {
 		if err != nil || host == "" || port == "" {
 			return newError(CodeInvalidRequest, "resolver address must be host:port", nil, false)
 		}
-		if err := validateHost(strings.Trim(host, "[]"), c.limits.MaxTargetBytes); err != nil {
+		if err := validateConnectTarget(strings.Trim(host, "[]"), c.limits.MaxTargetBytes, c.limits.AllowLoopbackTargets); err != nil {
+			if CodeOf(err) == CodeSecurityViolation {
+				return err
+			}
 			return newError(CodeInvalidRequest, "resolver host is invalid", nil, false)
 		}
 		n, err := strconv.Atoi(port)
@@ -131,9 +139,18 @@ func (c *Collector) validateDNS(r DNSRequest) error {
 func (c *Collector) lookupDNS(ctx context.Context, r DNSRequest) ([]net.IP, error) {
 	resolver := net.DefaultResolver
 	if r.ResolverAddress != "" {
+		host, port, err := net.SplitHostPort(r.ResolverAddress)
+		if err != nil || host == "" || port == "" {
+			return nil, newError(CodeInvalidRequest, "resolver address must be host:port", nil, false)
+		}
+		dialHost, err := c.resolvePermittedDialHost(ctx, strings.Trim(host, "[]"))
+		if err != nil {
+			return nil, err
+		}
 		d := net.Dialer{}
+		addr := net.JoinHostPort(dialHost, port)
 		resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
-			return d.DialContext(ctx, network, r.ResolverAddress)
+			return d.DialContext(ctx, network, addr)
 		}}
 	}
 	network := "ip4"

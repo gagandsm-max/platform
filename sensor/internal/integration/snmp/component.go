@@ -56,6 +56,16 @@ type Component struct {
 func newComponent(executor *Executor) *Component {
 	return &Component{executor: executor, now: time.Now}
 }
+
+// SetAllowLoopbackTargets authorizes loopback destinations for governed lab /
+// local-simulator profiles only (SEC-SEN-002). Production bootstrap keeps this false.
+func (c *Component) SetAllowLoopbackTargets(allow bool) {
+	if c == nil || c.executor == nil {
+		return
+	}
+	c.executor.cfg.AllowLoopbackTargets = allow
+}
+
 func (c *Component) Name() string                    { return "snmp" }
 func (c *Component) Capability() runtime.Capability { return runtime.CapabilitySNMP }
 func (c *Component) Start(context.Context) error {
