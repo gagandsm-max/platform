@@ -916,19 +916,15 @@ def validate_agent_pack(repo: Path) -> list[str]:
             errors.append(
                 "tool_authority.json must not list cursor-cloud or github-copilot as authorized writers"
             )
-        for never in ("cursor-cloud", "github-copilot", "chatgpt-github", "founder"):
+        for never in ("cursor-cloud", "github-copilot", "founder"):
             if never not in set(legal["neverWriterTools"]):
                 errors.append(f"tool_authority.json neverWriterTools must include {never}")
-        if legal["exceptionalWriterTools"]:
-            errors.append("tool_authority.json exceptionalWriterTools must be empty")
-        if set(legal["writerTools"]) != {"cursor-cli", "codex"}:
-            errors.append("tool_authority.json writerTools must be exactly {cursor-cli, codex}")
-        if "antigravity" in set(legal["writerTools"]):
-            errors.append("antigravity must not be an authorized writerTool")
-        if tools.get("antigravity", {}).get("mayWriteProductCode") is not False:
-            errors.append(
-                "antigravity must keep mayWriteProductCode=false"
-            )
+        if set(legal["exceptionalWriterTools"]) != {"antigravity"}:
+            errors.append("tool_authority.json exceptionalWriterTools must be exactly {antigravity}")
+        if set(legal["writerTools"]) != {"cursor-cli", "codex", "antigravity", "chatgpt-github"}:
+            errors.append("tool_authority.json writerTools must authorize exactly the four bounded writer families")
+        if tools.get("antigravity", {}).get("mayWriteProductCode") is not True:
+            errors.append("antigravity must be eligible for explicitly assigned exceptional writes")
         if tools.get("antigravity", {}).get("defaultGeneratedCapability") != "read-only":
             errors.append("antigravity defaultGeneratedCapability must remain read-only")
         if tools.get("antigravity", {}).get("mayCertify") is not False:
@@ -936,18 +932,22 @@ def validate_agent_pack(repo: Path) -> list[str]:
                 "antigravity mayCertify must remain false "
                 "(supplies certification-gate evidence; ChatGPT + GitHub certifies)"
             )
+        if tools.get("antigravity", {}).get("defaultWriter") is not False:
+            errors.append("antigravity must not be a default writer")
         if tools.get("codex", {}).get("status") != "authorized":
             errors.append("codex status must be authorized under the 2026-10-07 Founder decision")
         if "codex" not in set(legal["writerTools"]):
             errors.append("codex must be an authorized writerTool")
         if "codex" in set(legal["exceptionalWriterTools"]):
             errors.append("codex must not require exceptional writer elevation")
-        if "codex" in set(legal["verifierTools"]):
-            errors.append("codex must not be an authorized verifierTool")
+        if "codex" not in set(legal["verifierTools"]):
+            errors.append("codex must be eligible to independently review other tool families")
         if "codex" in set(legal.get("prohibitedWriterTools") or []):
             errors.append("codex must not be listed in prohibitedWriterTools")
-        if "codex" not in set(legal.get("prohibitedVerifierTools") or []):
-            errors.append("codex must be listed in prohibitedVerifierTools")
+        if "codex" in set(legal.get("prohibitedVerifierTools") or []):
+            errors.append("codex must not be prohibited from reviewing other tool families")
+        if tools.get("chatgpt-github", {}).get("mayWriteProductCode") is not True:
+            errors.append("chatgpt-github must be eligible for bounded assigned writes")
         if tools.get("codex", {}).get("mayWriteProductCode") is not True:
             errors.append("codex mayWriteProductCode must be true")
         if tools.get("codex", {}).get("mayCertify") is not False:

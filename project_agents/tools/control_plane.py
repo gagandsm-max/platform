@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping
@@ -35,6 +36,10 @@ SKILL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 WRITER_SELF_CERTIFY_FORBIDDEN = frozenset(
     {"REALITY_GATE", "MERGE_READY", "POST_MERGE_VERIFY", "COMPLETE"}
 )
+PROTECTED_REVIEW_STATES = frozenset({
+    "SOURCE_REVIEW", "ADVERSARIAL_RUNTIME", "SECURITY_DOMAIN_REVIEW", "CI_VALIDATION", "REALITY_GATE",
+    "MERGE_READY", "POST_MERGE_VERIFY", "COMPLETE",
+})
 EVIDENCE_REQUIRED_CLAIM_TYPES = frozenset(
     {"SOURCE_FACT", "EXECUTION_EVIDENCE", "CI_EVIDENCE"}
 )
@@ -163,7 +168,18 @@ def validate_writer_elevation(
     auth = dict(authority) if authority is not None else load_tool_authority()
     legal = auth["legalCombinations"]
     obj = _require_object(elevation, label)
-    _unknown_keys(obj, {"authorizedBy", "reason", "isolatedWorkspace"}, label)
+    _unknown_keys(
+        obj,
+        {
+            "authorizedBy", "reason", "isolatedWorkspace", "assignedIssue",
+            "assignedHead", "assignedBranch", "assignedWorktree", "allowedFileScope",
+            "noPush", "noMerge", "noAutonomousDispatch",
+        },
+        label,
+    )
+    # This field records the declared process authority only. It is not an
+    # authenticated identity assertion; observed assignment and role checks
+    # below remain mandatory and do not provide cryptographic authentication.
     authorized_by = _require_enum(
         obj.get("authorizedBy"),
         f"{label}.authorizedBy",
@@ -172,10 +188,33 @@ def validate_writer_elevation(
     reason = _require_string(obj.get("reason"), f"{label}.reason")
     if obj.get("isolatedWorkspace") is not True:
         raise ControlPlaneError(f"{label}.isolatedWorkspace must be true")
+    if "antigravity" in set(legal["exceptionalWriterTools"]):
+        issue = obj.get("assignedIssue")
+        if not isinstance(issue, int) or isinstance(issue, bool) or issue < 1:
+            raise ControlPlaneError(f"{label}.assignedIssue must be a positive issue number")
+        _require_sha(obj.get("assignedHead"), f"{label}.assignedHead")
+        for key in ("assignedBranch", "assignedWorktree"):
+            _require_string(obj.get(key), f"{label}.{key}")
+        allowed_scope = _require_string_array(
+            obj.get("allowedFileScope"), f"{label}.allowedFileScope"
+        )
+        if not allowed_scope or any(not item.strip() for item in allowed_scope):
+            raise ControlPlaneError(
+                f"{label}.allowedFileScope must contain non-empty strings"
+            )
+        for item in allowed_scope:
+            _validate_scope_path(item, f"{label}.allowedFileScope")
+        for key in ("noPush", "noMerge", "noAutonomousDispatch"):
+            if obj.get(key) is not True:
+                raise ControlPlaneError(f"{label}.{key} must be true")
     return {
         "authorizedBy": authorized_by,
         "reason": reason,
         "isolatedWorkspace": True,
+        **({key: obj[key] for key in (
+            "assignedIssue", "assignedHead", "assignedBranch", "assignedWorktree",
+            "allowedFileScope", "noPush", "noMerge", "noAutonomousDispatch",
+        )} if "antigravity" in set(legal["exceptionalWriterTools"]) else {}),
     }
 
 
@@ -233,11 +272,17 @@ def assert_legal_tool_roles(
                 f"writerTool {writer_tool!r} requires explicit writerElevation "
                 "(authorizedBy, reason, isolatedWorkspace=true)"
             )
-        validate_writer_elevation(writer_elevation, authority=auth)
+        elevation = validate_writer_elevation(writer_elevation, authority=auth)
+        if writer_tool == "antigravity":
+            if verifier_tool == "antigravity":
+                raise ControlPlaneError("Antigravity cannot verify or audit its own writes")
     elif writer_elevation is not None:
         raise ControlPlaneError(
             f"writerTool {writer_tool!r} is an authorized non-default writer and must not include writerElevation"
         )
+
+    if tools[writer_tool].get("mayWriteProductCode") is not True:
+        raise ControlPlaneError(f"writerTool {writer_tool!r} lacks mayWriteProductCode authority")
 
     verifier_status = tools[verifier_tool].get("status")
     if verifier_status == "suspended":
@@ -249,6 +294,8 @@ def assert_legal_tool_roles(
         raise ControlPlaneError(
             f"verifierTool {verifier_tool!r} is prohibited by tool_authority.json"
         )
+    if tools[verifier_tool].get("mayVerify") is not True:
+        raise ControlPlaneError(f"verifierTool {verifier_tool!r} lacks independent review authority")
     if verifier_tool not in set(legal["verifierTools"]):
         raise ControlPlaneError(
             f"verifierTool {verifier_tool!r} is not an authorized verifier under tool_authority.json"
@@ -261,6 +308,8 @@ def assert_legal_tool_roles(
         raise ControlPlaneError(
             f"gatekeeper {gatekeeper!r} is not an authorized gatekeeper under tool_authority.json"
         )
+    if writer_tool == "chatgpt-github" and gatekeeper != "founder":
+        raise ControlPlaneError("ChatGPT + GitHub-authored changes require Founder as gatekeeper")
     if writer_tool == verifier_tool:
         raise ControlPlaneError(
             "writerTool and verifierTool must be distinct; writers cannot self-verify"
@@ -441,17 +490,12 @@ def assert_schema_writer_elevation_conditionals(
             continue
         by_writer[writer] = then
 
-    for writer in ("cursor-cli", "codex"):
+    for writer in ("cursor-cli", "codex", "antigravity", "chatgpt-github"):
         if writer not in by_writer:
             raise ControlPlaneError(
                 f"task_manifest.schema.json missing writerElevation conditional for {writer}"
             )
-    if "antigravity" in by_writer:
-        raise ControlPlaneError(
-            "task_manifest.schema.json must not retain an Antigravity writerElevation conditional"
-        )
-
-    for writer in ("cursor-cli", "codex"):
+    for writer in ("cursor-cli", "codex", "chatgpt-github"):
         then = by_writer[writer]
         forbidden = then.get("not")
         if not (
@@ -461,8 +505,13 @@ def assert_schema_writer_elevation_conditionals(
             raise ControlPlaneError(
                 f"{writer} conditional must forbid writerElevation via not.required"
             )
+    ag_required = by_writer["antigravity"].get("required")
+    if not {"writerElevation", "issueNumber"} <= set(ag_required or []):
+        raise ControlPlaneError(
+            "antigravity conditional must require writerElevation and issueNumber"
+        )
 
-    never = {"cursor-cloud", "github-copilot", "chatgpt-github", "founder"}
+    never = {"cursor-cloud", "github-copilot", "founder"}
     writer_enum = set(schema_enum(task_schema, "properties", "writerTool", "enum"))
     if writer_enum & never:
         raise ControlPlaneError(
@@ -490,10 +539,19 @@ def assert_legal_transition(
         raise ControlPlaneError(f"unknown target state {target}")
     if not is_legal_transition(source, target, machine):
         raise ControlPlaneError(f"illegal control-plane transition {source} -> {target}")
+    allowed_roles = {"writer", "verifier", "gatekeeper", "control_plane"}
+    if actor_role is not None and actor_role not in allowed_roles:
+        raise ControlPlaneError(f"actor role {actor_role!r} is not an allowed role")
+    if target in PROTECTED_REVIEW_STATES and actor_role is None:
+        raise ControlPlaneError(f"actor role is required for protected transition into {target}")
     if actor_role == "writer" and target in WRITER_SELF_CERTIFY_FORBIDDEN:
         raise ControlPlaneError(
             f"writer cannot self-certify transition into {target}"
         )
+    if target in {"SOURCE_REVIEW", "ADVERSARIAL_RUNTIME", "SECURITY_DOMAIN_REVIEW", "CI_VALIDATION"} and actor_role not in {"verifier", "control_plane"}:
+        raise ControlPlaneError(f"{target} requires verifier or control_plane authority")
+    if target in {"REALITY_GATE", "MERGE_READY", "POST_MERGE_VERIFY", "COMPLETE"} and actor_role not in {"gatekeeper", "control_plane"}:
+        raise ControlPlaneError(f"{target} requires gatekeeper or control_plane authority")
 
 
 def _require_object(value: Any, label: str) -> dict[str, Any]:
@@ -514,6 +572,18 @@ def _require_string_array(value: Any, label: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ControlPlaneError(f"{label} must be an array of strings")
     return list(value)
+
+
+def _validate_scope_path(raw: str, label: str) -> None:
+    """Require an unambiguous repository-relative scope path."""
+    if not isinstance(raw, str) or not raw or raw != raw.strip() or "\\" in raw or "\x00" in raw:
+        raise ControlPlaneError(f"{label} contains an unsafe relative path: {raw!r}")
+    if (any(ord(char) < 32 or ord(char) == 127 for char in raw)
+            or raw.startswith("/") or "//" in raw):
+        raise ControlPlaneError(f"{label} contains an unsafe relative path: {raw!r}")
+    parts = raw.rstrip("/").split("/")
+    if not parts or any(part in {"", ".", ".."} or part != part.strip() for part in parts):
+        raise ControlPlaneError(f"{label} contains an unsafe relative path: {raw!r}")
 
 
 def _require_iso_time(value: Any, label: str) -> str:
@@ -577,6 +647,9 @@ def validate_task_manifest(
     *,
     observed_main: str | None = None,
     observed_head: str | None = None,
+    observed_branch: str | None = None,
+    observed_worktree: str | None = None,
+    post_merge: bool = False,
     agent_names: set[str] | None = None,
     skill_names: set[str] | None = None,
     machine: Mapping[str, Any] | None = None,
@@ -617,7 +690,7 @@ def validate_task_manifest(
         raise ControlPlaneError("task manifest must use writerTool/verifierTool/status; aliases are forbidden")
     _unknown_keys(
         obj,
-        required_always | {"exactHead", "writerElevation"},
+        required_always | {"exactHead", "writerElevation", "issueNumber", "approvedCandidate"},
         "task manifest",
     )
     if _require_string(obj["schemaVersion"], "schemaVersion") != SCHEMA_VERSION:
@@ -642,6 +715,8 @@ def validate_task_manifest(
         skill_names,
     )
     scope = _require_string_array(obj["scope"], "scope")
+    for item in scope:
+        _validate_scope_path(item, "task manifest.scope")
     _require_string_array(obj["nonGoals"], "nonGoals")
     _require_string_array(obj["securityBoundaries"], "securityBoundaries")
     _require_string_array(obj["migrationReservations"], "migrationReservations")
@@ -668,8 +743,53 @@ def validate_task_manifest(
         raise ControlPlaneError("updatedAt must not precede createdAt")
 
     exact_head: str | None = None
-    if "exactHead" in obj and obj["exactHead"] not in (None, ""):
+    if "exactHead" in obj:
         exact_head = _require_sha(obj["exactHead"], "exactHead")
+    if "approvedCandidate" in obj:
+        _require_sha(obj["approvedCandidate"], "approvedCandidate")
+    if str(obj["writerTool"]) == "antigravity":
+        elevation = validate_writer_elevation(writer_elevation)
+        issue_number = obj.get("issueNumber")
+        if not isinstance(issue_number, int) or isinstance(issue_number, bool) or issue_number != elevation["assignedIssue"]:
+            raise ControlPlaneError("Antigravity writerElevation assignedIssue must match task issueNumber")
+        if not exact_head:
+            raise ControlPlaneError("Antigravity exceptional writer requires an exactHead")
+        worktree = Path(obj["worktree"])
+        if (not worktree.is_absolute() or str(worktree) != str(worktree.resolve(strict=False))
+                or any(ord(char) < 32 or ord(char) == 127 for char in str(worktree))):
+            raise ControlPlaneError("Antigravity worktree must be an absolute canonical path")
+        if worktree.is_symlink():
+            raise ControlPlaneError("Antigravity worktree must not be a symlink")
+        observed_assignments = (
+            ("authoritativeMain", observed_main, authoritative_main),
+            ("exactHead", observed_head, exact_head),
+            ("branch", observed_branch, obj["branch"]),
+            ("worktree", observed_worktree, obj["worktree"]),
+        )
+        for label, observed, assigned in observed_assignments:
+            if post_merge and label in {"authoritativeMain", "branch"}:
+                # These describe the historical exceptional assignment; the
+                # local Track A checkout cannot authenticate the merge event.
+                continue
+            if observed is None:
+                raise ControlPlaneError(
+                    f"Antigravity exceptional writer requires observed {label} before authorization"
+                )
+            if observed != assigned:
+                raise ControlPlaneError(
+                    f"Antigravity observed {label} does not match assigned task manifest"
+                )
+        assignments = (
+            ("assignedHead", exact_head),
+            ("assignedBranch", obj["branch"]),
+            ("assignedWorktree", obj["worktree"]),
+            ("allowedFileScope", scope),
+        )
+        for key, actual in assignments:
+            if elevation[key] != actual:
+                raise ControlPlaneError(
+                    f"Antigravity writerElevation {key} must exactly match task manifest"
+                )
     if status in HEAD_REQUIRED_STATES and not exact_head:
         raise ControlPlaneError(
             f"exactHead is required before leaving diagnosis; status={status}"
@@ -690,6 +810,8 @@ def validate_task_manifest(
         raise ControlPlaneError("selectedAgents must be resolved before ROUTING")
     if not selected_skills and status in HEAD_REQUIRED_STATES:
         raise ControlPlaneError("selectedSkills must be resolved before ROUTING")
+    if status == "ROUTING" and not scope:
+        raise ControlPlaneError("scope must be non-empty before ROUTING")
     if status in VALIDATION_GATE_STATES and not required_evidence:
         raise ControlPlaneError("requiredEvidence must be declared before validation gates")
     return dict(obj)
@@ -699,18 +821,338 @@ def assert_write_paths_in_scope(
     files_changed: list[str],
     scope: list[str],
     status: str,
+    *,
+    repo_root: Path | str | None = None,
 ) -> None:
-    """Reject silent scope expansion once IMPLEMENTATION has frozen the write surface."""
+    """Reject unsafe or out-of-scope paths after the write surface is frozen."""
     if status not in FROZEN_SCOPE_STATES:
         return
     if not scope:
         raise ControlPlaneError("frozen scope is empty; return through DIAGNOSIS/ROUTING")
-    illegal = [path for path in files_changed if not any(path == item or path.startswith(item.rstrip("/") + "/") for item in scope)]
+    root = Path(repo_root or REPO_ROOT).resolve(strict=True)
+
+    def canonical_relative(raw: str, label: str, *, allow_trailing_slash: bool = False) -> tuple[str, Path]:
+        _validate_scope_path(raw, label)
+        if not isinstance(raw, str) or not raw or "\\" in raw or "\x00" in raw:
+            raise ControlPlaneError(f"{label} contains a malformed path: {raw!r}")
+        if allow_trailing_slash and raw.endswith("/"):
+            raw = raw[:-1]
+        candidate = Path(raw)
+        if candidate.is_absolute() or any(part in {"", ".", ".."} for part in raw.split("/")):
+            raise ControlPlaneError(f"{label} contains an absolute or traversal path: {raw!r}")
+        resolved = (root / candidate).resolve(strict=False)
+        try:
+            resolved.relative_to(root)
+        except ValueError as exc:
+            raise ControlPlaneError(f"{label} escapes the assigned worktree: {raw!r}") from exc
+        return candidate.as_posix(), resolved
+
+    canonical_scope = [
+        (*canonical_relative(item, "scope", allow_trailing_slash=True), item.endswith("/"))
+        for item in scope
+    ]
+    for raw, resolved, _is_dir in canonical_scope:
+        lexical = root / raw
+        parts = lexical.relative_to(root).parts
+        cursor = root
+        for part in parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ControlPlaneError(f"scope path contains a symlink alias: {raw!r}")
+    illegal = []
+    for raw in files_changed:
+        path, resolved = canonical_relative(raw, "changed paths")
+        cursor = root
+        for part in Path(raw).parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ControlPlaneError(f"changed path contains a symlink alias: {raw!r}")
+        in_scope = False
+        for scope_path, resolved_scope, is_directory_scope in canonical_scope:
+            lexical_match = (
+                path.startswith(scope_path.rstrip("/") + "/")
+                if is_directory_scope else path == scope_path
+            )
+            resolved_match = (
+                resolved != resolved_scope and resolved.is_relative_to(resolved_scope)
+                if is_directory_scope else resolved == resolved_scope
+            )
+            if lexical_match and resolved_match:
+                in_scope = True
+                break
+        if not in_scope:
+            illegal.append(raw)
     if illegal:
         raise ControlPlaneError(
             "write path outside frozen scope; return through DIAGNOSIS/ROUTING to amend scope: "
             + ", ".join(illegal)
         )
+
+
+def _git_history_changed_paths(root: Path, baseline: str, output_head: str) -> list[str]:
+    """Return net and intermediate touched paths using Git's NUL format."""
+    paths: set[str] = set()
+    try:
+        net = subprocess.run(["git", "diff", "--name-only", "-z", baseline, output_head],
+                             cwd=root, check=True, capture_output=True).stdout
+        paths.update(item.decode("utf-8", errors="strict") for item in net.split(b"\0") if item)
+        commits = subprocess.run(
+            ["git", "rev-list", "--reverse", f"{baseline}..{output_head}"],
+            cwd=root, check=True, capture_output=True, text=True,
+        ).stdout.splitlines()
+        for commit in commits:
+            parents = subprocess.run(["git", "show", "-s", "--format=%P", commit],
+                                     cwd=root, check=True, capture_output=True, text=True).stdout.split()
+            comparisons = [(parent, commit) for parent in parents] or [("--root", commit)]
+            for parent, child in comparisons:
+                args = ["git", "diff-tree", "--no-commit-id", "--name-status", "-r", "-M", "-z"]
+                if parent == "--root":
+                    args.extend(["--root", child])
+                else:
+                    args.extend([parent, child])
+                raw = subprocess.run(
+                    args, cwd=root, check=True, capture_output=True,
+                ).stdout
+                fields = raw.split(b"\0")
+                index = 0
+                while index < len(fields) and fields[index]:
+                    status = fields[index].decode("ascii", errors="strict")
+                    index += 1
+                    count = 2 if status.startswith(("R", "C")) else 1
+                    if index + count > len(fields):
+                        raise ControlPlaneError("Git returned malformed NUL-delimited name-status data")
+                    paths.update(path.decode("utf-8", errors="strict") for path in fields[index:index + count])
+                    index += count
+        return sorted(paths)
+    except UnicodeDecodeError as exc:
+        raise ControlPlaneError("Git changed paths are not valid UTF-8") from exc
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ControlPlaneError("cannot establish actual Git changes for handoff acceptance") from exc
+
+
+def _git_changed_paths(
+    repo_root: Path, input_head: str, output_head: str, task_baseline: str | None = None,
+    authoritative_main: str | None = None, *, landed_main: bool = False,
+) -> list[str]:
+    """Read the authorized task diff; handoff heads are claims, not its baseline."""
+    root = repo_root.resolve(strict=True)
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        for sha in (input_head, output_head, task_baseline, authoritative_main):
+            if sha is None:
+                continue
+            subprocess.run(
+                ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
+                cwd=root, check=True, capture_output=True,
+            )
+        if output_head != head:
+            raise ControlPlaneError("handoff outputHead must equal the checked-out candidate HEAD")
+        input_ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", input_head, output_head],
+            cwd=root, capture_output=True,
+        )
+        if input_ancestor.returncode and not landed_main:
+            raise ControlPlaneError("handoff inputHead must be an ancestor of outputHead")
+        baseline = task_baseline or input_head
+        baseline_ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", baseline, output_head],
+            cwd=root, capture_output=True,
+        )
+        if baseline_ancestor.returncode:
+            raise ControlPlaneError("candidate output does not descend from the immutable task baseline")
+        if authoritative_main is not None:
+            main_ref = subprocess.run(
+                ["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
+                cwd=root, capture_output=True, text=True,
+            )
+            expected_main = output_head if landed_main else authoritative_main
+            if main_ref.returncode or main_ref.stdout.strip() != expected_main:
+                raise ControlPlaneError("task baseline or landed output does not match trusted origin/main")
+            main_ancestor = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", authoritative_main, baseline],
+                cwd=root, capture_output=True,
+            )
+            if main_ancestor.returncode:
+                raise ControlPlaneError("immutable task baseline does not descend from authoritativeMain")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ControlPlaneError("cannot establish actual Git changes for handoff acceptance") from exc
+    # A reverted out-of-scope edit remains a write in the task history.
+    return _git_history_changed_paths(root, baseline, output_head)
+
+
+def _validate_post_merge_provenance(root: Path, manifest: Mapping[str, Any], landed: str) -> None:
+    """Validate local Git shape against an explicitly supplied approved candidate.
+
+    This is a correctness check over caller-supplied metadata, not authentication.
+    Track B must provide the trusted approval and merge-event source.
+    """
+    candidate = manifest.get("approvedCandidate")
+    if not isinstance(candidate, str) or not GIT_SHA_RE.fullmatch(candidate):
+        raise ControlPlaneError("post-merge verification requires approvedCandidate provenance")
+    try:
+        baseline = manifest.get("exactHead")
+        if not isinstance(baseline, str) or not GIT_SHA_RE.fullmatch(baseline) or candidate == baseline:
+            raise ControlPlaneError("approvedCandidate must be a genuine commit distinct from exactHead")
+        for ancestor in (baseline, candidate):
+            subprocess.run(["git", "cat-file", "-e", f"{ancestor}^{{commit}}"], cwd=root, check=True, capture_output=True)
+        descends = subprocess.run(["git", "merge-base", "--is-ancestor", baseline, candidate], cwd=root, capture_output=True)
+        if descends.returncode:
+            raise ControlPlaneError("approvedCandidate does not descend from immutable exactHead")
+        main_ref = subprocess.run(
+            ["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"],
+            cwd=root, check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        if main_ref != landed:
+            raise ControlPlaneError("post-merge landed commit does not match current trusted main observation")
+        # The immutable baseline and authority snapshot must precede the
+        # approved candidate. The current main tip may have advanced, so locate
+        # the original landing on its first-parent history rather than treating
+        # the latest tip as the landing event.
+        authority = manifest.get("authoritativeMain")
+        if authority is not None and subprocess.run(["git", "merge-base", "--is-ancestor", authority, baseline], cwd=root, capture_output=True).returncode:
+            raise ControlPlaneError("authoritativeMain does not precede immutable exactHead")
+        first_parent = subprocess.run(
+            ["git", "rev-list", "--first-parent", landed], cwd=root,
+            check=True, capture_output=True, text=True,
+        ).stdout.splitlines()
+        # The first introduction is authoritative. A later exact-parent merge
+        # cannot erase an earlier unauthorized descendant or tampered landing.
+        first_parent.reverse()
+
+        def validate_later_merges(landing_commit: str) -> None:
+            """Allow later clean main merges, but reject custom tree edits in them."""
+            landing_index = first_parent.index(landing_commit)
+            for later_commit in first_parent[landing_index + 1:]:
+                later_parents = subprocess.run(
+                    ["git", "show", "-s", "--format=%P", later_commit], cwd=root,
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip().split()
+                if len(later_parents) != 2:
+                    continue
+                if (later_parents[1] != candidate and subprocess.run(
+                    ["git", "merge-base", "--is-ancestor", candidate, later_parents[1]],
+                    cwd=root, capture_output=True,
+                ).returncode == 0):
+                    raise ControlPlaneError(
+                        "later first-parent merge introduces an unauthorized candidate descendant"
+                    )
+                expected = subprocess.run(
+                    ["git", "merge-tree", "--write-tree", later_parents[0], later_parents[1]],
+                    cwd=root, capture_output=True, text=True,
+                )
+                landed_tree = subprocess.run(
+                    ["git", "rev-parse", f"{later_commit}^{{tree}}"], cwd=root,
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip()
+                if (expected.returncode != 0 or not expected.stdout.splitlines()
+                        or expected.stdout.splitlines()[0] != landed_tree):
+                    raise ControlPlaneError("later first-parent merge contains unapproved edits")
+
+        squash_matches: list[tuple[str, str]] = []
+        for commit in first_parent:
+            parents = subprocess.run(
+                ["git", "show", "-s", "--format=%P", commit], cwd=root,
+                check=True, capture_output=True, text=True,
+            ).stdout.strip().split()
+            if commit == candidate:
+                validate_later_merges(commit)
+                return  # fast-forward; later mainline advancement is allowed
+            if len(parents) == 2:
+                candidate_exact_parent = parents[1] == candidate
+                candidate_in_second = subprocess.run(
+                    ["git", "merge-base", "--is-ancestor", candidate, parents[1]],
+                    cwd=root, capture_output=True,
+                ).returncode == 0
+                candidate_in_first = subprocess.run(
+                    ["git", "merge-base", "--is-ancestor", candidate, parents[0]],
+                    cwd=root, capture_output=True,
+                ).returncode == 0
+                if candidate_in_first:
+                    # The candidate was introduced earlier on this first-parent path.
+                    continue
+                if candidate_in_second:
+                    if not candidate_exact_parent:
+                        raise ControlPlaneError(
+                            "earliest candidate introduction is an unauthorized descendant merge"
+                        )
+                    if squash_matches:
+                        # A squash already introduced the tree; this later
+                        # exact-parent merge cannot resolve its ambiguity.
+                        continue
+                    if subprocess.run(
+                        ["git", "merge-base", "--is-ancestor", baseline, parents[0]],
+                        cwd=root, capture_output=True,
+                    ).returncode:
+                        raise ControlPlaneError(
+                            "original landing first parent does not descend from immutable exactHead"
+                        )
+                    landing_tree = subprocess.run(
+                        ["git", "rev-parse", f"{commit}^{{tree}}"], cwd=root,
+                        check=True, capture_output=True, text=True,
+                    ).stdout.strip()
+                    parent0_tree = subprocess.run(
+                        ["git", "rev-parse", f"{parents[0]}^{{tree}}"], cwd=root,
+                        check=True, capture_output=True, text=True,
+                    ).stdout.strip()
+                    if parent0_tree == landing_tree:
+                        raise ControlPlaneError(
+                            "decoy merge does not introduce approved candidate changes"
+                        )
+                    merged = subprocess.run(
+                        ["git", "merge-tree", "--write-tree", parents[0], candidate],
+                        cwd=root, capture_output=True, text=True,
+                    )
+                    if merged.returncode == 0 and merged.stdout.splitlines()[0] == landing_tree:
+                        validate_later_merges(commit)
+                        return
+                    raise ControlPlaneError("original landing contains unapproved merge edits")
+                continue
+            if len(parents) != 1:
+                continue
+            parent = parents[0]
+            if subprocess.run(
+                ["git", "merge-base", "--is-ancestor", baseline, parent],
+                cwd=root, capture_output=True,
+            ).returncode:
+                continue
+            if subprocess.run(
+                ["git", "merge-base", "--is-ancestor", candidate, parent],
+                cwd=root, capture_output=True,
+            ).returncode == 0:
+                continue
+            parent_tree = subprocess.run(
+                ["git", "rev-parse", f"{parent}^{{tree}}"], cwd=root,
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            commit_tree = subprocess.run(
+                ["git", "rev-parse", f"{commit}^{{tree}}"], cwd=root,
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            if parent_tree == commit_tree:  # exclude --allow-empty decoys
+                continue
+            expected_merge = subprocess.run(
+                ["git", "merge-tree", "--write-tree", parent, candidate], cwd=root,
+                capture_output=True, text=True,
+            )
+            if (expected_merge.returncode == 0 and expected_merge.stdout.splitlines()
+                    and expected_merge.stdout.splitlines()[0] == commit_tree):
+                squash_matches.append((commit, parent))
+        if len(squash_matches) == 1:
+            validate_later_merges(squash_matches[0][0])
+            return
+
+    except ControlPlaneError:
+        raise
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ControlPlaneError("cannot establish post-merge Git provenance") from exc
+    raise ControlPlaneError("landed commit does not correspond to approved candidate")
+
+
+def _has_trusted_gate_history(_root: Path, _manifest: Mapping[str, Any]) -> bool:
+    """No trusted historical gate source is wired in Track A; fail closed."""
+    return False
 
 
 def _validate_claim(claim: Any, index: int) -> dict[str, Any]:
@@ -770,6 +1212,8 @@ def validate_handoff(
     actor_role: str | None = None,
     previous_state: str | None = None,
     machine: Mapping[str, Any] | None = None,
+    task_manifest: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
 ) -> dict[str, Any]:
     obj = _require_object(handoff, "handoff")
     states = authoritative_states(machine)
@@ -806,38 +1250,214 @@ def validate_handoff(
     _require_sha(obj["inputHead"], "inputHead")
     _require_sha(obj["outputHead"], "outputHead")
     _require_string_array(obj["filesChanged"], "filesChanged")
+    source_state = previous_state or phase
+    if previous_state is not None and previous_state != phase:
+        raise ControlPlaneError("handoff phase does not match asserted previous_state")
+    if (source_state == "BLOCKED"
+            and next_state not in {
+                "INTAKE", "REBASELINE", "REQUIREMENTS", "IMPLEMENTATION",
+                "DIAGNOSIS", "ROUTING", "REJECTED",
+            }
+            and not _has_trusted_gate_history(Path(repo_root or REPO_ROOT), task_manifest or {})):
+        raise ControlPlaneError("blocked recovery lacks trusted historical gate completion")
+    if source_state == "BLOCKED" and next_state in HEAD_REQUIRED_STATES:
+        recovery_manifest = _require_object(task_manifest, "task manifest") if task_manifest is not None else {}
+        if not recovery_manifest.get("selectedAgents") or not recovery_manifest.get("selectedSkills"):
+            raise ControlPlaneError("blocked recovery requires selectedAgents and selectedSkills")
+    # Exception transitions must remain available for diagnosis and blocking.
+    # Any successful entry into or movement within a frozen/downstream state
+    # requires the same evidence regardless of a caller-supplied prior state.
+    validate_frozen_candidate = next_state not in EXCEPTION_STATES and (
+        source_state in FROZEN_SCOPE_STATES or next_state in FROZEN_SCOPE_STATES
+    )
+    if validate_frozen_candidate:
+        if task_manifest is None:
+            raise ControlPlaneError("handoff acceptance requires the task manifest for frozen-scope validation")
+        manifest = _require_object(task_manifest, "task manifest")
+        scope = _require_string_array(manifest.get("scope"), "task manifest.scope")
+        task_baseline = _require_sha(manifest.get("exactHead"), "task manifest.exactHead")
+        authoritative_main = _require_sha(
+            manifest.get("authoritativeMain"), "task manifest.authoritativeMain"
+        )
+        root = Path(repo_root or REPO_ROOT)
+        assigned_worktree = _require_string(manifest.get("worktree"), "task manifest.worktree")
+        try:
+            canonical_root = root.resolve(strict=True)
+            canonical_assigned = Path(assigned_worktree).resolve(strict=True)
+        except OSError as exc:
+            raise ControlPlaneError("assigned handoff worktree cannot be resolved") from exc
+        if not root.is_absolute() or str(root) != str(canonical_root):
+            raise ControlPlaneError("handoff worktree path must not be a symlinked or relative alias")
+        if not Path(assigned_worktree).is_absolute() or assigned_worktree != str(canonical_assigned):
+            raise ControlPlaneError("task manifest worktree must be an absolute canonical real path")
+        if canonical_root != canonical_assigned:
+            raise ControlPlaneError("handoff checkout does not match the assigned canonical worktree")
+        if next_state in {"POST_MERGE_VERIFY", "COMPLETE"}:
+            _validate_post_merge_provenance(root, manifest, obj["outputHead"])
+            if next_state == "POST_MERGE_VERIFY" and obj["inputHead"] != manifest.get("approvedCandidate"):
+                raise ControlPlaneError("post-merge inputHead must identify the approved candidate")
+            if next_state == "COMPLETE" and obj["inputHead"] != obj["outputHead"]:
+                raise ControlPlaneError("COMPLETE must revalidate the unchanged landed main commit")
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=all"],
+            cwd=root, capture_output=True, text=True,
+        )
+        if dirty.returncode or dirty.stdout.strip():
+            raise ControlPlaneError("handoff worktree must be clean")
+        post_merge = next_state in {"POST_MERGE_VERIFY", "COMPLETE"}
+        if post_merge:
+            # Scope belongs to the approved task range. Later mainline commits
+            # are provenance context and must not be mistaken for task writes.
+            actual = _git_history_changed_paths(root, task_baseline, manifest["approvedCandidate"])
+            authorized_range = _git_history_changed_paths(
+                root, authoritative_main, manifest["approvedCandidate"]
+            )
+            reported_actual = _git_history_changed_paths(root, authoritative_main, obj["outputHead"])
+        else:
+            actual = _git_changed_paths(
+                root, obj["inputHead"], obj["outputHead"], task_baseline, authoritative_main,
+            )
+            reported_actual = actual
+        complete_task_changes = authorized_range if post_merge else _git_changed_paths(
+            root, obj["inputHead"], obj["outputHead"], authoritative_main, authoritative_main,
+        )
+        assert_write_paths_in_scope(actual, scope, next_state, repo_root=root)
+        if sorted(reported_actual) != sorted(obj["filesChanged"]):
+            raise ControlPlaneError("handoff filesChanged does not match actual Git changes")
+        assert_write_paths_in_scope(complete_task_changes, scope, next_state, repo_root=root)
+        audit_only = str(manifest.get("taskType", "")).lower() in {"audit", "evidence", "audit/evidence"}
+        if audit_only and complete_task_changes:
+            raise ControlPlaneError("audit/evidence-only task cannot contain source changes")
+        if next_state in VALIDATION_GATE_STATES and next_state not in {"POST_MERGE_VERIFY", "COMPLETE"} and not complete_task_changes:
+            if not audit_only or not manifest.get("requiredEvidence"):
+                raise ControlPlaneError("validation gate cannot accept an empty implementation")
     _require_string_array(obj["requirementsAddressed"], "requirementsAddressed")
     _require_string_array(obj["testsExecuted"], "testsExecuted")
+    claims_raw = obj["claims"]
+    if not isinstance(claims_raw, list):
+        raise ControlPlaneError("claims must be an array")
     test_results = obj["testResults"]
     if not isinstance(test_results, list):
         raise ControlPlaneError("testResults must be an array")
+    normalized_results: dict[str, str] = {}
     for index, result in enumerate(test_results):
         item = _require_object(result, f"testResults[{index}]")
-        _require_string(item.get("name"), f"testResults[{index}].name")
-        _require_enum(item.get("status"), f"testResults[{index}].status", {"PASS", "FAIL", "SKIP", "ERROR"})
+        _unknown_keys(item, {"name", "status"}, f"testResults[{index}]")
+        name = _require_string(item.get("name"), f"testResults[{index}].name")
+        if name in normalized_results:
+            raise ControlPlaneError(f"duplicate test result name: {name}")
+        normalized_results[name] = _require_enum(
+            item.get("status"), f"testResults[{index}].status", {"PASS", "FAIL", "SKIP", "ERROR"}
+        )
+    if next_state in VALIDATION_GATE_STATES:
+        if task_manifest is None:
+            raise ControlPlaneError(f"entry into {next_state} requires the task manifest")
+        required_tests = _require_string_array(
+            _require_object(task_manifest, "task manifest").get("requiredTests"),
+            "task manifest.requiredTests",
+        )
+        if not claims_raw:
+            raise ControlPlaneError("validation gates require at least one evidence claim")
+        manifest_evidence = _require_string_array(
+            _require_object(task_manifest, "task manifest").get("requiredEvidence"),
+            "task manifest.requiredEvidence",
+        )
+        if not manifest_evidence:
+            raise ControlPlaneError("validation gate requires non-empty task manifest.requiredEvidence")
+        failures = [name for name, status in normalized_results.items() if status in {"FAIL", "ERROR"}]
+        if failures:
+            raise ControlPlaneError(f"reported tests contain failure or error: {failures}; required test did not PASS")
+        executed = set(_require_string_array(obj["testsExecuted"], "testsExecuted"))
+        for test_name in required_tests:
+            status = normalized_results.get(test_name)
+            if test_name not in executed or status is None:
+                raise ControlPlaneError(f"required test is missing from reported results: {test_name}")
+            if status != "PASS":
+                raise ControlPlaneError(f"required test did not PASS: {test_name} ({status})")
     _require_string_array(obj["runtimeEvidence"], "runtimeEvidence")
     _require_string_array(obj["securityEvidence"], "securityEvidence")
     _require_string_array(obj["knownFailures"], "knownFailures")
     _require_string_array(obj["unresolvedRisks"], "unresolvedRisks")
-    claims_raw = obj["claims"]
-    if not isinstance(claims_raw, list):
-        raise ControlPlaneError("claims must be an array")
+    if any(not value.strip() for value in obj["knownFailures"] + obj["unresolvedRisks"]):
+        raise ControlPlaneError("knownFailures and unresolvedRisks entries must not be blank")
     claims = [_validate_claim(claim, index) for index, claim in enumerate(claims_raw)]
     _require_string(obj["nextOwner"], "nextOwner")
     _require_iso_time(obj["timestamp"], "timestamp")
-    source_state = previous_state or phase
+    if task_manifest is not None:
+        observed_main = None
+        observed_head = None
+        observed_branch = None
+        observed_worktree = None
+        if repo_root is not None:
+            root = Path(repo_root).resolve(strict=True)
+            current_head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+            if task_manifest and task_manifest.get("writerTool") == "antigravity":
+                observed_head = str(task_manifest.get("exactHead", ""))
+                try:
+                    subprocess.run(["git", "cat-file", "-e", f"{observed_head}^{{commit}}"], cwd=root, check=True, capture_output=True)
+                except (OSError, subprocess.CalledProcessError) as exc:
+                    raise ControlPlaneError("Antigravity assigned exactHead is not a valid Git commit") from exc
+                ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", observed_head, current_head], cwd=root, capture_output=True)
+                if ancestry.returncode:
+                    raise ControlPlaneError("Antigravity assigned exactHead is not an ancestor of checked-out HEAD")
+            observed_main = subprocess.run(["git", "rev-parse", "--verify", "refs/remotes/origin/main^{commit}"], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+            if next_state in {"POST_MERGE_VERIFY", "COMPLETE"}:
+                # Historical assignment fields are checked against elevation,
+                # while landed main is independently checked by provenance.
+                observed_main = None
+            observed_branch = subprocess.run(["git", "branch", "--show-current"], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+            if next_state in {"POST_MERGE_VERIFY", "COMPLETE"}:
+                # The assigned implementation branch is historical after landing;
+                # HEAD/origin/main provenance is checked against the landed commit.
+                observed_branch = None
+            observed_worktree = str(root)
+        manifest = validate_task_manifest(
+            task_manifest, observed_main=observed_main, observed_head=observed_head,
+            observed_branch=observed_branch, observed_worktree=observed_worktree,
+            post_merge=next_state in {"POST_MERGE_VERIFY", "COMPLETE"}, machine=machine,
+        )
+        if manifest["taskId"] != task_id:
+            raise ControlPlaneError("handoff taskId does not match task manifest taskId")
+        if manifest["status"] != source_state:
+            raise ControlPlaneError("task manifest status does not match handoff source state")
+    else:
+        raise ControlPlaneError("transition requires a complete task manifest")
     assert_legal_transition(source_state, next_state, actor_role=actor_role, machine=machine)
-    claims_satisfy_required_evidence(claims, required_evidence or [])
+    expected_owner = (
+        "verifierTool" if next_state in {"LOCAL_VALIDATION", "SOURCE_REVIEW", "ADVERSARIAL_RUNTIME", "SECURITY_DOMAIN_REVIEW", "CI_VALIDATION"}
+        else "gatekeeper" if next_state in {"REALITY_GATE", "MERGE_READY", "POST_MERGE_VERIFY", "COMPLETE"}
+        else "writerTool" if next_state == "IMPLEMENTATION"
+        else None
+    )
+    if expected_owner and obj["nextOwner"] != expected_owner:
+        raise ControlPlaneError(f"nextOwner for {next_state} must be {expected_owner}")
+    if next_state in EXCEPTION_STATES:
+        failures = obj.get("knownFailures", [])
+        risks = obj.get("unresolvedRisks", [])
+        if not failures and not risks:
+            raise ControlPlaneError(f"{next_state} transition requires blocker or rejection evidence")
+        if not any(claim.get("claimType") in EVIDENCE_REQUIRED_CLAIM_TYPES and claim.get("evidencePointer") for claim in claims):
+            raise ControlPlaneError(f"{next_state} transition requires a pointer-backed blocker evidence claim")
+    if source_state == "BLOCKED" and next_state not in {"BLOCKED", "REJECTED"}:
+        if not any(claim.get("claimType") in EVIDENCE_REQUIRED_CLAIM_TYPES and claim.get("evidencePointer") for claim in claims):
+            raise ControlPlaneError("BLOCKED recovery requires pointer-backed recovery evidence")
+    manifest_required_evidence = []
+    if task_manifest is not None:
+        task_object = _require_object(task_manifest, "task manifest")
+        if "requiredEvidence" in task_object:
+            manifest_required_evidence = _require_string_array(
+                task_object["requiredEvidence"], "task manifest.requiredEvidence"
+            )
+        elif next_state in VALIDATION_GATE_STATES:
+            raise ControlPlaneError("validation gate requires task manifest.requiredEvidence")
+    effective_required_evidence = list(manifest_required_evidence)
+    if required_evidence is not None:
+        supplied = _require_string_array(required_evidence, "required_evidence")
+        effective_required_evidence = list(dict.fromkeys(effective_required_evidence + supplied))
+    if next_state in VALIDATION_GATE_STATES:
+        claims_satisfy_required_evidence(claims, effective_required_evidence)
     unverified_only = claims and all(claim["claimType"] == UNVERIFIED for claim in claims)
-    if unverified_only and next_state in {
-        "LOCAL_VALIDATION",
-        "SOURCE_REVIEW",
-        "CI_VALIDATION",
-        "REALITY_GATE",
-        "MERGE_READY",
-        "POST_MERGE_VERIFY",
-        "COMPLETE",
-    }:
+    if unverified_only and next_state in VALIDATION_GATE_STATES:
         raise ControlPlaneError("handoffs cannot silently promote UNVERIFIED claims")
     return dict(obj)
 

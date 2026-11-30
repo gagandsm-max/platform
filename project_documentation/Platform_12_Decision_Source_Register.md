@@ -341,10 +341,22 @@ These decisions are additive and do not reopen §5 P0/TBD items.
 | One Codex authority | USER-FIXED | Codex CLI and ChatGPT Desktop App in Codex mode are client interfaces to one Codex authority, not separate writer identities, verifiers or certification authorities. |
 | Concurrent writer isolation and ownership | USER-FIXED | Cursor CLI and Codex may write concurrently only on separate assigned branches/worktrees with non-overlapping file ownership. Shared-file changes require sequencing or an explicit handoff; one writer owns each checkout/worktree. |
 | Independent acceptance and certification separation | USER-FIXED | Neither Cursor CLI nor Codex may independently verify as a certification gate, act as gatekeeper, merge into `main`, or certify itself or the other writer. Independent exact-head acceptance remains required. |
-| Antigravity read-only authority | USER-FIXED | Antigravity remains the independent read-only/adversarial exact-SHA auditor, negative/failure/security challenger and certification-gate evidence provider. The 2026-09-27 exceptional Antigravity writer-elevation permission is superseded: Antigravity is not an implementation writer and `writerElevation` is not an active path to make it one. |
+| Antigravity read-only authority | USER-FIXED (superseded 2026-11-13) | The prior read-only-only permission is superseded by §18.2. Antigravity retains its independent adversarial audit role over other tool families' changes and cannot review or certify its own writes. |
 | Control-plane authority retained | USER-FIXED | ChatGPT + GitHub retains architecture and scope allocation, integration decisions, source review, guarded merge and final technical certification authority. |
 | Unchanged prohibited and limited tools | USER-FIXED | Cursor Cloud remains prohibited as a writer. GitHub Copilot remains auxiliary PR/code-review only. Dot gains no writer, verifier, gatekeeper, merge or certification authority from this reconciliation. |
 | Authority sources and precedence | USER-FIXED | Machine-readable permissions remain in `project_agents/tool_authority.json`; navigation and enforcement remain in canonical `AGENTS.md`. This reconciliation introduces no competing authority and does not alter `Platform_00_Document_Index.md` precedence. |
+
+### 18.2 USER-FIXED Antigravity exceptional bounded-writer authority — 2026-11-13 (Issue #309)
+
+| Decision | Authority | Normative rule |
+|---|---|---|
+| Exceptional writer eligibility | USER-FIXED | Antigravity CLI is eligible as an exceptional bounded writer only on an explicitly authorized task manifest naming the assigned issue, exact starting head, branch, isolated worktree and exact allowed file scope. Cursor CLI remains the default writer; Codex remains an authorized bounded non-default writer. |
+| Assignment and elevation | USER-FIXED | Elevation is task-specific, authorized by Founder or ChatGPT + GitHub, and cannot be self-issued or self-elevated by Antigravity. No autonomous dispatch/controller authority is created. Generated Antigravity adapters remain read-only by default. |
+| Writer isolation and boundaries | USER-FIXED | One writer owns each checkout/worktree. Parallel writer lanes require separate assigned worktrees and non-overlapping file ownership. The exceptional assignment forbids push, merge and autonomous promotion. |
+| Audit and certification separation | USER-FIXED | Antigravity may independently audit other tool families' changes, but may not verify, audit or certify its own writes. A distinct tool family must independently review the exact candidate head. ChatGPT + GitHub retains final technical certification and merge authority. `mayCertify=false` remains in force. |
+| Existing candidate / rollout state | USER-FIXED | This decision does not retroactively accept prior Antigravity-authored output or dispatch a new Antigravity product-writing task. Policy synchronization, independent review and governed integration remain required before any new lane begins. Tiger/ABVO unattended execution remains NOT AUTHORIZED; release remains NO-GO. |
+
+**Provenance:** Founder direction recorded in GitHub Issue #309 on 2026-11-13. Canonical policy synchronization is pending governed review and merge; this entry records the decision and does not itself certify implementation or authorize autonomous operation.
 
 ## 19. USER-FIXED service assurance and reporting decisions — 2026-09-27
 

@@ -81,7 +81,7 @@
             "enum": ["SOURCE_FACT", "EXECUTION_EVIDENCE", "CI_EVIDENCE", "INFERENCE", "UNVERIFIED"]
           },
           "statement": {"type": "string", "minLength": 1},
-          "evidencePointer": {"type": "string", "minLength": 1}
+          "evidencePointer": {"type": "string"}
         },
         "allOf": [
           {
@@ -91,7 +91,11 @@
               },
               "required": ["claimType"]
             },
-            "then": {"required": ["evidencePointer"]}
+            "then": {"required": ["evidencePointer"], "properties": {"evidencePointer": {"minLength": 1, "pattern": "\\S"}}}
+          }
+          ,{
+            "if": {"properties": {"claimType": {"const": "INFERENCE"}}, "required": ["claimType"]},
+            "then": {"required": ["evidencePointer"], "properties": {"evidencePointer": {"minLength": 1, "pattern": "\\S"}}}
           }
         ]
       }
