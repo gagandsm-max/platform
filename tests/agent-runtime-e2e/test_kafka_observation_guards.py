@@ -42,7 +42,10 @@ def record(metric=TARGET):
     }, separators=(",", ":")) + "\n"
 
 
-def fixtures(stdout="", stderr=IDLE_STDERR, rc=0):
+def fixtures(stdout="", stderr=None, rc=0):
+    if stderr is None:
+        records = sum(bool(line.strip()) for line in stdout.splitlines())
+        stderr = IDLE_STDERR.replace("0 messages", f"{records} messages")
     return [{"stdout": stdout, "stderr": stderr, "rc": rc} for _ in range(3)]
 
 
@@ -69,11 +72,13 @@ def load_python_helpers():
     return namespace
 
 
-def observe_python(parts):
+def observe_python(parts, commands=None):
     namespace = load_python_helpers()
     calls = []
 
     def fake_run(args, **kwargs):
+        if commands is not None:
+            commands.append(list(args))
         partition = int(args[args.index("--partition") + 1])
         calls.append(partition)
         part = parts[partition]
@@ -89,7 +94,7 @@ def observe_python(parts):
         return False, None, calls, str(error)
 
 
-def observe_shell(parts, inventory_partitions=3):
+def observe_shell(parts, inventory_partitions=3, commands=None):
     source = (HERE / "run.sh").read_text()
     start = source.index("_kafka_obs_validate_inventory() {")
     end = source.index("\ndump_evidence() {", start)
@@ -105,12 +110,14 @@ def observe_shell(parts, inventory_partitions=3):
         script = "set -euo pipefail\nKAFKA_NUMERIC_PARTITIONS=3\n" + helpers + r'''
 docker() {
     local partition=""
+    local -a args=("$@")
     while (( $# )); do
         if [[ "$1" == "--partition" ]]; then partition="$2"; break; fi
         shift
     done
     [[ "$partition" =~ ^[0-2]$ ]] || return 97
     printf '%s\n' "$partition" >> "$GUARD_ROOT/calls"
+    printf '%s\0' "${args[@]}" > "$GUARD_ROOT/argv-$partition"
     cat "$GUARD_ROOT/stdout-$partition"
     cat "$GUARD_ROOT/stderr-$partition" >&2
     return "$(cat "$GUARD_ROOT/rc-$partition")"
@@ -123,29 +130,49 @@ count_kafka_since "$GUARD_TARGET" "$GUARD_ROOT/offsets"
                                 text=True, capture_output=True, timeout=10)
         calls = [int(line) for line in (root / "calls").read_text().splitlines()] \
             if (root / "calls").exists() else []
+        if commands is not None:
+            commands.extend((root / f"argv-{partition}").read_bytes().decode().split("\0")[:-1]
+                            for partition in calls)
         value = int(result.stdout.strip()) if result.returncode == 0 else None
         return result.returncode == 0, value, calls, result.stderr
 
 
 class KafkaObservationGuardTests(unittest.TestCase):
-    def assert_observation(self, parts, *, accepted, count=0):
+    def assert_observation(self, parts, *, accepted, count=0, error=None, calls=None):
         for name, observe in (("shell", observe_shell), ("python", observe_python)):
             with self.subTest(helper=name):
-                ok, observed, calls, detail = observe(parts)
+                ok, observed, actual_calls, detail = observe(parts)
                 self.assertEqual(accepted, ok, detail)
                 if accepted:
                     self.assertEqual(count, observed)
-                    self.assertEqual([0, 1, 2], calls)
+                    self.assertEqual([0, 1, 2], actual_calls)
                 else:
                     self.assertIn("KAFKA_OBS_", detail)
+                if error is not None:
+                    self.assertIn(error, detail)
+                if calls is not None:
+                    self.assertEqual(calls, actual_calls)
 
     def test_normal_pinned_idle_timeout_is_valid_empty_observation(self):
         self.assert_observation(fixtures(), accepted=True)
 
-    def test_empty_stderr_and_summary_only_remain_valid(self):
-        for stderr in ("", "Processed a total of 0 messages\n"):
-            with self.subTest(stderr=stderr):
-                self.assert_observation(fixtures(stderr=stderr), accepted=True)
+    def test_both_observers_explicitly_request_committed_records(self):
+        for name, observe in (("shell", observe_shell), ("python", observe_python)):
+            with self.subTest(helper=name):
+                commands = []
+                ok, _, calls, detail = observe(fixtures(), commands=commands)
+                self.assertTrue(ok, detail)
+                self.assertEqual([0, 1, 2], calls)
+                self.assertEqual(3, len(commands))
+                for command in commands:
+                    self.assertEqual(1, command.count("--isolation-level"), command)
+                    self.assertEqual("read_committed", command[command.index("--isolation-level") + 1],
+                                     command)
+
+    def test_summary_is_required_and_summary_only_idle_remains_valid(self):
+        self.assert_observation(fixtures(stderr=""), accepted=False,
+                                error="KAFKA_OBS_COUNT_SUMMARY")
+        self.assert_observation(fixtures(stderr="Processed a total of 0 messages\n"), accepted=True)
 
     def test_valid_matching_records_and_key_prefix_are_preserved(self):
         parts = fixtures(record(), IDLE_STDERR.replace("0 messages", "1 messages"))
@@ -166,9 +193,72 @@ class KafkaObservationGuardTests(unittest.TestCase):
 
     def test_invalid_last_partition_cannot_be_masked_by_earlier_match(self):
         parts = fixtures()
-        parts[0]["stdout"] = record()
-        parts[2]["stdout"] = "{}\n"
-        self.assert_observation(parts, accepted=False)
+        parts[0] = fixtures(record())[0]
+        parts[2] = fixtures("{}\n")[0]
+        self.assert_observation(parts, accepted=False, calls=[0, 1, 2])
+
+    def test_missing_summary_after_idle_timeout_cannot_prove_absence(self):
+        stderr = IDLE_STDERR.replace("Processed a total of 0 messages\n", "")
+        for stdout in ("", record("other.metric")):
+            with self.subTest(stdout=bool(stdout)):
+                self.assert_observation(fixtures(stdout, stderr), accepted=False,
+                                        error="KAFKA_OBS_COUNT_SUMMARY")
+
+    def test_missing_stdout_cannot_prove_absence(self):
+        self.assert_observation(fixtures(stderr=IDLE_STDERR.replace("0 messages", "1 messages")),
+                                accepted=False, error="KAFKA_OBS_COUNT_MISMATCH")
+
+    def test_partial_stdout_cannot_prove_absence(self):
+        self.assert_observation(fixtures(record("other.metric"),
+                                         IDLE_STDERR.replace("0 messages", "2 messages")),
+                                accepted=False, error="KAFKA_OBS_COUNT_MISMATCH")
+
+    def test_excess_stdout_cannot_prove_absence(self):
+        self.assert_observation(fixtures(record("other.metric") * 2,
+                                         IDLE_STDERR.replace("0 messages", "1 messages")),
+                                accepted=False, error="KAFKA_OBS_COUNT_MISMATCH")
+
+    def test_duplicate_and_conflicting_summaries_are_rejected(self):
+        for summary in ("Processed a total of 0 messages\n", "Processed a total of 1 messages\n",
+                        "Processed a total of invalid messages\n"):
+            for stderr in (IDLE_STDERR + summary, summary + IDLE_STDERR):
+                with self.subTest(summary=summary, placement=stderr.startswith(summary)):
+                    self.assert_observation(fixtures(stderr=stderr), accepted=False,
+                                            error="KAFKA_OBS_COUNT_SUMMARY")
+
+    def test_malformed_summaries_are_rejected(self):
+        for summary in ("Processed a total of -1 messages", "Processed a total of +0 messages",
+                        "Processed a total of 00 messages", "Processed a total of 0.0 messages",
+                        "Processed a total of  messages", "Processed a total of 0 message",
+                        "Processed a total of 0 messages trailing", " Processed a total of 0 messages",
+                        "Processed a total of 0 messages ", "PROCESSED a total of 0 messages",
+                        "Processed  a total of 0 messages"):
+            with self.subTest(summary=summary):
+                stderr = IDLE_STDERR.replace("Processed a total of 0 messages", summary)
+                self.assert_observation(fixtures(stderr=stderr), accepted=False,
+                                        error="KAFKA_OBS_COUNT_SUMMARY")
+
+    def test_count_mismatches_cannot_cancel_across_partitions(self):
+        parts = fixtures()
+        parts[0]["stderr"] = IDLE_STDERR.replace("0 messages", "1 messages")
+        parts[1]["stdout"] = record("other.metric")
+        self.assert_observation(parts, accepted=False, error="KAFKA_OBS_COUNT_MISMATCH", calls=[0])
+
+    def test_count_includes_unrelated_records_before_target_filter(self):
+        self.assert_observation(fixtures(record("other.metric") + record() + record("another.metric")),
+                                accepted=True, count=3)
+        parts = fixtures()
+        parts[0] = fixtures(record("other.metric") + record())[0]
+        parts[2] = fixtures(record("another.metric"))[0]
+        self.assert_observation(parts, accepted=True, count=1)
+
+    def test_last_partition_count_failure_is_not_masked_by_earlier_match(self):
+        for stderr in ("", IDLE_STDERR.replace("0 messages", "1 messages")):
+            with self.subTest(stderr=stderr):
+                parts = fixtures()
+                parts[0] = fixtures(record())[0]
+                parts[2]["stderr"] = stderr
+                self.assert_observation(parts, accepted=False, calls=[0, 1, 2])
 
     def test_malformed_json_and_nonobject_lines_remain_fail_closed(self):
         for invalid in ('{"metricId":', "[]", "not-json"):

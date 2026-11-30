@@ -246,6 +246,9 @@ consume_since_offsets() {
     local idle_ms=$((idle_seconds * 1000))
     local topic part off start
     local part_out part_err rc line
+    local summary_count reported_records captured_records
+    local summary_marker='(^|[^[:alnum:]_])processed[[:space:]]+a[[:space:]]+total($|[^[:alnum:]_])'
+    local summary_line='^Processed a total of (0|[1-9][0-9]*) messages$'
     local observed=0
 
     _kafka_obs_validate_inventory "${offset_file}" || return $?
@@ -262,6 +265,7 @@ consume_since_offsets() {
             --topic "${topic}" \
             --partition "${part}" \
             --offset "${start}" \
+            --isolation-level read_committed \
             --timeout-ms "${idle_ms}" \
             --property print.key=true \
             --property key.separator='|' \
@@ -292,14 +296,43 @@ consume_since_offsets() {
                 return 1
             fi
         fi
+        # Kafka 3.8.0 ConsoleConsumer reports every received record once from
+        # finally. Reconcile each partition before accepting its observation.
+        summary_count=0
+        reported_records=""
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            if [[ "${line,,}" =~ ${summary_marker} ]]; then
+                if [[ ! "${line}" =~ ${summary_line} ]]; then
+                    printf 'KAFKA_OBS_COUNT_SUMMARY topic=%s part=%s invalid_summary\n' "${topic}" "${part}" >&2
+                    rm -f "${part_out}" "${part_err}"
+                    return 2
+                fi
+                reported_records="${BASH_REMATCH[1]}"
+                summary_count=$((summary_count + 1))
+            fi
+        done < "${part_err}"
+        if [[ "${summary_count}" -ne 1 ]]; then
+            printf 'KAFKA_OBS_COUNT_SUMMARY topic=%s part=%s summaries=%s expected=1\n' \
+                "${topic}" "${part}" "${summary_count}" >&2
+            rm -f "${part_out}" "${part_err}"
+            return 2
+        fi
+        captured_records=0
         while IFS= read -r line || [[ -n "${line}" ]]; do
             [[ -z "${line}" ]] && continue
             if ! _kafka_obs_validate_record_line "${line}"; then
                 rm -f "${part_out}" "${part_err}"
                 return 2
             fi
+            captured_records=$((captured_records + 1))
             printf '%s\n' "${line}"
         done < "${part_out}"
+        if [[ "${captured_records}" != "${reported_records}" ]]; then
+            printf 'KAFKA_OBS_COUNT_MISMATCH topic=%s part=%s reported=%s captured=%s\n' \
+                "${topic}" "${part}" "${reported_records}" "${captured_records}" >&2
+            rm -f "${part_out}" "${part_err}"
+            return 2
+        fi
         rm -f "${part_out}" "${part_err}"
         observed=$((observed + 1))
     done < "${offset_file}"

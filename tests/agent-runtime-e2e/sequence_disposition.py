@@ -301,7 +301,8 @@ class Matrix:
         for partition in range(3):
             cmd = ["docker", "exec", self.prefix + "-kafka", "/opt/kafka/bin/kafka-console-consumer.sh",
                    "--bootstrap-server", "localhost:9092", "--topic", "telemetry.numeric.v1",
-                   "--partition", str(partition), "--from-beginning", "--timeout-ms", "3000"]
+                   "--partition", str(partition), "--from-beginning",
+                   "--isolation-level", "read_committed", "--timeout-ms", "3000"]
             try:
                 proc = subprocess.run(cmd, text=True, capture_output=True, timeout=20)
             except subprocess.TimeoutExpired as exc:
@@ -333,6 +334,17 @@ class Matrix:
                 raise RuntimeError(
                     f"KAFKA_OBS_CONSUMER_STDERR partition={partition}: {stderr[-500:]}"
                 )
+            # Kafka 3.8.0 ConsoleConsumer reports once from finally, counting
+            # every received record before formatting or our metric filtering.
+            summaries = [line for line in stderr.splitlines()
+                         if re.search(r"\bprocessed\s+a\s+total\b", line, re.IGNORECASE)]
+            summary = re.fullmatch(r"Processed a total of (0|[1-9][0-9]*) messages", summaries[0]) \
+                if len(summaries) == 1 else None
+            if summary is None:
+                raise RuntimeError(
+                    f"KAFKA_OBS_COUNT_SUMMARY partition={partition}: expected one valid summary"
+                )
+            captured_records = 0
             for line in proc.stdout.splitlines():
                 line = line.strip()
                 if not line:
@@ -355,8 +367,14 @@ class Matrix:
                     raise RuntimeError(
                         f"KAFKA_OBS_INVALID_METRIC_ID partition={partition}: {payload[:80]}"
                     )
+                captured_records += 1
                 if metric_id == metric:
                     hits.append(obj)
+            if str(captured_records) != summary.group(1):
+                raise RuntimeError(
+                    f"KAFKA_OBS_COUNT_MISMATCH partition={partition} "
+                    f"reported={summary.group(1)} captured={captured_records}"
+                )
             partitions_observed += 1
         if partitions_observed != 3:
             raise RuntimeError(
