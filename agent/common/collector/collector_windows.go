@@ -92,7 +92,7 @@ func (c *windowsHostCollector) Collect(ctx context.Context) ([]telemetry.Sample,
 			if s.cpu.total > prev.total && s.cpu.idle >= prev.idle {
 				dt, di := s.cpu.total-prev.total, s.cpu.idle-prev.idle
 				if di <= dt {
-					out = append(out, telemetry.Sample{MetricKey: "system.cpu.utilization", Value: 100 * (1 - float64(di)/float64(dt)), Unit: "%"})
+					out = append(out, telemetry.Sample{MetricKey: "system.cpu.utilization", Value: 100 * float64(dt-di) / float64(dt), Unit: "%"})
 				}
 			}
 		}
