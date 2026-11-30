@@ -61,10 +61,24 @@ func TestAgentServiceLifecycle(t *testing.T) {
 	if err := svc.Start(ctx); err != nil {
 		t.Fatalf("failed to start AgentService: %v", err)
 	}
-
-	time.Sleep(100 * time.Millisecond)
+	t.Cleanup(func() {
+		cancel()
+		if err := svc.Stop(); err != nil {
+			t.Errorf("cleanup failed to stop AgentService: %v", err)
+		}
+	})
 
 	qStats := svc.QueueStats()
+	// One scheduler cadence may elapse before collection starts, the collector
+	// may use its full configured timeout, and durable admission may wait for
+	// the next flush cadence. Observe the durable queue itself within that
+	// configuration-derived bound; collector invocation alone is insufficient.
+	queueAdmissionBound := 2*cfg.CollectionInterval + cfg.CollectionTimeout
+	if !waitForActiveQueueRecord(func() int { return svc.QueueStats().ActiveCount }, queueAdmissionBound) {
+		qStats = svc.QueueStats()
+		t.Fatalf("timed out waiting for durable queue admission; expected at least 1 record buffered in queue, got %d", qStats.ActiveCount)
+	}
+	qStats = svc.QueueStats()
 	if qStats.ActiveCount < 1 {
 		t.Fatalf("expected at least 1 record buffered in queue, got %d", qStats.ActiveCount)
 	}
@@ -84,6 +98,32 @@ func TestAgentServiceLifecycle(t *testing.T) {
 	}
 	if qStats := svc.QueueStats(); qStats.ActiveCount < 1 {
 		t.Fatal("shutdown must retain unacknowledged queue records")
+	}
+}
+
+func waitForActiveQueueRecord(activeCount func() int, bound time.Duration) bool {
+	if activeCount() > 0 {
+		return true
+	}
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if activeCount() > 0 {
+				return true
+			}
+		case <-timer.C:
+			return activeCount() > 0
+		}
+	}
+}
+
+func TestWaitForActiveQueueRecordRejectsMissingAdmission(t *testing.T) {
+	if waitForActiveQueueRecord(func() int { return 0 }, 0) {
+		t.Fatal("wait reported durable admission when the queue remained empty")
 	}
 }
 
