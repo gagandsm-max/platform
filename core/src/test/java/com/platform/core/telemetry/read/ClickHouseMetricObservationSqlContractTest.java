@@ -19,6 +19,7 @@ class ClickHouseMetricObservationSqlContractTest {
         assertTrue(sql.contains("ORDER BY ts DESC, sensor_id DESC, sequence_id DESC"));
         assertFalse(sql.contains("ORDER BY ts ASC"));
         assertTrue(sql.contains("LIMIT {row_limit:UInt32}"));
+        assertTrue(sql.contains("labels"));
     }
 
     @Test
@@ -27,5 +28,6 @@ class ClickHouseMetricObservationSqlContractTest {
         assertTrue(sql.contains("FROM platform.metric_counter"));
         assertFalse(sql.contains("_raw"));
         assertTrue(sql.contains("ORDER BY ts DESC, sensor_id DESC, sequence_id DESC"));
+        assertTrue(sql.contains("labels"));
     }
 }

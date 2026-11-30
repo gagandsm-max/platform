@@ -424,6 +424,119 @@ class IngestionValidatorTest {
     }
 
     @Test
+    void sensorClassFlowNetFlowV5PacketRejectedUntilTypedContract() throws Exception {
+        // Sensor durable ClassFlow wire uses class=FLOW and type=NETFLOW_V5_PACKET.
+        // Numeric observation extraction must fail closed (not invent FLOW persistence).
+        String recordJson = "{\"sequence\":1,\"class\":\"FLOW\",\"type\":\"NETFLOW_V5_PACKET\",\"payload\":{" +
+                "\"schemaVersion\":1,\"protocol\":\"NETFLOW_V5\",\"sensorId\":\"sensor-net-01\"," +
+                "\"tenantId\":\"" + tenantId + "\",\"recordCount\":1}}";
+
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(recordJson.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : hash) sb.append(String.format("%02x", b));
+
+        String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\",\"batchId\":\"b-flow-1\",\"firstSequence\":1,\"lastSequence\":1,\"checksum\":\""
+                + sb + "\",\"records\":[" + recordJson + "]}";
+        TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
+
+        IngestionException ex = assertThrows(IngestionException.class, () ->
+                validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
+        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
+        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", ex.getCode());
+        assertTrue(ex.getMessage().contains("FLOW") || ex.getMessage().contains("NETFLOW_V5_PACKET"));
+    }
+
+    @Test
+    void sensorSnmpV2cTrapRejectedUntilTypedContract() throws Exception {
+        String recordJson = "{\"sequence\":1,\"class\":\"EVENT\",\"type\":\"SNMP_V2C_TRAP\",\"payload\":{" +
+                "\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"tenantId\":\"" + tenantId + "\"," +
+                "\"snmpVersion\":\"2c\",\"varBindCount\":1}}";
+
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(recordJson.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : hash) sb.append(String.format("%02x", b));
+
+        String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\",\"batchId\":\"b-trap-1\",\"firstSequence\":1,\"lastSequence\":1,\"checksum\":\""
+                + sb + "\",\"records\":[" + recordJson + "]}";
+        TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
+
+        IngestionException ex = assertThrows(IngestionException.class, () ->
+                validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
+        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
+        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", ex.getCode());
+        assertTrue(ex.getMessage().contains("SNMP_V2C_TRAP"));
+    }
+
+    @Test
+    void sensorSyntheticObservationRejectedUntilTypedContract() throws Exception {
+        String recordJson = "{\"sequence\":1,\"class\":\"METRIC\",\"type\":\"synthetic_observation_v1\",\"payload\":{" +
+                "\"schemaVersion\":1,\"recordType\":\"synthetic_observation_v1\",\"sensorId\":\"sensor-net-01\"," +
+                "\"tenantId\":\"" + tenantId + "\",\"protocol\":\"SYNTHETIC\"}}";
+
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(recordJson.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : hash) sb.append(String.format("%02x", b));
+
+        String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\",\"batchId\":\"b-syn-1\",\"firstSequence\":1,\"lastSequence\":1,\"checksum\":\""
+                + sb + "\",\"records\":[" + recordJson + "]}";
+        TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
+
+        IngestionException ex = assertThrows(IngestionException.class, () ->
+                validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
+        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
+        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", ex.getCode());
+        assertTrue(ex.getMessage().toUpperCase().contains("SYNTHETIC_OBSERVATION_V1"));
+    }
+
+    @Test
+    void sensorSyslogQuarantineOperationalRejectedUntilTypedContract() throws Exception {
+        String recordJson = "{\"sequence\":1,\"class\":\"OPERATIONAL\",\"type\":\"SYSLOG_QUARANTINE_UNBOUND\",\"payload\":{" +
+                "\"schemaVersion\":1,\"disposition\":\"QUARANTINE\",\"sensorId\":\"sensor-net-01\"," +
+                "\"reasonCode\":\"SYSLOG_SOURCE_UNBOUND\"}}";
+
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(recordJson.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : hash) sb.append(String.format("%02x", b));
+
+        String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\",\"batchId\":\"b-syslog-q-1\",\"firstSequence\":1,\"lastSequence\":1,\"checksum\":\""
+                + sb + "\",\"records\":[" + recordJson + "]}";
+        TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
+
+        IngestionException ex = assertThrows(IngestionException.class, () ->
+                validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
+        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
+        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", ex.getCode());
+        assertTrue(ex.getMessage().contains("SYSLOG_QUARANTINE_UNBOUND"));
+    }
+
+    @Test
+    void sensorFlowQuarantineOperationalRejectedUntilTypedContract() throws Exception {
+        // Unbound exporter quarantine must not enter the numeric metric path.
+        String recordJson = "{\"sequence\":1,\"class\":\"OPERATIONAL\",\"type\":\"FLOW_QUARANTINE_UNBOUND\",\"payload\":{" +
+                "\"schemaVersion\":1,\"disposition\":\"QUARANTINE\",\"sensorId\":\"sensor-net-01\"," +
+                "\"reasonCode\":\"FLOW_INTEGRATION_EXPORTER_UNBOUND\"}}";
+
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(recordJson.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : hash) sb.append(String.format("%02x", b));
+
+        String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\",\"batchId\":\"b-flow-q-1\",\"firstSequence\":1,\"lastSequence\":1,\"checksum\":\""
+                + sb + "\",\"records\":[" + recordJson + "]}";
+        TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
+
+        IngestionException ex = assertThrows(IngestionException.class, () ->
+                validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
+        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
+        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", ex.getCode());
+        assertTrue(ex.getMessage().contains("OPERATIONAL") || ex.getMessage().contains("FLOW_QUARANTINE_UNBOUND"));
+    }
+
+    @Test
     void testUnsupportedProtocolRejected() throws Exception {
         // Non-SNMP protocol (e.g. GNMI)
         String recordJson = "{\"sequence\":1,\"type\":\"SNMP_OBSERVATION_BATCH\",\"payload\":{" +

@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -11,6 +12,21 @@ import time
 from datetime import datetime, timezone
 import secrets
 import uuid
+
+# Exact exception/error class tokens in Kafka consumer stderr.
+_KAFKA_EXC_TOKEN = re.compile(r"(?:[A-Za-z0-9_]+\.)*[A-Za-z0-9]+(?:Exception|Error)")
+
+
+def _stderr_only_idle_timeout(stderr: str) -> bool:
+    """True only when every Exception/Error class token is TimeoutException.
+
+    Substring presence of TimeoutException must not mask other exception classes
+    (DEF-LNX-012-R1 / PY_06).
+    """
+    tokens = _KAFKA_EXC_TOKEN.findall(stderr or "")
+    if not tokens:
+        return False
+    return all(tok.rsplit(".", 1)[-1] == "TimeoutException" for tok in tokens)
 
 from binding_history_activation import (
     COMMITTED_LEGITIMATE,
@@ -262,16 +278,73 @@ class Matrix:
         return pending
 
     def kafka_metric(self, metric):
-        lines = []
+        """Fail-closed Kafka observation (DEF-LNX-012 / CORE-X-021).
+
+        Exit status 0 is the only accepted successful consumer termination.
+        Malformed, partial, timed-out or unauthorized observation raises rather
+        than collapsing into an empty hit list (false absence PASS).
+        """
+        hits = []
+        partitions_observed = 0
         for partition in range(3):
             cmd = ["docker", "exec", self.prefix + "-kafka", "/opt/kafka/bin/kafka-console-consumer.sh",
                    "--bootstrap-server", "localhost:9092", "--topic", "telemetry.numeric.v1",
                    "--partition", str(partition), "--from-beginning", "--timeout-ms", "3000"]
-            proc = subprocess.run(cmd, text=True, capture_output=True, timeout=20)
-            assert proc.returncode in (0, 1), proc.stderr[-500:]
-            lines.extend(proc.stdout.splitlines())
-        hits = [json.loads(line) for line in lines if line.startswith("{") and
-                json.loads(line).get("metricId") == metric]
+            try:
+                proc = subprocess.run(cmd, text=True, capture_output=True, timeout=20)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"KAFKA_OBS_TIMEOUT partition={partition}: incomplete observation"
+                ) from exc
+            # Expected idle completion is exit 0. Exit 1 previously masked broker
+            # and auth failures as empty successful reads.
+            if proc.returncode != 0:
+                err = (proc.stderr or "")[-500:]
+                raise RuntimeError(
+                    f"KAFKA_OBS_CONSUMER_FAILED partition={partition} "
+                    f"rc={proc.returncode}: {err}"
+                )
+            stderr = proc.stderr or ""
+            # Console consumer logs TimeoutException on normal --timeout-ms idle
+            # completion with exit 0. Only that exact class is expected termination.
+            hard_tokens = (
+                "Authentication", "Authorization", "unauthorized",
+                "UnknownTopic", "offset out of range", "BrokerNotAvailable",
+                "SaslAuthentication", "TopicAuthorization", "GroupAuthorization",
+            )
+            if stderr and any(token in stderr for token in hard_tokens):
+                raise RuntimeError(
+                    f"KAFKA_OBS_CONSUMER_STDERR partition={partition}: {stderr[-500:]}"
+                )
+            if stderr and ("ERROR" in stderr or "Exception" in stderr) \
+                    and not _stderr_only_idle_timeout(stderr):
+                raise RuntimeError(
+                    f"KAFKA_OBS_CONSUMER_STDERR partition={partition}: {stderr[-500:]}"
+                )
+            for line in proc.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                payload = line
+                if "|" in line and not line.startswith("{"):
+                    payload = line.split("|", 1)[1]
+                if not payload.startswith("{"):
+                    raise RuntimeError(
+                        f"KAFKA_OBS_MALFORMED_RECORD partition={partition}: {payload[:80]}"
+                    )
+                try:
+                    obj = json.loads(payload)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(
+                        f"KAFKA_OBS_MALFORMED_JSON partition={partition}: {payload[:80]}"
+                    ) from exc
+                if obj.get("metricId") == metric:
+                    hits.append(obj)
+            partitions_observed += 1
+        if partitions_observed != 3:
+            raise RuntimeError(
+                f"KAFKA_OBS_INCOMPLETE observed={partitions_observed} expected=3"
+            )
         return hits
 
     def clickhouse_count(self, metric):

@@ -4,11 +4,17 @@ import com.fasterxml.jackson.annotation.JsonFormat;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.time.Instant;
+import java.util.Collections;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * Canonical observation record matching ClickHouse metric_numeric schema
  * and Kafka telemetry.numeric.v1 contract.
  * Additive optional Agent provenance fields are Kafka-JSON only (NON_NULL).
+ * Approved multi-instance dimension labels are persisted (DEF-LNX-016).
+ * Multi-key labels are stored as an unmodifiable TreeMap so canonical digests
+ * are independent of insertion order and JVM Map.copyOf salt.
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record CanonicalObservation(
@@ -31,8 +37,17 @@ public record CanonicalObservation(
         String agentSourceRecordId,
         String correlationId,
         @JsonFormat(shape = JsonFormat.Shape.STRING)
-        Instant ingestTime
+        Instant ingestTime,
+        Map<String, String> labels
 ) {
+    public CanonicalObservation {
+        if (labels == null || labels.isEmpty()) {
+            labels = Map.of();
+        } else {
+            labels = Collections.unmodifiableMap(new TreeMap<>(labels));
+        }
+    }
+
     /** Backward-compatible constructor for Sensor telemetry path (no Agent provenance). */
     public CanonicalObservation(
             String tenantId,
@@ -47,6 +62,24 @@ public record CanonicalObservation(
             String sourceProtocol
     ) {
         this(tenantId, entityId, metricId, sensorId, timestamp, value, quality, flags,
-                sequenceId, sourceProtocol, null, null, null, null, null, null, null, null);
+                sequenceId, sourceProtocol, null, null, null, null, null, null, null, null, Map.of());
+    }
+
+    /** Sensor/Agent path with explicit approved labels and no Agent Kafka provenance. */
+    public CanonicalObservation(
+            String tenantId,
+            String entityId,
+            String metricId,
+            String sensorId,
+            Instant timestamp,
+            double value,
+            int quality,
+            int flags,
+            String sequenceId,
+            String sourceProtocol,
+            Map<String, String> labels
+    ) {
+        this(tenantId, entityId, metricId, sensorId, timestamp, value, quality, flags,
+                sequenceId, sourceProtocol, null, null, null, null, null, null, null, null, labels);
     }
 }

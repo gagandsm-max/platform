@@ -36,8 +36,11 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
@@ -188,7 +191,7 @@ public class ClickHouseMetricObservationReader {
                 ? "platform.metric_counter"
                 : "platform.metric_numeric";
         return """
-                SELECT tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol
+                SELECT tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol, labels
                 FROM %s
                 WHERE tenant_id = {tenant_id:String}
                   AND entity_id = {entity_id:String}
@@ -281,10 +284,11 @@ public class ClickHouseMetricObservationReader {
         String sensorId = textOrEmpty(node, "sensor_id");
         String sequenceId = textOrEmpty(node, "sequence_id");
         String sourceProtocol = textOrEmpty(node, "source_protocol");
+        Map<String, String> labels = parseLabels(node.get("labels"));
         if (kind == MetricValueKind.COUNTER64) {
             String counter = parseCounter64(node.get("value"));
             return new MetricObservationRow(
-                    ts, null, counter, quality, flags, sensorId, sequenceId, sourceProtocol);
+                    ts, null, counter, quality, flags, sensorId, sequenceId, sourceProtocol, labels);
         }
         if (!node.has("value") || node.get("value").isNull() || !node.get("value").isNumber()) {
             throw new DomainException(
@@ -298,7 +302,40 @@ public class ClickHouseMetricObservationReader {
                     "Telemetry store returned malformed observation data");
         }
         return new MetricObservationRow(
-                ts, value, null, quality, flags, sensorId, sequenceId, sourceProtocol);
+                ts, value, null, quality, flags, sensorId, sequenceId, sourceProtocol, labels);
+    }
+
+    /**
+     * DEF-LNX-016: return persisted labels when the column is present. Absent/null/empty
+     * maps are empty. Malformed label objects fail closed. Label-key filtering as a query
+     * selector remains CORE-X-024 HOLD — this only projects already-authorized entity rows.
+     */
+    static Map<String, String> parseLabels(JsonNode labelsNode) {
+        if (labelsNode == null || labelsNode.isNull()) {
+            return Map.of();
+        }
+        if (!labelsNode.isObject()) {
+            throw new DomainException(
+                    "DATA_INTEGRITY_ERROR",
+                    "Telemetry store returned malformed observation data");
+        }
+        if (labelsNode.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> out = new TreeMap<>();
+        Iterator<Map.Entry<String, JsonNode>> fields = labelsNode.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> entry = fields.next();
+            JsonNode valueNode = entry.getValue();
+            if (entry.getKey() == null || entry.getKey().isBlank()
+                    || valueNode == null || valueNode.isNull() || !valueNode.isTextual()) {
+                throw new DomainException(
+                        "DATA_INTEGRITY_ERROR",
+                        "Telemetry store returned malformed observation data");
+            }
+            out.put(entry.getKey(), valueNode.asText());
+        }
+        return Collections.unmodifiableMap(out);
     }
 
     /**
