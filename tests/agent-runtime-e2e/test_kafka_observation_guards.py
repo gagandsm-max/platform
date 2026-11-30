@@ -16,6 +16,16 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+from kafka_observation_boundary import (
+    count_identity_matches,
+    identity_matches,
+    parse_identity_needle,
+    parse_inventory,
+    parse_record,
+    prove_stable_committed_ceiling,
+    reconcile_inventories,
+)
+
 
 HERE = Path(__file__).resolve().parent
 TARGET = "guard.target.metric"
@@ -32,21 +42,23 @@ IDLE_STDERR = (
 )
 
 
-def record(metric=TARGET):
-    return json.dumps({
+def record(metric=TARGET, **extra):
+    body = {
         "tenantId": "fixture-tenant", "entityId": "fixture-entity",
         "sensorId": "fixture-sensor", "metricId": metric,
         "timestamp": "2026-11-30T12:00:00Z", "value": 1.0,
         "quality": 1, "flags": 0, "sequenceId": "fixture-sequence",
         "sourceProtocol": "AGENT_HOST", "labels": {"interface": "a|b"},
-    }, separators=(",", ":")) + "\n"
+    }
+    body.update(extra)
+    return json.dumps(body, separators=(",", ":")) + "\n"
 
 
-def fixtures(stdout="", stderr=None, rc=0):
+def fixtures(stdout="", stderr=None, rc=0, partitions=3):
     if stderr is None:
         records = sum(bool(line.strip()) for line in stdout.splitlines())
         stderr = IDLE_STDERR.replace("0 messages", f"{records} messages")
-    return [{"stdout": stdout, "stderr": stderr, "rc": rc} for _ in range(3)]
+    return [{"stdout": stdout, "stderr": stderr, "rc": rc} for _ in range(partitions)]
 
 
 def load_python_helpers():
@@ -62,23 +74,53 @@ def load_python_helpers():
         elif isinstance(node, ast.FunctionDef) and node.name == "_stderr_only_idle_timeout":
             definitions.append(node)
         elif isinstance(node, ast.ClassDef) and node.name == "Matrix":
-            definitions.extend(child for child in node.body
-                               if isinstance(child, ast.FunctionDef) and child.name == "kafka_metric")
+            definitions.extend(
+                child for child in node.body
+                if isinstance(child, ast.FunctionDef)
+                and child.name in {"kafka_metric", "_kafka_discover_inventory"}
+            )
     names = {node.name for node in definitions if isinstance(node, ast.FunctionDef)}
-    if names != {"_stderr_only_idle_timeout", "kafka_metric"}:
-        raise AssertionError("actual Python Kafka helpers were not found")
-    namespace = {"re": re, "json": json}
+    if names != {"_stderr_only_idle_timeout", "kafka_metric", "_kafka_discover_inventory"}:
+        raise AssertionError(f"actual Python Kafka helpers were not found: {names}")
+    # Import boundary helpers into the extracted namespace the same way the module does.
+    import kafka_observation_boundary as boundary
+    namespace = {
+        "re": re,
+        "json": json,
+        "KafkaObsError": boundary.KafkaObsError,
+        "offsets_map": boundary.offsets_map,
+        "parse_inventory": boundary.parse_inventory,
+        "parse_record": boundary.parse_record,
+        "prove_stable_committed_ceiling": boundary.prove_stable_committed_ceiling,
+        "reconcile_inventories": boundary.reconcile_inventories,
+    }
     exec(compile(ast.Module(body=definitions, type_ignores=[]), str(path), "exec"), namespace)
     return namespace
 
 
-def observe_python(parts, commands=None):
+def _inventory_text(partitions, end_offset=0, topic="telemetry.numeric.v1"):
+    return "".join(f"{topic}:{partition}:{end_offset}\n" for partition in range(partitions))
+
+
+def observe_python(parts, commands=None, live_before=None, live_after=None,
+                   discovery_fail=False):
     namespace = load_python_helpers()
     calls = []
+    partitions = len(parts)
+    before = live_before if live_before is not None else _inventory_text(partitions)
+    after = live_after if live_after is not None else before
+    discoveries = {"n": 0}
 
     def fake_run(args, **kwargs):
         if commands is not None:
             commands.append(list(args))
+        joined = " ".join(args)
+        if "kafka-get-offsets.sh" in joined:
+            discoveries["n"] += 1
+            if discovery_fail:
+                return SimpleNamespace(returncode=1, stdout="", stderr="discovery failed")
+            text = before if discoveries["n"] == 1 else after
+            return SimpleNamespace(returncode=0, stdout=text, stderr="")
         partition = int(args[args.index("--partition") + 1])
         calls.append(partition)
         part = parts[partition]
@@ -87,35 +129,67 @@ def observe_python(parts, commands=None):
         return SimpleNamespace(returncode=part["rc"], stdout=part["stdout"], stderr=part["stderr"])
 
     namespace["subprocess"] = SimpleNamespace(run=fake_run, TimeoutExpired=subprocess.TimeoutExpired)
+    matrix = SimpleNamespace(prefix="guard-fixture")
+    matrix._kafka_discover_inventory = namespace["_kafka_discover_inventory"].__get__(matrix)
+    matrix.kafka_metric = namespace["kafka_metric"].__get__(matrix)
     try:
-        hits = namespace["kafka_metric"](SimpleNamespace(prefix="guard-fixture"), TARGET)
+        hits = matrix.kafka_metric(TARGET)
         return True, len(hits), calls, ""
     except RuntimeError as error:
         return False, None, calls, str(error)
 
 
-def observe_shell(parts, inventory_partitions=3, commands=None):
+def observe_shell(parts, inventory_partitions=None, commands=None,
+                  live_before=None, live_after=None, needle=None,
+                  boundary_offsets=None):
     source = (HERE / "run.sh").read_text()
     start = source.index("_kafka_obs_validate_inventory() {")
     end = source.index("\ndump_evidence() {", start)
-    # Run the complete current helpers, including caller failure propagation.
     helpers = source[start:end]
+    partitions = len(parts) if inventory_partitions is None else inventory_partitions
     with tempfile.TemporaryDirectory(prefix="kafka-observation-guard-") as temporary:
         root = Path(temporary)
         for partition, part in enumerate(parts):
             for field in ("stdout", "stderr", "rc"):
                 (root / f"{field}-{partition}").write_text(str(part[field]))
-        (root / "offsets").write_text("".join(
-            f"telemetry.numeric.v1:{partition}:0\n" for partition in range(inventory_partitions)))
-        script = "set -euo pipefail\nKAFKA_NUMERIC_PARTITIONS=3\n" + helpers + r'''
+        # Pad missing partition fixture files when inventory is smaller than parts list.
+        for partition in range(max(partitions, len(parts))):
+            for field, default in (("stdout", ""), ("stderr", IDLE_STDERR), ("rc", "0")):
+                path = root / f"{field}-{partition}"
+                if not path.exists():
+                    path.write_text(default)
+        boundary = boundary_offsets if boundary_offsets is not None else _inventory_text(partitions)
+        (root / "offsets").write_text(boundary)
+        before = live_before if live_before is not None else _inventory_text(partitions)
+        after = live_after if live_after is not None else before
+        (root / "live-before").write_text(before)
+        (root / "live-after").write_text(after)
+        boundary_py = str(HERE / "kafka_observation_boundary.py")
+        script = (
+            "set -euo pipefail\n"
+            "KAFKA_NUMERIC_PARTITIONS=3\n"
+            f"_KAFKA_OBS_BOUNDARY_PY={boundary_py!r}\n"
+            + helpers
+            + r'''
+_kafka_fetch_n=0
 docker() {
-    local partition=""
     local -a args=("$@")
+    local joined="${args[*]}"
+    if [[ "$joined" == *kafka-get-offsets.sh* ]]; then
+        _kafka_fetch_n=$((_kafka_fetch_n + 1))
+        if [[ "${_kafka_fetch_n}" -eq 1 ]]; then
+            cat "$GUARD_ROOT/live-before"
+        else
+            cat "$GUARD_ROOT/live-after"
+        fi
+        return 0
+    fi
+    local partition=""
     while (( $# )); do
         if [[ "$1" == "--partition" ]]; then partition="$2"; break; fi
         shift
     done
-    [[ "$partition" =~ ^[0-2]$ ]] || return 97
+    [[ "$partition" =~ ^[0-9]+$ ]] || return 97
     printf '%s\n' "$partition" >> "$GUARD_ROOT/calls"
     printf '%s\0' "${args[@]}" > "$GUARD_ROOT/argv-$partition"
     cat "$GUARD_ROOT/stdout-$partition"
@@ -124,28 +198,49 @@ docker() {
 }
 count_kafka_since "$GUARD_TARGET" "$GUARD_ROOT/offsets"
 '''
+        )
         env = dict(os.environ, LC_ALL="C", PLATFORM_E2E_PREFIX="guard-fixture",
-                   EVIDENCE_DIR=temporary, GUARD_ROOT=temporary, GUARD_TARGET=TARGET)
+                   EVIDENCE_DIR=temporary, GUARD_ROOT=temporary,
+                   GUARD_TARGET=needle if needle is not None else TARGET)
         result = subprocess.run(["bash", "-c", script], env=env,
                                 text=True, capture_output=True, timeout=10)
         calls = [int(line) for line in (root / "calls").read_text().splitlines()] \
             if (root / "calls").exists() else []
         if commands is not None:
-            commands.extend((root / f"argv-{partition}").read_bytes().decode().split("\0")[:-1]
-                            for partition in calls)
-        value = int(result.stdout.strip()) if result.returncode == 0 else None
+            for partition in calls:
+                argv_path = root / f"argv-{partition}"
+                if argv_path.exists():
+                    commands.append(argv_path.read_bytes().decode().split("\0")[:-1])
+        value = int(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip().isdigit() else None
         return result.returncode == 0, value, calls, result.stderr
 
 
 class KafkaObservationGuardTests(unittest.TestCase):
-    def assert_observation(self, parts, *, accepted, count=0, error=None, calls=None):
+    def assert_observation(self, parts, *, accepted, count=0, error=None, calls=None,
+                           needle=None, live_before=None, live_after=None,
+                           inventory_partitions=None):
         for name, observe in (("shell", observe_shell), ("python", observe_python)):
             with self.subTest(helper=name):
-                ok, observed, actual_calls, detail = observe(parts)
+                kwargs = {}
+                if name == "shell":
+                    kwargs = dict(needle=needle, live_before=live_before, live_after=live_after,
+                                  inventory_partitions=inventory_partitions)
+                else:
+                    kwargs = dict(live_before=live_before, live_after=live_after)
+                ok, observed, actual_calls, detail = observe(parts, **kwargs)
                 self.assertEqual(accepted, ok, detail)
                 if accepted:
                     self.assertEqual(count, observed)
-                    self.assertEqual([0, 1, 2], actual_calls)
+                    expected_calls = list(range(len(parts) if inventory_partitions is None
+                                                else inventory_partitions))
+                    # Python discovers from live inventory size.
+                    if name == "python" and live_before is not None:
+                        expected_calls = sorted(parse_inventory(live_before))
+                    elif name == "shell" and inventory_partitions is not None:
+                        expected_calls = list(range(inventory_partitions))
+                    else:
+                        expected_calls = list(range(len(parts)))
+                    self.assertEqual(expected_calls, actual_calls)
                 else:
                     self.assertIn("KAFKA_OBS_", detail)
                 if error is not None:
@@ -163,10 +258,15 @@ class KafkaObservationGuardTests(unittest.TestCase):
                 ok, _, calls, detail = observe(fixtures(), commands=commands)
                 self.assertTrue(ok, detail)
                 self.assertEqual([0, 1, 2], calls)
-                self.assertEqual(3, len(commands))
-                for command in commands:
+                def is_consumer(command):
+                    return any(str(arg).endswith("kafka-console-consumer.sh") for arg in command)
+
+                consumers = [command for command in commands if is_consumer(command)]
+                self.assertEqual(3, len(consumers), commands)
+                for command in consumers:
                     self.assertEqual(1, command.count("--isolation-level"), command)
-                    self.assertEqual("read_committed", command[command.index("--isolation-level") + 1],
+                    self.assertEqual("read_committed",
+                                     command[command.index("--isolation-level") + 1],
                                      command)
 
     def test_summary_is_required_and_summary_only_idle_remains_valid(self):
@@ -295,10 +395,12 @@ class KafkaObservationGuardTests(unittest.TestCase):
                 self.assert_observation(parts, accepted=False)
 
     def test_incomplete_shell_partition_inventory_is_not_empty_success(self):
-        ok, _, calls, detail = observe_shell(fixtures(), inventory_partitions=2)
+        # Boundary lists 2 partitions while live broker inventory has 3.
+        ok, _, calls, detail = observe_shell(
+            fixtures(partitions=2), inventory_partitions=2, live_before=_inventory_text(3))
         self.assertFalse(ok)
         self.assertEqual([], calls)
-        self.assertIn("KAFKA_OBS_MISSING_PARTITION", detail)
+        self.assertIn("KAFKA_OBS_", detail)
 
     def test_python_outer_timeout_is_not_empty_success(self):
         parts = fixtures()
@@ -307,6 +409,84 @@ class KafkaObservationGuardTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual([0, 1], calls)
         self.assertIn("KAFKA_OBS_TIMEOUT", detail)
+
+    # --- CUR-CORE-02E identity / inventory / completion regressions ---
+
+    def test_metric_prefix_is_not_a_hit(self):
+        parts = fixtures(record("guard.target.metric.extra"),
+                         IDLE_STDERR.replace("0 messages", "1 messages"))
+        self.assert_observation(parts, accepted=True, count=0)
+
+    def test_agent_identity_ignores_kafka_key_and_nested_labels(self):
+        key_line = '"agentId":"agent-e2e-01"|' + record(agentId="other-agent")
+        parts = fixtures(key_line, IDLE_STDERR.replace("0 messages", "1 messages"))
+        ok, value, _, detail = observe_shell(parts, needle='"agentId":"agent-e2e-01"')
+        self.assertTrue(ok, detail)
+        self.assertEqual(0, value)
+        nested = fixtures(record(labels={"agentId": "agent-e2e-01"}),
+                          IDLE_STDERR.replace("0 messages", "1 messages"))
+        ok, value, _, detail = observe_shell(nested, needle='"agentId":"agent-e2e-01"')
+        self.assertTrue(ok, detail)
+        self.assertEqual(0, value)
+
+    def test_agent_identity_matches_spaced_json_and_metachar_metrics(self):
+        # Single-line JSON with spaces after separators (not pretty multi-line).
+        spaced = '{"metricId": "x", "agentId": "agent-e2e-01"}\n'
+        parts = fixtures()
+        parts[0] = fixtures(spaced, IDLE_STDERR.replace("0 messages", "1 messages"))[0]
+        ok, value, _, detail = observe_shell(parts, needle='"agentId":"agent-e2e-01"')
+        self.assertTrue(ok, detail)
+        self.assertEqual(1, value)
+        meta = fixtures()
+        meta[1] = fixtures(record("e2e.metric[0]"),
+                           IDLE_STDERR.replace("0 messages", "1 messages"))[0]
+        ok, value, _, detail = observe_shell(meta, needle="e2e.metric[0]")
+        self.assertTrue(ok, detail)
+        self.assertEqual(1, value)
+
+    def test_python_discovers_non_three_partition_inventory(self):
+        for n in (1, 2, 5):
+            with self.subTest(partitions=n):
+                parts = fixtures(partitions=n)
+                live = _inventory_text(n)
+                ok, value, calls, detail = observe_python(parts, live_before=live, live_after=live)
+                self.assertTrue(ok, detail)
+                self.assertEqual(0, value)
+                self.assertEqual(list(range(n)), calls)
+
+    def test_unobserved_live_partition_is_rejected(self):
+        # Boundary claims 3 partitions; live broker has 4.
+        parts = fixtures()
+        live = _inventory_text(4)
+        ok, _, calls, detail = observe_shell(parts, live_before=live, inventory_partitions=3)
+        self.assertFalse(ok)
+        self.assertEqual([], calls)
+        self.assertIn("KAFKA_OBS_UNOBSERVED_PARTITION", detail)
+
+    def test_moved_committed_ceiling_is_inconclusive_not_absence(self):
+        parts = fixtures()
+        before = _inventory_text(3, end_offset=10)
+        after = _inventory_text(3, end_offset=11)
+        for name, observe in (("shell", observe_shell), ("python", observe_python)):
+            with self.subTest(helper=name):
+                ok, value, _, detail = observe(parts, live_before=before, live_after=after)
+                self.assertFalse(ok, detail)
+                self.assertIsNone(value)
+                self.assertIn("KAFKA_OBS_INCONCLUSIVE", detail)
+
+    def test_identity_helper_rejects_substring_and_nested_fields(self):
+        obj = parse_record(record("guard.target.metric.extra"))
+        self.assertFalse(identity_matches(obj, TARGET))
+        self.assertTrue(identity_matches(parse_record(record()), TARGET))
+        nested = parse_record(record(labels={"agentId": "agent-e2e-01"}))
+        self.assertFalse(identity_matches(nested, '"agentId":"agent-e2e-01"'))
+        spaced = parse_record(json.dumps({"metricId": "x", "agentId": "agent-e2e-01"}))
+        self.assertTrue(identity_matches(spaced, '"agentId":"agent-e2e-01"'))
+        self.assertEqual(("metricId", "a.b"), parse_identity_needle("a.b"))
+        self.assertEqual(("agentId", "agent-e2e-01"),
+                         parse_identity_needle('"agentId":"agent-e2e-01"'))
+        key_line = '"agentId":"agent-e2e-01"|' + record(agentId="other")
+        self.assertEqual(0, count_identity_matches([key_line], '"agentId":"agent-e2e-01"'))
 
 
 if __name__ == "__main__":

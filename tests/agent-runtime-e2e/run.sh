@@ -125,64 +125,50 @@ kafka_end_offsets() {
         --time -1
 }
 
-# Fail-closed Kafka observation (DEF-LNX-012 / CORE-X-021).
+# Fail-closed Kafka observation (DEF-LNX-012 / CORE-X-021 / CUR-CORE-02E).
 # Unavailable, truncated, malformed or incomplete observation must never
 # collapse into "zero matching records" / absence PASS.
+# Topic creation default remains 3; observation discovers live inventory.
 KAFKA_NUMERIC_PARTITIONS="${KAFKA_NUMERIC_PARTITIONS:-3}"
+_KAFKA_OBS_BOUNDARY_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kafka_observation_boundary.py"
 
 _kafka_obs_validate_inventory() {
+    # Structural validation only — partition count comes from the file / live
+    # broker inventory, never a hardcoded range(3) / fixed expected N alone.
+    # Prints discovered partition count on success.
     local offset_file="$1"
-    local expected="${2:-${KAFKA_NUMERIC_PARTITIONS}}"
-    local topic part off
-    local -A seen=()
-    local count=0
-    local first_topic=""
-    while IFS=: read -r topic part off || [[ -n "${topic}${part}${off}" ]]; do
-        [[ -z "${topic}" && -z "${part}" && -z "${off}" ]] && continue
-        if [[ -z "${topic}" || -z "${part}" || -z "${off}" ]]; then
-            printf 'KAFKA_OBS_INVALID_INVENTORY incomplete_row topic=%s part=%s off=%s\n' \
-                "${topic}" "${part}" "${off}" >&2
-            return 2
-        fi
-        if [[ ! "${part}" =~ ^[0-9]+$ ]]; then
-            printf 'KAFKA_OBS_INVALID_PARTITION part=%s\n' "${part}" >&2
-            return 2
-        fi
-        if [[ ! "${off}" =~ ^[0-9]+$ ]]; then
-            printf 'KAFKA_OBS_INVALID_OFFSET topic=%s part=%s off=%s\n' \
-                "${topic}" "${part}" "${off}" >&2
-            return 2
-        fi
-        if [[ -n "${seen[$part]+x}" ]]; then
-            printf 'KAFKA_OBS_DUPLICATE_PARTITION part=%s\n' "${part}" >&2
-            return 2
-        fi
-        if [[ -n "${first_topic}" && "${topic}" != "${first_topic}" ]]; then
-            printf 'KAFKA_OBS_TOPIC_MISMATCH expected=%s got=%s\n' \
-                "${first_topic}" "${topic}" >&2
-            return 2
-        fi
-        first_topic="${topic}"
-        seen["${part}"]=1
-        count=$((count + 1))
-    done < "${offset_file}"
-    if [[ "${count}" -eq 0 ]]; then
-        printf 'KAFKA_OBS_EMPTY_INVENTORY\n' >&2
-        return 2
-    fi
-    if [[ "${count}" -ne "${expected}" ]]; then
-        printf 'KAFKA_OBS_MISSING_PARTITION expected=%s got=%s\n' \
-            "${expected}" "${count}" >&2
-        return 2
-    fi
-    local i
-    for ((i = 0; i < expected; i++)); do
-        if [[ -z "${seen[$i]+x}" ]]; then
-            printf 'KAFKA_OBS_MISSING_PARTITION part=%s\n' "${i}" >&2
-            return 2
-        fi
-    done
-    return 0
+    python3 "${_KAFKA_OBS_BOUNDARY_PY}" validate-inventory "${offset_file}"
+}
+
+_kafka_obs_fetch_end_offsets() {
+    local topic="$1"
+    local out_file="$2"
+    docker exec ${PLATFORM_E2E_PREFIX}-kafka /opt/kafka/bin/kafka-get-offsets.sh \
+        --bootstrap-server localhost:9092 \
+        --topic "${topic}" \
+        --time -1 >"${out_file}"
+}
+
+_kafka_obs_topic_from_inventory() {
+    local offset_file="$1"
+    local topic
+    IFS=: read -r topic _ < "${offset_file}" || true
+    printf '%s' "${topic}"
+}
+
+_kafka_obs_reconcile_live_inventory() {
+    local boundary_file="$1"
+    local live_file="$2"
+    # Discard count stdout so it cannot contaminate record dumps.
+    python3 "${_KAFKA_OBS_BOUNDARY_PY}" reconcile-inventories \
+        "${boundary_file}" "${live_file}" >/dev/null
+}
+
+_kafka_obs_prove_stable_ceiling() {
+    local before_file="$1"
+    local after_file="$2"
+    python3 "${_KAFKA_OBS_BOUNDARY_PY}" prove-stable-ceiling \
+        "${before_file}" "${after_file}" >/dev/null
 }
 
 _kafka_obs_validate_record_line() {
@@ -241,6 +227,10 @@ _kafka_obs_stderr_only_idle_timeout() {
 consume_since_offsets() {
     # The captured log-end offset is the next record offset, inclusive. Reading
     # one earlier would falsely count old telemetry as post-recovery delivery.
+    # Completion requires: discovered live inventory matches boundary partitions,
+    # every partition observed, processed==captured, and a stable committed end
+    # ceiling. Idle timeout + count match alone is insufficient (CUR-CORE-02E).
+    # Record counts are never derived by subtracting offsets.
     local offset_file="$1"
     local idle_seconds="${2:-6}"
     local idle_ms=$((idle_seconds * 1000))
@@ -250,8 +240,27 @@ consume_since_offsets() {
     local summary_marker='(^|[^[:alnum:]_])processed[[:space:]]+a[[:space:]]+total($|[^[:alnum:]_])'
     local summary_line='^Processed a total of (0|[1-9][0-9]*) messages$'
     local observed=0
+    local expected_partitions
+    local live_before live_after inventory_topic
 
-    _kafka_obs_validate_inventory "${offset_file}" || return $?
+    expected_partitions="$(_kafka_obs_validate_inventory "${offset_file}")" || return $?
+
+    inventory_topic="$(_kafka_obs_topic_from_inventory "${offset_file}")"
+    if [[ -z "${inventory_topic}" ]]; then
+        printf 'KAFKA_OBS_EMPTY_INVENTORY\n' >&2
+        return 2
+    fi
+    live_before="$(mktemp)"
+    live_after="$(mktemp)"
+    if ! _kafka_obs_fetch_end_offsets "${inventory_topic}" "${live_before}"; then
+        rm -f "${live_before}" "${live_after}"
+        printf 'KAFKA_OBS_INVENTORY_DISCOVERY_FAILED topic=%s\n' "${inventory_topic}" >&2
+        return 2
+    fi
+    if ! _kafka_obs_reconcile_live_inventory "${offset_file}" "${live_before}"; then
+        rm -f "${live_before}" "${live_after}"
+        return 2
+    fi
 
     while IFS=: read -r topic part off || [[ -n "${topic}${part}${off}" ]]; do
         [[ -z "${topic}" && -z "${part}" && -z "${off}" ]] && continue
@@ -274,7 +283,7 @@ consume_since_offsets() {
             cat "${part_err}" >&2 || true
             printf 'KAFKA_OBS_CONSUMER_FAILED topic=%s part=%s offset=%s rc=%s\n' \
                 "${topic}" "${part}" "${start}" "${rc}" >&2
-            rm -f "${part_out}" "${part_err}"
+            rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
             return "${rc}"
         fi
         if [[ -s "${part_err}" ]]; then
@@ -285,14 +294,14 @@ consume_since_offsets() {
             if grep -Eiq 'Authentication|Authorization|unauthorized|UnknownTopic|offset out of range|BrokerNotAvailable|SaslAuthentication|TopicAuthorization|GroupAuthorization' "${part_err}"; then
                 cat "${part_err}" >&2 || true
                 printf 'KAFKA_OBS_CONSUMER_STDERR topic=%s part=%s\n' "${topic}" "${part}" >&2
-                rm -f "${part_out}" "${part_err}"
+                rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
                 return 1
             fi
             if grep -Eiq 'ERROR|FATAL|Exception' "${part_err}" \
                 && ! _kafka_obs_stderr_only_idle_timeout "${part_err}"; then
                 cat "${part_err}" >&2 || true
                 printf 'KAFKA_OBS_CONSUMER_STDERR topic=%s part=%s\n' "${topic}" "${part}" >&2
-                rm -f "${part_out}" "${part_err}"
+                rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
                 return 1
             fi
         fi
@@ -304,7 +313,7 @@ consume_since_offsets() {
             if [[ "${line,,}" =~ ${summary_marker} ]]; then
                 if [[ ! "${line}" =~ ${summary_line} ]]; then
                     printf 'KAFKA_OBS_COUNT_SUMMARY topic=%s part=%s invalid_summary\n' "${topic}" "${part}" >&2
-                    rm -f "${part_out}" "${part_err}"
+                    rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
                     return 2
                 fi
                 reported_records="${BASH_REMATCH[1]}"
@@ -314,14 +323,14 @@ consume_since_offsets() {
         if [[ "${summary_count}" -ne 1 ]]; then
             printf 'KAFKA_OBS_COUNT_SUMMARY topic=%s part=%s summaries=%s expected=1\n' \
                 "${topic}" "${part}" "${summary_count}" >&2
-            rm -f "${part_out}" "${part_err}"
+            rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
             return 2
         fi
         captured_records=0
         while IFS= read -r line || [[ -n "${line}" ]]; do
             [[ -z "${line}" ]] && continue
             if ! _kafka_obs_validate_record_line "${line}"; then
-                rm -f "${part_out}" "${part_err}"
+                rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
                 return 2
             fi
             captured_records=$((captured_records + 1))
@@ -330,18 +339,30 @@ consume_since_offsets() {
         if [[ "${captured_records}" != "${reported_records}" ]]; then
             printf 'KAFKA_OBS_COUNT_MISMATCH topic=%s part=%s reported=%s captured=%s\n' \
                 "${topic}" "${part}" "${reported_records}" "${captured_records}" >&2
-            rm -f "${part_out}" "${part_err}"
+            rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
             return 2
         fi
         rm -f "${part_out}" "${part_err}"
         observed=$((observed + 1))
     done < "${offset_file}"
 
-    if [[ "${observed}" -ne "${KAFKA_NUMERIC_PARTITIONS}" ]]; then
+    if [[ "${observed}" -ne "${expected_partitions}" ]]; then
         printf 'KAFKA_OBS_INCOMPLETE observed=%s expected=%s\n' \
-            "${observed}" "${KAFKA_NUMERIC_PARTITIONS}" >&2
+            "${observed}" "${expected_partitions}" >&2
+        rm -f "${live_before}" "${live_after}"
         return 2
     fi
+
+    if ! _kafka_obs_fetch_end_offsets "${inventory_topic}" "${live_after}"; then
+        rm -f "${live_before}" "${live_after}"
+        printf 'KAFKA_OBS_INVENTORY_DISCOVERY_FAILED topic=%s phase=after\n' "${inventory_topic}" >&2
+        return 2
+    fi
+    if ! _kafka_obs_prove_stable_ceiling "${live_before}" "${live_after}"; then
+        rm -f "${live_before}" "${live_after}"
+        return 2
+    fi
+    rm -f "${live_before}" "${live_after}"
     return 0
 }
 
@@ -352,7 +373,10 @@ count_kafka_since() {
     # Observation failure must propagate; never fall back to a zero count.
     dump="$(consume_since_offsets "${offset_file}" 8)" || return $?
     printf '%s\n' "${dump}" > "${EVIDENCE_DIR}/kafka-dump.txt"
-    printf '%s\n' "${dump}" | grep -c "${needle}" || true
+    # Exact top-level structured-field identity (metricId or agentId fragment).
+    # Substring / whole-line regex must not match keys, labels, prefixes or
+    # nested fields; JSON spacing must not miss valid records (CUR-CORE-02E).
+    printf '%s\n' "${dump}" | python3 "${_KAFKA_OBS_BOUNDARY_PY}" count-identity "${needle}"
 }
 
 dump_evidence() {

@@ -49,6 +49,14 @@ from binding_history_activation import (
     may_activate,
 )
 from build_envelope import build_envelope
+from kafka_observation_boundary import (
+    KafkaObsError,
+    offsets_map,
+    parse_inventory,
+    parse_record,
+    prove_stable_committed_ceiling,
+    reconcile_inventories,
+)
 
 TENANT = "018f0e0a-0000-7000-8000-000000000001"
 OTHER_TENANT = "018f0e0a-0000-7000-8000-000000000099"
@@ -289,18 +297,49 @@ class Matrix:
             "reservation_after_http": pending})
         return pending
 
+    def _kafka_discover_inventory(self, topic="telemetry.numeric.v1"):
+        """Discover live topic:partition:offset inventory (no range(3) assumption)."""
+        cmd = [
+            "docker", "exec", self.prefix + "-kafka",
+            "/opt/kafka/bin/kafka-get-offsets.sh",
+            "--bootstrap-server", "localhost:9092",
+            "--topic", topic,
+            "--time", "-1",
+        ]
+        try:
+            proc = subprocess.run(cmd, text=True, capture_output=True, timeout=20)
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"KAFKA_OBS_INVENTORY_DISCOVERY_FAILED topic={topic}: timeout"
+            ) from exc
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"KAFKA_OBS_INVENTORY_DISCOVERY_FAILED topic={topic} "
+                f"rc={proc.returncode}: {(proc.stderr or '')[-300:]}"
+            )
+        try:
+            return parse_inventory(proc.stdout or "")
+        except KafkaObsError as exc:
+            raise RuntimeError(str(exc)) from exc
+
     def kafka_metric(self, metric):
-        """Fail-closed Kafka observation (DEF-LNX-012 / CORE-X-021).
+        """Fail-closed Kafka observation (DEF-LNX-012 / CORE-X-021 / CUR-CORE-02E).
 
         Exit status 0 is the only accepted successful consumer termination.
         Malformed, partial, timed-out or unauthorized observation raises rather
         than collapsing into an empty hit list (false absence PASS).
+
+        Partition inventory is discovered from the live broker. Completion
+        requires every discovered partition observed, processed==captured, and a
+        stable committed end ceiling — idle timeout alone is insufficient.
         """
         hits = []
+        topic = "telemetry.numeric.v1"
+        before = self._kafka_discover_inventory(topic)
         partitions_observed = 0
-        for partition in range(3):
+        for partition in sorted(before):
             cmd = ["docker", "exec", self.prefix + "-kafka", "/opt/kafka/bin/kafka-console-consumer.sh",
-                   "--bootstrap-server", "localhost:9092", "--topic", "telemetry.numeric.v1",
+                   "--bootstrap-server", "localhost:9092", "--topic", topic,
                    "--partition", str(partition), "--from-beginning",
                    "--isolation-level", "read_committed", "--timeout-ms", "3000"]
             try:
@@ -349,26 +388,14 @@ class Matrix:
                 line = line.strip()
                 if not line:
                     continue
-                payload = line
-                if "|" in line and not line.startswith("{"):
-                    payload = line.split("|", 1)[1]
-                if not payload.startswith("{"):
-                    raise RuntimeError(
-                        f"KAFKA_OBS_MALFORMED_RECORD partition={partition}: {payload[:80]}"
-                    )
                 try:
-                    obj = json.loads(payload)
-                except json.JSONDecodeError as exc:
+                    obj = parse_record(line)
+                except KafkaObsError as exc:
                     raise RuntimeError(
-                        f"KAFKA_OBS_MALFORMED_JSON partition={partition}: {payload[:80]}"
+                        f"{exc} partition={partition}"
                     ) from exc
-                metric_id = obj.get("metricId") if isinstance(obj, dict) else None
-                if not isinstance(metric_id, str) or not metric_id.strip():
-                    raise RuntimeError(
-                        f"KAFKA_OBS_INVALID_METRIC_ID partition={partition}: {payload[:80]}"
-                    )
                 captured_records += 1
-                if metric_id == metric:
+                if obj.get("metricId") == metric:
                     hits.append(obj)
             if str(captured_records) != summary.group(1):
                 raise RuntimeError(
@@ -376,10 +403,17 @@ class Matrix:
                     f"reported={summary.group(1)} captured={captured_records}"
                 )
             partitions_observed += 1
-        if partitions_observed != 3:
+        if partitions_observed != len(before):
             raise RuntimeError(
-                f"KAFKA_OBS_INCOMPLETE observed={partitions_observed} expected=3"
+                f"KAFKA_OBS_INCOMPLETE observed={partitions_observed} "
+                f"expected={len(before)}"
             )
+        after = self._kafka_discover_inventory(topic)
+        try:
+            reconcile_inventories(before, after)
+            prove_stable_committed_ceiling(offsets_map(before), offsets_map(after))
+        except KafkaObsError as exc:
+            raise RuntimeError(str(exc)) from exc
         return hits
 
     def clickhouse_count(self, metric):
