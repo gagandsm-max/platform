@@ -314,19 +314,21 @@ func TestDiskstatsParserValidMalformedOverflowCardinality(t *testing.T) {
 		t.Fatalf("deterministic order failed: %v", deviceNames(selected))
 	}
 	samples := diskIOSamples(selected[0])
-	byKey := map[string]float64{}
 	for _, s := range samples {
-		byKey[s.MetricKey] = s.Value
 		if s.Labels["device"] != "sda" {
 			t.Fatalf("device label=%v", s.Labels)
 		}
 	}
-	if byKey["system.disk.read.operations"] != 10 || byKey["system.disk.write.operations"] != 40 {
-		t.Fatalf("%+v", byKey)
-	}
-	if byKey["system.disk.read.bytes"] != 20*512 || byKey["system.disk.write.bytes"] != 50*512 {
-		t.Fatalf("sector bytes mismatch: %+v", byKey)
-	}
+	assertNativeCounterSamples(t, samples, map[string]uint64{
+		"system.disk.read.operations":  10,
+		"system.disk.write.operations": 40,
+		"system.disk.read.time":        30,
+		"system.disk.write.time":       60,
+		"system.disk.io.time":          70,
+		"system.disk.io.weighted_time": 80,
+		"system.disk.read.bytes":       20 * 512,
+		"system.disk.write.bytes":      50 * 512,
+	}, "device", "sda")
 
 	malformed, err := parseDiskstats(strings.NewReader("8 0 sdb bad\n8 0 sdc 1 2\n"))
 	if err != nil {
@@ -336,16 +338,30 @@ func TestDiskstatsParserValidMalformedOverflowCardinality(t *testing.T) {
 		t.Fatalf("malformed must be skipped: %+v", malformed)
 	}
 
-	// Overflow sectors: multiplication guard drops byte metrics only.
+	// Overflow sectors: multiplication guard drops only the unrepresentable
+	// derived byte metric and emits an explicit overflow accounting sample.
 	overflowDev := diskstatsDevice{name: "nvme0n1", readSectors: ^uint64(0), writeSectors: 1}
 	oSamples := diskIOSamples(overflowDev)
+	var overflowSeen, writeBytesSeen bool
 	for _, s := range oSamples {
 		if s.MetricKey == "system.disk.read.bytes" {
 			t.Fatal("overflow read sectors must not emit read.bytes")
 		}
-		if s.MetricKey == "system.disk.write.bytes" && s.Value != 512 {
-			t.Fatalf("write bytes=%v", s.Value)
+		if s.MetricKey == "system.disk.write.bytes" {
+			writeBytesSeen = true
+			if s.Counter64 == nil || *s.Counter64 != 512 {
+				t.Fatalf("write bytes sample=%+v", s)
+			}
 		}
+		if s.MetricKey == "system.disk.counter_overflow" {
+			overflowSeen = true
+			if s.Value != 1 || s.Unit != "count" || s.Labels["device"] != "nvme0n1" {
+				t.Fatalf("overflow evidence=%+v", s)
+			}
+		}
+	}
+	if !writeBytesSeen || !overflowSeen {
+		t.Fatalf("valid write byte or overflow evidence missing: %+v", oSamples)
 	}
 
 	var many []diskstatsDevice
@@ -388,13 +404,16 @@ func TestNetDevParserValidMalformedCardinalityAndLoopback(t *testing.T) {
 		t.Fatalf("order=%v", ifaceNames(selected))
 	}
 	samples := netCounterSamples(selected[0])
-	byKey := map[string]float64{}
-	for _, s := range samples {
-		byKey[s.MetricKey] = s.Value
-	}
-	if byKey["system.network.rx.bytes"] != 200 || byKey["system.network.tx.dropped"] != 6 {
-		t.Fatalf("%+v", byKey)
-	}
+	assertNativeCounterSamples(t, samples, map[string]uint64{
+		"system.network.rx.bytes":   200,
+		"system.network.rx.packets": 3,
+		"system.network.rx.errors":  1,
+		"system.network.rx.dropped": 2,
+		"system.network.tx.bytes":   300,
+		"system.network.tx.packets": 4,
+		"system.network.tx.errors":  5,
+		"system.network.tx.dropped": 6,
+	}, "interface", "eth0")
 
 	malformed, err := parseNetDev(strings.NewReader("ethX: 1 2\nbadline\n"))
 	if err != nil {

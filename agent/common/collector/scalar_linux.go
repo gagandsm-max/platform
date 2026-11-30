@@ -197,9 +197,13 @@ func pressureAvailableSample(resource string, available bool) telemetry.Sample {
 // Disk I/O Collector
 // -----------------------------------------------------------------------------
 
-type DiskIOCollector struct{}
+type DiskIOCollector struct {
+	openDiskstats func() (io.ReadCloser, error)
+}
 
-func NewDiskIOCollector() *DiskIOCollector { return &DiskIOCollector{} }
+func NewDiskIOCollector() *DiskIOCollector {
+	return &DiskIOCollector{openDiskstats: func() (io.ReadCloser, error) { return os.Open("/proc/diskstats") }}
+}
 
 func (c *DiskIOCollector) Name() string { return "diskio" }
 
@@ -210,7 +214,11 @@ func (c *DiskIOCollector) Collect(ctx context.Context) ([]telemetry.Sample, erro
 	default:
 	}
 
-	f, err := os.Open("/proc/diskstats")
+	open := c.openDiskstats
+	if open == nil {
+		open = func() (io.ReadCloser, error) { return os.Open("/proc/diskstats") }
+	}
+	f, err := open()
 	if err != nil {
 		return nil, fmt.Errorf("DISKSTATS_READ_FAILED: %w", err)
 	}
@@ -239,16 +247,16 @@ func (c *DiskIOCollector) Collect(ctx context.Context) ([]telemetry.Sample, erro
 }
 
 type diskstatsDevice struct {
-	name           string
-	readsCompleted uint64
-	readSectors    uint64
-	readTicks      uint64
+	name            string
+	readsCompleted  uint64
+	readSectors     uint64
+	readTicks       uint64
 	writesCompleted uint64
-	writeSectors   uint64
-	writeTicks     uint64
-	ioInProgress   uint64
-	ioTicks        uint64
-	weightedTicks  uint64
+	writeSectors    uint64
+	writeTicks      uint64
+	ioInProgress    uint64
+	ioTicks         uint64
+	weightedTicks   uint64
 }
 
 func parseDiskstats(r io.Reader) ([]diskstatsDevice, error) {
@@ -322,31 +330,43 @@ func selectDiskDevices(in []diskstatsDevice, limit int) []diskstatsDevice {
 func diskIOSamples(d diskstatsDevice) []telemetry.Sample {
 	labels := map[string]string{"device": d.name}
 	var samples []telemetry.Sample
-	var precisionLoss int
-	appendExact := func(key, unit string, raw uint64) {
-		if s, ok := exactCounterSample(key, unit, raw, labels); ok {
-			samples = append(samples, s)
-			return
-		}
+	var precisionLoss, overflow int
+	appendCounter64 := func(key, unit string, raw uint64) {
+		samples = append(samples, exactCounter64Sample(key, unit, raw, labels))
+	}
+	appendCounter64("system.disk.read.operations", "count", d.readsCompleted)
+	appendCounter64("system.disk.write.operations", "count", d.writesCompleted)
+	appendCounter64("system.disk.read.time", "ms", d.readTicks)
+	appendCounter64("system.disk.write.time", "ms", d.writeTicks)
+	if s, ok := exactCounterSample("system.disk.io.in_progress", "count", d.ioInProgress, labels); ok {
+		samples = append(samples, s)
+	} else {
 		precisionLoss++
 	}
-	appendExact("system.disk.read.operations", "count", d.readsCompleted)
-	appendExact("system.disk.write.operations", "count", d.writesCompleted)
-	appendExact("system.disk.read.time", "ms", d.readTicks)
-	appendExact("system.disk.write.time", "ms", d.writeTicks)
-	appendExact("system.disk.io.in_progress", "count", d.ioInProgress)
-	appendExact("system.disk.io.time", "ms", d.ioTicks)
-	appendExact("system.disk.io.weighted_time", "ms", d.weightedTicks)
+	appendCounter64("system.disk.io.time", "ms", d.ioTicks)
+	appendCounter64("system.disk.io.weighted_time", "ms", d.weightedTicks)
 	if bytes, ok := sectorsToBytesUint(d.readSectors); ok {
-		appendExact("system.disk.read.bytes", "bytes", bytes)
+		appendCounter64("system.disk.read.bytes", "bytes", bytes)
+	} else {
+		overflow++
 	}
 	if bytes, ok := sectorsToBytesUint(d.writeSectors); ok {
-		appendExact("system.disk.write.bytes", "bytes", bytes)
+		appendCounter64("system.disk.write.bytes", "bytes", bytes)
+	} else {
+		overflow++
 	}
 	if precisionLoss > 0 {
 		samples = append(samples, telemetry.Sample{
 			MetricKey: "system.disk.counter_precision_loss",
 			Value:     float64(precisionLoss),
+			Unit:      "count",
+			Labels:    labels,
+		})
+	}
+	if overflow > 0 {
+		samples = append(samples, telemetry.Sample{
+			MetricKey: "system.disk.counter_overflow",
+			Value:     float64(overflow),
 			Unit:      "count",
 			Labels:    labels,
 		})
@@ -368,10 +388,14 @@ func sectorsToBytesUint(sectors uint64) (uint64, bool) {
 type NetCollector struct {
 	// operstateReader is overridable in tests; defaults to sysfs operstate.
 	operstateReader func(iface string) string
+	openNetDev      func() (io.ReadCloser, error)
 }
 
 func NewNetCollector() *NetCollector {
-	return &NetCollector{operstateReader: readOperstate}
+	return &NetCollector{
+		operstateReader: readOperstate,
+		openNetDev:      func() (io.ReadCloser, error) { return os.Open("/proc/net/dev") },
+	}
 }
 
 func (c *NetCollector) Name() string { return "net" }
@@ -383,7 +407,11 @@ func (c *NetCollector) Collect(ctx context.Context) ([]telemetry.Sample, error) 
 	default:
 	}
 
-	f, err := os.Open("/proc/net/dev")
+	open := c.openNetDev
+	if open == nil {
+		open = func() (io.ReadCloser, error) { return os.Open("/proc/net/dev") }
+	}
+	f, err := open()
 	if err != nil {
 		return nil, fmt.Errorf("NETDEV_READ_FAILED: %w", err)
 	}
@@ -418,15 +446,15 @@ func (c *NetCollector) Collect(ctx context.Context) ([]telemetry.Sample, error) 
 }
 
 type netDevIface struct {
-	name       string
-	rxBytes    uint64
-	rxPackets  uint64
-	rxErrors   uint64
-	rxDropped  uint64
-	txBytes    uint64
-	txPackets  uint64
-	txErrors   uint64
-	txDropped  uint64
+	name      string
+	rxBytes   uint64
+	rxPackets uint64
+	rxErrors  uint64
+	rxDropped uint64
+	txBytes   uint64
+	txPackets uint64
+	txErrors  uint64
+	txDropped uint64
 }
 
 func parseNetDev(r io.Reader) ([]netDevIface, error) {
@@ -507,31 +535,23 @@ func selectNetInterfaces(in []netDevIface, limit int) []netDevIface {
 func netCounterSamples(iface netDevIface) []telemetry.Sample {
 	labels := map[string]string{"interface": iface.name}
 	var samples []telemetry.Sample
-	var precisionLoss int
-	appendExact := func(key, unit string, raw uint64) {
-		if s, ok := exactCounterSample(key, unit, raw, labels); ok {
-			samples = append(samples, s)
-			return
-		}
-		precisionLoss++
+	appendCounter64 := func(key, unit string, raw uint64) {
+		samples = append(samples, exactCounter64Sample(key, unit, raw, labels))
 	}
-	appendExact("system.network.rx.bytes", "bytes", iface.rxBytes)
-	appendExact("system.network.tx.bytes", "bytes", iface.txBytes)
-	appendExact("system.network.rx.packets", "count", iface.rxPackets)
-	appendExact("system.network.tx.packets", "count", iface.txPackets)
-	appendExact("system.network.rx.errors", "count", iface.rxErrors)
-	appendExact("system.network.tx.errors", "count", iface.txErrors)
-	appendExact("system.network.rx.dropped", "count", iface.rxDropped)
-	appendExact("system.network.tx.dropped", "count", iface.txDropped)
-	if precisionLoss > 0 {
-		samples = append(samples, telemetry.Sample{
-			MetricKey: "system.network.counter_precision_loss",
-			Value:     float64(precisionLoss),
-			Unit:      "count",
-			Labels:    labels,
-		})
-	}
+	appendCounter64("system.network.rx.bytes", "bytes", iface.rxBytes)
+	appendCounter64("system.network.tx.bytes", "bytes", iface.txBytes)
+	appendCounter64("system.network.rx.packets", "count", iface.rxPackets)
+	appendCounter64("system.network.tx.packets", "count", iface.txPackets)
+	appendCounter64("system.network.rx.errors", "count", iface.rxErrors)
+	appendCounter64("system.network.tx.errors", "count", iface.txErrors)
+	appendCounter64("system.network.rx.dropped", "count", iface.rxDropped)
+	appendCounter64("system.network.tx.dropped", "count", iface.txDropped)
 	return samples
+}
+
+func exactCounter64Sample(metricKey, unit string, raw uint64, labels map[string]string) telemetry.Sample {
+	value := raw
+	return telemetry.Sample{MetricKey: metricKey, Counter64: &value, Unit: unit, Labels: labels}
 }
 
 func netStateSample(iface, rawState string) telemetry.Sample {
