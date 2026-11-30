@@ -27,7 +27,7 @@ selectedAgents: [<exact canonical agent names>]
 selectedSkills: [<exact canonical skill names>]
 
 TOOL AUTHORITY
-Select exactly one writerTool for this checkout: cursor-cli (default) or codex. Codex CLI and ChatGPT Desktop Codex mode are interfaces to one Codex authority. Use antigravity or chatgpt-github as the independent verifierTool, and chatgpt-github or founder as gatekeeper. writerTool must differ from verifierTool and gatekeeper. Antigravity is not a writer. Do not place Cursor and Codex on the same checkout or file set.
+Select exactly one writerTool for this checkout: cursor-cli (default), codex, antigravity, or chatgpt-github (bounded assigned lanes). Antigravity requires explicit writerElevation naming authorizedBy, assignedIssue, assignedHead, assignedBranch, assignedWorktree and allowedFileScope exactly matching the task manifest; noPush, noMerge and noAutonomousDispatch must be true. Antigravity cannot authorize itself, review its own writes, or use generated write-capable adapters. Codex CLI and ChatGPT Desktop Codex mode are interfaces to one Codex authority. Use an authorized distinct tool family as verifierTool. ChatGPT-authored changes require founder as gatekeeper; other authors use chatgpt-github or founder. writerTool must differ from verifierTool and gatekeeper. Preserve one writer per checkout/worktree and non-overlapping ownership for parallel lanes.
 
 COMPLETION
 Return changed files, tests/evidence, risks/limitations and unresolved items. Do not claim production/GA readiness unless platform-reality-checker verifies the applicable quality gates.

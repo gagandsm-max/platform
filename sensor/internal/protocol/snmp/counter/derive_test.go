@@ -8,6 +8,7 @@ import (
 
 func baseIdentity(width Width) Identity {
 	return Identity{
+		TenantID:     "tenant-1",
 		MetricOID:    "1.3.6.1.2.1.31.1.1.1.6.1",
 		SourceEntity: "entity-1",
 		ContextID:    DefaultContextID,
@@ -418,6 +419,7 @@ func TestTableDrivenBoundaries(t *testing.T) {
 			name: "metric_oid_change",
 			prev: sample(id64, 1, t0),
 			curr: sample(Identity{
+				TenantID:     id64.TenantID,
 				MetricOID:    "9.9.9",
 				SourceEntity: "entity-1",
 				ContextID:    DefaultContextID,
@@ -430,6 +432,7 @@ func TestTableDrivenBoundaries(t *testing.T) {
 		{
 			name: "observation_generation_change",
 			prev: sample(Identity{
+				TenantID:              id64.TenantID,
 				MetricOID:             id64.MetricOID,
 				SourceEntity:          id64.SourceEntity,
 				ContextID:             DefaultContextID,
@@ -438,6 +441,7 @@ func TestTableDrivenBoundaries(t *testing.T) {
 				ObservationGeneration: "g1",
 			}, 1, t0),
 			curr: sample(Identity{
+				TenantID:              id64.TenantID,
 				MetricOID:             id64.MetricOID,
 				SourceEntity:          id64.SourceEntity,
 				ContextID:             DefaultContextID,
@@ -458,12 +462,14 @@ func TestTableDrivenBoundaries(t *testing.T) {
 		{
 			name: "invalid_width",
 			prev: sample(Identity{
+				TenantID:     "tenant-1",
 				MetricOID:    "1.2.3",
 				SourceEntity: "e",
 				ContextID:    DefaultContextID,
 				Width:        16,
 			}, 1, t0),
 			curr: sample(Identity{
+				TenantID:     "tenant-1",
 				MetricOID:    "1.2.3",
 				SourceEntity: "e",
 				ContextID:    DefaultContextID,
@@ -573,5 +579,10 @@ func TestCompatibleIdentity(t *testing.T) {
 	b.ContextID = "other-context"
 	if CompatibleIdentity(a, b) {
 		t.Fatal("context change must not match")
+	}
+	b = a
+	b.TenantID = "other-tenant"
+	if CompatibleIdentity(a, b) {
+		t.Fatal("tenant change must not match")
 	}
 }

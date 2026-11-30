@@ -109,6 +109,11 @@ func (s *fakeSession) Close() error {
 	return nil
 }
 
+func (s *fakeSession) Interrupt() {
+	// Unblock fake Get waiters without counting as Close (collector defer still Closes).
+	s.closeOnce.Do(func() { close(s.closed) })
+}
+
 func (s *fakeSession) Get(_ []string) (*gosnmp.SnmpPacket, error) {
 	s.getCount.Add(1)
 	if s.blockGetUntilClose {

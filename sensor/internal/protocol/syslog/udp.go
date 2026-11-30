@@ -11,6 +11,13 @@ func (r *UDPReceiver) readLoop() {
 	defer r.closeQueue()
 	defer r.closeConn()
 
+	r.mu.RLock()
+	conn := r.conn
+	r.mu.RUnlock()
+	if conn == nil {
+		return
+	}
+
 	buf := make([]byte, r.cfg.MaxDatagramBytes+1)
 	for {
 		ctx := r.context()
@@ -18,7 +25,7 @@ func (r *UDPReceiver) readLoop() {
 			r.setLastError(contextCode(err))
 			return
 		}
-		if err := r.conn.SetReadDeadline(time.Now().Add(r.cfg.ReadTimeout)); err != nil {
+		if err := conn.SetReadDeadline(time.Now().Add(r.cfg.ReadTimeout)); err != nil {
 			if r.isStopping() || errors.Is(err, net.ErrClosed) {
 				return
 			}
@@ -26,7 +33,7 @@ func (r *UDPReceiver) readLoop() {
 			return
 		}
 
-		n, source, err := r.conn.ReadFromUDP(buf)
+		n, source, err := conn.ReadFromUDP(buf)
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				r.setLastError(contextCode(ctxErr))

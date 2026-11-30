@@ -11,4 +11,4 @@ require (
 // packages Sensor currently imports. x/crypto, x/term, and x/text are not imported
 // by this module's packages, so they are not pinned here. This does not select or
 // freeze OSS-025 SSH.
-require golang.org/x/sys v0.47.0 // indirect
+require golang.org/x/sys v0.47.0

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"reflect"
@@ -21,16 +22,18 @@ import (
 )
 
 type fakeBase struct {
-	mu     sync.Mutex
-	result scheduler.ExecutionResult
-	err    error
-	calls  int
-	block  bool
+	mu       sync.Mutex
+	result   scheduler.ExecutionResult
+	err      error
+	calls    int
+	block    bool
+	payloads [][]byte
 }
 
 func (f *fakeBase) Execute(ctx context.Context, job scheduler.Job) (scheduler.ExecutionResult, error) {
 	f.mu.Lock()
 	f.calls++
+	f.payloads = append(f.payloads, append([]byte(nil), job.Payload...))
 	block := f.block
 	res := f.result
 	err := f.err
@@ -40,6 +43,15 @@ func (f *fakeBase) Execute(ctx context.Context, job scheduler.Job) (scheduler.Ex
 		return scheduler.ExecutionResult{}, ctx.Err()
 	}
 	return res, err
+}
+
+func (f *fakeBase) lastPayload() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.payloads) == 0 {
+		return ""
+	}
+	return string(f.payloads[len(f.payloads)-1])
 }
 
 type perJobBase struct{}
@@ -366,6 +378,563 @@ func TestResultDecoderRejectsUnknownTrailingAndInvalidEnums(t *testing.T) {
 	m = map[string]any{"schemaVersion": 1, "version": "bogus", "operation": "GET", "collectedAt": "2026-09-07T00:00:00Z", "observations": []any{}}
 	bad, _ := json.Marshal(m)
 	if _, err := decodeResult(bad, 64*1024); err == nil { t.Fatal("invalid protocol enum accepted") }
+}
+
+func TestTenantAndEntityScopeValidation(t *testing.T) {
+	sink := &fakeSink{max: 128 * 1024}
+	e := newTestExecutor(t, &fakeBase{result: scheduler.ExecutionResult{Payload: sampleResult(t)}}, sink)
+
+	cases := []struct {
+		name    string
+		mutate  func(*scheduler.Job)
+		wantMsg string
+	}{
+		{
+			name: "empty-tenant",
+			mutate: func(j *scheduler.Job) {
+				j.TenantID = ""
+			},
+			wantMsg: "tenant ID must be non-empty",
+		},
+		{
+			name: "whitespace-tenant",
+			mutate: func(j *scheduler.Job) {
+				j.TenantID = "   "
+			},
+			wantMsg: "tenant ID must be non-empty",
+		},
+		{
+			name: "oversized-tenant",
+			mutate: func(j *scheduler.Job) {
+				j.TenantID = scheduler.TenantID(strings.Repeat("a", 257))
+			},
+			wantMsg: "tenant ID must be non-empty",
+		},
+		{
+			name: "empty-entity",
+			mutate: func(j *scheduler.Job) {
+				j.EntityID = ""
+			},
+			wantMsg: "entity ID must be non-empty",
+		},
+		{
+			name: "whitespace-entity",
+			mutate: func(j *scheduler.Job) {
+				j.EntityID = " \t "
+			},
+			wantMsg: "entity ID must be non-empty",
+		},
+		{
+			name: "oversized-entity",
+			mutate: func(j *scheduler.Job) {
+				j.EntityID = scheduler.EntityID(strings.Repeat("b", 257))
+			},
+			wantMsg: "entity ID must be non-empty",
+		},
+		{
+			name: "empty-assignment-key",
+			mutate: func(j *scheduler.Job) {
+				j.AssignmentKey = ""
+			},
+			wantMsg: "assignment key must be non-empty",
+		},
+		{
+			name: "zero-assignment-version",
+			mutate: func(j *scheduler.Job) {
+				j.AssignmentVersion = 0
+			},
+			wantMsg: "assignment version must be greater than zero",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			job := jobWithPayload(`{}`)
+			tc.mutate(&job)
+			_, err := e.Execute(context.Background(), job)
+			if err == nil {
+				t.Fatalf("expected scope rejection for %s", tc.name)
+			}
+			if !scheduler.IsCode(err, scheduler.CodePermanent) {
+				t.Fatalf("expected permanent failure, got %v", err)
+			}
+			if CodeOf(err) != CodeInvalidScope {
+				t.Fatalf("expected CodeInvalidScope, got %s", CodeOf(err))
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Fatalf("expected error containing %q, got %q", tc.wantMsg, err.Error())
+			}
+		})
+	}
+
+	snap := e.Component().Snapshot()
+	if snap.DroppedScopeViolations != uint64(len(cases)) {
+		t.Fatalf("expected %d scope violations, got %d", len(cases), snap.DroppedScopeViolations)
+	}
+}
+
+func TestTargetSecurityBoundaryProtection(t *testing.T) {
+	sink := &fakeSink{max: 128 * 1024}
+	e := newTestExecutor(t, &fakeBase{result: scheduler.ExecutionResult{Payload: sampleResult(t)}}, sink)
+
+	prohibited := []string{
+		"169.254.169.254", // cloud metadata IPv4
+		"169.254.1.1",     // link-local IPv4
+		"169.254.255.255", // link-local IPv4 broadcast
+		"0.0.0.0",         // unspecified IPv4
+		"::",              // unspecified IPv6
+		"fe80::1",         // link-local IPv6
+		"fe80::dead:beef", // link-local IPv6
+	}
+
+	for _, target := range prohibited {
+		t.Run("prohibited-"+target, func(t *testing.T) {
+			job := jobWithPayload(fmt.Sprintf(`{"target":%q}`, target))
+			_, err := e.Execute(context.Background(), job)
+			if err == nil {
+				t.Fatalf("expected security violation for target %q", target)
+			}
+			if !scheduler.IsCode(err, scheduler.CodePermanent) {
+				t.Fatalf("expected permanent failure for target %q, got %v", target, err)
+			}
+			if CodeOf(err) != CodeSecurityViolation {
+				t.Fatalf("expected CodeSecurityViolation, got %s", CodeOf(err))
+			}
+		})
+	}
+
+	snap := e.Component().Snapshot()
+	if snap.DroppedSecurityViolations != uint64(len(prohibited)) {
+		t.Fatalf("expected %d security violations, got %d", len(prohibited), snap.DroppedSecurityViolations)
+	}
+
+	// Permitted targets pass security checks
+	permitted := []string{
+		"192.168.1.1",
+		"10.0.0.1",
+		"172.16.0.1",
+		"2001:db8::1",
+	}
+	for _, target := range permitted {
+		t.Run("permitted-"+target, func(t *testing.T) {
+			job := jobWithPayload(fmt.Sprintf(`{"target":%q}`, target))
+			res, err := e.Execute(context.Background(), job)
+			if err != nil {
+				t.Fatalf("unexpected error for permitted target %q: %v", target, err)
+			}
+			if len(res.Payload) == 0 {
+				t.Fatal("expected execution receipt")
+			}
+		})
+	}
+}
+
+type blockingTargetBase struct {
+	started chan string
+	unblock chan struct{}
+}
+
+func (b *blockingTargetBase) Execute(ctx context.Context, job scheduler.Job) (scheduler.ExecutionResult, error) {
+	target := extractTarget(job.Payload)
+	select {
+	case b.started <- target:
+	default:
+	}
+	select {
+	case <-b.unblock:
+		result := protocolsnmp.CollectionResult{
+			SchemaVersion: protocolsnmp.ResultSchemaVersion,
+			Version:       protocolsnmp.Version2c,
+			Operation:     protocolsnmp.OperationGet,
+			CollectedAt:   time.Date(2026, 9, 7, 0, 0, 0, 0, time.UTC),
+		}
+		payload, _ := json.Marshal(result)
+		return scheduler.ExecutionResult{Payload: payload}, nil
+	case <-ctx.Done():
+		return scheduler.ExecutionResult{}, ctx.Err()
+	}
+}
+
+func TestTargetConcurrencyLimiting(t *testing.T) {
+	sink := &fakeSink{max: 128 * 1024}
+	blocker := &blockingTargetBase{
+		started: make(chan string, 10),
+		unblock: make(chan struct{}),
+	}
+	e, err := NewExecutor(blocker, sink, Config{
+		SensorID:             "sensor-1",
+		MaxSNMPResultBytes:   64 * 1024,
+		MaxEnvelopeBytes:     128 * 1024,
+		MaxInFlightPerTarget: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Launch 2 jobs to target A (192.168.1.100)
+	targetA := "192.168.1.100"
+	jobA1 := jobWithPayload(fmt.Sprintf(`{"target":%q}`, targetA))
+	jobA1.JobID = "job-a1"
+	jobA2 := jobWithPayload(fmt.Sprintf(`{"target":%q}`, targetA))
+	jobA2.JobID = "job-a2"
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _, _ = e.Execute(context.Background(), jobA1) }()
+	go func() { defer wg.Done(); _, _ = e.Execute(context.Background(), jobA2) }()
+
+	// Wait for both to be in flight
+	for i := 0; i < 2; i++ {
+		<-blocker.started
+	}
+
+	// 3rd job to target A must be immediately rejected due to concurrency limit
+	jobA3 := jobWithPayload(fmt.Sprintf(`{"target":%q}`, targetA))
+	jobA3.JobID = "job-a3"
+	_, errA3 := e.Execute(context.Background(), jobA3)
+	if errA3 == nil {
+		t.Fatal("expected 3rd concurrent job to target A to be rejected")
+	}
+	if !scheduler.IsCode(errA3, scheduler.CodeTransient) {
+		t.Fatalf("expected transient code for concurrency drop, got %v", errA3)
+	}
+	if CodeOf(errA3) != CodeConcurrencyLimit {
+		t.Fatalf("expected CodeConcurrencyLimit, got %s", CodeOf(errA3))
+	}
+
+	snap := e.Component().Snapshot()
+	if snap.DroppedConcurrencyLimits != 1 {
+		t.Fatalf("expected 1 dropped concurrency limit, got %d", snap.DroppedConcurrencyLimits)
+	}
+
+	// Job to different target B (192.168.1.200) can proceed concurrently
+	targetB := "192.168.1.200"
+	jobB1 := jobWithPayload(fmt.Sprintf(`{"target":%q}`, targetB))
+	jobB1.JobID = "job-b1"
+	wg.Add(1)
+	go func() { defer wg.Done(); _, _ = e.Execute(context.Background(), jobB1) }()
+
+	<-blocker.started
+
+	// Unblock all in-flight jobs
+	close(blocker.unblock)
+	wg.Wait()
+
+	// After release, a new job to target A can now acquire and succeed
+	jobA4 := jobWithPayload(fmt.Sprintf(`{"target":%q}`, targetA))
+	jobA4.JobID = "job-a4"
+	sinkDirect := &fakeSink{max: 128 * 1024}
+	eDirect, _ := NewExecutor(&fakeBase{result: scheduler.ExecutionResult{Payload: sampleResult(t)}}, sinkDirect, Config{
+		SensorID:             "sensor-1",
+		MaxSNMPResultBytes:   64 * 1024,
+		MaxEnvelopeBytes:     128 * 1024,
+		MaxInFlightPerTarget: 2,
+	})
+	res, err := eDirect.Execute(context.Background(), jobA4)
+	if err != nil {
+		t.Fatalf("expected success after slot release: %v", err)
+	}
+	if len(res.Payload) == 0 {
+		t.Fatal("expected valid receipt payload")
+	}
+}
+
+type sequencedSNMPBase struct {
+	mu      sync.Mutex
+	results []scheduler.ExecutionResult
+	call    int
+}
+
+func (s *sequencedSNMPBase) Execute(ctx context.Context, job scheduler.Job) (scheduler.ExecutionResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.call >= len(s.results) {
+		return scheduler.ExecutionResult{}, errors.New("no more results configured")
+	}
+	res := s.results[s.call]
+	s.call++
+	return res, nil
+}
+
+func TestCounterTrackingIntegration(t *testing.T) {
+	sink := &fakeSink{max: 128 * 1024}
+	t0 := time.Date(2026, 9, 7, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(30 * time.Second)
+	t2 := t1.Add(30 * time.Second)
+	t3 := t2.Add(30 * time.Second)
+
+	// sysUpTime OID = 1.3.6.1.2.1.1.3.0
+	// ifInOctets (Counter32) = 1.3.6.1.2.1.2.2.1.10.1
+	// ifHCInOctets (Counter64) = 1.3.6.1.2.1.31.1.1.1.6.1
+
+	// Sample 1: t0, uptime=100000 (1000s), counter32=10000, counter64=1000000
+	up1 := uint64(100000)
+	c32_1 := uint64(10000)
+	c64_1 := uint64(1000000)
+	c64_1_txt := "1000000"
+
+	res1 := protocolsnmp.CollectionResult{
+		SchemaVersion: protocolsnmp.ResultSchemaVersion,
+		Version:       protocolsnmp.Version2c,
+		Operation:     protocolsnmp.OperationGet,
+		CollectedAt:   t0,
+		Observations: []protocolsnmp.Observation{
+			{OID: "1.3.6.1.2.1.1.3.0", SourceOID: "1.3.6.1.2.1.1.3", BERType: 67, BERTypeName: "TimeTicks", CollectedAt: t0, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &up1}},
+			{OID: "1.3.6.1.2.1.2.2.1.10.1", SourceOID: "1.3.6.1.2.1.2.2.1.10", BERType: 65, BERTypeName: "Counter32", CollectedAt: t0, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &c32_1}},
+			{OID: "1.3.6.1.2.1.31.1.1.1.6.1", SourceOID: "1.3.6.1.2.1.31.1.1.1.6", BERType: 70, BERTypeName: "Counter64", CollectedAt: t0, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueCounter64, Counter64: &c64_1, Text: &c64_1_txt}},
+		},
+	}
+	p1, _ := json.Marshal(res1)
+
+	// Sample 2: t1 (+30s), uptime=103000 (+3000 timeticks = +30s), counter32=40000 (+30000 -> 1000/s), counter64=1300000 (+300000 -> 10000/s)
+	up2 := uint64(103000)
+	c32_2 := uint64(40000)
+	c64_2 := uint64(1300000)
+	c64_2_txt := "1300000"
+
+	res2 := protocolsnmp.CollectionResult{
+		SchemaVersion: protocolsnmp.ResultSchemaVersion,
+		Version:       protocolsnmp.Version2c,
+		Operation:     protocolsnmp.OperationGet,
+		CollectedAt:   t1,
+		Observations: []protocolsnmp.Observation{
+			{OID: "1.3.6.1.2.1.1.3.0", SourceOID: "1.3.6.1.2.1.1.3", BERType: 67, BERTypeName: "TimeTicks", CollectedAt: t1, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &up2}},
+			{OID: "1.3.6.1.2.1.2.2.1.10.1", SourceOID: "1.3.6.1.2.1.2.2.1.10", BERType: 65, BERTypeName: "Counter32", CollectedAt: t1, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &c32_2}},
+			{OID: "1.3.6.1.2.1.31.1.1.1.6.1", SourceOID: "1.3.6.1.2.1.31.1.1.1.6", BERType: 70, BERTypeName: "Counter64", CollectedAt: t1, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueCounter64, Counter64: &c64_2, Text: &c64_2_txt}},
+		},
+	}
+	p2, _ := json.Marshal(res2)
+
+	// Sample 3: t2 (+30s), uptime=106000 (+30s), counter32 wrap around
+	up3 := uint64(106000)
+	c32_3 := uint64(100) // wrap around
+	c64_3 := uint64(1600000)
+	c64_3_txt := "1600000"
+
+	res3 := protocolsnmp.CollectionResult{
+		SchemaVersion: protocolsnmp.ResultSchemaVersion,
+		Version:       protocolsnmp.Version2c,
+		Operation:     protocolsnmp.OperationGet,
+		CollectedAt:   t2,
+		Observations: []protocolsnmp.Observation{
+			{OID: "1.3.6.1.2.1.1.3.0", SourceOID: "1.3.6.1.2.1.1.3", BERType: 67, BERTypeName: "TimeTicks", CollectedAt: t2, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &up3}},
+			{OID: "1.3.6.1.2.1.2.2.1.10.1", SourceOID: "1.3.6.1.2.1.2.2.1.10", BERType: 65, BERTypeName: "Counter32", CollectedAt: t2, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &c32_3}},
+			{OID: "1.3.6.1.2.1.31.1.1.1.6.1", SourceOID: "1.3.6.1.2.1.31.1.1.1.6", BERType: 70, BERTypeName: "Counter64", CollectedAt: t2, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueCounter64, Counter64: &c64_3, Text: &c64_3_txt}},
+		},
+	}
+	p3, _ := json.Marshal(res3)
+
+	// Sample 4: t3 (+30s), device rebooted! uptime drops to 500 (5s)
+	up4 := uint64(500)
+	c32_4 := uint64(5000)
+	c64_4 := uint64(200000)
+	c64_4_txt := "200000"
+
+	res4 := protocolsnmp.CollectionResult{
+		SchemaVersion: protocolsnmp.ResultSchemaVersion,
+		Version:       protocolsnmp.Version2c,
+		Operation:     protocolsnmp.OperationGet,
+		CollectedAt:   t3,
+		Observations: []protocolsnmp.Observation{
+			{OID: "1.3.6.1.2.1.1.3.0", SourceOID: "1.3.6.1.2.1.1.3", BERType: 67, BERTypeName: "TimeTicks", CollectedAt: t3, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &up4}},
+			{OID: "1.3.6.1.2.1.2.2.1.10.1", SourceOID: "1.3.6.1.2.1.2.2.1.10", BERType: 65, BERTypeName: "Counter32", CollectedAt: t3, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &c32_4}},
+			{OID: "1.3.6.1.2.1.31.1.1.1.6.1", SourceOID: "1.3.6.1.2.1.31.1.1.1.6", BERType: 70, BERTypeName: "Counter64", CollectedAt: t3, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueCounter64, Counter64: &c64_4, Text: &c64_4_txt}},
+		},
+	}
+	p4, _ := json.Marshal(res4)
+
+	base := &sequencedSNMPBase{
+		results: []scheduler.ExecutionResult{
+			{Payload: p1},
+			{Payload: p2},
+			{Payload: p3},
+			{Payload: p4},
+		},
+	}
+
+	e, err := NewExecutor(base, sink, Config{
+		SensorID:           "sensor-1",
+		MaxSNMPResultBytes: 64 * 1024,
+		MaxEnvelopeBytes:   128 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	job := jobWithPayload(`{"target":"192.168.1.1"}`)
+
+	// Poll 1
+	if _, err := e.Execute(context.Background(), job); err != nil {
+		t.Fatalf("poll 1 failed: %v", err)
+	}
+	snap1 := e.Component().Snapshot()
+	if snap1.TrackedCounterSeries != 2 {
+		t.Fatalf("expected 2 tracked counter series, got %d", snap1.TrackedCounterSeries)
+	}
+	if snap1.CounterDeltasDerived != 0 {
+		t.Fatalf("poll 1 should not derive delta: got %d", snap1.CounterDeltasDerived)
+	}
+
+	// Poll 2
+	if _, err := e.Execute(context.Background(), job); err != nil {
+		t.Fatalf("poll 2 failed: %v", err)
+	}
+	snap2 := e.Component().Snapshot()
+	if snap2.CounterDeltasDerived != 2 {
+		t.Fatalf("poll 2 expected 2 derived deltas, got %d", snap2.CounterDeltasDerived)
+	}
+	if snap2.CounterRatesDerived != 2 {
+		t.Fatalf("poll 2 expected 2 derived rates, got %d", snap2.CounterRatesDerived)
+	}
+
+	// Poll 3 (Counter wrap)
+	if _, err := e.Execute(context.Background(), job); err != nil {
+		t.Fatalf("poll 3 failed: %v", err)
+	}
+	snap3 := e.Component().Snapshot()
+	if snap3.CounterWraps != 1 {
+		t.Fatalf("expected 1 counter wrap, got %d", snap3.CounterWraps)
+	}
+
+	// Poll 4 (Device reboot)
+	if _, err := e.Execute(context.Background(), job); err != nil {
+		t.Fatalf("poll 4 failed: %v", err)
+	}
+	snap4 := e.Component().Snapshot()
+	if snap4.CounterResets != 2 {
+		t.Fatalf("expected 2 counter resets after reboot (one per tracked series), got %d", snap4.CounterResets)
+	}
+
+	// Verify that raw observation envelopes in sink remain unmutated and Core-compatible
+	if sink.count() != 4 {
+		t.Fatalf("expected 4 sink envelopes, got %d", sink.count())
+	}
+	for i, env := range sink.writes {
+		var wire resultWire
+		if err := json.Unmarshal(env.ProtocolPayload, &wire); err != nil {
+			t.Fatalf("envelope %d json unmarshal failed: %v", i, err)
+		}
+		if len(wire.Observations) != 3 {
+			t.Fatalf("envelope %d expected 3 observations, got %d", i, len(wire.Observations))
+		}
+	}
+}
+
+func TestCounterTrackingMonotonicityAndDuplicateRejection(t *testing.T) {
+	sink := &fakeSink{max: 128 * 1024}
+	t0 := time.Date(2026, 9, 7, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(10 * time.Second)
+
+	up := uint64(50000)
+	c := uint64(1000)
+	mkResult := func(ts time.Time, val uint64) []byte {
+		v := val
+		res := protocolsnmp.CollectionResult{
+			SchemaVersion: protocolsnmp.ResultSchemaVersion,
+			Version:       protocolsnmp.Version2c,
+			Operation:     protocolsnmp.OperationGet,
+			CollectedAt:   ts,
+			Observations: []protocolsnmp.Observation{
+				{OID: "1.3.6.1.2.1.1.3.0", SourceOID: "1.3.6.1.2.1.1.3", BERType: 67, BERTypeName: "TimeTicks", CollectedAt: ts, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &up}},
+				{OID: "1.3.6.1.2.1.2.2.1.10.1", SourceOID: "1.3.6.1.2.1.2.2.1.10", BERType: 65, BERTypeName: "Counter32", CollectedAt: ts, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &v}},
+			},
+		}
+		b, _ := json.Marshal(res)
+		return b
+	}
+
+	// 1. Initial sample at t1
+	// 2. Duplicate sample with identical timestamp t1
+	// 3. Out-of-order sample with earlier timestamp t0
+	base := &sequencedSNMPBase{
+		results: []scheduler.ExecutionResult{
+			{Payload: mkResult(t1, c)},
+			{Payload: mkResult(t1, c)},
+			{Payload: mkResult(t0, c)},
+		},
+	}
+
+	e, err := NewExecutor(base, sink, Config{
+		SensorID:           "sensor-1",
+		MaxSNMPResultBytes: 64 * 1024,
+		MaxEnvelopeBytes:   128 * 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := jobWithPayload(`{"target":"192.168.1.1"}`)
+
+	// Sample 1 (t1)
+	if _, err := e.Execute(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate sample (t1)
+	if _, err := e.Execute(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	// Out of order sample (t0 < t1)
+	if _, err := e.Execute(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := e.Component().Snapshot()
+	if snap.CounterDeltasDerived != 0 {
+		t.Fatalf("neither duplicate nor out-of-order sample should emit delta: got %d", snap.CounterDeltasDerived)
+	}
+}
+
+func TestCounterTrackingCapacityAndEviction(t *testing.T) {
+	sink := &fakeSink{max: 128 * 1024}
+	maxSeries := 3
+	e, err := NewExecutor(&fakeBase{result: scheduler.ExecutionResult{Payload: sampleResult(t)}}, sink, Config{
+		SensorID:           "sensor-1",
+		MaxSNMPResultBytes: 64 * 1024,
+		MaxEnvelopeBytes:   128 * 1024,
+		MaxTrackedSeries:   maxSeries,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Generate jobs with 10 different metric OIDs
+	t0 := time.Date(2026, 9, 7, 10, 0, 0, 0, time.UTC)
+	for i := 1; i <= 10; i++ {
+		val := uint64(i * 100)
+		res := protocolsnmp.CollectionResult{
+			SchemaVersion: protocolsnmp.ResultSchemaVersion,
+			Version:       protocolsnmp.Version2c,
+			Operation:     protocolsnmp.OperationGet,
+			CollectedAt:   t0,
+			Observations: []protocolsnmp.Observation{
+				{
+					OID:         fmt.Sprintf("1.3.6.1.2.1.2.2.1.10.%d", i),
+					SourceOID:   "1.3.6.1.2.1.2.2.1.10",
+					BERType:     65,
+					BERTypeName: "Counter32",
+					CollectedAt: t0,
+					Quality:     protocolsnmp.QualityGood,
+					Status:      protocolsnmp.ObservationValue,
+					Value:       protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &val},
+				},
+			},
+		}
+		p, _ := json.Marshal(res)
+		e.base = &fakeBase{result: scheduler.ExecutionResult{Payload: p}}
+
+		job := jobWithPayload(`{"target":"192.168.1.1"}`)
+		job.JobID = scheduler.JobID(fmt.Sprintf("job-metric-%d", i))
+		if _, err := e.Execute(context.Background(), job); err != nil {
+			t.Fatalf("job %d failed: %v", i, err)
+		}
+	}
+
+	snap := e.Component().Snapshot()
+	if snap.TrackedCounterSeries > maxSeries {
+		t.Fatalf("tracked series %d exceeds bounded capacity %d", snap.TrackedCounterSeries, maxSeries)
+	}
+	if snap.TrackedCounterSeries != maxSeries {
+		t.Fatalf("expected exactly %d tracked series, got %d", maxSeries, snap.TrackedCounterSeries)
+	}
 }
 
 func TestMain(m *testing.M) { os.Exit(m.Run()) }

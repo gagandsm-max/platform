@@ -1,0 +1,152 @@
+package flowintegration
+
+import (
+	"context"
+	"encoding/json"
+	"log/slog"
+	"net"
+	"net/netip"
+	"sync"
+	"testing"
+	"time"
+
+	protocolflow "platform/sensor/internal/protocol/flow"
+	"platform/sensor/internal/spool"
+)
+
+func TestBindingRegistryCrossTenantIsolation(t *testing.T) {
+	reg, err := NewBindingRegistry(
+		ExporterBinding{
+			ExporterAddr: netip.MustParseAddr("198.51.100.10"), CollectorPort: uint16Ptr(2055),
+			SensorID: "sensor-a", TenantID: "tenant-a", ExporterEntityID: "exp-a",
+		},
+		ExporterBinding{
+			ExporterAddr: netip.MustParseAddr("198.51.100.10"), CollectorPort: uint16Ptr(2056),
+			SensorID: "sensor-a", TenantID: "tenant-b", ExporterEntityID: "exp-b",
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := reg.Resolve(BindingLookup{
+		ExporterAddr: netip.MustParseAddr("198.51.100.10"), ExporterPort: 40000,
+		CollectorAddr: netip.MustParseAddr("192.0.2.1"), CollectorPort: 2055, SensorID: "sensor-a",
+	})
+	if err != nil || a.TenantID != "tenant-a" {
+		t.Fatalf("tenant-a resolve: %+v err=%v", a, err)
+	}
+	b, err := reg.Resolve(BindingLookup{
+		ExporterAddr: netip.MustParseAddr("198.51.100.10"), ExporterPort: 40000,
+		CollectorAddr: netip.MustParseAddr("192.0.2.1"), CollectorPort: 2056, SensorID: "sensor-a",
+	})
+	if err != nil || b.TenantID != "tenant-b" {
+		t.Fatalf("tenant-b resolve: %+v err=%v", b, err)
+	}
+}
+
+func TestBindingRegistryUnboundAndAmbiguous(t *testing.T) {
+	reg, err := NewBindingRegistry(
+		ExporterBinding{
+			ExporterAddr: netip.MustParseAddr("203.0.113.1"), TenantID: "t1", ExporterEntityID: "e1",
+		},
+		ExporterBinding{
+			ExporterAddr: netip.MustParseAddr("203.0.113.1"), TenantID: "t2", ExporterEntityID: "e2",
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = reg.Resolve(BindingLookup{ExporterAddr: netip.MustParseAddr("203.0.113.1"), ExporterPort: 1})
+	if CodeOf(err) != CodeExporterAmbiguous {
+		t.Fatalf("want ambiguous, got %v", err)
+	}
+	empty, err := NewBindingRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = empty.Resolve(BindingLookup{ExporterAddr: netip.MustParseAddr("203.0.113.9"), ExporterPort: 1})
+	if CodeOf(err) != CodeExporterUnbound {
+		t.Fatalf("want unbound, got %v", err)
+	}
+}
+
+func TestBindingRegistryConcurrentResolve(t *testing.T) {
+	reg, err := NewBindingRegistry(ExporterBinding{
+		ExporterAddr: netip.MustParseAddr("192.0.2.50"), TenantID: "tenant-c", ExporterEntityID: "exp-c",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 64; j++ {
+				res, rerr := reg.Resolve(BindingLookup{
+					ExporterAddr: netip.MustParseAddr("192.0.2.50"), ExporterPort: uint16(j + 1),
+				})
+				if rerr != nil || res.TenantID != "tenant-c" {
+					t.Errorf("concurrent resolve: %+v err=%v", res, rerr)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestDurableSinkQuarantinesUnboundWithoutTenantAttribution(t *testing.T) {
+	disk, err := spool.Open(spool.Config{Dir: t.TempDir(), MaxRecordBytes: 1 << 20, Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	reg, err := NewBindingRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewDurableSink(SinkConfig{
+		SensorID: "sensor-q", Bindings: reg, MaxPacketBytes: 1 << 20, MaxEnvelopeBytes: 1 << 20,
+	}, disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkt := &protocolflow.PacketV5{
+		Transport: protocolflow.TransportProvenance{
+			CollectorAddress: net.ParseIP("127.0.0.1"), CollectorPort: 2055,
+			ReceivedAt: time.Now().UTC(), SensorID: "sensor-q",
+		},
+		Exporter: protocolflow.ExporterProvenance{
+			ExporterAddress: net.ParseIP("198.51.100.99"), ExporterPort: 9999,
+		},
+	}
+	if err := sink.AcceptV5(context.Background(), pkt); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := disk.ReadBatch(10, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Records) != 1 {
+		t.Fatalf("records=%d", len(batch.Records))
+	}
+	rec := batch.Records[0]
+	if rec.Class != spool.ClassOperational || rec.Type != RecordTypeQuarantineUnbound {
+		t.Fatalf("class=%s type=%s", rec.Class, rec.Type)
+	}
+	var env map[string]any
+	if err := json.Unmarshal(rec.Payload, &env); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := env["tenantId"]; ok {
+		t.Fatalf("quarantine must not attribute tenantId: %v", env)
+	}
+	if env["disposition"] != "QUARANTINE" {
+		t.Fatalf("disposition=%v", env["disposition"])
+	}
+	if sink.Snapshot().Quarantined != 1 || sink.Snapshot().AcceptedFlow != 0 {
+		t.Fatalf("snap=%+v", sink.Snapshot())
+	}
+}
+
+func uint16Ptr(v uint16) *uint16 { return &v }

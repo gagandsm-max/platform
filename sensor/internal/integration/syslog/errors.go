@@ -13,9 +13,16 @@ const (
 	CodeStorageProtection  ErrorCode = "SYSLOG_STORAGE_PROTECTION"
 	CodeStorageUnavailable ErrorCode = "SYSLOG_STORAGE_UNAVAILABLE"
 	CodeStorageCorruption  ErrorCode = "SYSLOG_STORAGE_CORRUPTION"
+	CodeSourceUnbound      ErrorCode = "SYSLOG_SOURCE_UNBOUND"
+	CodeSourceAmbiguous    ErrorCode = "SYSLOG_SOURCE_AMBIGUOUS"
 	CodeCancelled          ErrorCode = "SYSLOG_CANCELLED"
 	CodeDeadlineExceeded   ErrorCode = "SYSLOG_DEADLINE_EXCEEDED"
 	CodeInternal           ErrorCode = "SYSLOG_INTERNAL"
+)
+
+const (
+	RecordTypeQuarantineUnbound   = "SYSLOG_QUARANTINE_UNBOUND"
+	RecordTypeQuarantineAmbiguous = "SYSLOG_QUARANTINE_AMBIGUOUS"
 )
 
 type Error struct {

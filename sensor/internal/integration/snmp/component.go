@@ -13,36 +13,59 @@ import (
 )
 
 type HealthSnapshot struct {
-	Enabled            bool      `json:"enabled"`
-	Registered         bool      `json:"registered"`
-	Executions         uint64    `json:"executions"`
-	Successful         uint64    `json:"successful"`
-	Failed             uint64    `json:"failed"`
-	SpoolWriteFailures uint64    `json:"spoolWriteFailures"`
-	LastSuccessAt      time.Time `json:"lastSuccessAt,omitempty"`
-	LastFailureAt      time.Time `json:"lastFailureAt,omitempty"`
-	LastErrorCode      string    `json:"lastErrorCode,omitempty"`
-	Degraded           bool      `json:"degraded"`
+	Enabled                   bool      `json:"enabled"`
+	Registered                bool      `json:"registered"`
+	Executions                uint64    `json:"executions"`
+	Successful                uint64    `json:"successful"`
+	Failed                    uint64    `json:"failed"`
+	SpoolWriteFailures        uint64    `json:"spoolWriteFailures"`
+	DroppedScopeViolations    uint64    `json:"droppedScopeViolations"`
+	DroppedSecurityViolations uint64    `json:"droppedSecurityViolations"`
+	DroppedConcurrencyLimits  uint64    `json:"droppedConcurrencyLimits"`
+	ActiveInFlight            int64     `json:"activeInFlight"`
+	CounterDeltasDerived      uint64    `json:"counterDeltasDerived"`
+	CounterRatesDerived       uint64    `json:"counterRatesDerived"`
+	CounterWraps              uint64    `json:"counterWraps"`
+	CounterResets             uint64    `json:"counterResets"`
+	TrackedCounterSeries      int       `json:"trackedCounterSeries"`
+	LastSuccessAt             time.Time `json:"lastSuccessAt,omitempty"`
+	LastFailureAt             time.Time `json:"lastFailureAt,omitempty"`
+	LastErrorCode             string    `json:"lastErrorCode,omitempty"`
+	Degraded                  bool      `json:"degraded"`
 }
 
 type Component struct {
-	executor      *Executor
-	executions    atomic.Uint64
-	successful    atomic.Uint64
-	failed        atomic.Uint64
-	spoolFailures atomic.Uint64
-	mu            sync.RWMutex
-	registered    bool
-	lastSuccess   time.Time
-	lastFailure   time.Time
-	lastErrorCode string
-	degraded      bool
-	now           func() time.Time
+	executor           *Executor
+	executions         atomic.Uint64
+	successful         atomic.Uint64
+	failed             atomic.Uint64
+	spoolFailures      atomic.Uint64
+	scopeViolations    atomic.Uint64
+	securityViolations atomic.Uint64
+	concurrencyDrops   atomic.Uint64
+	activeInFlight     atomic.Int64
+	mu                 sync.RWMutex
+	registered         bool
+	lastSuccess        time.Time
+	lastFailure        time.Time
+	lastErrorCode      string
+	degraded           bool
+	now                func() time.Time
 }
 
 func newComponent(executor *Executor) *Component {
 	return &Component{executor: executor, now: time.Now}
 }
+
+// SetAllowLoopbackTargets authorizes loopback destinations for governed lab /
+// local-simulator profiles only (SEC-SEN-002). Production bootstrap keeps this false.
+func (c *Component) SetAllowLoopbackTargets(allow bool) {
+	if c == nil || c.executor == nil {
+		return
+	}
+	c.executor.cfg.AllowLoopbackTargets = allow
+}
+
 func (c *Component) Name() string                    { return "snmp" }
 func (c *Component) Capability() runtime.Capability { return runtime.CapabilitySNMP }
 func (c *Component) Start(context.Context) error {
@@ -73,12 +96,32 @@ func (c *Component) Snapshot() HealthSnapshot {
 		return HealthSnapshot{}
 	}
 	c.mu.RLock()
-	snap := HealthSnapshot{Enabled: true, Registered: c.registered, LastSuccessAt: c.lastSuccess, LastFailureAt: c.lastFailure, LastErrorCode: c.lastErrorCode, Degraded: c.degraded}
+	snap := HealthSnapshot{
+		Enabled:       true,
+		Registered:    c.registered,
+		LastSuccessAt: c.lastSuccess,
+		LastFailureAt: c.lastFailure,
+		LastErrorCode: c.lastErrorCode,
+		Degraded:      c.degraded,
+	}
 	c.mu.RUnlock()
 	snap.Executions = c.executions.Load()
 	snap.Successful = c.successful.Load()
 	snap.Failed = c.failed.Load()
 	snap.SpoolWriteFailures = c.spoolFailures.Load()
+	snap.DroppedScopeViolations = c.scopeViolations.Load()
+	snap.DroppedSecurityViolations = c.securityViolations.Load()
+	snap.DroppedConcurrencyLimits = c.concurrencyDrops.Load()
+	snap.ActiveInFlight = c.activeInFlight.Load()
+
+	if c.executor != nil && c.executor.counterTracker != nil {
+		stats := c.executor.counterTracker.Stats()
+		snap.CounterDeltasDerived = stats.DeltasDerived
+		snap.CounterRatesDerived = stats.RatesDerived
+		snap.CounterWraps = stats.WrapsObserved
+		snap.CounterResets = stats.ResetsObserved
+		snap.TrackedCounterSeries = stats.TrackedSeries
+	}
 	return snap
 }
 func (c *Component) markRegistered()  { c.mu.Lock(); c.registered = true; c.mu.Unlock() }
@@ -103,6 +146,37 @@ func (c *Component) recordFailure(code string, spoolFailure bool) {
 		c.degraded = true
 	}
 	c.mu.Unlock()
+}
+
+func (c *Component) recordScopeViolation(code string) {
+	c.scopeViolations.Add(1)
+	c.mu.Lock()
+	c.lastFailure = c.now().UTC()
+	c.lastErrorCode = code
+	c.mu.Unlock()
+}
+
+func (c *Component) recordSecurityViolation(code string) {
+	c.securityViolations.Add(1)
+	c.mu.Lock()
+	c.lastFailure = c.now().UTC()
+	c.lastErrorCode = code
+	c.mu.Unlock()
+}
+
+func (c *Component) recordConcurrencyDrop(code string) {
+	c.concurrencyDrops.Add(1)
+	c.mu.Lock()
+	c.lastFailure = c.now().UTC()
+	c.lastErrorCode = code
+	c.mu.Unlock()
+}
+
+func (c *Component) startInFlight() func() {
+	c.activeInFlight.Add(1)
+	return func() {
+		c.activeInFlight.Add(-1)
+	}
 }
 
 func Register(rt *runtime.Runtime, registry *runtime.ExecutorRegistry, executor *Executor) error {

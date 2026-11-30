@@ -3,19 +3,22 @@ package counter
 import "time"
 
 // IdentityComplete reports whether id carries the minimum canonical
-// counter-stream identity required by this leaf API: non-empty source/entity,
-// metric/OID, and SNMP/context identity.
+// counter-stream identity required by this leaf API: non-empty tenant,
+// source/entity, metric/OID, and SNMP/context identity.
 func IdentityComplete(id Identity) bool {
-	return id.SourceEntity != "" && id.MetricOID != "" && id.ContextID != ""
+	return id.TenantID != "" && id.SourceEntity != "" && id.MetricOID != "" && id.ContextID != ""
 }
 
 // CompatibleIdentity reports whether two complete counter identities describe
 // the same derivation series. Incomplete identities are never compatible.
 // ObservationGeneration is compared only when at least one side supplies it.
 // InterfaceID must match exactly (including both empty for scalar streams).
-// Width is always compared.
+// Width is always compared. TenantID must match exactly (SEC-SEN-001).
 func CompatibleIdentity(a, b Identity) bool {
 	if !IdentityComplete(a) || !IdentityComplete(b) {
+		return false
+	}
+	if a.TenantID != b.TenantID {
 		return false
 	}
 	if a.MetricOID != b.MetricOID {
@@ -60,7 +63,7 @@ func Derive(previous, current Sample, continuity Continuity) Result {
 
 	if !IdentityComplete(previous.Identity) || !IdentityComplete(current.Identity) {
 		out.Quality = QualityInvalidIdentity
-		out.Reason = "incomplete counter-stream identity; source/entity, metric/OID and context are required"
+		out.Reason = "incomplete counter-stream identity; tenant, source/entity, metric/OID and context are required"
 		return out
 	}
 	if previous.Identity.Width != current.Identity.Width {

@@ -108,6 +108,136 @@ def capability_pack_product_runtime_hits(changed_paths: list[str]) -> list[str]:
     return _product_runtime_hits(changed_paths)
 
 
+def effective_runtime_diff_paths(repo_root: Path, authoritative_base: str, candidate_head: str) -> list[str]:
+    """Resolve one trusted baseline and inspect every candidate commit since it."""
+    import subprocess
+
+    def resolve(revision: str) -> str:
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"],
+            cwd=repo_root, capture_output=True, text=True, check=False,
+        )
+        if result.returncode:
+            raise ValueError(f"cannot resolve authoritative runtime-diff revision: {revision}")
+        return result.stdout.strip()
+
+    base_sha = resolve(authoritative_base)
+    head_sha = resolve(candidate_head)
+    if base_sha == head_sha:
+        raise ValueError("authoritative runtime-diff base cannot equal candidate HEAD")
+    merge_base = subprocess.run(
+        ["git", "merge-base", base_sha, head_sha], cwd=repo_root,
+        capture_output=True, text=True, check=False,
+    )
+    if merge_base.returncode or merge_base.stdout.strip() != base_sha:
+        raise ValueError("candidate does not descend from exact authoritative base")
+    named = subprocess.run(
+        ["git", "diff", "--name-only", "-z", f"{base_sha}..{head_sha}"],
+        cwd=repo_root, capture_output=True, check=False,
+    )
+    if named.returncode:
+        raise ValueError("cannot establish complete candidate runtime diff")
+    return [item.decode("utf-8", errors="strict") for item in named.stdout.split(b"\0") if item]
+
+
+def assert_runtime_base_matches(assigned_main: str, supplied_base: str) -> None:
+    if assigned_main != supplied_base:
+        raise ValueError("runtime-diff base differs from authoritative assigned main")
+
+
+def resolve_runtime_diff_base(repo_root: Path, candidate_head: str, supplied_base: str = "") -> str:
+    """Resolve a complete diff range from the actual GitHub event context.
+
+    PR base and push-before SHAs come from GitHub's event payload and must
+    match the workflow-provided BASE_SHA. Manual dispatch uses origin/main;
+    when dispatched on current main, its parent bounds the already-published
+    commit so the range remains non-empty and deterministic. Local runs use
+    origin/main and never infer missing PR/push provenance.
+    """
+    import json
+    import os
+    import subprocess
+
+    def resolve(revision: str) -> str:
+        result = subprocess.run(
+            ["git", "rev-parse", "--verify", f"{revision}^{{commit}}"],
+            cwd=repo_root, capture_output=True, text=True, check=False,
+        )
+        if result.returncode:
+            raise ValueError(f"cannot resolve CI runtime-diff revision: {revision}")
+        return result.stdout.strip()
+
+    main_sha = resolve("origin/main")
+    head_sha = resolve(candidate_head)
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+    event_ref = os.environ.get("GITHUB_REF", "").strip()
+    event_path = os.environ.get("GITHUB_EVENT_PATH", "").strip()
+    payload = {}
+    if event_name:
+        if not event_path:
+            raise ValueError("GitHub event context is missing GITHUB_EVENT_PATH")
+        try:
+            payload = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError("GitHub event payload is missing or malformed") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("GitHub event payload must be a JSON object")
+
+    if event_name == "pull_request":
+        pull_request = payload.get("pull_request")
+        if not isinstance(pull_request, dict) or not isinstance(pull_request.get("base"), dict):
+            raise ValueError("pull_request event is missing trusted base identity")
+        base = pull_request["base"]
+        if base.get("ref") != "main" or not isinstance(base.get("sha"), str):
+            raise ValueError("pull_request target must be main for runtime-diff validation")
+        base_sha = resolve(base["sha"])
+        assert_runtime_base_matches(main_sha, base_sha)
+        if not supplied_base:
+            raise ValueError("pull_request event requires BASE_SHA provenance")
+        assert_runtime_base_matches(base_sha, resolve(supplied_base))
+        return base_sha
+
+    if event_name == "push":
+        if event_ref != "refs/heads/main":
+            raise ValueError("push runtime-diff validation is limited to refs/heads/main")
+        if main_sha != head_sha:
+            raise ValueError("push candidate HEAD differs from fetched origin/main")
+        before = payload.get("before", "")
+        if (
+            not isinstance(before, str)
+            or len(before) not in (40, 64)
+            or any(char not in "0123456789abcdefABCDEF" for char in before)
+            or set(before) == {"0"}
+        ):
+            raise ValueError("main push event is missing a valid before SHA")
+        before_sha = resolve(before)
+        if not supplied_base:
+            raise ValueError("main push event requires BASE_SHA provenance")
+        assert_runtime_base_matches(before_sha, resolve(supplied_base))
+        if before_sha == head_sha:
+            raise ValueError("main push before SHA cannot equal candidate HEAD")
+        ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", before_sha, head_sha],
+            cwd=repo_root, capture_output=True, text=True, check=False,
+        )
+        if ancestor.returncode:
+            raise ValueError("main push before SHA must be an ancestor of candidate HEAD")
+        return before_sha
+
+    if event_name == "workflow_dispatch":
+        if event_ref == "refs/heads/main" and main_sha == head_sha:
+            return resolve(f"{head_sha}^")
+        return main_sha
+
+    if event_name:
+        raise ValueError(f"unsupported GitHub event for runtime-diff validation: {event_name}")
+    if supplied_base:
+        assert_runtime_base_matches(main_sha, resolve(supplied_base))
+    if main_sha == head_sha:
+        return resolve(f"{head_sha}^")
+    return main_sha
+
+
 def _write(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -608,13 +738,14 @@ class CapabilityPackRoutingTests(unittest.TestCase):
         self.assertIn("`--agent` is UNSUPPORTED", docs)
         self.assertNotRegex(docs, r"cursor(?:\s+\S+)*\s+--agent\b")
 
-    def test_antigravity_read_only_and_codex_writer_posture(self) -> None:
+    def test_antigravity_exceptional_writer_and_codex_writer_posture(self) -> None:
         docs = (
             (REPO_ROOT / "project_agents" / "TOOL_COMPATIBILITY.md").read_text(encoding="utf-8")
             + (REPO_ROOT / "project_agents" / "CHATGPT_AGENT_ROUTER.md").read_text(encoding="utf-8")
         )
         self.assertRegex(docs, r"read-only\s*/\s*adversarial")
-        self.assertIn("Antigravity is rejected as a writer", docs)
+        self.assertIn("bounded assigned writer", docs)
+        self.assertIn("cannot review or certify its own writes", docs)
         self.assertIn("write` becomes `sandbox_mode=workspace-write", docs)
         self.assertIn("Codex CLI and ChatGPT Desktop App Codex mode", docs)
 
@@ -772,36 +903,205 @@ class CapabilityPackUiAmendmentTests(unittest.TestCase):
         self.assertIn("Never hide `NOT_RUN`", combined)
 
     def test_effective_diff_excludes_product_runtime(self) -> None:
-        import subprocess
-
-        def _has_commit(ref: str) -> bool:
-            return (
-                subprocess.run(
-                    ["git", "cat-file", "-e", f"{ref}^{{commit}}"],
-                    cwd=REPO_ROOT,
-                    capture_output=True,
-                    check=False,
-                ).returncode
-                == 0
+        try:
+            base_sha = resolve_runtime_diff_base(
+                REPO_ROOT,
+                "HEAD",
+                os.environ.get("BASE_SHA", "").strip()
+                or os.environ.get("GITHUB_BASE_SHA", "").strip(),
             )
-
-        candidates = [
-            os.environ.get("BASE_SHA", "").strip(),
-            os.environ.get("GITHUB_BASE_SHA", "").strip(),
-            "origin/main",
-            "main",
-        ]
-        base = next((item for item in candidates if item and _has_commit(item)), None)
-        if base is None:
-            self.skipTest("no resolvable base commit for runtime-diff check")
-        named = subprocess.check_output(
-            ["git", "diff", "--name-only", f"{base}...HEAD"],
-            cwd=REPO_ROOT,
-            text=True,
-        )
-        names = [line for line in named.splitlines() if line]
+            names = effective_runtime_diff_paths(REPO_ROOT, base_sha, "HEAD")
+        except ValueError as exc:
+            self.fail(str(exc))
         product_hits = capability_pack_product_runtime_hits(names)
         self.assertFalse(product_hits, product_hits)
+
+    def test_ci_base_resolution_contexts_are_isolated_and_fail_closed(self) -> None:
+        import subprocess
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args: str, check: bool = True) -> str:
+                result = subprocess.run(
+                    ["git", *args], cwd=root, capture_output=True, text=True, check=False,
+                )
+                if check and result.returncode:
+                    raise AssertionError(result.stderr)
+                return result.stdout.strip()
+
+            git("init", "-q")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "CI fixture")
+            _write(root / "project_agents" / "manifest.json", "base\n")
+            git("add", ".")
+            git("commit", "-qm", "pinned main")
+            base = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", base)
+
+            event_path = root / "event.json"
+
+            def resolve_event(name: str, ref: str, payload: dict, head: str, supplied: str = "") -> str:
+                event_path.write_text(json.dumps(payload), encoding="utf-8")
+                env = {
+                    "GITHUB_EVENT_NAME": name,
+                    "GITHUB_REF": ref,
+                    "GITHUB_EVENT_PATH": str(event_path),
+                }
+                with patch.dict(os.environ, env, clear=True):
+                    return resolve_runtime_diff_base(root, head, supplied)
+
+            # PR validation: BASE_SHA is the exact pinned main, with two commits
+            # on the candidate branch so HEAD and an intermediate parent are
+            # meaningful malicious substitutions.
+            _write(root / "core" / "runtime.java", "runtime\n")
+            git("add", ".")
+            git("commit", "-qm", "intermediate candidate")
+            intermediate = git("rev-parse", "HEAD")
+            _write(root / "project_agents" / "manifest.json", "candidate\n")
+            git("add", ".")
+            git("commit", "-qm", "candidate head")
+            pr_head = git("rev-parse", "HEAD")
+            pr_event = {"pull_request": {"base": {"ref": "main", "sha": base}}}
+            self.assertEqual(resolve_event("pull_request", "refs/pull/309/merge", pr_event, pr_head, base), base)
+            with self.assertRaisesRegex(ValueError, "differs from authoritative"):
+                resolve_event("pull_request", "refs/pull/309/merge", pr_event, pr_head, pr_head)
+            with self.assertRaisesRegex(ValueError, "differs from authoritative"):
+                resolve_event("pull_request", "refs/pull/309/merge", pr_event, pr_head, intermediate)
+            with self.assertRaisesRegex(ValueError, "cannot resolve"):
+                resolve_event("pull_request", "refs/pull/309/merge", pr_event, pr_head, "missing-base")
+            with self.assertRaisesRegex(ValueError, "requires BASE_SHA"):
+                resolve_event("pull_request", "refs/pull/309/merge", pr_event, pr_head)
+            malformed_pr = {"pull_request": {"base": {"ref": "main", "sha": "malformed"}}}
+            with self.assertRaisesRegex(ValueError, "cannot resolve"):
+                resolve_event("pull_request", "refs/pull/309/merge", malformed_pr, pr_head, "malformed")
+            with self.assertRaisesRegex(ValueError, "payload is missing or malformed"):
+                event_path.write_text("{malformed", encoding="utf-8")
+                with patch.dict(os.environ, {
+                    "GITHUB_EVENT_NAME": "pull_request",
+                    "GITHUB_REF": "refs/pull/309/merge",
+                    "GITHUB_EVENT_PATH": str(event_path),
+                }, clear=True):
+                    resolve_runtime_diff_base(root, pr_head, base)
+            for non_object in ("[]", "null", '"event"'):
+                with self.subTest(payload=non_object), self.assertRaisesRegex(
+                    ValueError, "payload must be a JSON object"
+                ):
+                    event_path.write_text(non_object, encoding="utf-8")
+                    with patch.dict(os.environ, {
+                        "GITHUB_EVENT_NAME": "pull_request",
+                        "GITHUB_REF": "refs/pull/309/merge",
+                        "GITHUB_EVENT_PATH": str(event_path),
+                    }, clear=True):
+                        resolve_runtime_diff_base(root, pr_head, base)
+
+            # Missing and stale remote-tracking refs cannot silently fall back.
+            git("update-ref", "-d", "refs/remotes/origin/main")
+            with self.assertRaisesRegex(ValueError, "cannot resolve CI runtime-diff revision"):
+                resolve_event("pull_request", "refs/pull/309/merge", pr_event, pr_head, base)
+            stale = intermediate
+            git("update-ref", "refs/remotes/origin/main", stale)
+            with self.assertRaisesRegex(ValueError, "differs from authoritative"):
+                resolve_event("pull_request", "refs/pull/309/merge", pr_event, pr_head, base)
+
+            # A later legitimate product-only PR uses the pinned base and
+            # includes every commit in its range; no spoofed base can truncate it.
+            git("update-ref", "refs/remotes/origin/main", base)
+            _write(root / "core" / "runtime.java", "runtime\n")
+            git("add", ".")
+            git("commit", "-qm", "product-only PR")
+            product_pr_head = git("rev-parse", "HEAD")
+            product_event = {"pull_request": {"base": {"ref": "main", "sha": base}}}
+            self.assertEqual(
+                capability_pack_product_runtime_hits(
+                    effective_runtime_diff_paths(
+                        root,
+                        resolve_event("pull_request", "refs/pull/310/merge", product_event, product_pr_head, base),
+                        product_pr_head,
+                    )
+                ),
+                ["core/runtime.java"],
+            )
+
+            # Post-merge main push: origin/main now points at the new HEAD;
+            # the event's before SHA can precede multiple commits. Validate the
+            # complete range rather than incorrectly insisting it equals HEAD^.
+            _write(root / "post-merge.txt", "merged\n")
+            git("add", ".")
+            git("commit", "-qm", "first post-merge push commit")
+            _write(root / "post-merge-2.txt", "merged\n")
+            git("add", ".")
+            git("commit", "-qm", "second post-merge push commit")
+            push_head = git("rev-parse", "HEAD")
+            git("update-ref", "refs/remotes/origin/main", push_head)
+            push_event = {"before": base}
+            self.assertEqual(resolve_event("push", "refs/heads/main", push_event, push_head, base), base)
+            with self.assertRaisesRegex(ValueError, "differs from authoritative"):
+                resolve_event("push", "refs/heads/main", push_event, push_head, push_head)
+            with self.assertRaisesRegex(ValueError, "missing a valid before SHA"):
+                resolve_event("push", "refs/heads/main", {}, push_head, base)
+            with self.assertRaisesRegex(ValueError, "missing a valid before SHA"):
+                resolve_event("push", "refs/heads/main", {"before": "malformed"}, push_head, base)
+            with self.assertRaisesRegex(ValueError, "requires BASE_SHA"):
+                resolve_event("push", "refs/heads/main", push_event, push_head)
+            complete_push_paths = effective_runtime_diff_paths(root, base, push_head)
+            self.assertIn("post-merge.txt", complete_push_paths)
+            self.assertIn("post-merge-2.txt", complete_push_paths)
+
+            # A workflow_dispatch on current main has no before SHA. Its
+            # deterministic range is the already-published tip's parent.
+            manual_head = push_head
+            self.assertEqual(
+                resolve_event("workflow_dispatch", "refs/heads/main", {}, manual_head),
+                git("rev-parse", f"{manual_head}^")
+            )
+
+            # Local execution has a stable origin/main baseline; absent refs
+            # and unrelated events fail closed rather than inferring provenance.
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(
+                    resolve_runtime_diff_base(root, manual_head),
+                    git("rev-parse", f"{manual_head}^"),
+                )
+            with self.assertRaisesRegex(ValueError, "unsupported GitHub event"):
+                resolve_event("schedule", "refs/heads/main", {}, manual_head)
+
+    def test_runtime_diff_rejects_equal_intermediate_and_unresolvable_bases(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def git(*args: str) -> str:
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+            git("init", "-q")
+            git("config", "user.email", "test@example.invalid")
+            git("config", "user.name", "Test")
+            _write(root / "project_agents" / "manifest.json", "{}\n")
+            git("add", ".")
+            git("commit", "-qm", "authoritative base")
+            base = git("rev-parse", "HEAD")
+            _write(root / "core" / "runtime.java", "runtime change\n")
+            git("add", ".")
+            git("commit", "-qm", "earlier runtime change")
+            intermediate = git("rev-parse", "HEAD")
+            _write(root / "project_agents" / "manifest.json", '{"updated":true}\n')
+            git("add", ".")
+            git("commit", "-qm", "later governance change")
+            head = git("rev-parse", "HEAD")
+            with self.assertRaisesRegex(ValueError, "cannot equal"):
+                effective_runtime_diff_paths(root, head, head)
+            with self.assertRaisesRegex(ValueError, "differs from authoritative"):
+                assert_runtime_base_matches(base, head)  # BASE_SHA=HEAD substitution
+            with self.assertRaisesRegex(ValueError, "differs from authoritative"):
+                assert_runtime_base_matches(base, intermediate)
+            with self.assertRaisesRegex(ValueError, "differs from authoritative"):
+                assert_runtime_base_matches(base, "fe674b4cba3411904d84ecaa7944c6e6c90550f3")
+            with self.assertRaisesRegex(ValueError, "cannot resolve"):
+                effective_runtime_diff_paths(root, "missing-authoritative-base", head)
+            paths = effective_runtime_diff_paths(root, base, head)
+            self.assertIn("core/runtime.java", paths)
+            self.assertEqual(capability_pack_product_runtime_hits(paths), ["core/runtime.java"])
 
     def test_agents_md_with_product_brand_assets_not_capability_pack_mix(self) -> None:
         # CASE A: product-wide constitution + brand assets must not activate pack/runtime mix.
@@ -827,6 +1127,13 @@ class CapabilityPackUiAmendmentTests(unittest.TestCase):
         ]
         hits = capability_pack_product_runtime_hits(paths)
         self.assertEqual(hits, ["ui/src/App.tsx"])
+
+    def test_candidate_with_product_runtime_change_fails_effective_diff_gate(self) -> None:
+        paths = ["project_agents/manifest.json", "core/src/main/java/Platform.java"]
+        self.assertEqual(
+            capability_pack_product_runtime_hits(paths),
+            ["core/src/main/java/Platform.java"],
+        )
 
     def test_capability_pack_only_changeset_allowed(self) -> None:
         paths = [

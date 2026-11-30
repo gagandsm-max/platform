@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -16,13 +17,15 @@ import (
 
 type tcpDialFunc func(context.Context, string, string) (net.Conn, error)
 type dnsLookupFunc func(context.Context, DNSRequest) ([]net.IP, error)
+type hostLookupFunc func(context.Context, string) ([]net.IP, error)
 
 type Collector struct {
-	limits    Limits
-	tcpDial   tcpDialFunc
-	dnsLookup dnsLookupFunc
-	now       func() time.Time
-	metrics   metrics
+	limits     Limits
+	tcpDial    tcpDialFunc
+	dnsLookup  dnsLookupFunc
+	hostLookup hostLookupFunc
+	now        func() time.Time
+	metrics    metrics
 }
 
 func NewCollector(l Limits) (*Collector, error) {
@@ -35,6 +38,9 @@ func NewCollector(l Limits) (*Collector, error) {
 		return d.DialContext(ctx, network, address)
 	}
 	c.dnsLookup = c.lookupDNS
+	c.hostLookup = func(ctx context.Context, host string) ([]net.IP, error) {
+		return net.DefaultResolver.LookupIP(ctx, "ip", host)
+	}
 	return c, nil
 }
 
@@ -100,6 +106,32 @@ func (c *Collector) operationContext(parent context.Context, timeout time.Durati
 }
 
 func validateHost(host string, max int) error {
+	return validateConnectTarget(host, max, true)
+}
+
+// validateConnectTarget enforces synthetic destination policy (SEC-SEN-002).
+// Literal IPs reject loopback (unless allowLoopback), link-local, multicast and
+// unspecified. Known loopback hostnames are rejected unless allowLoopback.
+// RFC1918/ULA and ordinary customer hostnames remain permitted. DNS query names
+// use validateHostShape only — destination policy applies to connect targets
+// (TCP/TLS/HTTP host, DNS resolver), not the name being resolved.
+func validateConnectTarget(host string, max int, allowLoopback bool) error {
+	if err := validateHostShape(host, max); err != nil {
+		return err
+	}
+	if ip := net.ParseIP(strings.TrimSpace(host)); ip != nil {
+		if prohibitedSyntheticDestination(ip, allowLoopback) {
+			return newError(CodeSecurityViolation, "target violates network boundary security policy", nil, false)
+		}
+		return nil
+	}
+	if !allowLoopback && prohibitedSyntheticHostname(host) {
+		return newError(CodeSecurityViolation, "target violates network boundary security policy", nil, false)
+	}
+	return nil
+}
+
+func validateHostShape(host string, max int) error {
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return newError(CodeInvalidRequest, "target hostname/address is required", nil, false)
@@ -127,6 +159,71 @@ func validateHost(host string, max int) error {
 		}
 	}
 	return nil
+}
+
+func prohibitedSyntheticDestination(ip net.IP, allowLoopback bool) bool {
+	if ip == nil {
+		return true
+	}
+	if allowLoopback && ip.IsLoopback() {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+func prohibitedSyntheticHostname(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback":
+		return true
+	default:
+		return false
+	}
+}
+
+// resolvePermittedDialHost re-applies destination policy to the actual resolved
+// addresses (SEC-SEN-002). Literal IPs are shape/policy checked only. Hostnames
+// are resolved at the Sensor; when every address is prohibited the connect fails
+// closed. When mixed, the lexicographically first permitted address is selected
+// so dial cannot follow a later OS preference into loopback/link-local.
+func (c *Collector) resolvePermittedDialHost(ctx context.Context, host string) (string, error) {
+	host = strings.TrimSpace(host)
+	if err := validateConnectTarget(host, c.limits.MaxTargetBytes, c.limits.AllowLoopbackTargets); err != nil {
+		return "", err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return host, nil
+	}
+	if ctx == nil {
+		return "", newError(CodeInvalidRequest, "context must not be nil", nil, false)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", contextError(ctx, nil)
+	}
+	lookup := c.hostLookup
+	if lookup == nil {
+		lookup = func(ctx context.Context, host string) ([]net.IP, error) {
+			return net.DefaultResolver.LookupIP(ctx, "ip", host)
+		}
+	}
+	ips, err := lookup(ctx, host)
+	if err != nil {
+		if ce := contextError(ctx, nil); ce != nil {
+			return "", ce
+		}
+		return "", newError(CodeDNSFailure, "DNS lookup failed", err, true)
+	}
+	candidates := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		if ip == nil || prohibitedSyntheticDestination(ip, c.limits.AllowLoopbackTargets) {
+			continue
+		}
+		candidates = append(candidates, ip.String())
+	}
+	if len(candidates) == 0 {
+		return "", newError(CodeSecurityViolation, "resolved target violates network boundary security policy", nil, false)
+	}
+	sort.Strings(candidates)
+	return candidates[0], nil
 }
 
 func validatePort(port int) error {
@@ -196,7 +293,7 @@ func validateHTTPRequest(l Limits, r HTTPRequest) (*url.URL, error) {
 	if u.Fragment != "" {
 		return nil, newError(CodeInvalidRequest, "HTTP URL fragments are not allowed", nil, false)
 	}
-	if err := validateHost(u.Hostname(), l.MaxTargetBytes); err != nil {
+	if err := validateConnectTarget(u.Hostname(), l.MaxTargetBytes, l.AllowLoopbackTargets); err != nil {
 		return nil, err
 	}
 	if p := u.Port(); p != "" {

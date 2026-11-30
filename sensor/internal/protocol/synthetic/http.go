@@ -115,7 +115,22 @@ func (c *Collector) HTTP(parent context.Context, r HTTPRequest) (HTTPResult, err
 		c.record(err)
 		return result, err
 	}
-	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots}, DialContext: (&net.Dialer{}).DialContext, ForceAttemptHTTP2: true, DisableKeepAlives: true}
+	dialer := &net.Dialer{}
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
+		DialContext: func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			host, port, splitErr := net.SplitHostPort(address)
+			if splitErr != nil {
+				return nil, newError(CodeInvalidRequest, "HTTP dial address is malformed", splitErr, false)
+			}
+			dialHost, resolveErr := c.resolvePermittedDialHost(dialCtx, host)
+			if resolveErr != nil {
+				return nil, resolveErr
+			}
+			return dialer.DialContext(dialCtx, network, net.JoinHostPort(dialHost, port))
+		},
+		ForceAttemptHTTP2: true, DisableKeepAlives: true,
+	}
 	defer transport.CloseIdleConnections()
 	rec := &timingRecorder{overallStart: time.Now()}
 	trace := &httptrace.ClientTrace{
@@ -145,6 +160,12 @@ func (c *Collector) HTTP(parent context.Context, r HTTPRequest) (HTTPResult, err
 		}
 		if len(via) > r.MaxRedirects {
 			return newError(CodeResourceLimit, "HTTP redirect count exceeds configured bound", nil, false)
+		}
+		if next.URL == nil {
+			return newError(CodeInvalidRequest, "HTTP redirect URL is required", nil, false)
+		}
+		if err := validateConnectTarget(next.URL.Hostname(), c.limits.MaxTargetBytes, c.limits.AllowLoopbackTargets); err != nil {
+			return err
 		}
 		if len(via) > 0 && !sameOrigin(via[len(via)-1].URL, next.URL) {
 			for k := range userHeaders {

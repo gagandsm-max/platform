@@ -3,6 +3,7 @@ package syslogintegration
 import (
 	"context"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +29,14 @@ func parserConfig() protocolsyslog.ParserConfig {
 }
 
 func sinkConfig() SinkConfig {
-	return SinkConfig{SensorID: "sensor-test", TenantID: "tenant-test", MaxEventBytes: 8192, MaxEnvelopeBytes: 16384}
+	reg, err := NewBindingRegistry(SourceBinding{
+		SourceAddr: netip.MustParseAddr("127.0.0.1"), SensorID: "sensor-test",
+		TenantID: "tenant-test", SourceEntityID: "entity-syslog-test",
+	})
+	if err != nil {
+		panic(err)
+	}
+	return SinkConfig{SensorID: "sensor-test", Bindings: reg, MaxEventBytes: 8192, MaxEnvelopeBytes: 16384}
 }
 
 func udpConfig(port int) protocolsyslog.UDPConfig {
