@@ -1346,6 +1346,9 @@ class TestCIStackTeardownMocks(unittest.TestCase):
                     )
                     self.assertEqual(setup.returncode, 0, setup.stdout + setup.stderr)
                 (root / "calls").unlink(missing_ok=True)
+                # The fixture models a bounded teardown window, not producer setup
+                # time. Anchor the short deadline only once setup has completed.
+                env["PLATFORM_CI_JOB_DEADLINE_EPOCH"] = str(int(time.time()) + 3)
             if extra_marker:
                 with (root / ".env").open("a") as env_file:
                     env_file.write(extra_marker)

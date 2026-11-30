@@ -21,14 +21,14 @@ subagent loaders.
 
 | Tool | Authority |
 |---|---|
-| ChatGPT + GitHub | Control plane; architecture/technical authority; sequencing; PR/merge; **final** certification/progress; does not write product code |
+| ChatGPT + GitHub | Control plane and bounded assigned writer; GitHub publication does not change author identity; cannot independently accept its own work; Founder gatekeeps its authored work |
 | Cursor CLI | **Default** bounded implementation writer; one writer per checkout/worktree; cannot self-certify; no `writerElevation` required |
 | Cursor Cloud | **Never-writer** under current policy; elevation cannot authorize it |
-| Codex | Authorized non-default bounded implementation/test/debug writer; Codex CLI and ChatGPT Desktop App Codex mode are client interfaces to one authority; cannot independently verify, gatekeep, merge or certify |
-| Antigravity CLI | Independent read-only verifier / adversarial / exact-SHA auditor / certification-gate **evidence** lane; generated adapters stay read-only; not an implementation writer; `mayCertify=false` (evidence only — ChatGPT + GitHub certifies) |
+| Codex | Authorized bounded implementation/test/debug and independent review of other tool families; Codex CLI and ChatGPT Desktop App Codex mode are one authority family; cannot review its own work, gatekeep, merge or certify |
+| Antigravity CLI | Assigned bounded writer only under issue-bound `writerElevation`; also adversarial auditor of other tool families' exact-SHA changes; cannot review/certify its own writes; generated adapters stay read-only by default; `mayCertify=false` (ChatGPT + GitHub certifies) |
 | GitHub Copilot | Never-writer; limited auxiliary PR/code-review only; elevation cannot authorize writer/verifier/gatekeeper/merge/sole certification |
 
-Rules: `writerTool` is exactly one of `cursor-cli` or `codex`; Cursor remains the default. `exceptionalWriterTools` is empty and neither active writer accepts `writerElevation`. Antigravity is rejected as a writer. `verifierTool` and gatekeeper must each differ from `writerTool`. Cursor and Codex may run concurrently only on isolated non-overlapping lanes, never the same checkout/task manifest.
+Rules: `writerTool` may be `cursor-cli` (default), `codex`, `antigravity` or `chatgpt-github` in an explicitly assigned bounded lane. Each writer may independently review a different family; writer and verifier must differ. ChatGPT-authored work requires Founder as gatekeeper. Antigravity elevation is authorized by Founder or ChatGPT + GitHub; it cannot self-elevate or dispatch autonomously. Exceptional assignment forbids push, merge and autonomous promotion. `verifierTool` and gatekeeper must each differ from `writerTool`; a distinct tool family must review Antigravity's writes. Parallel writes require isolated worktrees and non-overlapping file ownership.
 
 Dot is not a Platform writer, verifier, gatekeeper, merge or certification authority. Its readiness is evaluated separately; any future orchestration of an approved Codex task requires the exact environment, branch, SHA, permissions and scope to be frozen first.
 
@@ -71,16 +71,28 @@ from `.cursor/agents/`. Shared project skills are `.agents/skills/`.
 
 Repository projection:
 
-- Project agents: `.agents/agents/<agent>.md` (generated).
+- Project agents: `.agents/agents/<agent>.md` (generated with a fixed read-only tool allowlist and sandbox command policy).
 - Workspace skills: `.agents/skills/<skill>/SKILL.md` (generated; same files as Cursor).
 
-Programme contract (binary `agy` **not present** on this Cloud VM, so flags were
-not re-executed here):
+Live local CLI inventory on 2026-11-30:
 
-- `--agent` is supported.
-- Platform posture is read-only / adversarial.
-- Independent exact-SHA auditor, negative/failure/security challenger and certification-gate evidence provider (`mayCertify=false`; ChatGPT + GitHub retains final certification).
-- Previously documented read-only planning flag: `--mode plan`.
+- `agy agents` listed only `firestore-rules-author`. The generated
+  `.agents/agents/platform-code-reviewer.md` therefore does **not** establish
+  that a Platform reviewer is installed or selectable. Do not assign that
+  runtime agent based on the repository projection alone.
+- `agy --help` exposed `--sandbox` and `--mode` values `plan`, `accept-edits`
+  and `auto`. A read-only review invocation can use `--sandbox --mode plan`;
+  an explicitly authorized bounded writer invocation can use
+  `--sandbox --mode accept-edits` from its assigned isolated worktree, with
+  the task file allowlist checked after execution. Generated Antigravity
+  adapters remain read-only and are not made write-capable by either mode.
+- These CLI surfaces are mechanism-availability evidence only. No Antigravity
+  review or writer session was launched for this authority correction; exact
+  execution and independent review remain separate evidence.
+- Antigravity's assigned role remains read-only/adversarial by default and an
+  exceptional bounded writer only when authorized by exact task controls. It
+  cannot review/certify its own writes; `mayCertify=false` and ChatGPT + GitHub
+  retains final certification.
 
 ## CHATGPT + GITHUB
 
@@ -101,12 +113,12 @@ Do **not** invent a native ChatGPT filesystem subagent mechanism.
 - Founder reactivated Codex on 2026-10-07 for bounded implementation, testing and debugging.
 - Generated `.codex/agents/` adapters derive sandbox from canonical agent mode: `read` stays `sandbox_mode=read-only`; `write` becomes `sandbox_mode=workspace-write`.
 - Never generate `danger-full-access`, unrestricted host access or network authority merely because an agent is writable.
-- Codex CLI and ChatGPT Desktop App Codex mode are approved client interfaces to the same Codex writer authority. They are not separate writers, verifiers or certification authorities.
+- Codex CLI and ChatGPT Desktop App Codex mode are approved client interfaces to the same Codex writer authority. They are not separate writers or independent reviewers; Codex cannot review or accept its own work.
 - Plain ChatGPT Desktop conversation is not assumed to have repository filesystem/execution access unless Codex mode or explicitly connected local-computer access is active.
-- Codex is prohibited as independent verifier/gatekeeper, cannot merge, and cannot self-certify.
+- Codex may independently review other tool families, but cannot review or accept its own changes, gatekeep, merge or self-certify.
 - Presence of generated adapters does not expand task scope or override one-writer-per-worktree isolation.
 
-## Native binaries on this Cloud VM (2026-09-12)
+## Historical native-binary inventory on the Cloud VM (2026-09-12)
 
 Commands `command -v cursor`, `command -v agy`, and `command -v codex` returned
 empty. Absence of those binaries is why CLI flags are recorded from the

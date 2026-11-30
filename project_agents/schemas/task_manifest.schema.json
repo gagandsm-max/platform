@@ -41,10 +41,11 @@
     "branch": {"type": "string", "minLength": 1},
     "worktree": {"type": "string", "minLength": 1},
     "exactHead": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "approvedCandidate": {"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "Independently approved candidate commit for post-merge provenance validation; caller-supplied and unauthenticated without Track B."},
     "governingRequirements": {"type": "array", "items": {"type": "string"}},
     "selectedAgents": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]*$"}, "uniqueItems": true},
     "selectedSkills": {"type": "array", "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}, "uniqueItems": true},
-    "scope": {"type": "array", "items": {"type": "string"}},
+    "scope": {"type": "array", "items": {"type": "string", "pattern": "^(?!\\s)(?!.*\\s$)(?!/)(?!.*//)(?!.*\\\\)(?!.*[\\u0000-\\u001f\\u007f])(?!.*(?:^|/)\\.{1,2}(?:/|$))[^/\\s](?:.*[^\\s/])?/?$"}},
     "nonGoals": {"type": "array", "items": {"type": "string"}},
     "securityBoundaries": {"type": "array", "items": {"type": "string"}},
     "migrationReservations": {"type": "array", "items": {"type": "string"}},
@@ -52,16 +53,17 @@
     "requiredTests": {"type": "array", "items": {"type": "string"}},
     "requiredEvidence": {"type": "array", "items": {"type": "string"}},
     "stopConditions": {"type": "array", "items": {"type": "string"}},
+    "issueNumber": {"type": "integer", "minimum": 1},
     "writerTool": {
       "type": "string",
-      "enum": ["cursor-cli", "codex"],
-      "description": "Bounded product writer. Cursor CLI is the default; Codex is an authorized non-default writer. Both require one-writer-per-worktree isolation and cannot self-verify, self-certify or merge. Derived from project_agents/tool_authority.json."
+      "enum": ["cursor-cli", "codex", "antigravity", "chatgpt-github"],
+      "description": "Bounded writer family. Cursor CLI is default; Codex, Antigravity and ChatGPT + GitHub are assigned non-default writers. Antigravity requires issue-bound writerElevation matching exact branch, head, worktree and scope. Actual author family is distinct from publication transport. Writers cannot self-review, self-accept, gatekeep or certify. Derived from project_agents/tool_authority.json."
     },
     "writerElevation": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["authorizedBy", "reason", "isolatedWorkspace"],
-      "description": "Reserved for a future explicitly governed exceptional writer. No current writer uses elevation; it is forbidden for cursor-cli and codex, and cannot authorize Antigravity or never-writers.",
+      "required": ["authorizedBy", "reason", "isolatedWorkspace", "assignedIssue", "assignedHead", "assignedBranch", "assignedWorktree", "allowedFileScope", "noPush", "noMerge", "noAutonomousDispatch"],
+      "description": "Required only for the exceptional Antigravity writer. Runtime validation binds issue, exact head, branch, worktree and file scope to this manifest. Elevation cannot authorize never-writers or autonomous dispatch.",
       "properties": {
         "authorizedBy": {
           "type": "string",
@@ -74,13 +76,21 @@
         "isolatedWorkspace": {
           "const": true,
           "description": "Exceptional writers must use an isolated branch/worktree; must be true."
-        }
+        },
+        "assignedIssue": {"type": "integer", "minimum": 1},
+        "assignedHead": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "assignedBranch": {"type": "string", "minLength": 1},
+        "assignedWorktree": {"type": "string", "minLength": 1},
+        "allowedFileScope": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^(?!\\s)(?!.*\\s$)(?!/)(?!.*//)(?!.*\\\\)(?!.*[\\u0000-\\u001f\\u007f])(?!.*(?:^|/)\\.{1,2}(?:/|$))[^/\\s](?:.*[^\\s/])?/?$"}},
+        "noPush": {"const": true},
+        "noMerge": {"const": true},
+        "noAutonomousDispatch": {"const": true}
       }
     },
     "verifierTool": {
       "type": "string",
-      "enum": ["chatgpt-github", "antigravity"],
-      "description": "Independent verifier/auditor. Must differ from writerTool. Codex and Cursor CLI cannot be selected. Derived from project_agents/tool_authority.json."
+      "enum": ["cursor-cli", "codex", "antigravity", "chatgpt-github"],
+      "description": "Independent reviewer/tester from a different tool family than writerTool; cannot self-review or self-accept. Derived from project_agents/tool_authority.json."
     },
     "gatekeeper": {
       "type": "string",
@@ -114,6 +124,34 @@
   },
   "allOf": [
     {
+      "if": {"properties": {"status": {"enum": ["ROUTING", "IMPLEMENTATION", "LOCAL_VALIDATION", "SOURCE_REVIEW", "ADVERSARIAL_RUNTIME", "SECURITY_DOMAIN_REVIEW", "CI_VALIDATION", "REALITY_GATE", "MERGE_READY", "POST_MERGE_VERIFY", "COMPLETE"]}}, "required": ["status"]},
+      "then": {"properties": {"selectedAgents": {"minItems": 1}, "selectedSkills": {"minItems": 1}, "scope": {"minItems": 1}, "exactHead": {"type": "string", "pattern": "^[0-9a-f]{40}$"}}, "required": ["exactHead"]}
+    },
+    {
+      "if": {"properties": {"status": {"enum": ["LOCAL_VALIDATION", "SOURCE_REVIEW", "ADVERSARIAL_RUNTIME", "SECURITY_DOMAIN_REVIEW", "CI_VALIDATION", "REALITY_GATE", "MERGE_READY", "POST_MERGE_VERIFY", "COMPLETE"]}}, "required": ["status"]},
+      "then": {"properties": {"requiredEvidence": {"minItems": 1}}}
+    },
+    {
+      "if": {"properties": {"writerTool": {"const": "cursor-cli"}}, "required": ["writerTool"]},
+      "then": {"properties": {"verifierTool": {"not": {"const": "cursor-cli"}}, "gatekeeper": {"not": {"const": "cursor-cli"}}}}
+    },
+    {
+      "if": {"properties": {"writerTool": {"const": "codex"}}, "required": ["writerTool"]},
+      "then": {"properties": {"verifierTool": {"not": {"const": "codex"}}, "gatekeeper": {"not": {"const": "codex"}}}}
+    },
+    {
+      "if": {"properties": {"writerTool": {"const": "antigravity"}}, "required": ["writerTool"]},
+      "then": {"properties": {"verifierTool": {"not": {"const": "antigravity"}}, "gatekeeper": {"not": {"const": "antigravity"}}}}
+    },
+    {
+      "if": {"properties": {"writerTool": {"const": "chatgpt-github"}}, "required": ["writerTool"]},
+      "then": {"properties": {"verifierTool": {"not": {"const": "chatgpt-github"}}, "gatekeeper": {"not": {"const": "chatgpt-github"}}}}
+    },
+    {
+      "if": {"properties": {"writerTool": {"const": "chatgpt-github"}}, "required": ["writerTool"]},
+      "then": {"properties": {"gatekeeper": {"const": "founder"}}}
+    },
+    {
       "if": {
         "properties": {"writerTool": {"const": "cursor-cli"}},
         "required": ["writerTool"]
@@ -130,6 +168,20 @@
       "then": {
         "not": {"required": ["writerElevation"]}
       }
+    },
+    {
+      "if": {
+        "properties": {"writerTool": {"const": "antigravity"}},
+        "required": ["writerTool"]
+      },
+      "then": {"required": ["writerElevation", "issueNumber"]}
+    },
+    {
+      "if": {
+        "properties": {"writerTool": {"const": "chatgpt-github"}},
+        "required": ["writerTool"]
+      },
+      "then": {"not": {"required": ["writerElevation"]}}
     }
   ]
 }
