@@ -684,7 +684,9 @@ class PostgresAgentIngressWatermarkStoreTest {
         AgentIngestionValidator validator = mock(AgentIngestionValidator.class);
         KafkaTelemetryProducer kafka = mock(KafkaTelemetryProducer.class);
         when(validator.resolveAuthority(certificate)).thenReturn(scope);
+        // Stub both digest arities: production checkpoint uses (numeric, counter) digest.
         when(validator.canonicalBatchDigest(anyList())).thenReturn("c".repeat(64));
+        when(validator.canonicalBatchDigest(anyList(), anyList())).thenReturn("c".repeat(64));
         when(validator.validateAndSnapshot(eq(rejected), eq(scope)))
                 .thenThrow(new IngestionException(HttpStatus.CONFLICT,
                         "ERR_AGENT_IDENTITY_CONFLICT", "conflicting host"));

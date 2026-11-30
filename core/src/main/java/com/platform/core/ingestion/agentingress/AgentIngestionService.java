@@ -148,14 +148,18 @@ public class AgentIngestionService {
         boolean legacyPending = "LEGACY_UNKNOWN".equals(reservation.pendingAuthorityState());
         boolean validatedPending = "AUTHORITY_VALIDATED".equals(reservation.pendingAuthorityState());
         List<CanonicalObservation> observations;
+        List<com.platform.core.ingestion.dto.CanonicalCounterObservation> counterObservations;
         try {
             if (validatedPending) {
-                observations = validator.extractValidatedSnapshot(request, scope, reservation.pendingBindings());
+                AgentIngestionValidator.ValidatedBatch validated =
+                        validator.extractValidatedBatch(request, scope, reservation.pendingBindings());
+                observations = validated.observations();
+                counterObservations = validated.counterObservations();
                 if (reservation.pendingCanonicalBatchSha256() == null
                         || !reservation.pendingCanonicalBatchSha256().equals(
                                 CanonicalBindingDigest.combine(scope.tenantId(), scope.sensorId(),
                                         reservation.pendingReservationId(),
-                                        validator.canonicalBatchDigest(observations),
+                                        validator.canonicalBatchDigest(observations, counterObservations),
                                         reservation.pendingBindings()))) {
                     throw new IngestionException(HttpStatus.SERVICE_UNAVAILABLE,
                             "ERR_AGENT_CANONICAL_DIGEST_MISMATCH",
@@ -171,14 +175,16 @@ public class AgentIngestionService {
                             AgentIngestionValidator.ValidatedBatch validated = legacyPending
                                     ? validator.validateLegacyAndSnapshot(request, scope)
                                     : validator.validateAndSnapshot(request, scope);
-                            if (validated.observations().isEmpty()) {
+                            if (!validated.hasCanonicalObservations()) {
                                 throw new IngestionException(HttpStatus.BAD_REQUEST,
                                         "ERR_NO_CANONICAL_OBSERVATIONS",
                                         "Batch contains zero supported canonical numeric observations");
                             }
                             return new AgentIngressWatermarkStore.AuthorityCheckpoint(
-                                    validated.observations(), validated.bindings(),
-                                    validator.canonicalBatchDigest(validated.observations()));
+                                    validated.observations(), validated.counterObservations(),
+                                    validated.bindings(),
+                                    validator.canonicalBatchDigest(validated.observations(),
+                                            validated.counterObservations()));
                         });
                 if (checkpoint == null) {
                     throw new IngestionException(HttpStatus.SERVICE_UNAVAILABLE,
@@ -186,6 +192,7 @@ public class AgentIngestionService {
                             "Agent-ingress authority checkpoint is unconfirmed; retain and retry exact batch");
                 }
                 observations = checkpoint.observations();
+                counterObservations = checkpoint.counterObservations();
             }
         } catch (IngestionException validationFailure) {
             if ("ERR_AGENT_AUTHORITY_CHECKPOINT_UNCERTAIN".equals(validationFailure.getCode())) {
@@ -259,7 +266,9 @@ public class AgentIngestionService {
         long epoch = claim.publisherEpoch();
         try {
             // At-least-once across Kafka+PG (not XA); Sensor retries on missing ACK.
-            kafkaProducer.publishBatchTransactionally(TelemetryObservationBatch.ofNumeric(observations));
+            // Exact Counter64 rides the same transactional publish as numeric gauges.
+            kafkaProducer.publishBatchTransactionally(
+                    new TelemetryObservationBatch(observations, counterObservations));
             watermarkStore.finalizeReservedBatch(
                     scope.tenantId(),
                     scope.sensorId(),

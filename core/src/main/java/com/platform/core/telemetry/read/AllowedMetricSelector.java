@@ -15,11 +15,33 @@ public final class AllowedMetricSelector {
 
     public static final String AGENT_CPU_UTILIZATION = "system.cpu.utilization";
     public static final String AGENT_MEMORY_UTILIZATION = "system.memory.utilization";
+    public static final String AGENT_NETWORK_RX_BYTES = "system.network.rx.bytes";
+    public static final String AGENT_NETWORK_TX_BYTES = "system.network.tx.bytes";
+    public static final String AGENT_DISK_READ_BYTES = "system.disk.read.bytes";
+    public static final String AGENT_DISK_WRITE_BYTES = "system.disk.write.bytes";
+    public static final String AGENT_THERMAL_ZONE_TEMP_C = "system.thermal.zone.temp_c";
+    public static final String AGENT_FILESYSTEM_UTILIZATION = "system.filesystem.utilization";
 
     /** SNMP ifIndex / instance arc: positive Integer32 upper bound. */
     public static final long MAX_SNMP_INSTANCE = 2_147_483_647L;
 
     private static final Pattern DECIMAL_INSTANCE = Pattern.compile("^[1-9][0-9]*$");
+
+    /**
+     * Exact Agent producer metric keys admitted for authorized readback.
+     * Dimensional series (interface/device/mount/zone) share the base key today;
+     * label-scoped query selectors remain governed under CORE-X-024 freeze.
+     */
+    private static final List<AgentMetricBinding> AGENT_METRICS = List.of(
+            new AgentMetricBinding(AGENT_CPU_UTILIZATION, MetricValueKind.NUMERIC),
+            new AgentMetricBinding(AGENT_MEMORY_UTILIZATION, MetricValueKind.NUMERIC),
+            new AgentMetricBinding(AGENT_FILESYSTEM_UTILIZATION, MetricValueKind.NUMERIC),
+            new AgentMetricBinding(AGENT_THERMAL_ZONE_TEMP_C, MetricValueKind.NUMERIC),
+            new AgentMetricBinding(AGENT_NETWORK_RX_BYTES, MetricValueKind.COUNTER64),
+            new AgentMetricBinding(AGENT_NETWORK_TX_BYTES, MetricValueKind.COUNTER64),
+            new AgentMetricBinding(AGENT_DISK_READ_BYTES, MetricValueKind.COUNTER64),
+            new AgentMetricBinding(AGENT_DISK_WRITE_BYTES, MetricValueKind.COUNTER64)
+    );
 
     private static final List<SnmpOidFamily> SNMP_FAMILIES = List.of(
             // IF-MIB ifOperStatus
@@ -55,11 +77,10 @@ public final class AllowedMetricSelector {
             return Optional.empty();
         }
 
-        if (AGENT_CPU_UTILIZATION.equals(trimmed) && valueKind == MetricValueKind.NUMERIC) {
-            return Optional.of(new AllowedMetricSelector(AGENT_CPU_UTILIZATION, MetricValueKind.NUMERIC));
-        }
-        if (AGENT_MEMORY_UTILIZATION.equals(trimmed) && valueKind == MetricValueKind.NUMERIC) {
-            return Optional.of(new AllowedMetricSelector(AGENT_MEMORY_UTILIZATION, MetricValueKind.NUMERIC));
+        for (AgentMetricBinding binding : AGENT_METRICS) {
+            if (binding.metricId().equals(trimmed) && binding.valueKind() == valueKind) {
+                return Optional.of(new AllowedMetricSelector(binding.metricId(), binding.valueKind()));
+            }
         }
 
         // SNMP metric ids are case-sensitive numeric OID arcs as persisted by Core ingestion.
@@ -80,7 +101,10 @@ public final class AllowedMetricSelector {
                 || lower.equals("if.hc_out_octets")
                 || lower.equals("ifhcincoctets")
                 || lower.equals("ifhcoutoctets")
-                || lower.equals("ifoperstatus")) {
+                || lower.equals("ifoperstatus")
+                || lower.equals("net.rx.bytes")
+                || lower.equals("disk.read.bytes")
+                || lower.equals("thermal.temp")) {
             return Optional.empty();
         }
         return Optional.empty();
@@ -106,6 +130,8 @@ public final class AllowedMetricSelector {
     public String toString() {
         return "AllowedMetricSelector[metricId=" + metricId + ", valueKind=" + valueKind + "]";
     }
+
+    private record AgentMetricBinding(String metricId, MetricValueKind valueKind) {}
 
     /**
      * Approved SNMP object family. Matching requires the exact object arc plus a single

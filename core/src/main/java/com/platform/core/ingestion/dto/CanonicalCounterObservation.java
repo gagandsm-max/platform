@@ -6,12 +6,16 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 
 import java.math.BigInteger;
 import java.time.Instant;
+import java.util.Collections;
+import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 
 /**
  * Exact raw Counter64 observation for Kafka {@code telemetry.numeric.v1} and
  * ClickHouse {@code metric_counter_raw}. The unsigned value is serialized as a
  * decimal STRING so JSON/JavaScript Number cannot lose precision.
+ * Approved multi-instance dimension labels are persisted (DEF-LNX-016).
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record CanonicalCounterObservation(
@@ -27,7 +31,8 @@ public record CanonicalCounterObservation(
         int quality,
         int flags,
         String sequenceId,
-        String sourceProtocol
+        String sourceProtocol,
+        Map<String, String> labels
 ) {
     public static final String KIND = "COUNTER64";
     public static final BigInteger MAX_UINT64 = new BigInteger("18446744073709551615");
@@ -50,6 +55,12 @@ public record CanonicalCounterObservation(
         BigInteger exact = parseExactUnsigned64(counterValue);
         // Normalize to canonical decimal form (no leading zeros except "0").
         counterValue = exact.toString();
+        if (labels == null || labels.isEmpty()) {
+            labels = Map.of();
+        } else {
+            // TreeMap: digest/JSON key order must not depend on HashMap/Map.copyOf salt.
+            labels = Collections.unmodifiableMap(new TreeMap<>(labels));
+        }
     }
 
     public CanonicalCounterObservation(
@@ -66,7 +77,25 @@ public record CanonicalCounterObservation(
     ) {
         this(KIND, tenantId, entityId, metricId, sensorId, timestamp,
                 Objects.requireNonNull(exactValue, "exactValue").toString(),
-                quality, flags, sequenceId, sourceProtocol);
+                quality, flags, sequenceId, sourceProtocol, Map.of());
+    }
+
+    public CanonicalCounterObservation(
+            String tenantId,
+            String entityId,
+            String metricId,
+            String sensorId,
+            Instant timestamp,
+            BigInteger exactValue,
+            int quality,
+            int flags,
+            String sequenceId,
+            String sourceProtocol,
+            Map<String, String> labels
+    ) {
+        this(KIND, tenantId, entityId, metricId, sensorId, timestamp,
+                Objects.requireNonNull(exactValue, "exactValue").toString(),
+                quality, flags, sequenceId, sourceProtocol, labels);
     }
 
     public BigInteger exactValue() {
