@@ -1,0 +1,407 @@
+# One-use diagnostic continuation. Formatting remains a failed gate; never merge into main.
+name: L04 cleanup oracle diagnostic race continuation (one-shot)
+
+on:
+  push:
+    branches:
+      - verify/l04-cleanup-oracle-diag-20261201
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-l04-cleanup-oracle-diag-20261201
+  cancel-in-progress: false
+
+jobs:
+  l04-race-verification:
+    name: Diagnostic exact-source race execution with unresolved formatting gate
+    if: >-
+      github.event.created == true &&
+      github.run_attempt == '1' &&
+      github.repository == 'gagandsm-max/platform' &&
+      github.ref == 'refs/heads/verify/l04-cleanup-oracle-diag-20261201'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      EXPECTED_MAIN_SHA: 155e766919476af57e8976f33040e999db4d8f3b
+      EXPECTED_SOURCE_COMMIT: 65d6b4339fab6d584640a18d6926f3a7accc5054
+      EXPECTED_SOURCE_TREE: f1f2bf4f4c7c34e4ff94bc02a5f22d01be86487a
+      EXPECTED_TEST_BLOB: de32a3060f65c14e664ebc7f291c33e4092af106
+      EXPECTED_TEST_SHA256: add5988bb03c097635c54d093ab8c975c624677fb8ab75e132979095b7c93a1f
+      WORKFLOW_PATH: .github/workflows/l04-cleanup-oracle-once.yml
+      GO_IMAGE_TAG: golang:1.27.1-bookworm
+
+    steps:
+      - name: Checkout verification commit without retained credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Bind immutable source and initialize private job evidence
+        id: prepare
+        run: |
+          set -euo pipefail
+          umask 077
+          L04_GATE_ROOT="${RUNNER_TEMP}/l04-cleanup-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "${L04_GATE_ROOT}"/{evidence,modules,build-cache,build-tmp}
+          printf 'L04_GATE_ROOT=%s\n' "${L04_GATE_ROOT}" >> "${GITHUB_ENV}"
+          printf 'L04_GATE_DEADLINE=%s\n' "$(( $(date +%s) + 1200 ))" >> "${GITHUB_ENV}"
+          export L04_GATE_ROOT
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess
+          ev = pathlib.Path(os.environ['L04_GATE_ROOT']) / 'evidence'
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True).strip()
+          assert os.environ['GITHUB_REPOSITORY'] == 'gagandsm-max/platform', 'REPOSITORY_MISMATCH'
+          assert os.environ['GITHUB_REF'] == 'refs/heads/verify/l04-cleanup-oracle-diag-20261201', 'REF_MISMATCH'
+          assert git('rev-parse', 'HEAD') == os.environ['GITHUB_SHA'], 'WORKFLOW_HEAD_MISMATCH'
+          assert git('rev-parse', 'HEAD^') == os.environ['EXPECTED_SOURCE_COMMIT'], 'SOURCE_PARENT_MISMATCH'
+          assert git('rev-parse', 'HEAD^^{tree}') == os.environ['EXPECTED_SOURCE_TREE'], 'SOURCE_TREE_MISMATCH'
+          assert git('merge-base', os.environ['EXPECTED_MAIN_SHA'], 'HEAD^') == os.environ['EXPECTED_MAIN_SHA'], 'MAIN_ANCESTRY_MISMATCH'
+          assert git('diff', '--name-only', 'HEAD^', 'HEAD').splitlines() == [os.environ['WORKFLOW_PATH']], 'WORKFLOW_ONLY_DELTA_REQUIRED'
+          assert git('rev-parse', 'HEAD:agent/common/agent_test.go') == os.environ['EXPECTED_TEST_BLOB'], 'TEST_BLOB_MISMATCH'
+          assert not git('status', '--porcelain'), 'DIRTY_CHECKOUT'
+          assert not pathlib.Path('project_documentation/AmrudAi_Test').exists(), 'CONFIDENTIAL_PROGRAMME_PRESENT'
+          subprocess.run(['git', 'diff', '--check', 'HEAD^', 'HEAD'], check=True)
+          binding = {key: os.environ[key] for key in ('GITHUB_REPOSITORY','GITHUB_REF','GITHUB_SHA','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','EXPECTED_MAIN_SHA','EXPECTED_SOURCE_COMMIT','EXPECTED_SOURCE_TREE','EXPECTED_TEST_BLOB')}
+          binding['source_test_sha256'] = hashlib.sha256(pathlib.Path('agent/common/agent_test.go').read_bytes()).hexdigest()
+          assert binding['source_test_sha256'] == os.environ['EXPECTED_TEST_SHA256'], 'WORKING_FILE_BYTES_MISMATCH'
+          binding['scope'] = 'Linux vet and four-package race regression; no normal retest, coverage, Windows or product certification'
+          (ev / 'source_binding.json').write_text(json.dumps(binding, indent=2) + '\n')
+          (ev / 'verification_workflow.yml').write_bytes(pathlib.Path(os.environ['WORKFLOW_PATH']).read_bytes())
+          normal = {'status':'REFERENCE_TO_MASTER_VERIFIED_EVIDENCE_NOT_EXECUTED_BY_THIS_JOB','run_id':46605792618,'job_id':142498119266,'merge_sha':'ee31aa1acda4ef437ca4da0e74554004d65120d5','source_tree':os.environ['EXPECTED_SOURCE_TREE'],'raw_log_sha256':'f4b6919714b3fd167715b4144b127a7bf001b27632114f3e2733275b9e96b519','focused_pass_events':25}
+          (ev / 'normal_evidence_reference.json').write_text(json.dumps(normal, indent=2) + '\n')
+          prior = {'run_id':46608859096,'job_id':142508578935,'verdict':'FAIL_FORMATTING','vet':'NOT_RUN','race_inventory':'NOT_RUN','race_tests':'NOT_RUN','original_workflow_sha256':'3428044fc72e9c1b35087b11c6355fcc2544fa2aec2051bd03dc3bf828a4efd6','source_changed':False}
+          (ev / 'prior_failed_gate_reference.json').write_text(json.dumps(prior, indent=2) + '\n')
+          print('SOURCE_BINDING_OK source=' + os.environ['EXPECTED_SOURCE_COMMIT'])
+          PY
+
+      - name: Execute bounded vet and race gate with strict accounting
+        id: race
+        run: |
+          set -euo pipefail
+          umask 077
+          ev="${L04_GATE_ROOT}/evidence"
+          packages=(./common ./common/scheduler ./common/queue ./common/delivery)
+          for stage in image-pull toolchain modules-download modules-verify formatting vet race-inventory race-tests; do
+            printf '{"stage":"%s","state":"NOT_RUN","exit_code":null}\n' "$stage" > "${ev}/${stage}.result.json"
+          done
+          run_recorded() {
+            local stage="$1" budget="$2" rc=null state=NOT_RUN_DEADLINE allowed started finished
+            shift 2
+            printf '%q ' "$@" > "${ev}/${stage}.command.txt"
+            printf '\n' >> "${ev}/${stage}.command.txt"
+            : > "${ev}/${stage}.stdout"
+            : > "${ev}/${stage}.stderr"
+            started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            allowed="$(( L04_GATE_DEADLINE - $(date +%s) ))"
+            if (( allowed > budget )); then allowed="$budget"; fi
+            if (( allowed > 5 )); then
+              state=EXECUTED
+              printf '{"stage":"%s","state":"STARTED_INCOMPLETE","exit_code":null,"started":"%s","timeout_seconds":%s}\n' "$stage" "$started" "$allowed" > "${ev}/${stage}.result.json"
+              set +e
+              timeout --signal=TERM --kill-after=15s "${allowed}s" "$@" > "${ev}/${stage}.stdout" 2> "${ev}/${stage}.stderr"
+              rc=$?
+              set -e
+            fi
+            finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            printf '{"stage":"%s","state":"%s","exit_code":%s,"started":"%s","finished":"%s","timeout_seconds":%s}\n' "$stage" "$state" "$rc" "$started" "$finished" "$allowed" > "${ev}/${stage}.result.json"
+            printf 'COMMAND_RESULT stage=%s state=%s exit=%s\n' "$stage" "$state" "$rc"
+          }
+          require_ok() {
+            python3 - "$ev" "$1" <<'PY'
+          import json, pathlib, sys
+          r = json.loads((pathlib.Path(sys.argv[1]) / (sys.argv[2] + '.result.json')).read_text())
+          if r['state'] != 'EXECUTED' or r['exit_code'] != 0:
+              raise SystemExit('STOP=' + r['stage'] + ':' + r['state'] + ':' + str(r['exit_code']))
+          PY
+          }
+          run_recorded image-pull 180 docker pull "${GO_IMAGE_TAG}"
+          require_ok image-pull
+          docker image inspect "${GO_IMAGE_TAG}" > "${ev}/container_image.json"
+          L04_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${GO_IMAGE_TAG}")"
+          [[ "${L04_IMAGE_ID}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          L04_UID="$(id -u)"
+          L04_GID="$(id -g)"
+          (( L04_UID != 0 ))
+          container=(docker run --rm --init --read-only --user "${L04_UID}:${L04_GID}"
+            --cap-drop ALL --security-opt no-new-privileges
+            --label "amrudai.l04.run=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+            --tmpfs /tmp:rw,exec,size=1073741824,mode=1777
+            --mount "type=bind,src=${GITHUB_WORKSPACE}/agent,dst=/app/agent,readonly"
+            --mount "type=bind,src=${GITHUB_WORKSPACE}/deploy,dst=/deploy,readonly"
+            --mount "type=bind,src=${L04_GATE_ROOT}/build-cache,dst=/build-cache"
+            --mount "type=bind,src=${L04_GATE_ROOT}/build-tmp,dst=/build-tmp"
+            -w /app/agent -e GOTOOLCHAIN=local -e GOWORK=off -e GOENV=off
+            -e GOFLAGS=-mod=readonly -e CGO_ENABLED=1 -e GOMODCACHE=/gomodcache
+            -e GOCACHE=/build-cache -e GOTMPDIR=/build-tmp)
+          offline=(--network none --mount "type=bind,src=${L04_GATE_ROOT}/modules,dst=/gomodcache,readonly" -e GOPROXY=off)
+          run_recorded toolchain 60 "${container[@]}" "${offline[@]}" "${L04_IMAGE_ID}" bash -euo pipefail -c '
+            test "$(id -u)" -ne 0
+            test "$(go env GOVERSION)" = go1.27.1
+            test "$(go env GOOS)" = linux
+            test "$(go env GOARCH)" = amd64
+            test "$(go env CGO_ENABLED)" = 1
+            go version
+            go env -json GOVERSION GOOS GOARCH CGO_ENABLED GOTOOLCHAIN GOWORK GOFLAGS GOMODCACHE GOCACHE GOTMPDIR
+            gcc --version
+            id
+            uname -a'
+          require_ok toolchain
+          run_recorded modules-download 180 "${container[@]}" --network bridge --mount "type=bind,src=${L04_GATE_ROOT}/modules,dst=/gomodcache" "${L04_IMAGE_ID}" go mod download -json
+          require_ok modules-download
+          run_recorded modules-verify 90 "${container[@]}" "${offline[@]}" "${L04_IMAGE_ID}" go mod verify
+          require_ok modules-verify
+          run_recorded formatting 60 "${container[@]}" "${offline[@]}" "${L04_IMAGE_ID}" gofmt -d common/agent_test.go
+          require_ok formatting
+          if [[ -s "${ev}/formatting.stdout" ]]; then
+            printf 'FORMATTING_GATE=FAIL; DIAGNOSTIC_CONTINUATION_ONLY; NO_WAIVER\n' > "${ev}/formatting_gate.txt"
+          fi
+          run_recorded vet 180 "${container[@]}" "${offline[@]}" "${L04_IMAGE_ID}" go vet "${packages[@]}"
+          require_ok vet
+          run_recorded race-inventory 360 "${container[@]}" "${offline[@]}" "${L04_IMAGE_ID}" go test -race -json -list '^Test' -count=1 -timeout=6m "${packages[@]}"
+          require_ok race-inventory
+          run_recorded race-tests 360 "${container[@]}" "${offline[@]}" "${L04_IMAGE_ID}" go test -race -v -json -count=1 -timeout=6m "${packages[@]}"
+          git status --porcelain > "${ev}/source_status_after.txt"
+          test ! -s "${ev}/source_status_after.txt"
+          test "$(git rev-parse HEAD:agent/common/agent_test.go)" = "${EXPECTED_TEST_BLOB}"
+          printf '%s  %s\n' "${EXPECTED_TEST_SHA256}" agent/common/agent_test.go | sha256sum -c - > "${ev}/source_bytes_after.txt"
+          cat > "${ev}/account.py" <<'PY'
+          import ast, collections, json, pathlib, re, sys
+
+          PACKAGES = ('platform/agent/common', 'platform/agent/common/scheduler', 'platform/agent/common/queue', 'platform/agent/common/delivery')
+          PARENTS = ('TestAgentServiceLifecycle', 'TestWaitForActiveQueueRecordRejectsMissingAdmission', 'TestWaitForActiveQueueRecordDistinguishesUncertainAndSuccessfulAdmission', 'TestAgentServiceLifecycleEarlyFailureCleanup', 'TestAgentServiceLifecycleEarlyFailureCleanupOracleControls')
+          ADMISSION = ('retained_uncertain_custody', 'recovery_required_despite_durable_count', 'uncertainty_despite_durable_count', 'successful_admission_and_retained_queue_data')
+          ORACLE = ('valid_intentional_failure', 'unexpected_exit_status_2_with_marker_and_receipt', 'signal_termination_with_marker_and_receipt', 'extra_cleanup_failure_alongside_marker_and_receipt', 'extra_arbitrary_assertion_alongside_marker_and_receipt', 'extra_failing_test_alongside_marker_and_receipt', 'panic_diagnostic_with_marker_and_receipt', 'fatal_runtime_diagnostic_with_marker_and_receipt', 'race_diagnostic_with_marker_and_receipt', 'timeout_exceeded_with_marker_and_receipt', 'launch_failure_non_exit_error', 'unexpected_success_exit_0', 'missing_intended_failure_evidence', 'missing_cleanup_receipt', 'incorrect_cleanup_receipt_state', 'incorrect_cleanup_receipt_stop_error')
+          REQUIRED = set(PARENTS) | {PARENTS[2] + '/' + n for n in ADMISSION} | {PARENTS[4] + '/' + n for n in ORACLE}
+          STAGES = ('image-pull', 'toolchain', 'modules-download', 'modules-verify', 'formatting', 'vet', 'race-inventory', 'race-tests')
+
+          def unique_object(pairs):
+              out = {}
+              for k, v in pairs:
+                  if k in out:
+                      raise ValueError('DUPLICATE_JSON_KEY:' + k)
+                  out[k] = v
+              return out
+
+          def events(path):
+              raw = path.read_text(encoding='utf-8')
+              if not raw.strip():
+                  raise ValueError('EMPTY_EVENT_STREAM:' + path.name)
+              result = []
+              for number, line in enumerate(raw.splitlines(), 1):
+                  if not line.strip():
+                      raise ValueError('BLANK_EVENT_LINE:' + str(number))
+                  obj = json.loads(line, object_pairs_hook=unique_object)
+                  if not isinstance(obj, dict) or not isinstance(obj.get('Action'), str):
+                      raise ValueError('INVALID_EVENT_SCHEMA:' + str(number))
+                  result.append(obj)
+              return result
+
+          def parse(stream, inventory=False):
+              errors, starts, terms, package_starts, package_terms = [], set(), {}, set(), {}
+              names = {p: set() for p in PACKAGES}
+              output = collections.defaultdict(list)
+              for event in stream:
+                  action, package, test = event['Action'], event.get('Package'), event.get('Test')
+                  if action in ('build-output', 'build-fail'):
+                      if action == 'build-fail' or not isinstance(event.get('ImportPath'), str):
+                          errors.append('BUILD_FAILURE_OR_INVALID_BUILD_EVENT')
+                      continue
+                  if package not in PACKAGES or action not in ('start','run','pause','cont','output','pass','fail','skip'):
+                      errors.append('UNEXPECTED_PACKAGE_OR_ACTION:' + str(package) + ':' + action)
+                      continue
+                  if test is not None and (not isinstance(test, str) or not test):
+                      errors.append('INVALID_TEST_ID')
+                      continue
+                  if action != 'start' and (package not in package_starts or package in package_terms):
+                      errors.append('PACKAGE_EVENT_OUTSIDE_LIFETIME:' + package)
+                  if action == 'output':
+                      if not isinstance(event.get('Output'), str):
+                          errors.append('INVALID_OUTPUT')
+                          continue
+                      text = event['Output']
+                      output[(package, test)].append(text)
+                      if 'WARNING: DATA RACE' in text or 'ThreadSanitizer' in text:
+                          errors.append('RACE_DIAGNOSTIC')
+                      if re.search(r'(?<!\w)(?:[A-Z0-9]+_)*NOT_RUN(?:_[A-Z0-9]+)*(?!\w)', text):
+                          errors.append('UNEXPECTED_NOT_RUN:' + str(test))
+                      if inventory and test is None:
+                          for line in text.splitlines():
+                              if re.fullmatch(r'Test[^/\s]*', line):
+                                  if line in names[package]:
+                                      errors.append('DUPLICATE_INVENTORY_TEST:' + line)
+                                  names[package].add(line)
+                  if inventory and test is not None:
+                      errors.append('INVENTORY_EXECUTED_A_TEST:' + test)
+                  if test is not None:
+                      key = (package, test)
+                      if action == 'run':
+                          if key in starts:
+                              errors.append('DUPLICATE_TEST_START:' + test)
+                          starts.add(key)
+                      elif action in ('pass','fail','skip'):
+                          if key not in starts:
+                              errors.append('TEST_TERMINAL_BEFORE_START:' + test)
+                          if key in terms:
+                              errors.append('DUPLICATE_TEST_TERMINAL:' + test)
+                          terms[key] = action
+                          if action != 'pass':
+                              errors.append('TEST_NOT_PASS:' + test + ':' + action)
+                      elif action in ('pause','cont') and key not in starts:
+                          errors.append('TEST_CONTROL_WITHOUT_START:' + test)
+                  elif action == 'start':
+                      if package in package_starts:
+                          errors.append('DUPLICATE_PACKAGE_START:' + package)
+                      package_starts.add(package)
+                  elif action in ('pass','fail','skip'):
+                      if package in package_terms:
+                          errors.append('DUPLICATE_PACKAGE_TERMINAL:' + package)
+                      package_terms[package] = action
+              if starts != set(terms):
+                  errors.append('TEST_START_TERMINAL_MISMATCH')
+              if package_starts != set(PACKAGES) or package_terms != dict.fromkeys(PACKAGES, 'pass'):
+                  errors.append('FOUR_PACKAGE_PASS_ACCOUNTING_REQUIRED')
+              return errors, terms, names, output
+
+          def account(ev):
+              errors = []
+              binding = json.loads((ev / 'source_binding.json').read_text())
+              expected_source = {'EXPECTED_SOURCE_COMMIT':'65d6b4339fab6d584640a18d6926f3a7accc5054','EXPECTED_SOURCE_TREE':'f1f2bf4f4c7c34e4ff94bc02a5f22d01be86487a','EXPECTED_TEST_BLOB':'de32a3060f65c14e664ebc7f291c33e4092af106','source_test_sha256':'add5988bb03c097635c54d093ab8c975c624677fb8ab75e132979095b7c93a1f'}
+              if any(binding.get(k) != v for k,v in expected_source.items()):
+                  errors.append('SOURCE_BINDING_INCOMPLETE_OR_MISMATCH')
+              if (ev / 'source_status_after.txt').read_text().strip() or (ev / 'source_bytes_after.txt').read_text().strip() != 'agent/common/agent_test.go: OK':
+                  errors.append('SOURCE_AFTER_CHECK_INCOMPLETE_OR_MISMATCH')
+              for stage in STAGES:
+                  result = json.loads((ev / (stage + '.result.json')).read_text())
+                  if result.get('stage') != stage or result.get('state') != 'EXECUTED' or type(result.get('exit_code')) is not int or result['exit_code'] != 0:
+                      errors.append('COMMAND_NOT_SUCCESS:' + stage)
+                  if not (ev / (stage + '.command.txt')).read_text().strip():
+                      errors.append('MISSING_COMMAND_RECEIPT:' + stage)
+                  for suffix in ('.stdout', '.stderr'):
+                      if not (ev / (stage + suffix)).is_file():
+                          errors.append('MISSING_COMMAND_STREAM:' + stage + suffix)
+              formatting_required = bool((ev / 'formatting.stdout').read_bytes()) or (ev / 'formatting_gate.txt').exists()
+              inv_errors, _, inventory, _ = parse(events(ev / 'race-inventory.stdout'), True)
+              errors.extend(inv_errors)
+              run_errors, terms, _, output = parse(events(ev / 'race-tests.stdout'))
+              errors.extend(run_errors)
+              for package in PACKAGES:
+                  actual_top = {t for p, t in terms if p == package and '/' not in t}
+                  if not inventory[package] or actual_top != inventory[package]:
+                      errors.append('COMPILED_TOP_LEVEL_INVENTORY_MISMATCH:' + package)
+              focused = {t for p, t in terms if p == PACKAGES[0] and t.split('/')[0] in PARENTS}
+              if len(REQUIRED) != 25 or focused != REQUIRED or any(terms.get((PACKAGES[0], t)) != 'pass' for t in REQUIRED):
+                  errors.append('EXACT_25_FOCUSED_PASS_EVENTS_REQUIRED')
+              raw_parent = ''.join(output[(PACKAGES[0], PARENTS[3])])
+              quoted = r'("(?:[^"\\\r\n]|\\.)*")'
+              prefix = ('parent_control=PASS child_intentional_failure=VERIFIED child_test=' + PARENTS[3] +
+                        ' ctx_err=<nil> run_err=exit status 1 has_process=true exited=true signaled=false exit_code=1 receipt_err=<nil> receipt=')
+              matches = list(re.finditer(re.escape(prefix) + quoted + r' raw_stdout=' + quoted + r' raw_stderr=' + quoted, raw_parent))
+              if len(matches) != 1:
+                  errors.append('REAL_CHILD_ACCOUNTING_REQUIRED')
+              else:
+                  receipt, stdout, stderr = (ast.literal_eval(s) for s in matches[0].groups())
+                  child_lines = stdout.replace('\r\n', '\n').strip('\n').split('\n')
+                  child_ok = (receipt == 'state=STOPPED stop_error=false' and len(child_lines) == 4 and
+                              child_lines[0] == '=== RUN   ' + PARENTS[3] and
+                              re.fullmatch(r'    agent_test\.go:\d+: intentional early assertion failure for cleanup control', child_lines[1]) and
+                              re.fullmatch(r'--- FAIL: ' + re.escape(PARENTS[3]) + r' \(\d+\.\d+s\)', child_lines[2]) and child_lines[3] == 'FAIL')
+                  if not child_ok:
+                      errors.append('REAL_CHILD_OUTPUT_OR_RECEIPT_INVALID')
+                  if re.search(r'WARNING: DATA RACE|ThreadSanitizer|panic:|fatal error:', stderr):
+                      errors.append('CHILD_RUNTIME_DIAGNOSTIC')
+                  (ev / 'real_child_stdout.txt').write_text(stdout)
+                  (ev / 'real_child_stderr.txt').write_text(stderr)
+                  (ev / 'real_child_receipt.txt').write_text(receipt + '\n')
+              stderr = (ev / 'race-tests.stderr').read_text()
+              if re.search(r'WARNING: DATA RACE|ThreadSanitizer', stderr):
+                  errors.append('RACE_STDERR_DIAGNOSTIC')
+              race_errors = list(errors)
+              if formatting_required:
+                  errors.append('GOFMT_REQUIRES_SOURCE_CHANGE')
+              summary = {'scope':'DIAGNOSTIC_EXACT_SOURCE_LINUX_RACE_NOT_ACCEPTANCE','verdict':'PASS' if not errors else 'FAIL','formatting_verdict':'FAIL' if formatting_required else 'PASS','race_execution_verdict':'PASS' if not race_errors else 'FAIL','race_execution_errors':race_errors,'packages':len(PACKAGES),'terminal_test_events':len(terms),'focused_pass_events':sum(terms.get((PACKAGES[0], t)) == 'pass' for t in REQUIRED),'errors':errors,'compiled_inventory':{p:sorted(v) for p,v in inventory.items()},'test_terminals':[{'package':p,'test':t,'action':a} for (p,t),a in sorted(terms.items())]}
+              return summary
+
+          if __name__ == '__main__':
+              ev = pathlib.Path(sys.argv[1])
+              try:
+                  summary = account(ev)
+              except Exception as exc:
+                  summary = {'verdict':'FAIL','race_execution_verdict':'NOT_ESTABLISHED','errors':['ACCOUNTING_EXCEPTION:' + type(exc).__name__ + ':' + str(exc)]}
+              (ev / 'race_accounting.json').write_text(json.dumps(summary, indent=2) + '\n')
+              print('RACE_ACCOUNTING=' + json.dumps(summary, separators=(',',':')))
+              raise SystemExit(0 if summary['verdict'] == 'PASS' else 1)
+          PY
+          python3 "${ev}/account.py" "$ev"
+
+      - name: Preserve complete bounded evidence even after failure
+        if: always()
+        env:
+          PREP_OUTCOME: ${{ steps.prepare.outcome }}
+          RACE_OUTCOME: ${{ steps.race.outcome }}
+        run: |
+          set -euo pipefail
+          umask 077
+          L04_GATE_ROOT="${RUNNER_TEMP}/l04-cleanup-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export L04_GATE_ROOT
+          mkdir -p "${L04_GATE_ROOT}/evidence"
+          python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib, subprocess, zipfile
+          ev = pathlib.Path(os.environ['L04_GATE_ROOT']) / 'evidence'
+          cleanup = {'label':'amrudai.l04.run=' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']}
+          try:
+              found = subprocess.run(['docker','ps','-aq','--filter','label=' + cleanup['label']], capture_output=True, text=True, timeout=20)
+              cleanup.update(list_exit=found.returncode,list_stdout=found.stdout,list_stderr=found.stderr,removals=[])
+              if found.returncode == 0:
+                  for container_id in found.stdout.split():
+                      stopped = subprocess.run(['docker','rm','-f',container_id], capture_output=True, text=True, timeout=20)
+                      cleanup['removals'].append({'container_id':container_id,'exit':stopped.returncode,'stdout':stopped.stdout,'stderr':stopped.stderr})
+          except Exception as exc:
+              cleanup['error'] = type(exc).__name__ + ':' + str(exc)
+          outcomes = {k:os.environ.get(k,'MISSING') for k in ('PREP_OUTCOME','RACE_OUTCOME','GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT','GITHUB_SHA')}
+          outcomes['cleanup'] = cleanup
+          outcomes['scope'] = 'Diagnostic only; formatting failure retained; all unrelated HOLDs unchanged'
+          report = ev / 'race_accounting.json'
+          if report.is_file():
+              accounting = json.loads(report.read_text())
+              outcomes['race_execution_verdict'] = accounting.get('race_execution_verdict','NOT_ESTABLISHED')
+              outcomes['overall_verdict'] = accounting.get('verdict','FAIL')
+          else:
+              race_result = ev / 'race-tests.result.json'
+              race_state = json.loads(race_result.read_text()).get('state') if race_result.is_file() else 'NOT_RUN'
+              outcomes['race_execution_verdict'] = 'NOT_RUN' if race_state in ('NOT_RUN','NOT_RUN_DEADLINE') else 'NOT_ESTABLISHED'
+              outcomes['overall_verdict'] = 'FAIL'
+          if outcomes['PREP_OUTCOME'] != 'success' or outcomes['RACE_OUTCOME'] != 'success':
+              outcomes['overall_verdict'] = 'FAIL'
+          (ev / 'job_outcomes.json').write_text(json.dumps(outcomes, indent=2) + '\n')
+          files = sorted(p for p in ev.iterdir() if p.is_file() and p.name != 'SHA256SUMS.txt')
+          if any(p.is_symlink() for p in ev.iterdir()):
+              raise SystemExit('EVIDENCE_EXPORT_FAIL:SYMLINK')
+          manifest = ''.join(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + p.name + '\n' for p in files)
+          (ev / 'SHA256SUMS.txt').write_text(manifest)
+          archive = ev.parent / 'l04-hosted-race-evidence.zip'
+          with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_DEFLATED,compresslevel=9) as z:
+              for p in files + [ev / 'SHA256SUMS.txt']:
+                  z.write(p,p.name)
+          data = archive.read_bytes()
+          digest = hashlib.sha256(data).hexdigest()
+          if len(data) > 5 * 1024 * 1024:
+              raise SystemExit('EVIDENCE_EXPORT_FAIL:ARCHIVE_EXCEEDS_5_MIB bytes=' + str(len(data)) + ' sha256=' + digest)
+          encoded = base64.b64encode(data).decode('ascii')
+          chunks = [encoded[i:i+4096] for i in range(0,len(encoded),4096)]
+          print('L04_EVIDENCE_ARCHIVE_BEGIN bytes=' + str(len(data)) + ' sha256=' + digest + ' encoding=base64 chunks=' + str(len(chunks)))
+          for number, chunk in enumerate(chunks,1):
+              print('L04_EVIDENCE_CHUNK ' + str(number) + '/' + str(len(chunks)) + ' ' + chunk)
+          print('L04_EVIDENCE_ARCHIVE_END sha256=' + digest)
+          if cleanup.get('error') or cleanup.get('list_exit') != 0 or any(r['exit'] != 0 for r in cleanup.get('removals',[])):
+              raise SystemExit('CLEANUP_INCOMPLETE')
+          if outcomes['PREP_OUTCOME'] != 'success' or outcomes['RACE_OUTCOME'] != 'success':
+              raise SystemExit('GATE_NOT_PASSED:FAILURE_EVIDENCE_PRESERVED')
+          print('L04_DIAGNOSTIC_EVIDENCE_COMPLETE_NOT_ACCEPTANCE')
+          PY
