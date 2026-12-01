@@ -1,12 +1,14 @@
 package common
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -200,26 +202,477 @@ func TestAgentServiceLifecycleEarlyFailureCleanup(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "cleanup-receipt.txt")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAgentServiceLifecycleEarlyFailureCleanup$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.v", "-test.count=1", "-test.run=^TestAgentServiceLifecycleEarlyFailureCleanup$")
 	cmd.Env = append(os.Environ(), markerEnv+"="+marker)
-	output, err := cmd.CombinedOutput()
-	if ctx.Err() != nil {
-		t.Fatalf("expected-failing child exceeded bounded cleanup: %v; output=%s", ctx.Err(), output)
-	}
-	if err == nil {
-		t.Fatalf("expected child assertion failure, got success; output=%s", output)
-	}
-	if !strings.Contains(string(output), "intentional early assertion failure for cleanup control") {
-		t.Fatalf("child failed for an unexpected reason: %v; output=%s", err, output)
-	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
 	receipt, readErr := os.ReadFile(marker)
-	if readErr != nil {
-		t.Fatalf("child did not complete cleanup receipt: %v; child exit=%v; output=%s", readErr, err, output)
+	outcome := inspectEarlyFailureChildResult(ctx.Err(), runErr, cmd.ProcessState, stdout.String(), stderr.String(), string(receipt), readErr)
+	accounting := formatEarlyFailureAccounting(outcome)
+	if err := validateEarlyFailureCleanupOutcome(outcome, testing.CoverMode()); err != nil {
+		t.Fatalf("parent_control=FAIL child_cleanup_oracle_rejected: %v; %s", err, accounting)
 	}
-	if got := string(receipt); got != "state=STOPPED stop_error=false" {
-		t.Fatalf("early assertion cleanup did not finish Stop: %q", got)
+	t.Logf("parent_control=PASS child_intentional_failure=VERIFIED %s", accounting)
+}
+
+const (
+	earlyFailureChildTestName    = "TestAgentServiceLifecycleEarlyFailureCleanup"
+	earlyFailureIntendedMessage  = "intentional early assertion failure for cleanup control"
+	earlyFailureExpectedReceipt  = "state=STOPPED stop_error=false"
+)
+
+type earlyFailureChildResult struct {
+	CtxErr     error
+	RunErr     error
+	HasProcess bool
+	Exited     bool
+	Signaled   bool
+	ExitCode   int
+	Stdout     string
+	Stderr     string
+	Receipt    string
+	ReceiptErr error
+}
+
+func inspectEarlyFailureChildResult(
+	ctxErr, runErr error,
+	procState *os.ProcessState,
+	stdout, stderr, receipt string,
+	receiptErr error,
+) earlyFailureChildResult {
+	res := earlyFailureChildResult{
+		CtxErr:     ctxErr,
+		RunErr:     runErr,
+		Stdout:     stdout,
+		Stderr:     stderr,
+		Receipt:    receipt,
+		ReceiptErr: receiptErr,
 	}
-	t.Logf("expected child assertion exit=%v; cleanup receipt=%s", err, receipt)
+	state := procState
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) && exitErr.ProcessState != nil {
+			state = exitErr.ProcessState
+		}
+	}
+	if state != nil {
+		res.HasProcess = true
+		res.Exited = state.Exited()
+		res.ExitCode = state.ExitCode()
+		if ws, ok := state.Sys().(interface{ Signaled() bool }); ok {
+			res.Signaled = ws.Signaled()
+		}
+	}
+	return res
+}
+
+func formatEarlyFailureAccounting(res earlyFailureChildResult) string {
+	return fmt.Sprintf(
+		"child_test=%s ctx_err=%v run_err=%v has_process=%t exited=%t signaled=%t exit_code=%d receipt_err=%v receipt=%q raw_stdout=%q raw_stderr=%q",
+		earlyFailureChildTestName,
+		res.CtxErr,
+		res.RunErr,
+		res.HasProcess,
+		res.Exited,
+		res.Signaled,
+		res.ExitCode,
+		res.ReceiptErr,
+		res.Receipt,
+		res.Stdout,
+		res.Stderr,
+	)
+}
+
+func validateEarlyFailureCleanupOutcome(res earlyFailureChildResult, coverMode string) error {
+	if res.CtxErr != nil {
+		return fmt.Errorf("expected-failing child exceeded bounded cleanup: %w", res.CtxErr)
+	}
+	if res.RunErr == nil {
+		return errors.New("expected child assertion failure (exit 1), got success (exit 0)")
+	}
+	if !res.HasProcess {
+		return fmt.Errorf("child failed to launch or complete process wait: %w", res.RunErr)
+	}
+	if res.Signaled || !res.Exited {
+		return fmt.Errorf("child terminated abnormally (exited=%t signaled=%t exit_code=%d): %w", res.Exited, res.Signaled, res.ExitCode, res.RunErr)
+	}
+	if res.ExitCode != 1 {
+		return fmt.Errorf("expected child assertion-failure exit status 1, got %d", res.ExitCode)
+	}
+	if err := checkUnexpectedChildDiagnostics("stdout", res.Stdout); err != nil {
+		return err
+	}
+	if err := checkUnexpectedChildDiagnostics("stderr", res.Stderr); err != nil {
+		return err
+	}
+	if err := validateEarlyFailureChildStdout(res.Stdout, coverMode); err != nil {
+		return err
+	}
+	if res.ReceiptErr != nil {
+		return fmt.Errorf("child did not complete cleanup receipt: %w", res.ReceiptErr)
+	}
+	if res.Receipt != earlyFailureExpectedReceipt {
+		return fmt.Errorf("unexpected cleanup receipt %q, want %q", res.Receipt, earlyFailureExpectedReceipt)
+	}
+	return nil
+}
+
+func validateEarlyFailureChildStdout(rawStdout, coverMode string) error {
+	norm := strings.ReplaceAll(rawStdout, "\r\n", "\n")
+	if norm == "" {
+		return errors.New("empty child stdout; missing test runner output")
+	}
+	lines := strings.Split(strings.TrimSuffix(norm, "\n"), "\n")
+	wantLines := 4
+	if coverMode != "" && len(lines) == 5 && isCoverageSummaryLine(lines[4]) {
+		wantLines = 5
+	}
+	if len(lines) != wantLines {
+		return fmt.Errorf("unexpected child stdout line count=%d want=%d (extra test, assertion, or cleanup output detected)", len(lines), wantLines)
+	}
+	if wantStart := "=== RUN   " + earlyFailureChildTestName; lines[0] != wantStart {
+		return fmt.Errorf("unexpected child test start line %q, want %q", lines[0], wantStart)
+	}
+	if !isIntendedEarlyFailureAssertionLine(lines[1]) {
+		return fmt.Errorf("unexpected child assertion line %q", lines[1])
+	}
+	if !isExactTestFailLine(lines[2], earlyFailureChildTestName) {
+		return fmt.Errorf("unexpected child test outcome line %q", lines[2])
+	}
+	if lines[3] != "FAIL" {
+		return fmt.Errorf("unexpected child summary line %q, want FAIL", lines[3])
+	}
+	return nil
+}
+
+func checkUnexpectedChildDiagnostics(streamName, raw string) error {
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	forbiddenMarkers := []string{
+		"panic:",
+		"fatal error:",
+		"runtime error:",
+		"WARNING: DATA RACE",
+		"ThreadSanitizer",
+		"SIGQUIT:",
+		"SIGSEGV:",
+		"SIGABRT:",
+		"SIGILL:",
+		"SIGBUS:",
+		"SIGFPE:",
+		" [running]:",
+		" [syscall]:",
+		"race detected during execution of test",
+	}
+	for _, marker := range forbiddenMarkers {
+		if strings.Contains(norm, marker) {
+			return fmt.Errorf("unexpected runtime/race/panic diagnostic %q in child %s", marker, streamName)
+		}
+	}
+	if streamName == "stderr" {
+		for _, line := range strings.Split(norm, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "--- FAIL:") ||
+				strings.HasPrefix(trimmed, "--- PASS:") ||
+				strings.HasPrefix(trimmed, "--- SKIP:") ||
+				strings.HasPrefix(trimmed, "=== RUN") ||
+				strings.HasPrefix(trimmed, "testing:") ||
+				trimmed == "FAIL" {
+				return fmt.Errorf("unexpected test-protocol line %q in child stderr", trimmed)
+			}
+		}
+	}
+	return nil
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isIntendedEarlyFailureAssertionLine(line string) bool {
+	const prefix = "    agent_test.go:"
+	const suffix = ": " + earlyFailureIntendedMessage
+	if !strings.HasPrefix(line, prefix) || !strings.HasSuffix(line, suffix) {
+		return false
+	}
+	if len(line) <= len(prefix)+len(suffix) {
+		return false
+	}
+	return isASCIIDigits(line[len(prefix) : len(line)-len(suffix)])
+}
+
+func isExactTestFailLine(line, testName string) bool {
+	prefix := "--- FAIL: " + testName + " ("
+	const suffix = "s)"
+	if !strings.HasPrefix(line, prefix) || !strings.HasSuffix(line, suffix) {
+		return false
+	}
+	if len(line) <= len(prefix)+len(suffix) {
+		return false
+	}
+	dur := line[len(prefix) : len(line)-len(suffix)]
+	parts := strings.Split(dur, ".")
+	return len(parts) == 2 && isASCIIDigits(parts[0]) && isASCIIDigits(parts[1])
+}
+
+func isCoverageSummaryLine(line string) bool {
+	if line == "coverage: [no statements]" {
+		return true
+	}
+	const prefix = "coverage: "
+	const suffix = "% of statements"
+	if !strings.HasPrefix(line, prefix) || !strings.HasSuffix(line, suffix) || len(line) <= len(prefix)+len(suffix) {
+		return false
+	}
+	num := line[len(prefix) : len(line)-len(suffix)]
+	parts := strings.Split(num, ".")
+	if len(parts) == 1 {
+		return isASCIIDigits(parts[0])
+	}
+	return len(parts) == 2 && isASCIIDigits(parts[0]) && isASCIIDigits(parts[1])
+}
+
+func legacyCleanupOracleAcceptsForTest(res earlyFailureChildResult) bool {
+	if res.CtxErr != nil || res.RunErr == nil {
+		return false
+	}
+	if !strings.Contains(res.Stdout+res.Stderr, earlyFailureIntendedMessage) {
+		return false
+	}
+	if res.ReceiptErr != nil {
+		return false
+	}
+	return res.Receipt == earlyFailureExpectedReceipt
+}
+
+func TestAgentServiceLifecycleEarlyFailureCleanupOracleControls(t *testing.T) {
+	validStdout := "=== RUN   TestAgentServiceLifecycleEarlyFailureCleanup\n" +
+		"    agent_test.go:199: intentional early assertion failure for cleanup control\n" +
+		"--- FAIL: TestAgentServiceLifecycleEarlyFailureCleanup (0.01s)\n" +
+		"FAIL\n"
+	validStderr := "time=2026-12-01T00:00:00Z level=INFO msg=\"AmrudAi Agent service stopped\" event_code=AGENT_SERVICE_STOPPED\n"
+	validBase := earlyFailureChildResult{
+		RunErr:     errors.New("exit status 1"),
+		HasProcess: true,
+		Exited:     true,
+		ExitCode:   1,
+		Stdout:     validStdout,
+		Stderr:     validStderr,
+		Receipt:    earlyFailureExpectedReceipt,
+	}
+
+	launchCheck := inspectEarlyFailureChildResult(nil, exec.ErrNotFound, nil, "", "", "", os.ErrNotExist)
+	if launchCheck.HasProcess {
+		t.Fatalf("launch error unexpectedly reported process state: %+v", launchCheck)
+	}
+	if err := validateEarlyFailureCleanupOutcome(launchCheck, ""); err == nil {
+		t.Fatal("launch error was not rejected by cleanup oracle")
+	}
+
+	cases := []struct {
+		name        string
+		mutate      func(earlyFailureChildResult) earlyFailureChildResult
+		wantOldPass bool
+		wantNewPass bool
+	}{
+		{
+			name:        "valid_intentional_failure",
+			mutate:      func(r earlyFailureChildResult) earlyFailureChildResult { return r },
+			wantOldPass: true,
+			wantNewPass: true,
+		},
+		{
+			name: "unexpected_exit_status_2_with_marker_and_receipt",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.RunErr = errors.New("exit status 2")
+				r.ExitCode = 2
+				return r
+			},
+			wantOldPass: true,
+			wantNewPass: false,
+		},
+		{
+			name: "signal_termination_with_marker_and_receipt",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.RunErr = errors.New("signal: segmentation fault")
+				r.Exited = false
+				r.Signaled = true
+				r.ExitCode = -1
+				return r
+			},
+			wantOldPass: true,
+			wantNewPass: false,
+		},
+		{
+			name: "extra_cleanup_failure_alongside_marker_and_receipt",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.Stdout = "=== RUN   TestAgentServiceLifecycleEarlyFailureCleanup\n" +
+					"    agent_test.go:199: intentional early assertion failure for cleanup control\n" +
+					"    agent_test.go:196: cleanup Stop failed: simulated stop error\n" +
+					"--- FAIL: TestAgentServiceLifecycleEarlyFailureCleanup (0.01s)\n" +
+					"FAIL\n"
+				return r
+			},
+			wantOldPass: true,
+			wantNewPass: false,
+		},
+		{
+			name: "extra_arbitrary_assertion_alongside_marker_and_receipt",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.Stdout = "=== RUN   TestAgentServiceLifecycleEarlyFailureCleanup\n" +
+					"    agent_test.go:199: intentional early assertion failure for cleanup control\n" +
+					"    helper_test.go:42: secondary invariant mismatch\n" +
+					"--- FAIL: TestAgentServiceLifecycleEarlyFailureCleanup (0.01s)\n" +
+					"FAIL\n"
+				return r
+			},
+			wantOldPass: true,
+			wantNewPass: false,
+		},
+		{
+			name: "extra_failing_test_alongside_marker_and_receipt",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.Stdout = validStdout +
+					"=== RUN   TestUnexpectedSecondary\n" +
+					"--- FAIL: TestUnexpectedSecondary (0.00s)\n"
+				return r
+			},
+			wantOldPass: true,
+			wantNewPass: false,
+		},
+		{
+			name: "panic_diagnostic_with_marker_and_receipt",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.Stderr += "panic: unexpected nil pointer\ngoroutine 1 [running]:\n"
+				return r
+			},
+			wantOldPass: true,
+			wantNewPass: false,
+		},
+		{
+			name: "fatal_runtime_diagnostic_with_marker_and_receipt",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.Stderr += "fatal error: runtime: out of memory\n"
+				return r
+			},
+			wantOldPass: true,
+			wantNewPass: false,
+		},
+		{
+			name: "race_diagnostic_with_marker_and_receipt",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.Stderr += "WARNING: DATA RACE\nWrite at 0x00c00010 by goroutine 7:\n"
+				return r
+			},
+			wantOldPass: true,
+			wantNewPass: false,
+		},
+		{
+			name: "timeout_exceeded_with_marker_and_receipt",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.CtxErr = context.DeadlineExceeded
+				return r
+			},
+			wantOldPass: false,
+			wantNewPass: false,
+		},
+		{
+			name: "launch_failure_non_exit_error",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.RunErr = exec.ErrNotFound
+				r.HasProcess = false
+				r.Exited = false
+				r.ExitCode = 0
+				r.Stdout = ""
+				r.Stderr = ""
+				r.Receipt = ""
+				r.ReceiptErr = os.ErrNotExist
+				return r
+			},
+			wantOldPass: false,
+			wantNewPass: false,
+		},
+		{
+			name: "unexpected_success_exit_0",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.RunErr = nil
+				r.ExitCode = 0
+				return r
+			},
+			wantOldPass: false,
+			wantNewPass: false,
+		},
+		{
+			name: "missing_intended_failure_evidence",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.Stdout = "=== RUN   TestAgentServiceLifecycleEarlyFailureCleanup\n" +
+					"    agent_test.go:180: construct AgentService: unexpected error\n" +
+					"--- FAIL: TestAgentServiceLifecycleEarlyFailureCleanup (0.01s)\n" +
+					"FAIL\n"
+				return r
+			},
+			wantOldPass: false,
+			wantNewPass: false,
+		},
+		{
+			name: "missing_cleanup_receipt",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.Receipt = ""
+				r.ReceiptErr = os.ErrNotExist
+				return r
+			},
+			wantOldPass: false,
+			wantNewPass: false,
+		},
+		{
+			name: "incorrect_cleanup_receipt_state",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.Receipt = "state=RUNNING stop_error=false"
+				return r
+			},
+			wantOldPass: false,
+			wantNewPass: false,
+		},
+		{
+			name: "incorrect_cleanup_receipt_stop_error",
+			mutate: func(r earlyFailureChildResult) earlyFailureChildResult {
+				r.Receipt = "state=STOPPED stop_error=true"
+				return r
+			},
+			wantOldPass: false,
+			wantNewPass: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := tc.mutate(validBase)
+			oldAccept := legacyCleanupOracleAcceptsForTest(res)
+			if oldAccept != tc.wantOldPass {
+				t.Fatalf("legacyCleanupOracleAcceptsForTest=%t want %t", oldAccept, tc.wantOldPass)
+			}
+			newErr := validateEarlyFailureCleanupOutcome(res, "")
+			newAccept := newErr == nil
+			if newAccept != tc.wantNewPass {
+				t.Fatalf("validateEarlyFailureCleanupOutcome accept=%t (err=%v) want %t", newAccept, newErr, tc.wantNewPass)
+			}
+			accounting := formatEarlyFailureAccounting(res)
+			if !strings.Contains(accounting, "exit_code=") ||
+				!strings.Contains(accounting, "raw_stdout=") ||
+				!strings.Contains(accounting, "raw_stderr=") {
+				t.Fatalf("accounting omitted required raw/exit fields: %s", accounting)
+			}
+		})
+	}
 }
 
 func TestAgentServiceWiresHTTPSTransport(t *testing.T) {
