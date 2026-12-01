@@ -13,7 +13,6 @@ import (
 
 	"platform/sensor/internal/agentdrain"
 	"platform/sensor/internal/agentreceiver"
-	"platform/sensor/internal/collector"
 	"platform/sensor/internal/config"
 	"platform/sensor/internal/control"
 	"platform/sensor/internal/coreclient"
@@ -207,9 +206,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	engine := collector.NewCollectorEngine(rt.SensorID, string(rt.Role), sink, cfg.PollInterval, logger)
-	engine.Start(ctx)
-
 	discoveryExecutor := discovery.NewExecutor(rt.SensorID, discovery.DefaultMaxConcurrent, logger)
 	discoveryService := discovery.NewService(rt.SensorID, client, discoveryExecutor, cfg.PollInterval, logger)
 	discoveryService.Start(ctx)
@@ -341,7 +337,6 @@ func main() {
 		}
 	}
 	discoveryService.Stop()
-	engine.Stop()
 	if packSyncer != nil {
 		packCtx, packCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer packCancel()
