@@ -196,6 +196,10 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 tests/engineering_orchestrator/run_tests.py
 
+      - name: Run Kafka observation and wrapper lifecycle regression
+        working-directory: tests/agent-runtime-e2e
+        run: python3 -m unittest -v test_kafka_observation_guards test_committed_range test_wrapper_lifecycle
+
   ui-build:
     name: UI test and production build
     runs-on: ubuntu-24.04
@@ -833,6 +837,9 @@ jobs:
 
       - name: Run 20-test integration suite
         run: '"$RUNNER_TEMP/platform-ci-disk" make test-integration'
+
+      - name: Prove labelled ClickHouse write and readback
+        run: '"$RUNNER_TEMP/platform-ci-disk" bash tests/run-labelled-clickhouse-readback-test.sh'
 
       - name: Run mandatory PostgreSQL suite
         run: '"$RUNNER_TEMP/platform-ci-disk" ./tests/run-core-day02-tests.sh'
