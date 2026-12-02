@@ -36,7 +36,7 @@ public final class KafkaCommittedRange {
         String mode=args[0],bootstrap=args[1],topic=args[2],expected=args[3],claim=args[5];
         if(!topic.matches("[a-zA-Z0-9._-]{1,249}")||!Set.of("snapshot","observe").contains(mode)||!Set.of("presence","settled").contains(claim))throw new IllegalArgumentException("KAFKA_OBS_BAD_REQUEST");
         long deadline=System.nanoTime()+Duration.ofSeconds(45).toNanos();
-        try(Admin admin=Admin.create(Map.of("bootstrap.servers",bootstrap,"default.api.timeout.ms","10000"));
+        try(Admin admin=Admin.create(Map.of("bootstrap.servers",bootstrap,"default.api.timeout.ms","10000","request.timeout.ms","5000"));
             KafkaConsumer<byte[],byte[]> c=new KafkaConsumer<>(config(bootstrap,"read_committed"));
             KafkaConsumer<byte[],byte[]> raw=new KafkaConsumer<>(config(bootstrap,"read_uncommitted"))) {
             TopicDescription before=describe(admin,topic);List<TopicPartition> parts=partitions(before);
