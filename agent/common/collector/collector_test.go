@@ -12,7 +12,7 @@ func TestCollectorsExecution(t *testing.T) {
 	}
 
 	collectors := NewDefaultCollectors(16)
-	wantNames := []string{"cpu", "memory", "filesystem", "pressure", "diskio", "net", "osfacts"}
+	wantNames := []string{"cpu", "memory", "filesystem", "pressure", "diskio", "net", "osfacts", "tcp", "hostidentity", "timesync", "thermal"}
 	if len(collectors) != len(wantNames) {
 		t.Fatalf("expected %d collectors, got %d", len(wantNames), len(collectors))
 	}
