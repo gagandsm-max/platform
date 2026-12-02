@@ -19,7 +19,7 @@ PREPARATION_ONLY="${PLATFORM_DEV_PKI_PREPARATION_ONLY:-0}"
 READER_UID="${PLATFORM_DEV_CERT_READER_UID:-100}"
 READER_GID="${PLATFORM_DEV_CERT_READER_GID:-101}"
 KEYTOOL_IMAGE="${PLATFORM_DEV_CERT_KEYTOOL_IMAGE:-eclipse-temurin:21-jre-alpine}"
-# Test-only fault injection: publish:NAME / generate:after-ca / project / project:after-retire
+# Test-only fault injection: publish:NAME / generate:after-ca / project / project:after-retire / restore
 FAIL_AT="${PLATFORM_DEV_CERTS_FAIL_AT:-}"
 
 KEYSTORE_PASS="${PLATFORM_DEV_KEYSTORE_PASS:-platform_dev_keystore_pass}"
@@ -72,7 +72,8 @@ fi
 
 injected_fail() {
   local point="$1"
-  if [[ -n "${FAIL_AT}" && "${FAIL_AT}" == "${point}" ]]; then
+  # Comma-separated failpoints supported (e.g. publish:core.key,restore).
+  if [[ -n "${FAIL_AT}" && ",${FAIL_AT}," == *",${point},"* ]]; then
     err "injected failure at ${point}"
     return 73
   fi
@@ -131,17 +132,28 @@ assert_all_canonical_paths_safe() {
 }
 
 present_count=0
+existing_path_count=0
 missing=()
+residue=()
 
 count_present() {
   present_count=0
+  existing_path_count=0
   missing=()
-  local name
+  residue=()
+  local name path
   for name in "${CANONICAL_FILES[@]}"; do
-    if [[ -f "${CERT_DIR}/${name}" && -s "${CERT_DIR}/${name}" && ! -L "${CERT_DIR}/${name}" ]]; then
+    path="${CERT_DIR}/${name}"
+    if [[ -e "${path}" || -L "${path}" ]]; then
+      existing_path_count=$((existing_path_count + 1))
+    fi
+    if [[ -f "${path}" && -s "${path}" && ! -L "${path}" ]]; then
       present_count=$((present_count + 1))
     else
       missing+=("${name}")
+      if [[ -e "${path}" || -L "${path}" ]]; then
+        residue+=("${name}")
+      fi
     fi
   done
 }
@@ -489,6 +501,7 @@ snapshot_usable_state() {
 restore_usable_state() {
   local src="$1"
   local name
+  injected_fail "restore" || return 1
   for name in "${CANONICAL_FILES[@]}"; do
     if [[ -f "${src}/${name}" ]]; then
       assert_canonical_path "${name}" || return 1
@@ -499,7 +512,51 @@ restore_usable_state() {
     docker_publish_readers_from "${src}/readers" || return 1
   fi
   apply_canonical_modes || return 1
+  # Verify restored canonical set is present before declaring success.
+  for name in "${CANONICAL_FILES[@]}"; do
+    if [[ -f "${src}/${name}" ]]; then
+      if [[ ! -f "${CERT_DIR}/${name}" || ! -s "${CERT_DIR}/${name}" ]]; then
+        err "restore verification failed for ${name}"
+        return 1
+      fi
+    fi
+  done
   return 0
+}
+
+
+# publish_from_stage restore accounting: none|restored|failed
+RESTORE_STATUS="none"
+RESTORE_BACKUP_PATH=""
+
+discard_backup_if_restored() {
+  local pub="$1" bak="$2"
+  [[ -n "${pub}" ]] && rm -rf "${pub}"
+  if [[ "${RESTORE_STATUS}" == "restored" || "${RESTORE_STATUS}" == "none" ]]; then
+    [[ -n "${bak}" ]] && rm -rf "${bak}"
+    return 0
+  fi
+  # Keep recovery material when restore failed or was not verified.
+  if [[ -n "${bak}" && -d "${bak}" ]]; then
+    RESTORE_BACKUP_PATH="${bak}"
+    err "recovery backup retained at ${bak}"
+  fi
+  return 0
+}
+
+attempt_restore_from_backup() {
+  local bak="$1"
+  if [[ -z "${bak}" || ! -d "${bak}" ]]; then
+    RESTORE_STATUS="failed"
+    err "no recovery backup available"
+    return 1
+  fi
+  if restore_usable_state "${bak}"; then
+    RESTORE_STATUS="restored"
+    return 0
+  fi
+  RESTORE_STATUS="failed"
+  return 1
 }
 
 install_reader_file() {
@@ -805,6 +862,9 @@ publish_from_stage() {
   local had_existing=0
   local bak="" pub="" name mode rc=0
 
+  RESTORE_STATUS="none"
+  RESTORE_BACKUP_PATH=""
+
   # Validate staged material BEFORE any canonical mutation.
   if ! validate_pki_dir "${stage}"; then
     err "staged generation failed semantic validation; leaving existing material untouched"
@@ -863,46 +923,64 @@ publish_from_stage() {
   if (( rc != 0 )); then
     cleanup_new_intermediates
     if (( had_existing == 1 )); then
-      if ! restore_usable_state "${bak}"; then
-        err "CRITICAL: replacement failed and restore from backup also failed"
-      else
+      if attempt_restore_from_backup "${bak}"; then
         err "replacement failed; previous usable PKI restored"
+      else
+        err "CRITICAL: replacement failed and restore from backup also failed"
+        discard_backup_if_restored "${pub}" "${bak}"
+        return 74
       fi
     else
       err "replacement failed; no prior usable PKI existed"
     fi
-    rm -rf "${pub}" "${bak}"
+    discard_backup_if_restored "${pub}" "${bak}"
     return "${rc}"
   fi
 
   if ! apply_canonical_modes; then
     cleanup_new_intermediates
     if (( had_existing == 1 )); then
-      restore_usable_state "${bak}" || true
+      if ! attempt_restore_from_backup "${bak}"; then
+        err "CRITICAL: mode apply failed and restore from backup also failed"
+        discard_backup_if_restored "${pub}" "${bak}"
+        return 74
+      fi
+      err "mode apply failed; previous usable PKI restored"
     fi
-    rm -rf "${pub}" "${bak}"
+    discard_backup_if_restored "${pub}" "${bak}"
     return 1
   fi
 
   if ! validate_pki_dir "${CERT_DIR}"; then
     err "post-publish validation failed"
     if (( had_existing == 1 )); then
-      restore_usable_state "${bak}" || true
+      if ! attempt_restore_from_backup "${bak}"; then
+        err "CRITICAL: post-publish validation failed and restore from backup also failed"
+        discard_backup_if_restored "${pub}" "${bak}"
+        return 74
+      fi
+      err "post-publish validation failed; previous usable PKI restored"
     fi
-    rm -rf "${pub}" "${bak}"
+    discard_backup_if_restored "${pub}" "${bak}"
     return 1
   fi
 
   if ! sync_reader_projections; then
     err "reader projection publish failed"
     if (( had_existing == 1 )); then
-      restore_usable_state "${bak}" || true
+      if ! attempt_restore_from_backup "${bak}"; then
+        err "CRITICAL: reader projection publish failed and restore from backup also failed"
+        discard_backup_if_restored "${pub}" "${bak}"
+        return 74
+      fi
+      err "reader projection publish failed; previous usable PKI restored"
     fi
-    rm -rf "${pub}" "${bak}"
+    discard_backup_if_restored "${pub}" "${bak}"
     return 1
   fi
 
-  rm -rf "${pub}" "${bak}"
+  RESTORE_STATUS="none"
+  discard_backup_if_restored "${pub}" "${bak}"
   cleanup_new_intermediates
   return 0
 }
@@ -977,7 +1055,18 @@ generate_fresh_or_replace() {
   publish_from_stage "${stage}" || rc=$?
   rm -rf "${stage}"
   if (( rc != 0 )); then
-    err "publish failed; previous usable secret material was preserved or restored"
+    case "${RESTORE_STATUS}" in
+      restored)
+        err "publish failed; previous usable secret material was restored"
+        ;;
+      failed)
+        err "publish failed; recovery restore unsuccessful"
+        [[ -n "${RESTORE_BACKUP_PATH}" ]] && err "recovery backup retained at ${RESTORE_BACKUP_PATH}"
+        ;;
+      *)
+        err "publish failed; no prior usable secret material was restored"
+        ;;
+    esac
     return "${rc}"
   fi
 
@@ -996,7 +1085,8 @@ if [[ "${REGENERATE}" == "1" ]]; then
   exit $?
 fi
 
-if (( present_count == 0 )); then
+# Genuinely empty install only: no canonical paths exist (including empty placeholders).
+if (( present_count == 0 && existing_path_count == 0 )); then
   generate_fresh_or_replace
   exit $?
 fi
@@ -1006,6 +1096,10 @@ if (( present_count == ${#CANONICAL_FILES[@]} )); then
   exit $?
 fi
 
-err "incomplete development PKI in ${CERT_DIR} (missing: ${missing[*]})"
-err "refusing to overwrite or mint a replacement CA; remove the partial set or set PLATFORM_DEV_CERTS_REGENERATE=1"
+if (( ${#residue[@]} > 0 )); then
+  err "invalid or empty existing development PKI residue in ${CERT_DIR}: ${residue[*]}"
+else
+  err "incomplete development PKI in ${CERT_DIR} (missing: ${missing[*]})"
+fi
+err "refusing to overwrite or mint a replacement CA; remove the incomplete/invalid material, or set PLATFORM_DEV_CERTS_REGENERATE=1"
 exit 1

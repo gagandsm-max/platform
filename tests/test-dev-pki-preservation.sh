@@ -717,6 +717,8 @@ fault_case() {
   fi
   grep -Eqi 'successfully generated' "${WORK}/${name}.log" \
     && fail "${name}: false success log for ${fail_at}"
+  grep -F "injected failure at ${fail_at}" "${WORK}/${name}.log" \
+    || fail "${name}: intended failpoint ${fail_at} was not reached (unrelated failure would false-green)"
   after="$(hash_tree "${cdir}")"
   [[ "${before}" == "${after}" ]] || fail "${name}: canonical bytes not fully restored after ${fail_at}"
   [[ "${before_core_fp}" == "$(openssl x509 -in "${cdir}/core.crt" -noout -fingerprint -sha256)" ]] \
@@ -760,6 +762,8 @@ if PLATFORM_DEV_CERTS_FAIL_AT="project:after-retire" \
   bash "${ORD}/scripts/generate-dev-certs.sh" >"${WORK}/ord-fail.log" 2>&1; then
   fail "ordinary refresh should fail at project:after-retire"
 fi
+grep -F "injected failure at project:after-retire" "${WORK}/ord-fail.log" \
+  || fail "ordinary refresh: intended failpoint project:after-retire was not reached"
 AFTER_ORD_READERS="$(readers_inventory "${ORD_CERT}/readers")"
 AFTER_ORD_CANON="$(hash_tree "${ORD_CERT}")"
 [[ "${BEFORE_ORD_CANON}" == "${AFTER_ORD_CANON}" ]] || fail "ordinary refresh fault mutated canonical bytes"
@@ -767,6 +771,118 @@ AFTER_ORD_CANON="$(hash_tree "${ORD_CERT}")"
 [[ "$(find "${ORD_CERT}/readers" -type f | wc -l | tr -d ' ')" == "14" ]] \
   || fail "ordinary refresh fault did not restore 14 reader files"
 pass "ordinary refresh restores prior reader projections after promotion fault"
+
+# ---------------------------------------------------------------------------
+# 9b) PKI-R01/R02/R03 closure controls
+# ---------------------------------------------------------------------------
+# R01: unsuccessful restore retains recovery backup; no false restore success.
+R01="${WORK}/r01-restore-fail"
+reclaim_tree "${R01}"; rm -rf "${R01}"
+mkdir -p "${R01}/scripts" "${R01}/deploy/docker/certs"
+cp "${FIXTURE}/scripts/generate-dev-certs.sh" "${R01}/scripts/"
+copy_canonical "${R01}/deploy/docker/certs"
+PLATFORM_DEV_CERT_DIR="${R01}/deploy/docker/certs" "${GEN[@]}" \
+  bash "${R01}/scripts/generate-dev-certs.sh" >"${WORK}/r01-seed.log" 2>&1 \
+  || { tail -n 40 "${WORK}/r01-seed.log"; fail "r01 seed failed"; }
+R01_CERT="${R01}/deploy/docker/certs"
+BEFORE_R01="$(hash_tree "${R01_CERT}")"
+if PLATFORM_DEV_CERTS_REGENERATE=1 PLATFORM_DEV_CERTS_FAIL_AT="publish:core.key,restore" \
+  "${GEN[@]}" bash "${R01}/scripts/generate-dev-certs.sh" >"${WORK}/r01.log" 2>&1; then
+  fail "r01: expected failure when restore is injected to fail"
+fi
+grep -F "injected failure at publish:core.key" "${WORK}/r01.log" \
+  || fail "r01: publish failpoint not reached"
+grep -F "injected failure at restore" "${WORK}/r01.log" \
+  || fail "r01: restore failpoint not reached"
+grep -Eqi 'CRITICAL:.*restore from backup also failed' "${WORK}/r01.log" \
+  || fail "r01: CRITICAL unsuccessful-restore outcome missing"
+grep -Eqi 'previous usable PKI restored' "${WORK}/r01.log" \
+  && fail "r01: false restore-success message on unsuccessful restore"
+grep -Eqi 'recovery backup retained at ' "${WORK}/r01.log" \
+  || fail "r01: recovery backup retention message missing"
+BAK_PATH="$(sed -n 's/.*recovery backup retained at //p' "${WORK}/r01.log" | awk '{print $1}' | tail -n1)"
+[[ -n "${BAK_PATH}" && -d "${BAK_PATH}" ]] || fail "r01: recovery backup directory not retained"
+[[ -f "${BAK_PATH}/ca.crt" && -s "${BAK_PATH}/ca.crt" ]] || fail "r01: recovery backup missing ca.crt"
+# Cleanup retained backup after evidence check (task-owned).
+rm -rf "${BAK_PATH}"
+pass "r01: unsuccessful restore retains recovery material and fails closed"
+
+# R02: empty existing placeholders must not mint a new CA on ordinary invocation.
+R02="${WORK}/r02-empty-residue"
+reclaim_tree "${R02}"; rm -rf "${R02}"
+mkdir -p "${R02}/scripts" "${R02}/deploy/docker/certs"
+cp "${FIXTURE}/scripts/generate-dev-certs.sh" "${R02}/scripts/"
+# Create zero-byte placeholders for every canonical name from a known-good set.
+copy_canonical "${R02}/deploy/docker/certs"
+while IFS= read -r -d '' f; do
+  : >"${f}"
+done < <(find "${R02}/deploy/docker/certs" -maxdepth 1 -type f ! -name '*.new' -print0)
+R02_CERT="${R02}/deploy/docker/certs"
+if PLATFORM_DEV_CERT_DIR="${R02_CERT}" "${GEN[@]}" \
+  bash "${R02}/scripts/generate-dev-certs.sh" >"${WORK}/r02.log" 2>&1; then
+  fail "r02: ordinary invocation must refuse empty existing residue"
+fi
+grep -Eqi 'successfully generated' "${WORK}/r02.log" \
+  && fail "r02: false success on empty residue"
+grep -Eqi 'invalid or empty existing|refusing to overwrite' "${WORK}/r02.log" \
+  || fail "r02: must report empty/invalid residue refusal"
+# Still empty / not a minted CA
+if openssl x509 -in "${R02_CERT}/ca.crt" -noout >/dev/null 2>&1; then
+  fail "r02: empty residue was replaced with a minted certificate"
+fi
+pass "r02: empty existing residue refuses ordinary mint"
+
+# R02b: expired complete set refuses overwrite (preserve fail-closed).
+R02B="${WORK}/r02-expired"
+reclaim_tree "${R02B}"; rm -rf "${R02B}"
+mkdir -p "${R02B}/scripts" "${R02B}/deploy/docker/certs"
+cp "${FIXTURE}/scripts/generate-dev-certs.sh" "${R02B}/scripts/"
+copy_canonical "${R02B}/deploy/docker/certs"
+R02B_CERT="${R02B}/deploy/docker/certs"
+# Re-issue CA cert from the existing key with negative validity window (already expired).
+openssl req -new -key "${R02B_CERT}/ca.key" -out "${WORK}/r02b-ca.csr" -subj "/CN=Expired-Dev-CA" >/dev/null 2>&1 \
+  || fail "r02b: unable to create CSR for expired CA control"
+openssl x509 -req -in "${WORK}/r02b-ca.csr" -signkey "${R02B_CERT}/ca.key" -out "${R02B_CERT}/ca.crt" -days -1 >/dev/null 2>&1 \
+  || fail "r02b: unable to mint expired CA certificate"
+chmod 644 "${R02B_CERT}/ca.crt"
+openssl x509 -in "${R02B_CERT}/ca.crt" -noout -checkend 0 >/dev/null 2>&1 \
+  && fail "r02b: control certificate is not expired"
+BEFORE_EXP="$(hash_tree "${R02B_CERT}")"
+if PLATFORM_DEV_CERT_DIR="${R02B_CERT}" "${GEN[@]}" \
+  bash "${R02B}/scripts/generate-dev-certs.sh" >"${WORK}/r02b.log" 2>&1; then
+  fail "r02b: expired material must fail closed"
+fi
+AFTER_EXP="$(hash_tree "${R02B_CERT}")"
+[[ "${BEFORE_EXP}" == "${AFTER_EXP}" ]] || fail "r02b: expired material was mutated"
+grep -Eqi 'expired|invalid|refusing' "${WORK}/r02b.log" || fail "r02b: missing refusal evidence"
+pass "r02b: expired existing material refuses overwrite"
+
+
+# R03: unrelated failure must not satisfy a controlled failpoint test.
+R03="${WORK}/r03-unrelated-fail"
+reclaim_tree "${R03}"; rm -rf "${R03}"
+mkdir -p "${R03}/scripts" "${R03}/deploy/docker/certs"
+cp "${FIXTURE}/scripts/generate-dev-certs.sh" "${R03}/scripts/"
+copy_canonical "${R03}/deploy/docker/certs"
+PLATFORM_DEV_CERT_DIR="${R03}/deploy/docker/certs" "${GEN[@]}" \
+  bash "${R03}/scripts/generate-dev-certs.sh" >"${WORK}/r03-seed.log" 2>&1 \
+  || { tail -n 40 "${WORK}/r03-seed.log"; fail "r03 seed failed"; }
+# Force unrelated failure: invalid FAIL_AT that never matches, but break openssl in PATH for regenerate child...
+# Instead: request failpoint publish:core.key while removing the failpoint handler by using a broken script copy that exits 1 early without injection.
+cp "${R03}/scripts/generate-dev-certs.sh" "${R03}/scripts/generate-dev-certs.sh.bak"
+# Prepend early exit unrelated to failpoint
+sed -i '1a\\nif [[ "${PLATFORM_DEV_CERTS_REGENERATE:-0}" == "1" ]]; then echo "ERROR: unrelated setup failure"; exit 97; fi' "${R03}/scripts/generate-dev-certs.sh"
+if PLATFORM_DEV_CERTS_REGENERATE=1 PLATFORM_DEV_CERTS_FAIL_AT="publish:core.key" \
+  PLATFORM_DEV_CERT_DIR="${R03}/deploy/docker/certs" "${GEN[@]}" \
+  bash "${R03}/scripts/generate-dev-certs.sh" >"${WORK}/r03.log" 2>&1; then
+  fail "r03: expected unrelated failure"
+fi
+# Simulate what fault_case now requires: without injected failure line, must not PASS.
+if grep -F "injected failure at publish:core.key" "${WORK}/r03.log"; then
+  fail "r03: unrelated failure unexpectedly logged intended failpoint"
+fi
+grep -F "unrelated setup failure" "${WORK}/r03.log" || fail "r03: unrelated failure marker missing"
+pass "r03: unrelated failure does not present intended failpoint evidence"
 
 # ---------------------------------------------------------------------------
 # 10) Symlink canonical path rejected without outside chmod
