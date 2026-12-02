@@ -7,6 +7,10 @@ This file should be available at the repository root of a working clone (commonl
 
 Local clones (including `~/nms`) are working copies. Changes become authoritative only after push and merge into the canonical GitHub repository.
 
+## Mandatory test-driven execution
+
+Before any development, test, defect recovery or acceptance assignment, read `project_documentation/AMRUDAI_MANDATORY_TEST_DRIVEN_PRODUCT_DEVELOPMENT_DIRECTIVE.md`. This supporting engineering directive operationalizes Platform_13 and Platform_14 and does not change Mother Reference precedence, tool authority or release gates.
+
 ## Authority chain
 
 Before changing code or build/deployment assets, read in this order:
