@@ -94,8 +94,10 @@ echo "--> Dev disk hygiene guardrails"
 bash "${ROOT_DIR}/tests/test-dev-disk-hygiene.sh"
 bash "${ROOT_DIR}/tests/test-kafka-health-probe-bounds.sh"
 
-echo "--> Dev PKI preservation guardrails"
-bash "${ROOT_DIR}/tests/test-dev-pki-preservation.sh"
+echo "--> Dev PKI preservation guardrails (mandatory full gate)"
+PLATFORM_DEV_PKI_FULL_GATE=1 \
+  env -u PLATFORM_DEV_PKI_PREPARATION_ONLY \
+  bash "${ROOT_DIR}/tests/test-dev-pki-preservation.sh"
 
 echo "--> Post-reboot verifier strict-auth fixtures"
 bash "${ROOT_DIR}/tests/test-post-reboot-verify.sh"

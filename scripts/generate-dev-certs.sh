@@ -2,8 +2,11 @@
 # Generate or preserve Platform development PKI for HTTPS and mTLS.
 # Ordinary invocation never rotates identities. Explicit regenerate is opt-in.
 #
-# Docker is optional (PLATFORM_DEV_CERT_ALLOW_DOCKER=1) for reader uid remapping only.
-# Truststore/keystore creation uses OpenSSL so generation does not require a daemon.
+# Core truststore is created with the approved eclipse-temurin:21-jre-alpine keytool
+# image so Java trustedCertEntry semantics match Core. Reader projections for
+# Core/Sensor are owned as uid/gid 100:101 (Alpine adduser -S platform). UI remains
+# host-owned (nginx image runs as root). Docker is required for generation/full
+# validation; PLATFORM_DEV_PKI_PREPARATION_ONLY=1 is an explicit offline partial mode.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -11,12 +14,12 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CERT_DIR="${PLATFORM_DEV_CERT_DIR:-${REPO_ROOT}/deploy/docker/certs}"
 READERS_DIR="${CERT_DIR}/readers"
 REGENERATE="${PLATFORM_DEV_CERTS_REGENERATE:-0}"
-ALLOW_DOCKER="${PLATFORM_DEV_CERT_ALLOW_DOCKER:-0}"
-# Conventional first Alpine system-user ids from Core/Sensor Dockerfiles' adduser -S.
-# Not a Dockerfile USER pin; used only when Docker ownership remap is explicitly allowed.
+PREPARATION_ONLY="${PLATFORM_DEV_PKI_PREPARATION_ONLY:-0}"
+# Admitted Core/Sensor image reader mapping from `adduser -S platform` (id 100:101).
 READER_UID="${PLATFORM_DEV_CERT_READER_UID:-100}"
 READER_GID="${PLATFORM_DEV_CERT_READER_GID:-101}"
-# Test-only fault injection points, e.g. publish:core.key / generate:after-ca / project
+KEYTOOL_IMAGE="${PLATFORM_DEV_CERT_KEYTOOL_IMAGE:-eclipse-temurin:21-jre-alpine}"
+# Test-only fault injection: publish:NAME / generate:after-ca / project / project:after-retire
 FAIL_AT="${PLATFORM_DEV_CERTS_FAIL_AT:-}"
 
 KEYSTORE_PASS="${PLATFORM_DEV_KEYSTORE_PASS:-platform_dev_keystore_pass}"
@@ -60,6 +63,12 @@ require_cmd chmod
 require_cmd install
 require_cmd mktemp
 require_cmd cmp
+require_cmd python3
+
+if [[ "${PREPARATION_ONLY}" != "1" ]]; then
+  require_cmd docker
+fi
+
 
 injected_fail() {
   local point="$1"
@@ -169,6 +178,144 @@ pem_pubkey_from_key_stream() {
   openssl pkey -pubout 2>/dev/null
 }
 
+normalize_fp() {
+  # Strip labels/spaces/colons; lowercase hex only.
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]:' | sed 's/.*fingerprint=//;s/.*sha256//'
+}
+
+openssl_cert_fp_norm() {
+  normalize_fp "$(openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null)"
+}
+
+run_keytool() {
+  local workdir="$1"
+  shift
+  docker run --rm \
+    -u "$(id -u):$(id -g)" \
+    -v "${workdir}:/certs" \
+    -w /certs \
+    "${KEYTOOL_IMAGE}" \
+    keytool "$@"
+}
+
+# Emit sorted normalized SHA-256 fingerprints for every trustedCertEntry in a PKCS12 truststore.
+java_truststore_trusted_fps() {
+  local store="$1" pass="$2" work list_out
+  work="$(mktemp -d "${TMPDIR:-/tmp}/platform-dev-pki-kt.XXXXXX")" || return 1
+  cp -a "${store}" "${work}/store.p12" || { rm -rf "${work}"; return 1; }
+  list_out="${work}/list.out"
+  if ! run_keytool "${work}" -list -v -storetype PKCS12 -keystore store.p12 -storepass "${pass}" >"${list_out}" 2>&1; then
+    err "Java keytool cannot read truststore ${store}"
+    cat "${list_out}" >&2 || true
+    rm -rf "${work}"
+    return 1
+  fi
+  if ! grep -Eq 'Your keystore contains [1-9][0-9]* entr(y|ies)' "${list_out}"; then
+    err "Java truststore reports zero usable entries"
+    rm -rf "${work}"
+    return 1
+  fi
+  python3 - "${list_out}" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+blocks = re.split(r"(?m)^Alias name:\s*", text)[1:]
+fps = []
+for block in blocks:
+    if not re.search(r"(?mi)^Entry type:\s*trustedCertEntry\s*$", block):
+        continue
+    m = re.search(r"(?i)SHA256:\s*([0-9A-F:]+)", block)
+    if not m:
+        m = re.search(r"(?i)Certificate fingerprint \(SHA-256\):\s*([0-9A-F:]+)", block)
+    if not m:
+        sys.stderr.write("trustedCertEntry missing SHA-256 fingerprint\n")
+        sys.exit(2)
+    fps.append(re.sub(r"[^0-9a-f]", "", m.group(1).lower()))
+if not fps:
+    sys.stderr.write("no trustedCertEntry fingerprints found\n")
+    sys.exit(3)
+for fp in sorted(set(fps)):
+    print(fp)
+PY
+  local rc=$?
+  rm -rf "${work}"
+  return "${rc}"
+}
+
+create_java_truststore() {
+  local dir="$1"
+  rm -f "${dir}/core-truststore.p12"
+  if [[ "${PREPARATION_ONLY}" == "1" ]]; then
+    # Offline scaffolding only — OpenSSL bags are NOT Java trustedCertEntry proof.
+    if ! openssl pkcs12 -export -nokeys -in "${dir}/ca.crt" -out "${dir}/core-truststore.p12" \
+      -name platform-root-ca -passout "pass:${TRUSTSTORE_PASS}" 2>/dev/null; then
+      err "failed creating preparation-only OpenSSL truststore scaffold"
+      return 1
+    fi
+    log "PREPARATION_ONLY: core-truststore.p12 is OpenSSL scaffold; Java allowlist NOT certified"
+    return 0
+  fi
+  if ! run_keytool "${dir}" -importcert -noprompt \
+      -alias platform-root-ca \
+      -file ca.crt \
+      -keystore core-truststore.p12 \
+      -storepass "${TRUSTSTORE_PASS}" \
+      -storetype PKCS12 >/dev/null 2>&1; then
+    err "failed creating Java-readable core-truststore.p12 via keytool"
+    return 1
+  fi
+  local fps count want
+  fps="$(java_truststore_trusted_fps "${dir}/core-truststore.p12" "${TRUSTSTORE_PASS}")" || return 1
+  count="$(printf '%s\n' "${fps}" | grep -c . || true)"
+  if [[ "${count}" != "1" ]]; then
+    err "expected exactly one Java trustedCertEntry after truststore creation, found ${count}"
+    return 1
+  fi
+  want="$(openssl_cert_fp_norm "${dir}/ca.crt")"
+  if [[ "${fps}" != "${want}" ]]; then
+    err "created truststore fingerprint does not match ca.crt"
+    return 1
+  fi
+  return 0
+}
+
+validate_truststore_allowlist() {
+  local dir="$1"
+  local fps want count bad leaf_pem store_fp ca_fp
+  if [[ "${PREPARATION_ONLY}" == "1" ]]; then
+    # Explicit offline partial: OpenSSL fingerprint only. NOT Java trustedCertEntry acceptance.
+    leaf_pem="$(p12_leaf_cert_pem "${dir}/core-truststore.p12" "${TRUSTSTORE_PASS}")" || {
+      err "PREPARATION_ONLY: core-truststore.p12 unreadable"
+      return 1
+    }
+    store_fp="$(printf '%s\n' "${leaf_pem}" | pem_cert_fp_from_stream)" || return 1
+    ca_fp="$(fp_of_cert "${dir}/ca.crt")"
+    [[ "${store_fp}" == "${ca_fp}" ]] || {
+      err "PREPARATION_ONLY: truststore fingerprint does not match ca.crt"
+      return 1
+    }
+    log "PREPARATION_ONLY_PARTIAL: skipped Java truststore allowlist certification"
+    return 0
+  fi
+  fps="$(java_truststore_trusted_fps "${dir}/core-truststore.p12" "${TRUSTSTORE_PASS}")" || return 1
+  count="$(printf '%s\n' "${fps}" | grep -c . || true)"
+  want="$(openssl_cert_fp_norm "${dir}/ca.crt")"
+  if [[ "${count}" != "1" ]]; then
+    err "truststore allowlist size ${count} != 1 (unauthorized or missing roots)"
+    return 1
+  fi
+  if [[ "${fps}" != "${want}" ]]; then
+    err "truststore allowlist fingerprint does not match intended ca.crt"
+    return 1
+  fi
+  bad="$(openssl_cert_fp_norm "${dir}/untrusted-ca.crt")"
+  if [[ -n "${bad}" && "${fps}" == "${bad}" ]]; then
+    err "truststore allowlist unexpectedly equals untrusted CA"
+    return 1
+  fi
+  return 0
+}
+
+
 validate_pki_dir() {
   local dir="$1"
   local name cert key ca_fp leaf_fp store_fp key_pub store_pub leaf_pem key_pem
@@ -261,42 +408,13 @@ validate_pki_dir() {
     return 1
   }
 
-  # Truststore must contain the intended development CA only (not the untrusted CA).
-  leaf_pem="$(p12_leaf_cert_pem "${dir}/core-truststore.p12" "${TRUSTSTORE_PASS}")" || {
-    err "core-truststore.p12 is unreadable or password-mismatched"
-    return 1
-  }
-  [[ -n "${leaf_pem}" ]] || {
-    err "core-truststore.p12 contains no certificate"
-    return 1
-  }
-  store_fp="$(printf '%s\n' "${leaf_pem}" | pem_cert_fp_from_stream)" || {
-    err "core-truststore.p12 certificate could not be parsed"
-    return 1
-  }
-  [[ "${store_fp}" == "${ca_fp}" ]] || {
-    err "core-truststore.p12 trust anchor does not match ca.crt"
-    return 1
-  }
-  # Negative: extracted trust anchor must verify Sensor leaf and reject untrusted client.
-  local tmp_ca
-  tmp_ca="$(mktemp)"
-  if ! printf '%s\n' "${leaf_pem}" >"${tmp_ca}"; then
-    rm -f "${tmp_ca}"
-    err "unable to materialize truststore CA for verification"
+  # Truststore must be Java-readable with exact intended allowlist (single trustedCertEntry).
+  validate_truststore_allowlist "${dir}" || return 1
+  # OpenSSL corroboration: development CA verifies Sensor and rejects untrusted client.
+  if ! openssl verify -CAfile "${dir}/ca.crt" "${dir}/sensor-net.crt" >/dev/null 2>&1; then
+    err "development CA does not verify sensor-net.crt"
     return 1
   fi
-  if ! openssl verify -CAfile "${tmp_ca}" "${dir}/sensor-net.crt" >/dev/null 2>&1; then
-    rm -f "${tmp_ca}"
-    err "truststore CA does not verify sensor-net.crt"
-    return 1
-  fi
-  if openssl verify -CAfile "${tmp_ca}" "${dir}/untrusted-client.crt" >/dev/null 2>&1; then
-    rm -f "${tmp_ca}"
-    err "truststore CA unexpectedly verifies untrusted-client.crt"
-    return 1
-  fi
-  rm -f "${tmp_ca}"
 
   openssl verify -CAfile "${dir}/untrusted-ca.crt" "${dir}/untrusted-client.crt" >/dev/null 2>&1 || {
     err "untrusted-client.crt does not verify against untrusted-ca.crt"
@@ -362,7 +480,8 @@ snapshot_usable_state() {
   done
   if [[ -d "${READERS_DIR}" ]]; then
     rm -rf "${dest}/readers"
-    cp -a "${READERS_DIR}" "${dest}/readers" || return 1
+    mkdir -p "${dest}/readers" || return 1
+    docker_copy_tree "${READERS_DIR}" "${dest}/readers" 1 || return 1
   fi
   return 0
 }
@@ -377,8 +496,7 @@ restore_usable_state() {
     fi
   done
   if [[ -d "${src}/readers" ]]; then
-    rm -rf "${READERS_DIR}"
-    cp -a "${src}/readers" "${READERS_DIR}" || return 1
+    docker_publish_readers_from "${src}/readers" || return 1
   fi
   apply_canonical_modes || return 1
   return 0
@@ -389,11 +507,71 @@ install_reader_file() {
   install -m "${mode}" "${src}" "${dest}"
 }
 
+
+# Copy a directory tree that may be unreadable to the host publisher (mode 0600, uid 100:101).
+
+cmp_reader_to_canonical() {
+  local canonical="$1" reader="$2"
+  if [[ "${PREPARATION_ONLY}" == "1" ]]; then
+    cmp -s "${canonical}" "${reader}"
+    return $?
+  fi
+  docker run --rm     -v "${canonical}:/canonical:ro"     -v "${reader}:/reader:ro"     alpine:3.20     cmp -s /canonical /reader
+}
+
+docker_copy_tree() {
+  local src="$1" dest="$2" as_host="${3:-0}"
+  mkdir -p "${dest}" || return 1
+  if [[ "${PREPARATION_ONLY}" == "1" ]]; then
+    cp -a "${src}/." "${dest}/" || return 1
+    return 0
+  fi
+  if [[ "${as_host}" == "1" ]]; then
+    docker run --rm \
+      -v "${src}:/src:ro" \
+      -v "${dest}:/dest" \
+      alpine:3.20 \
+      sh -c "cp -a /src/. /dest/ && chown -R $(id -u):$(id -g) /dest" || return 1
+  else
+    docker run --rm \
+      -v "${src}:/src:ro" \
+      -v "${dest}:/dest" \
+      alpine:3.20 \
+      sh -c "cp -a /src/. /dest/" || return 1
+  fi
+  return 0
+}
+
+docker_publish_readers_from() {
+  local src="$1" host_uid host_gid
+  host_uid="$(id -u)"
+  host_gid="$(id -g)"
+  if [[ "${PREPARATION_ONLY}" == "1" ]]; then
+    rm -rf "${READERS_DIR}"
+    mkdir -p "${READERS_DIR}" || return 1
+    cp -a "${src}/." "${READERS_DIR}/" || return 1
+    return 0
+  fi
+  docker run --rm \
+    -v "${src}:/stage:ro" \
+    -v "${CERT_DIR}:/certs" \
+    alpine:3.20 \
+    sh -c "rm -rf /certs/readers && mkdir -p /certs/readers && cp -a /stage/. /certs/readers/ && \
+      chown -R ${READER_UID}:${READER_GID} /certs/readers/core /certs/readers/sensor-net /certs/readers/sensor-infra && \
+      chown -R ${host_uid}:${host_gid} /certs/readers/ui && \
+      chmod 0755 /certs/readers /certs/readers/core /certs/readers/sensor-net /certs/readers/sensor-infra /certs/readers/ui && \
+      chmod 0644 /certs/readers/core/*.crt /certs/readers/sensor-net/*.crt /certs/readers/sensor-infra/*.crt /certs/readers/ui/*.crt && \
+      chmod 0600 /certs/readers/core/*.p12 /certs/readers/sensor-net/*.key /certs/readers/sensor-infra/*.key /certs/readers/ui/*.key"
+}
+
+
 sync_reader_projections() {
-  local tmp host_uid host_gid
+  local tmp host_uid host_gid bak retired rc=0
   injected_fail "project" || return 1
 
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/platform-dev-cert-readers.XXXXXX")" || return 1
+  bak=""
+  retired=""
   host_uid="$(id -u)"
   host_gid="$(id -g)"
 
@@ -427,32 +605,80 @@ sync_reader_projections() {
     return 1
   fi
 
-  # Default: host-owned projections with least-privilege modes (no daemon required).
-  # Optional Docker remap is admitted only when PLATFORM_DEV_CERT_ALLOW_DOCKER=1.
-  if [[ "${ALLOW_DOCKER}" == "1" ]]; then
-    if ! docker run --rm \
-      -v "${tmp}:/stage:ro" \
-      -v "${CERT_DIR}:/certs" \
-      alpine:3.20 \
-      sh -c "rm -rf /certs/readers && mkdir -p /certs/readers && cp -a /stage/. /certs/readers/ && \
-        chown -R ${READER_UID}:${READER_GID} /certs/readers/core /certs/readers/sensor-net /certs/readers/sensor-infra && \
-        chown -R ${host_uid}:${host_gid} /certs/readers/ui && \
-        chmod 0755 /certs/readers /certs/readers/core /certs/readers/sensor-net /certs/readers/sensor-infra /certs/readers/ui && \
-        chmod 0644 /certs/readers/core/*.crt /certs/readers/sensor-net/*.crt /certs/readers/sensor-infra/*.crt /certs/readers/ui/*.crt && \
-        chmod 0600 /certs/readers/core/*.p12 /certs/readers/sensor-net/*.key /certs/readers/sensor-infra/*.key /certs/readers/ui/*.key"; then
-      rm -rf "${tmp}"
-      err "failed to publish reader projections via Docker"
-      return 1
-    fi
-  else
-    rm -rf "${READERS_DIR}"
-    if ! mv "${tmp}" "${READERS_DIR}"; then
-      err "failed to publish reader projections"
+  # Snapshot prior projections before any destructive swap.
+  if [[ -d "${READERS_DIR}" ]]; then
+    bak="$(mktemp -d "${TMPDIR:-/tmp}/platform-dev-cert-readers-bak.XXXXXX")" || {
       rm -rf "${tmp}"
       return 1
+    }
+    if ! docker_copy_tree "${READERS_DIR}" "${bak}" 1; then
+      err "unable to snapshot existing reader projections before refresh"
+      rm -rf "${tmp}" "${bak}"
+      return 1
     fi
-    tmp=""
   fi
+
+  # Retire previous tree aside (restorable) before promoting the replacement.
+  if [[ -d "${READERS_DIR}" ]]; then
+    retired="${READERS_DIR}.retiring.$$"
+    rm -rf "${retired}"
+    if ! mv "${READERS_DIR}" "${retired}"; then
+      err "failed to retire previous reader projections"
+      rm -rf "${tmp}" "${bak}"
+      return 1
+    fi
+  fi
+
+  # Command-boundary fault after previous implementation would have removed the old set.
+  if ! injected_fail "project:after-retire"; then
+    rc=73
+  fi
+
+  if (( rc == 0 )); then
+    if ! docker_publish_readers_from "${tmp}"; then
+      err "failed to publish reader projections"
+      rc=1
+    else
+      rm -rf "${tmp}"
+      tmp=""
+    fi
+  fi
+
+  if (( rc != 0 )); then
+    [[ -n "${tmp}" ]] && rm -rf "${tmp}"
+    # Restore prior usable projections when promotion fails after retire.
+    if [[ -n "${bak}" && -d "${bak}" ]]; then
+      if docker_publish_readers_from "${bak}"; then
+        err "reader projection refresh failed; previous usable projections restored"
+      else
+        err "CRITICAL: reader projection refresh failed and restore from backup also failed"
+        if [[ -n "${retired}" && -d "${retired}" ]]; then
+          docker_publish_readers_from "${retired}" || true
+          retired=""
+        fi
+      fi
+    elif [[ -n "${retired}" && -d "${retired}" ]]; then
+      rm -rf "${READERS_DIR}"
+      if mv "${retired}" "${READERS_DIR}"; then
+        err "reader projection refresh failed; previous usable projections restored"
+        retired=""
+      else
+        err "CRITICAL: reader projection refresh failed and retire-restore also failed"
+      fi
+    else
+      err "reader projection refresh failed; no prior usable projections existed"
+    fi
+    if [[ -n "${retired}" && -d "${retired}" ]]; then
+      docker run --rm -v "$(dirname "${retired}"):/parent" alpine:3.20 rm -rf "/parent/$(basename "${retired}")" >/dev/null 2>&1 || rm -rf "${retired}" || true
+    fi
+    [[ -n "${bak}" ]] && rm -rf "${bak}"
+    return "${rc}"
+  fi
+
+  if [[ -n "${retired}" && -d "${retired}" ]]; then
+    docker run --rm -v "$(dirname "${retired}"):/parent" alpine:3.20 rm -rf "/parent/$(basename "${retired}")" >/dev/null 2>&1 || rm -rf "${retired}" || true
+  fi
+  [[ -n "${bak}" ]] && rm -rf "${bak}"
   [[ -n "${tmp}" ]] && rm -rf "${tmp}"
   return 0
 }
@@ -517,14 +743,7 @@ EOF
     -passout "pass:${KEYSTORE_PASS}" \
     2>/dev/null || return 1
 
-  # OpenSSL-only truststore (no Docker/keytool required). Validated by fingerprint binding.
-  run_or_fail "failed creating core-truststore.p12" openssl pkcs12 -export \
-    -nokeys \
-    -in "${out}/ca.crt" \
-    -out "${out}/core-truststore.p12" \
-    -name platform-root-ca \
-    -passout "pass:${TRUSTSTORE_PASS}" \
-    2>/dev/null || return 1
+  create_java_truststore "${out}" || return 1
 
   log "--> [4/6] Generating Network Sensor mTLS Client Certificate..."
   run_or_fail "failed creating sensor-net CSR" openssl req -new -newkey rsa:2048 -nodes \
@@ -689,7 +908,7 @@ publish_from_stage() {
 }
 
 preserve_existing() {
-  local before after
+  local before after readers_bak=""
 
   assert_all_canonical_paths_safe || return 1
   before="$(canonical_hash_in "${CERT_DIR}")"
@@ -700,7 +919,27 @@ preserve_existing() {
     return 1
   fi
   apply_canonical_modes || return 1
-  sync_reader_projections || return 1
+  # Ordinary refresh must retain prior usable projections if promotion fails.
+  if [[ -d "${READERS_DIR}" ]]; then
+    readers_bak="$(mktemp -d "${TMPDIR:-/tmp}/platform-dev-pki-readers-preserve.XXXXXX")" || return 1
+    if ! docker_copy_tree "${READERS_DIR}" "${readers_bak}" 1; then
+      err "unable to snapshot reader projections before ordinary refresh"
+      rm -rf "${readers_bak}"
+      return 1
+    fi
+  fi
+  if ! sync_reader_projections; then
+    if [[ -n "${readers_bak}" ]]; then
+      if docker_publish_readers_from "${readers_bak}"; then
+        err "ordinary reader refresh failed; previous usable projections restored"
+      else
+        err "CRITICAL: ordinary reader refresh failed and restore also failed"
+      fi
+      rm -rf "${readers_bak}"
+    fi
+    return 1
+  fi
+  [[ -n "${readers_bak}" ]] && rm -rf "${readers_bak}"
 
   after="$(canonical_hash_in "${CERT_DIR}")"
   if [[ "${before}" != "${after}" ]]; then
@@ -708,11 +947,11 @@ preserve_existing() {
     return 1
   fi
   # Reader projections are refreshed from canonical bytes; content must match sources.
-  cmp -s "${CERT_DIR}/ca.crt" "${READERS_DIR}/ui/ca.crt" || {
+  cmp_reader_to_canonical "${CERT_DIR}/ca.crt" "${READERS_DIR}/ui/ca.crt" || {
     err "reader projection ui/ca.crt drifted from canonical"
     return 1
   }
-  cmp -s "${CERT_DIR}/core-keystore.p12" "${READERS_DIR}/core/core-keystore.p12" || {
+  cmp_reader_to_canonical "${CERT_DIR}/core-keystore.p12" "${READERS_DIR}/core/core-keystore.p12" || {
     err "reader projection core-keystore.p12 drifted from canonical"
     return 1
   }
