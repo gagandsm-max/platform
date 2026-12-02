@@ -358,14 +358,34 @@ public class IngestionValidator {
             int initialCount = numericResults.size() + counterResults.size();
             long sequence = recordNode.path("sequence").asLong(0);
 
-            // P0-3: Fail closed on non-numeric telemetry / unsupported record types
+            // P0-3: Fail closed on non-numeric telemetry / unsupported record types.
+            // Sensor ClassFlow/ClassSyslog durable records use spool class FLOW/SYSLOG with
+            // protocol-specific type names (e.g. NETFLOW_V5_PACKET). Reject both the class
+            // and known type discriminators until a typed event acceptance contract is admitted.
+            String recordClass = recordNode.path("class").asText("").trim().toUpperCase();
             String recordType = recordNode.path("type").asText("").trim().toUpperCase();
-            if ("STATE".equals(recordType) || "EVENT".equals(recordType) || "TRAP".equals(recordType)
-                    || "SYSLOG".equals(recordType) || "FLOW".equals(recordType)) {
+            if ("FLOW".equals(recordClass) || "SYSLOG".equals(recordClass)
+                    || "STATE".equals(recordType) || "EVENT".equals(recordType) || "TRAP".equals(recordType)
+                    || "SYSLOG".equals(recordType) || "FLOW".equals(recordType)
+                    || "SYSLOG_EVENT".equals(recordType)
+                    || "NETFLOW_V5_PACKET".equals(recordType) || "NETFLOW_V9_PACKET".equals(recordType)
+                    || "IPFIX_PACKET".equals(recordType) || "SFLOW_V5_PACKET".equals(recordType)
+                    || "FLOW_QUARANTINE_UNBOUND".equals(recordType)
+                    || "FLOW_QUARANTINE_AMBIGUOUS".equals(recordType)
+                    || "SNMP_V2C_TRAP".equals(recordType)
+                    || "SNMP_TRAP_QUARANTINE_UNBOUND".equals(recordType)
+                    || "SNMP_TRAP_QUARANTINE_AMBIGUOUS".equals(recordType)
+                    || "SYSLOG_QUARANTINE_UNBOUND".equals(recordType)
+                    || "SYSLOG_QUARANTINE_AMBIGUOUS".equals(recordType)
+                    // RoleSynthetic durable observations remain fail-closed on the numeric path
+                    // until Issue #208 typed contracts. ICMP keeps Issue #218 characterization
+                    // deeper in the envelope path (do not short-circuit that oracle here).
+                    || "SYNTHETIC_OBSERVATION_V1".equals(recordType)) {
+                String rejected = !recordClass.isEmpty() ? recordClass + "/" + recordType : recordType;
                 throw new IngestionException(
                         HttpStatus.BAD_REQUEST,
                         "ERR_UNSUPPORTED_RECORD_TYPE",
-                        "Record sequence " + sequence + " contains unsupported record type: " + recordType
+                        "Record sequence " + sequence + " contains unsupported record type: " + rejected
                 );
             }
 

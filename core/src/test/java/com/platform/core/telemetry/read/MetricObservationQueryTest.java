@@ -40,6 +40,89 @@ class MetricObservationQueryTest {
     }
 
     @Test
+    void acceptsAgentNetworkRxBytesCounter64() {
+        MetricObservationQuery query = MetricObservationQuery.parse(
+                TENANT, ENTITY, "system.network.rx.bytes", "COUNTER64",
+                Instant.parse("2026-10-16T00:00:00Z"),
+                Instant.parse("2026-10-16T01:00:00Z"),
+                10
+        );
+        assertEquals("system.network.rx.bytes", query.selector().metricId());
+        assertEquals(MetricValueKind.COUNTER64, query.selector().valueKind());
+    }
+
+    @Test
+    void acceptsAgentDiskWriteBytesCounter64() {
+        MetricObservationQuery query = MetricObservationQuery.parse(
+                TENANT, ENTITY, "system.disk.write.bytes", "COUNTER64",
+                Instant.parse("2026-10-16T00:00:00Z"),
+                Instant.parse("2026-10-16T01:00:00Z"),
+                10
+        );
+        assertEquals(MetricValueKind.COUNTER64, query.selector().valueKind());
+    }
+
+    @Test
+    void acceptsAgentNetworkTxAndDiskReadCounter64() {
+        MetricObservationQuery tx = MetricObservationQuery.parse(
+                TENANT, ENTITY, "system.network.tx.bytes", "COUNTER64",
+                Instant.parse("2026-10-16T00:00:00Z"),
+                Instant.parse("2026-10-16T01:00:00Z"),
+                10
+        );
+        assertEquals("system.network.tx.bytes", tx.selector().metricId());
+        assertEquals(MetricValueKind.COUNTER64, tx.selector().valueKind());
+        MetricObservationQuery diskRead = MetricObservationQuery.parse(
+                TENANT, ENTITY, "system.disk.read.bytes", "COUNTER64",
+                Instant.parse("2026-10-16T00:00:00Z"),
+                Instant.parse("2026-10-16T01:00:00Z"),
+                10
+        );
+        assertEquals("system.disk.read.bytes", diskRead.selector().metricId());
+        assertEquals(MetricValueKind.COUNTER64, diskRead.selector().valueKind());
+    }
+
+    @Test
+    void acceptsAgentThermalAndFilesystemNumericKeys() {
+        MetricObservationQuery thermal = MetricObservationQuery.parse(
+                TENANT, ENTITY, "system.thermal.zone.temp_c", "NUMERIC",
+                Instant.parse("2026-10-16T00:00:00Z"),
+                Instant.parse("2026-10-16T01:00:00Z"),
+                10
+        );
+        assertEquals("system.thermal.zone.temp_c", thermal.selector().metricId());
+        MetricObservationQuery fs = MetricObservationQuery.parse(
+                TENANT, ENTITY, "system.filesystem.utilization", "NUMERIC",
+                Instant.parse("2026-10-16T00:00:00Z"),
+                Instant.parse("2026-10-16T01:00:00Z"),
+                10
+        );
+        assertEquals("system.filesystem.utilization", fs.selector().metricId());
+    }
+
+    @Test
+    void rejectsAgentNetworkRxBytesQueriedAsNumeric() {
+        DomainException ex = assertThrows(DomainException.class, () -> MetricObservationQuery.parse(
+                TENANT, ENTITY, "system.network.rx.bytes", "NUMERIC",
+                Instant.parse("2026-10-16T00:00:00Z"),
+                Instant.parse("2026-10-16T01:00:00Z"),
+                null
+        ));
+        assertEquals("VALIDATION_FAILED", ex.getCode());
+    }
+
+    @Test
+    void rejectsNetworkAliasNetRxBytes() {
+        DomainException ex = assertThrows(DomainException.class, () -> MetricObservationQuery.parse(
+                TENANT, ENTITY, "net.rx.bytes", "COUNTER64",
+                Instant.parse("2026-10-16T00:00:00Z"),
+                Instant.parse("2026-10-16T01:00:00Z"),
+                null
+        ));
+        assertEquals("VALIDATION_FAILED", ex.getCode());
+    }
+
+    @Test
     void acceptsFullArcSnmpIfOperStatusWithBoundedInstance() {
         MetricObservationQuery query = MetricObservationQuery.parse(
                 TENANT, ENTITY, ".1.3.6.1.2.1.2.2.1.8.1", "NUMERIC",
