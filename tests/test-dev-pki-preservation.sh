@@ -989,6 +989,75 @@ AFTER_R05_READERS="$(readers_inventory "${R05_CERT}/readers")"
 [[ "${BEFORE_R05_READERS}" == "${AFTER_R05_READERS}" ]] || fail "r05: restored reader hashes differ from prior state"
 pass "r05: successful restore verifies complete prior-state integrity before bak discard"
 
+# R05N: negative integrity control — corrupted restored readers must fail verify and retain bak.
+R05N="${WORK}/r05-verify-negative"
+reclaim_tree "${R05N}"; rm -rf "${R05N}"
+mkdir -p "${R05N}/scripts" "${R05N}/deploy/docker/certs"
+cp "${FIXTURE}/scripts/generate-dev-certs.sh" "${R05N}/scripts/"
+copy_canonical "${R05N}/deploy/docker/certs"
+PLATFORM_DEV_CERT_DIR="${R05N}/deploy/docker/certs" "${GEN[@]}" \
+  bash "${R05N}/scripts/generate-dev-certs.sh" >"${WORK}/r05n-seed.log" 2>&1 \
+  || { tail -n 40 "${WORK}/r05n-seed.log"; fail "r05n seed failed"; }
+R05N_CERT="${R05N}/deploy/docker/certs"
+if PLATFORM_DEV_CERTS_FAIL_AT="project:after-retire,readers-verify-corrupt" \
+  PLATFORM_DEV_CERT_DIR="${R05N_CERT}" "${GEN[@]}" \
+  bash "${R05N}/scripts/generate-dev-certs.sh" >"${WORK}/r05n.log" 2>&1; then
+  fail "r05n: expected failure when restored readers fail integrity verify"
+fi
+grep -F "injected failure at project:after-retire" "${WORK}/r05n.log" \
+  || fail "r05n: project:after-retire failpoint not reached"
+grep -F "injected failure at readers-verify-corrupt" "${WORK}/r05n.log" \
+  || fail "r05n: readers-verify-corrupt failpoint not reached"
+grep -Eqi 'restored reader bytes mismatch' "${WORK}/r05n.log" \
+  || fail "r05n: integrity mismatch evidence missing"
+grep -Eqi 'CRITICAL: ordinary reader refresh failed and restore also failed' "${WORK}/r05n.log" \
+  || fail "r05n: CRITICAL unsuccessful recovery missing"
+grep -Eqi 'previous usable projections restored' "${WORK}/r05n.log" \
+  && fail "r05n: false successful-restore message"
+grep -Eqi 'recovery backup retained at ' "${WORK}/r05n.log" \
+  || fail "r05n: recovery backup must be retained after verify failure"
+R05N_BAK="$(sed -n 's/.*recovery backup retained at //p' "${WORK}/r05n.log" | awk '{print $1}' | tail -n1)"
+[[ -n "${R05N_BAK}" && -d "${R05N_BAK}" ]] || fail "r05n: recovery backup directory not retained"
+[[ -f "${R05N_BAK}/core/ca.crt" ]] || fail "r05n: retained bak missing intended inventory file"
+docker run --rm -v "$(dirname "${R05N_BAK}"):/parent" alpine:3.20 \
+  rm -rf "/parent/$(basename "${R05N_BAK}")" >/dev/null 2>&1 || rm -rf "${R05N_BAK}" || true
+pass "r05n: failed integrity verify retains bak and reports unsuccessful recovery"
+
+# R05I: missing intended restored inventory must fail verify and retain bak.
+R05I="${WORK}/r05-incomplete-inventory"
+reclaim_tree "${R05I}"; rm -rf "${R05I}"
+mkdir -p "${R05I}/scripts" "${R05I}/deploy/docker/certs"
+cp "${FIXTURE}/scripts/generate-dev-certs.sh" "${R05I}/scripts/"
+copy_canonical "${R05I}/deploy/docker/certs"
+PLATFORM_DEV_CERT_DIR="${R05I}/deploy/docker/certs" "${GEN[@]}" \
+  bash "${R05I}/scripts/generate-dev-certs.sh" >"${WORK}/r05i-seed.log" 2>&1 \
+  || { tail -n 40 "${WORK}/r05i-seed.log"; fail "r05i seed failed"; }
+R05I_CERT="${R05I}/deploy/docker/certs"
+if PLATFORM_DEV_CERTS_FAIL_AT="project:after-retire,readers-live-strip" \
+  PLATFORM_DEV_CERT_DIR="${R05I_CERT}" "${GEN[@]}" \
+  bash "${R05I}/scripts/generate-dev-certs.sh" >"${WORK}/r05i.log" 2>&1; then
+  fail "r05i: expected failure when restored inventory is incomplete"
+fi
+grep -F "injected failure at project:after-retire" "${WORK}/r05i.log" \
+  || fail "r05i: project:after-retire failpoint not reached"
+grep -F "injected failure at readers-live-strip" "${WORK}/r05i.log" \
+  || fail "r05i: readers-live-strip failpoint not reached"
+grep -Eqi 'restored readers missing intended' "${WORK}/r05i.log" \
+  || fail "r05i: incomplete inventory refusal missing"
+grep -Eqi 'CRITICAL: ordinary reader refresh failed and restore also failed' "${WORK}/r05i.log" \
+  || fail "r05i: CRITICAL unsuccessful recovery missing"
+grep -Eqi 'previous usable projections restored' "${WORK}/r05i.log" \
+  && fail "r05i: false successful-restore message"
+grep -Eqi 'recovery backup retained at ' "${WORK}/r05i.log" \
+  || fail "r05i: recovery backup must be retained after inventory verify failure"
+R05I_BAK="$(sed -n 's/.*recovery backup retained at //p' "${WORK}/r05i.log" | awk '{print $1}' | tail -n1)"
+[[ -n "${R05I_BAK}" && -d "${R05I_BAK}" ]] || fail "r05i: recovery backup directory not retained"
+[[ -f "${R05I_BAK}/core/core-truststore.p12" ]] \
+  || fail "r05i: retained bak lost protected inventory while live strip failed verify"
+docker run --rm -v "$(dirname "${R05I_BAK}"):/parent" alpine:3.20 \
+  rm -rf "/parent/$(basename "${R05I_BAK}")" >/dev/null 2>&1 || rm -rf "${R05I_BAK}" || true
+pass "r05i: incomplete restored inventory fails verify and retains bak"
+
 # ---------------------------------------------------------------------------
 # 10) Symlink canonical path rejected without outside chmod
 # ---------------------------------------------------------------------------

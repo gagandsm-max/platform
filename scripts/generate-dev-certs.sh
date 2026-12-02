@@ -19,7 +19,8 @@ PREPARATION_ONLY="${PLATFORM_DEV_PKI_PREPARATION_ONLY:-0}"
 READER_UID="${PLATFORM_DEV_CERT_READER_UID:-100}"
 READER_GID="${PLATFORM_DEV_CERT_READER_GID:-101}"
 KEYTOOL_IMAGE="${PLATFORM_DEV_CERT_KEYTOOL_IMAGE:-eclipse-temurin:21-jre-alpine}"
-# Test-only fault injection: publish:NAME / generate:after-ca / project / project:after-retire / restore / readers-restore
+# Test-only fault injection: publish:NAME / generate:after-ca / project /
+# project:after-retire / restore / readers-restore / readers-verify-corrupt
 FAIL_AT="${PLATFORM_DEV_CERTS_FAIL_AT:-}"
 
 KEYSTORE_PASS="${PLATFORM_DEV_KEYSTORE_PASS:-platform_dev_keystore_pass}"
@@ -34,6 +35,24 @@ CANONICAL_FILES=(
   sensor-infra.crt sensor-infra.key
   untrusted-ca.crt untrusted-ca.key
   untrusted-client.crt untrusted-client.key
+)
+
+# Intended reader projection inventory (must match sync_reader_projections staging).
+EXPECTED_READER_REL_PATHS=(
+  core/ca.crt
+  core/core-keystore.p12
+  core/core-truststore.p12
+  core/sensor-net.crt
+  core/sensor-infra.crt
+  ui/platform-dev.crt
+  ui/platform-dev.key
+  ui/ca.crt
+  sensor-net/sensor-net.crt
+  sensor-net/sensor-net.key
+  sensor-net/ca.crt
+  sensor-infra/sensor-infra.crt
+  sensor-infra/sensor-infra.key
+  sensor-infra/ca.crt
 )
 
 PRIVATE_FILES=(
@@ -160,10 +179,16 @@ count_present() {
 
 canonical_hash_in() {
   local dir="$1"
+  local name
+  for name in "${CANONICAL_FILES[@]}"; do
+    if [[ ! -f "${dir}/${name}" ]]; then
+      err "canonical inventory incomplete in ${dir}: missing ${name}"
+      return 1
+    fi
+  done
   (
     cd "${dir}"
     printf '%s\n' "${CANONICAL_FILES[@]}" | LC_ALL=C sort | while read -r name; do
-      [[ -f "${name}" ]] || continue
       sha256sum "${name}"
     done
   )
@@ -500,9 +525,14 @@ snapshot_usable_state() {
 
 verify_canonical_matches_backup() {
   local bak="$1"
-  local name before after
+  local before after
+  # Fail closed when inventory or hashing cannot be established.
   before="$(canonical_hash_in "${bak}")" || return 1
   after="$(canonical_hash_in "${CERT_DIR}")" || return 1
+  if [[ -z "${before}" || -z "${after}" ]]; then
+    err "restored canonical verification unavailable"
+    return 1
+  fi
   if [[ "${before}" != "${after}" ]]; then
     err "restored canonical PKI bytes do not match recovery backup"
     return 1
@@ -516,31 +546,86 @@ verify_canonical_matches_backup() {
 
 verify_readers_match_backup() {
   local bak="$1"
-  local rel
+  local rel expected live_count=0 bak_count=0
   if [[ ! -d "${bak}" ]]; then
     err "reader recovery backup missing for verification"
     return 1
   fi
-  # Compare every backed-up projection file to the live readers tree.
-  while IFS= read -r -d '' rel; do
-    rel="${rel#./}"
-    [[ -n "${rel}" ]] || continue
-    if [[ ! -f "${READERS_DIR}/${rel}" ]]; then
-      err "restored readers missing ${rel}"
+  if [[ ! -d "${READERS_DIR}" ]]; then
+    err "restored readers tree missing for verification"
+    return 1
+  fi
+
+  # Intended inventory must exist in both bak and live (rejects empty/partial bak).
+  for expected in "${EXPECTED_READER_REL_PATHS[@]}"; do
+    if [[ ! -f "${bak}/${expected}" ]]; then
+      err "reader recovery backup incomplete: missing ${expected}"
+      return 1
+    fi
+    if [[ ! -f "${READERS_DIR}/${expected}" ]]; then
+      err "restored readers missing intended ${expected}"
       return 1
     fi
     if [[ "${PREPARATION_ONLY}" == "1" ]]; then
-      cmp -s "${bak}/${rel}" "${READERS_DIR}/${rel}" || {
-        err "restored reader bytes mismatch for ${rel}"
+      cmp -s "${bak}/${expected}" "${READERS_DIR}/${expected}" || {
+        err "restored reader bytes mismatch for ${expected}"
         return 1
       }
     else
-      docker run --rm         -v "${bak}/${rel}:/a:ro"         -v "${READERS_DIR}/${rel}:/b:ro"         alpine:3.20         cmp -s /a /b || {
-          err "restored reader bytes mismatch for ${rel}"
+      docker run --rm \
+        -v "${bak}/${expected}:/a:ro" \
+        -v "${READERS_DIR}/${expected}:/b:ro" \
+        alpine:3.20 \
+        cmp -s /a /b || {
+          err "restored reader bytes mismatch for ${expected}"
           return 1
         }
     fi
+  done
+
+  # Reject unexpected live files and require bak inventory to match intended set.
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    [[ -n "${rel}" ]] || continue
+    bak_count=$((bak_count + 1))
+    local found=0
+    for expected in "${EXPECTED_READER_REL_PATHS[@]}"; do
+      if [[ "${rel}" == "${expected}" ]]; then
+        found=1
+        break
+      fi
+    done
+    if (( found == 0 )); then
+      err "reader recovery backup contains unexpected ${rel}"
+      return 1
+    fi
   done < <(cd "${bak}" && find . -type f -print0 | LC_ALL=C sort -z)
+
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    [[ -n "${rel}" ]] || continue
+    live_count=$((live_count + 1))
+    local found=0
+    for expected in "${EXPECTED_READER_REL_PATHS[@]}"; do
+      if [[ "${rel}" == "${expected}" ]]; then
+        found=1
+        break
+      fi
+    done
+    if (( found == 0 )); then
+      err "restored readers contain unexpected ${rel}"
+      return 1
+    fi
+    if [[ ! -f "${bak}/${rel}" ]]; then
+      err "restored readers have ${rel} absent from recovery backup"
+      return 1
+    fi
+  done < <(cd "${READERS_DIR}" && find . -type f -print0 | LC_ALL=C sort -z)
+
+  if (( bak_count != ${#EXPECTED_READER_REL_PATHS[@]} || live_count != ${#EXPECTED_READER_REL_PATHS[@]} )); then
+    err "restored reader inventory count mismatch (bak=${bak_count} live=${live_count} expected=${#EXPECTED_READER_REL_PATHS[@]})"
+    return 1
+  fi
   return 0
 }
 
@@ -548,6 +633,25 @@ restore_readers_from_backup() {
   local bak="$1"
   injected_fail "readers-restore" || return 1
   docker_publish_readers_from "${bak}" || return 1
+  # Test-only negative controls exercised after publish and before integrity verify.
+  if [[ -n "${FAIL_AT}" && ",${FAIL_AT}," == *",readers-verify-corrupt,"* ]]; then
+    err "injected failure at readers-verify-corrupt"
+    if [[ "${PREPARATION_ONLY}" == "1" ]]; then
+      printf 'x' >> "${READERS_DIR}/core/ca.crt" || true
+    else
+      docker run --rm -v "${READERS_DIR}:/r" alpine:3.20 \
+        sh -c 'printf x >> /r/core/ca.crt' >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ -n "${FAIL_AT}" && ",${FAIL_AT}," == *",readers-live-strip,"* ]]; then
+    err "injected failure at readers-live-strip"
+    if [[ "${PREPARATION_ONLY}" == "1" ]]; then
+      rm -f "${READERS_DIR}/core/core-truststore.p12" || true
+    else
+      docker run --rm -v "${READERS_DIR}:/r" alpine:3.20 \
+        rm -f /r/core/core-truststore.p12 >/dev/null 2>&1 || true
+    fi
+  fi
   verify_readers_match_backup "${bak}" || return 1
   return 0
 }
@@ -1043,7 +1147,7 @@ preserve_existing() {
   local before after readers_bak=""
 
   assert_all_canonical_paths_safe || return 1
-  before="$(canonical_hash_in "${CERT_DIR}")"
+  before="$(canonical_hash_in "${CERT_DIR}")" || return 1
 
   if ! validate_pki_dir "${CERT_DIR}"; then
     err "existing development PKI is partial, mismatched, expired, or invalid"
@@ -1075,7 +1179,7 @@ preserve_existing() {
   fi
   [[ -n "${readers_bak}" ]] && rm -rf "${readers_bak}"
 
-  after="$(canonical_hash_in "${CERT_DIR}")"
+  after="$(canonical_hash_in "${CERT_DIR}")" || return 1
   if [[ "${before}" != "${after}" ]]; then
     err "internal error: preserve path mutated canonical PKI bytes"
     return 1
