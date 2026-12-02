@@ -49,8 +49,30 @@ public interface AgentIngressWatermarkStore {
     boolean terminalReplayMatchesRecord(UUID tenantId, String sensorId,
             UUID dispositionId, AgentIngressRecord record);
 
+    /**
+     * Authority checkpoint after validation. {@code counterObservations} carry exact Counter64
+     * values that must participate in the canonical digest and Kafka publication batch.
+     */
     record AuthorityCheckpoint(List<CanonicalObservation> observations,
-            List<PendingCanonicalBindingV1> bindings, String canonicalBatchSha256) {}
+            List<com.platform.core.ingestion.dto.CanonicalCounterObservation> counterObservations,
+            List<PendingCanonicalBindingV1> bindings, String canonicalBatchSha256) {
+        public AuthorityCheckpoint {
+            observations = observations == null ? List.of() : List.copyOf(observations);
+            counterObservations = counterObservations == null
+                    ? List.of() : List.copyOf(counterObservations);
+            bindings = bindings == null ? List.of() : List.copyOf(bindings);
+        }
+
+        /** Numeric-only checkpoint (pre-Counter64 Agent path callers). */
+        public AuthorityCheckpoint(List<CanonicalObservation> observations,
+                List<PendingCanonicalBindingV1> bindings, String canonicalBatchSha256) {
+            this(observations, List.of(), bindings, canonicalBatchSha256);
+        }
+
+        public boolean hasCanonicalObservations() {
+            return !observations.isEmpty() || !counterObservations.isEmpty();
+        }
+    }
 
     /** Validate and persist all authority evidence in one exact-reservation transaction. */
     default AuthorityCheckpoint checkpointAuthority(UUID tenantId, String sensorId, String streamId,

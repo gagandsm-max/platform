@@ -148,19 +148,29 @@ public class AgentIngestionService {
         boolean legacyPending = "LEGACY_UNKNOWN".equals(reservation.pendingAuthorityState());
         boolean validatedPending = "AUTHORITY_VALIDATED".equals(reservation.pendingAuthorityState());
         List<CanonicalObservation> observations;
+        List<com.platform.core.ingestion.dto.CanonicalCounterObservation> counterObservations;
         try {
             if (validatedPending) {
-                observations = validator.extractValidatedSnapshot(request, scope, reservation.pendingBindings());
-                if (reservation.pendingCanonicalBatchSha256() == null
-                        || !reservation.pendingCanonicalBatchSha256().equals(
-                                CanonicalBindingDigest.combine(scope.tenantId(), scope.sensorId(),
-                                        reservation.pendingReservationId(),
-                                        validator.canonicalBatchDigest(observations),
-                                        reservation.pendingBindings()))) {
-                    throw new IngestionException(HttpStatus.SERVICE_UNAVAILABLE,
-                            "ERR_AGENT_CANONICAL_DIGEST_MISMATCH",
-                            "Validated canonical batch digest does not match the pending authority checkpoint");
+                // reserveBatchWithBody already proved the exact immutable request and
+                // reservation; extraction uses only its persisted canonical bindings.
+                // Select the old numeric effect only by complete checkpoint equality,
+                // never merely because current label validation/digest failed.
+                AgentIngestionValidator.ValidatedBatch validated =
+                        validator.extractLegacyValidatedBatch(request, scope, reservation.pendingBindings());
+                boolean legacyNumericMatch = validated.counterObservations().isEmpty()
+                        && matchesValidatedCheckpoint(scope, reservation, validated);
+                if (!legacyNumericMatch) {
+                    validated = validator.extractValidatedBatch(request, scope, reservation.pendingBindings());
+                    if (!matchesValidatedCheckpoint(scope, reservation, validated)) {
+                        throw new IngestionException(HttpStatus.SERVICE_UNAVAILABLE,
+                                "ERR_AGENT_CANONICAL_DIGEST_MISMATCH",
+                                "Validated canonical batch digest does not match the pending authority checkpoint");
+                    }
                 }
+                // If legacy matched, publish exactly that label-free numeric effect.
+                // A historical numeric digest can never authorize added Counter64 rows.
+                observations = validated.observations();
+                counterObservations = validated.counterObservations();
             } else {
                 AgentIngressWatermarkStore.AuthorityCheckpoint checkpoint =
                         watermarkStore.checkpointAuthority(scope.tenantId(), scope.sensorId(),
@@ -171,14 +181,16 @@ public class AgentIngestionService {
                             AgentIngestionValidator.ValidatedBatch validated = legacyPending
                                     ? validator.validateLegacyAndSnapshot(request, scope)
                                     : validator.validateAndSnapshot(request, scope);
-                            if (validated.observations().isEmpty()) {
+                            if (!validated.hasCanonicalObservations()) {
                                 throw new IngestionException(HttpStatus.BAD_REQUEST,
                                         "ERR_NO_CANONICAL_OBSERVATIONS",
                                         "Batch contains zero supported canonical numeric observations");
                             }
                             return new AgentIngressWatermarkStore.AuthorityCheckpoint(
-                                    validated.observations(), validated.bindings(),
-                                    validator.canonicalBatchDigest(validated.observations()));
+                                    validated.observations(), validated.counterObservations(),
+                                    validated.bindings(),
+                                    validator.canonicalBatchDigest(validated.observations(),
+                                            validated.counterObservations()));
                         });
                 if (checkpoint == null) {
                     throw new IngestionException(HttpStatus.SERVICE_UNAVAILABLE,
@@ -186,6 +198,7 @@ public class AgentIngestionService {
                             "Agent-ingress authority checkpoint is unconfirmed; retain and retry exact batch");
                 }
                 observations = checkpoint.observations();
+                counterObservations = checkpoint.counterObservations();
             }
         } catch (IngestionException validationFailure) {
             if ("ERR_AGENT_AUTHORITY_CHECKPOINT_UNCERTAIN".equals(validationFailure.getCode())) {
@@ -259,7 +272,9 @@ public class AgentIngestionService {
         long epoch = claim.publisherEpoch();
         try {
             // At-least-once across Kafka+PG (not XA); Sensor retries on missing ACK.
-            kafkaProducer.publishBatchTransactionally(TelemetryObservationBatch.ofNumeric(observations));
+            // Exact Counter64 rides the same transactional publish as numeric gauges.
+            kafkaProducer.publishBatchTransactionally(
+                    new TelemetryObservationBatch(observations, counterObservations));
             watermarkStore.finalizeReservedBatch(
                     scope.tenantId(),
                     scope.sensorId(),
@@ -306,6 +321,16 @@ public class AgentIngestionService {
         long acceptedThrough = reservation.ackedThroughSequence() == request.firstIngressSequence() - 1
                 ? request.lastIngressSequence() : reservation.ackedThroughSequence();
         return acceptedResponse(scope, request, acceptedThrough);
+    }
+
+    private boolean matchesValidatedCheckpoint(SensorScope scope, ReplayReservation reservation,
+            AgentIngestionValidator.ValidatedBatch batch) {
+        return reservation.pendingCanonicalBatchSha256() != null
+                && reservation.pendingCanonicalBatchSha256().equals(
+                        CanonicalBindingDigest.combine(scope.tenantId(), scope.sensorId(),
+                                reservation.pendingReservationId(),
+                                validator.canonicalBatchDigest(batch.observations(), batch.counterObservations()),
+                                reservation.pendingBindings()));
     }
 
     private static AgentTelemetryAckResponse acceptedResponse(SensorScope scope,

@@ -53,6 +53,7 @@ class AgentIngestionServiceTest {
                 anyLong(), anyString(), anyString(), anyString(), anyString(), any(), any()))
                 .thenAnswer(call -> ((Supplier<AgentIngressWatermarkStore.AuthorityCheckpoint>) call.getArgument(10)).get());
         when(validator.canonicalBatchDigest(anyList())).thenReturn("d".repeat(64));
+        when(validator.canonicalBatchDigest(anyList(), anyList())).thenReturn("d".repeat(64));
         when(watermarkStore.reserveBatchWithBody(
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString(), anyString(), anyString()))
                 .thenReturn(ReplayReservation.reserved(0, PENDING_ID));
@@ -95,7 +96,10 @@ class AgentIngestionServiceTest {
                         "AUTHORITY_VALIDATED", List.of(binding(8)),
                         CanonicalBindingDigest.combine(tenantId, "sensor-infra-01", PENDING_ID,
                                 "d".repeat(64), List.of(binding(8)))));
-        when(validator.extractValidatedSnapshot(request, scope, List.of(binding(8)))).thenReturn(obs());
+        when(validator.extractLegacyValidatedBatch(request, scope, List.of(binding(8))))
+                .thenReturn(new AgentIngestionValidator.ValidatedBatch(obs(), List.of(binding(8))));
+        when(validator.extractValidatedBatch(request, scope, List.of(binding(8))))
+                .thenReturn(new AgentIngestionValidator.ValidatedBatch(obs(), List.of(binding(8))));
 
         AgentTelemetryAckResponse ack = service.ingestAgentTelemetry("{}".getBytes(), request, "batch-1", c);
         assertEquals("ACCEPTED", ack.status());
@@ -115,7 +119,10 @@ class AgentIngestionServiceTest {
                 8L, 8L, "chk-validated", "batch-1", "corr-1", BODY_SHA))
                 .thenReturn(ReplayReservation.retryPending(7, PENDING_ID,
                         "AUTHORITY_VALIDATED", List.of(binding(8)), "e".repeat(64)));
-        when(validator.extractValidatedSnapshot(request, scope, List.of(binding(8)))).thenReturn(obs());
+        when(validator.extractLegacyValidatedBatch(request, scope, List.of(binding(8))))
+                .thenReturn(new AgentIngestionValidator.ValidatedBatch(obs(), List.of(binding(8))));
+        when(validator.extractValidatedBatch(request, scope, List.of(binding(8))))
+                .thenReturn(new AgentIngestionValidator.ValidatedBatch(obs(), List.of(binding(8))));
         IngestionException failure = assertThrows(IngestionException.class, () ->
                 service.ingestAgentTelemetry("{}".getBytes(), request, "batch-1", certificate));
         assertEquals("ERR_AGENT_CANONICAL_DIGEST_MISMATCH", failure.getCode());

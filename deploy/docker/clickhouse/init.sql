@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS platform.metric_numeric_raw (
     quality UInt8,
     flags UInt32,
     sequence_id String,
-    source_protocol LowCardinality(String)
+    source_protocol LowCardinality(String),
+    labels Map(String, String) DEFAULT map()
 ) ENGINE = ReplacingMergeTree()
 ORDER BY (tenant_id, entity_id, metric_id, ts, sensor_id, sequence_id);
 
@@ -43,7 +44,8 @@ SELECT
     quality,
     flags,
     sequence_id,
-    source_protocol
+    source_protocol,
+    labels
 FROM platform.metric_numeric_raw FINAL;
 
 -- Exact raw Counter64 storage. Replays may create duplicate physical rows; readers use
@@ -58,7 +60,8 @@ CREATE TABLE IF NOT EXISTS platform.metric_counter_raw (
     quality UInt8,
     flags UInt32,
     sequence_id String,
-    source_protocol LowCardinality(String)
+    source_protocol LowCardinality(String),
+    labels Map(String, String) DEFAULT map()
 ) ENGINE = ReplacingMergeTree()
 ORDER BY (tenant_id, entity_id, metric_id, ts, sensor_id, sequence_id);
 
@@ -73,7 +76,8 @@ SELECT
     quality,
     flags,
     sequence_id,
-    source_protocol
+    source_protocol,
+    labels
 FROM platform.metric_counter_raw FINAL;
 
 -- Initial health verification record
