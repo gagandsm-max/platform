@@ -28,7 +28,7 @@ import (
 	"time"
 
 	"github.com/gosnmp/gosnmp"
-	"platform/sensor/internal/collector"
+	"platform/sensor/internal/coreclient"
 	flowintegration "platform/sensor/internal/integration/flow"
 	snmptrapintegration "platform/sensor/internal/integration/snmptrap"
 	"platform/sensor/internal/observation"
@@ -37,6 +37,7 @@ import (
 	sensorruntime "platform/sensor/internal/runtime"
 	"platform/sensor/internal/scheduler"
 	"platform/sensor/internal/spool"
+	"platform/sensor/internal/uploader"
 )
 
 // Execute the actual production main, including Agent receiver/drain startup,
@@ -197,7 +198,10 @@ func TestProductionEntrypoint(t *testing.T) {
 					resp.Body.Close()
 					live = resp.StatusCode == http.StatusOK
 				}
-				if live && discoveryRequests.Load() > 0 && controlRequests.Load() > 0 && uploadRequests.Load() > 0 {
+				// Two production control reconciliations span the configured five-second
+				// cadence, beyond the legacy emitter's one-second interval. Merely
+				// observing liveness could pass before that emitter's first tick.
+				if live && discoveryRequests.Load() >= 2 && controlRequests.Load() >= 2 {
 					break
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -205,8 +209,21 @@ func TestProductionEntrypoint(t *testing.T) {
 			if !live {
 				t.Fatal("production health listener did not start")
 			}
-			if discoveryRequests.Load() == 0 || controlRequests.Load() == 0 || uploadRequests.Load() == 0 {
-				t.Fatalf("production paths missing: discovery=%d control=%d upload=%d", discoveryRequests.Load(), controlRequests.Load(), uploadRequests.Load())
+			if discoveryRequests.Load() < 2 || controlRequests.Load() < 2 {
+				t.Fatalf("production cadence boundary not reached: discovery=%d control=%d upload=%d", discoveryRequests.Load(), controlRequests.Load(), uploadRequests.Load())
+			}
+			resp, err := client.Get("http://" + healthAddr + "/health")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var evidence struct {
+				ComponentState string            `json:"component_state"`
+				Dependencies   map[string]string `json:"dependency_status"`
+			}
+			decodeErr := json.NewDecoder(resp.Body).Decode(&evidence)
+			resp.Body.Close()
+			if decodeErr != nil || evidence.Dependencies["control"] != "DEGRADED" || evidence.Dependencies["local_spool"] != "UP" || evidence.ComponentState == "DOWN" {
+				t.Fatalf("collector/dependency health must not assert target failure: %+v, %v", evidence, decodeErr)
 			}
 			if role == "INFRASTRUCTURE" {
 				conn, err := net.DialTimeout("tcp", agentAddr, time.Second)
@@ -243,11 +260,17 @@ func TestProductionEntrypoint(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer disk.Close()
-			batch, err := disk.ReadBatch(10, 1<<20)
-			if err != nil || len(batch.Records) == 0 || !strings.Contains(string(batch.Records[0].Payload), "sensor.heartbeat") {
-				t.Fatalf("production heartbeat not durable: %+v %v", batch, err)
+			stats, err := disk.Stats()
+			if err != nil || stats.RecordCount != 0 || stats.NextSequence != 1 || stats.AckedThrough != 0 || stats.QuarantinedRecords != 0 {
+				t.Fatalf("unassigned production must not invent or discard durable records: %+v %v", stats, err)
 			}
-			t.Logf("production main %s (%s): live health, durable heartbeat, bounded SIGTERM exit 0; Agent receiver enabled=%t", role, caps, role == "INFRASTRUCTURE")
+			if uploadRequests.Load() != 0 {
+				t.Fatalf("unassigned production attempted fabricated uploads: %d", uploadRequests.Load())
+			}
+			if _, err := os.Stat(filepath.Join(dir, "telemetry", "outbound-window.json")); !os.IsNotExist(err) {
+				t.Fatalf("unassigned production reserved an outbound window: %v", err)
+			}
+			t.Logf("production main %s (%s): live health, two control cadences, no unassigned telemetry, bounded SIGTERM exit 0; Agent receiver enabled=%t", role, caps, role == "INFRASTRUCTURE")
 		})
 	}
 }
@@ -559,6 +582,92 @@ func localBootstrapSNMP(t *testing.T, typ gosnmp.Asn1BER, value any) (int, <-cha
 	return conn.LocalAddr().(*net.UDPAddr).Port, received
 }
 
+type bootstrapUploadFunc func(context.Context, coreclient.Batch) (coreclient.UploadAck, error)
+
+func (f bootstrapUploadFunc) Upload(ctx context.Context, batch coreclient.Batch) (coreclient.UploadAck, error) {
+	return f(ctx, batch)
+}
+
+// The only input is the real UDP observation emitted by the production sink.
+// A fixture transport checks the uploader boundary; it does not certify Core E2E.
+func verifyBootstrapUploadCustody(t *testing.T, disk *spool.DiskSpool, dir string, original spool.Record) {
+	t.Helper()
+	var frozenRequest, frozenWindow []byte
+	stream := disk.StreamID()
+	for phase, name := range []string{"permanent_rejection", "stale_ack", "wrong_identity", "exact_ack"} {
+		calls := 0
+		transport := bootstrapUploadFunc(func(_ context.Context, batch coreclient.Batch) (coreclient.UploadAck, error) {
+			calls++
+			if batch.SensorID != "sensor-001" || batch.BootEpoch != stream || batch.FirstSequence != 1 || batch.LastSequence != 1 || len(batch.Records) != 1 || batch.CorrelationID != "upload-"+batch.BatchID {
+				t.Fatalf("%s: wrong upload identity/window: %+v", name, batch)
+			}
+			var record spool.Record
+			if err := json.Unmarshal(batch.Records[0], &record); err != nil || record.Sequence != original.Sequence || record.Checksum != original.Checksum || !bytes.Equal(record.Payload, original.Payload) {
+				t.Fatalf("%s: protocol provenance changed at uploader: %+v %v", name, record, err)
+			}
+			encoded, err := json.Marshal(batch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if phase == 0 {
+				frozenRequest = encoded
+			} else if !bytes.Equal(encoded, frozenRequest) {
+				t.Fatalf("%s: rejected/reopened upload window changed", name)
+			}
+			if phase == 0 {
+				return coreclient.UploadAck{}, &coreclient.Error{Code: coreclient.CodeAuthorization, Message: "fixture permanent rejection"}
+			}
+			through := uint64(1)
+			identity := "sensor-001"
+			if phase == 1 {
+				through = 0
+			}
+			if phase == 2 {
+				identity = "another-sensor"
+			}
+			return coreclient.UploadAck{Status: "ACCEPTED", SensorIdentity: identity, AcceptedThroughSequence: &through}, nil
+		})
+		up, err := uploader.New(uploaderConfigFromRuntime(testRuntime(), stream), disk, transport)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, err := up.RunOnce(context.Background())
+		if calls != 1 || (phase < 3 && (ok || err == nil)) || (phase == 3 && (!ok || err != nil)) {
+			t.Fatalf("%s: upload=%t err=%v calls=%d", name, ok, err, calls)
+		}
+		stats, statsErr := disk.Stats()
+		if statsErr != nil || stats.NextSequence != 2 || stats.QuarantinedRecords != 0 || (phase < 3 && (stats.AckedThrough != 0 || stats.RecordCount != 1)) || (phase == 3 && (stats.AckedThrough != 1 || stats.RecordCount != 0)) {
+			t.Fatalf("%s: incorrect durable custody: %+v %v", name, stats, statsErr)
+		}
+		window, windowErr := os.ReadFile(filepath.Join(dir, "outbound-window.json"))
+		if phase < 3 {
+			if windowErr != nil {
+				t.Fatal(windowErr)
+			}
+			if phase == 0 {
+				frozenWindow = window
+			} else if !bytes.Equal(window, frozenWindow) {
+				t.Fatalf("%s: frozen sidecar changed without valid ACK", name)
+			}
+		} else if !os.IsNotExist(windowErr) {
+			t.Fatalf("exact ACK did not clear outbound sidecar: %v", windowErr)
+		}
+		if phase == 0 {
+			if err := disk.Close(); err != nil {
+				t.Fatal(err)
+			}
+			disk, err = spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Logger: slog.Default()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer disk.Close()
+			if disk.StreamID() != stream {
+				t.Fatal("rejection/reopen replaced stream identity")
+			}
+		}
+	}
+}
+
 func TestSNMPBootstrapRealUDPToDurableSpool(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -614,7 +723,7 @@ func TestSNMPBootstrapRealUDPToDurableSpool(t *testing.T) {
 			if err := json.Unmarshal(rec.Payload, &env); err != nil {
 				t.Fatal(err)
 			}
-			if rec.Sequence != 1 || env.Protocol != "SNMP" || env.SensorID != "sensor-001" || env.TenantID != "tenant-bootstrap" || env.EntityID != "entity-bootstrap" || env.Job.AssignmentVersion != 1 || env.Status != tc.status || env.Quality != tc.quality {
+			if rec.Sequence != 1 || env.Protocol != "SNMP" || env.SensorID != "sensor-001" || env.TenantID != "tenant-bootstrap" || env.EntityID != "entity-bootstrap" || env.Job.JobID != "snmp-bootstrap-job" || env.Job.AssignmentKey != "snmp-bootstrap-assignment" || env.Job.AssignmentVersion != 1 || env.Status != tc.status || env.Quality != tc.quality {
 				t.Fatalf("envelope=%+v", env)
 			}
 			if strings.Contains(string(rec.Payload), "fixture-only") || strings.Contains(string(rec.Payload), "DOWN") {
@@ -623,6 +732,7 @@ func TestSNMPBootstrapRealUDPToDurableSpool(t *testing.T) {
 			if tc.name == "value" && !strings.Contains(string(env.ProtocolPayload), "1234567") {
 				t.Fatal("actual polled value missing")
 			}
+			verifyBootstrapUploadCustody(t, reopened, dir, rec)
 		})
 	}
 }
@@ -643,33 +753,37 @@ func TestSNMPBootstrapUnknownJobRejected(t *testing.T) {
 	}
 }
 
-func TestSNMPBootstrapHeartbeatStillSpools(t *testing.T) {
-	b, disk, _ := bootstrapFixture(t, sensorruntime.CapabilitySNMP)
-	if err := b.Runtime.Start(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	sink, err := observation.NewDiskSink(disk, 1<<20)
-	if err != nil {
-		t.Fatal(err)
-	}
-	engine := collector.NewCollectorEngine("sensor-001", "NETWORK", sink, 5*time.Millisecond, slog.Default())
-	engine.Start(context.Background())
-	defer engine.Stop()
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		batch, err := disk.ReadBatch(1, 1<<20)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(batch.Records) > 0 {
-			if !strings.Contains(string(batch.Records[0].Payload), "sensor.heartbeat") || b.Scheduler.Snapshot().Submitted != 0 {
-				t.Fatal("heartbeat changed or duplicate polling admitted")
+func TestSNMPBootstrapRejectsJobsWithoutAuthority(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		remove func(*scheduler.Job)
+	}{
+		{"tenant", func(j *scheduler.Job) { j.TenantID = "" }},
+		{"assignment", func(j *scheduler.Job) { j.AssignmentKey = "" }},
+		{"job", func(j *scheduler.Job) { j.JobID = "" }},
+		{"lease", func(j *scheduler.Job) { j.LeaseExpiresAt = time.Time{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, disk, _ := bootstrapFixture(t, sensorruntime.CapabilitySNMP)
+			if err := b.Runtime.Start(context.Background()); err != nil {
+				t.Fatal(err)
 			}
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+			job := bootstrapJob([]byte(`{}`))
+			tc.remove(&job)
+			if _, err := b.Runtime.Submit(job); err == nil {
+				t.Fatal("missing job authority was admitted")
+			}
+			if err := b.Runtime.Shutdown(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			stats, err := disk.Stats()
+			// Submitted counts admission attempts, including rejected jobs.
+			scheduled := b.Scheduler.Snapshot()
+			if err != nil || stats.RecordCount != 0 || stats.NextSequence != 1 || stats.AckedThrough != 0 || scheduled.Submitted != 1 || scheduled.Accepted != 0 || scheduled.Completed != 0 || scheduled.TrackedJobs != 0 || b.SNMP.Snapshot().Executions != 0 {
+				t.Fatalf("rejected authority executed or fabricated data: spool=%+v err=%v scheduler=%+v SNMP=%+v", stats, err, b.Scheduler.Snapshot(), b.SNMP.Snapshot())
+			}
+		})
 	}
-	t.Fatal("heartbeat not spooled")
 }
 
 func TestSNMPBootstrapRejectsMissingSink(t *testing.T) {
