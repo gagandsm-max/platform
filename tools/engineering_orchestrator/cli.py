@@ -43,6 +43,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    from .stage_governance import ACTIONS
+    p_stage = sub.add_parser("stage", help="Local stage controls; real admission requires external Master")
+    _add_store_arg(p_stage)
+    p_stage.add_argument("action", choices=sorted(ACTIONS))
+    p_stage.add_argument("--input", help="UTF-8 JSON action payload file")
+    p_stage.add_argument("--repository-root", help="Read-only clean Git source root")
+    p_stage.add_argument("--artifact-root", help="Read-only execution artifact root")
+
+
     p_init = sub.add_parser("init-task", help="Initialize a new task store")
     _add_store_arg(p_init)
     p_init.add_argument("--task-id", required=True)
@@ -202,6 +211,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
+        if args.command == "stage":
+            from .stage_governance import load_json_bytes
+            payload = load_json_bytes(Path(args.input).read_bytes()) if args.input else {}
+            result = _engine(args.store).govern(args.action, payload, artifact_root=args.artifact_root, repository_root=args.repository_root)
+            _print_json(result)
+            if args.action == "record-run" and (result.get("Fail") or result.get("Pending") or result.get("issues")):
+                return 2
+            return 2 if result.get("decision") in {"HOLD", "REEXECUTE"} else 0
+
         if args.command == "init-task":
             engine = _engine(args.store)
             task = engine.init_task(

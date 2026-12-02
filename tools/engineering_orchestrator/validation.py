@@ -46,6 +46,7 @@ def _require_keys(data: dict[str, Any], required: frozenset[str], label: str) ->
 
 BUNDLE_KEYS = frozenset(
     {
+        "governance",
         "schema_version",
         "generation",
         "task",
@@ -369,4 +370,11 @@ def validate_bundle(data: Any) -> dict[str, Any]:
         raise ValidationError("bundle.handoffs must be an array")
     for ho in obj["handoffs"]:
         validate_handoff(ho)
+    if "governance" in obj:
+        from .stage_governance import validate_governance, validate_assignment_lanes
+        try:
+            validate_governance(obj["governance"])
+            validate_assignment_lanes(obj["governance"], obj["lanes"])
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
     return obj

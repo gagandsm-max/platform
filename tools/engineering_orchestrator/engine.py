@@ -112,6 +112,7 @@ class OrchestratorEngine:
         self.lanes: LaneRegistry = bundle.lanes
         self.migrations: MigrationReservationBook = bundle.migrations
         self.handoffs: list[Handoff] = bundle.handoffs
+        self.governance = bundle.governance
 
         # Validate evidence/lane/migration/handoff references after agreement.
         if self.task is not None:
@@ -134,6 +135,7 @@ class OrchestratorEngine:
             lanes=self.lanes,
             migrations=self.migrations,
             handoffs=self.handoffs,
+            governance=self.governance,
         ).deep_copy()
 
     def _commit(self, candidate: BundleState) -> None:
@@ -168,6 +170,7 @@ class OrchestratorEngine:
         if self.journal.events:
             raise EngineError("cannot init_task when journal is non-empty")
         prefixes = [validate_relative_path(p) for p in (path_prefixes or [])]
+        self._check_governed_paths(task_id, lane_id, prefixes)
         gates = list(required_gates or [])
         validate_gate_definitions(gates)
         task = Task(
@@ -640,6 +643,7 @@ class OrchestratorEngine:
     def claim_lane(self, lane_id: str, path_prefixes: list[str]) -> None:
         task = self._require_task()
         prefixes = [validate_relative_path(p) for p in path_prefixes]
+        self._check_governed_paths(task.task_id, lane_id, prefixes)
         candidate = self._candidate()
         assert candidate.task is not None
         try:
@@ -748,3 +752,29 @@ class OrchestratorEngine:
         if self.task is None:
             raise EngineError("no task initialized")
         return self.task
+
+    def govern(self, action: str, payload: dict, *, artifact_root=None, repository_root=None) -> dict:
+        """Stage workflow in this atomic bundle; no authenticated admission.
+
+        All cooperating local assignments must use this same store. Generation
+        CAS retains the existing single-writer-process assumption.
+        """
+        from pathlib import Path
+        from .stage_governance import apply_action, empty_governance
+        candidate = self._candidate()
+        if not candidate.governance:
+            candidate.governance = empty_governance()
+        result = apply_action(candidate.governance, candidate.lanes, action, payload,
+                              Path(artifact_root) if artifact_root is not None else self.store.root,
+                              repository_root=Path(repository_root) if repository_root is not None else None)
+        if action not in {"report", "reuse", "impact", "source", "check-write"}:
+            self._commit(candidate)
+        return result
+
+    def _check_governed_paths(self, task_id: str, lane_id: str, paths: list[str]) -> None:
+        from .stage_governance import check_protected, require
+        if not self.governance:
+            return
+        check_protected(list(self.governance['baselines'].values()), task_id, paths,
+                        list(self.governance['exceptions'].values()))
+        require(not lane_id.startswith('assignment:'), 'assignment lanes reserved for governed assignment lifecycle')

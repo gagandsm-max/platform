@@ -16,7 +16,7 @@ import copy
 import json
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -45,6 +45,7 @@ class BundleState:
     lanes: LaneRegistry
     migrations: MigrationReservationBook
     handoffs: list[Handoff]
+    governance: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -56,6 +57,7 @@ class BundleState:
             "lanes": self.lanes.to_list(),
             "migrations": self.migrations.to_list(),
             "handoffs": [h.to_dict() for h in self.handoffs],
+            **({"governance": copy.deepcopy(self.governance)} if self.governance else {}),
         }
 
     def deep_copy(self) -> "BundleState":
@@ -98,6 +100,7 @@ class BundleState:
             lanes=lanes,
             migrations=migrations,
             handoffs=handoffs,
+            governance=copy.deepcopy(data.get("governance", {})),
         )
 
 

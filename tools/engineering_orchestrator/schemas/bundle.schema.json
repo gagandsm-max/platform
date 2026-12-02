@@ -23,6 +23,7 @@
     "evidence": { "type": "array" },
     "lanes": { "type": "array" },
     "migrations": { "type": "array" },
-    "handoffs": { "type": "array" }
+    "handoffs": { "type": "array" },
+    "governance": { "type": "object", "description": "Optional unattested local stage registries; strict validation in stage_governance.py." }
   }
 }
