@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -33,14 +35,18 @@ func TestDurableSyntheticTCPFailureSpoolsObservation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Force transport failure: TEST-NET-1 (192.0.2.1) is destination-policy permitted
+	// but some execution environments route it successfully, which would falsely
+	// classify the probe as available. Do not authorize Sensor-local loopback.
+	collector.ReplaceTCPDial(func(context.Context, string, string) (net.Conn, error) {
+		return nil, syscall.ECONNREFUSED
+	})
 	durable, err := NewDurableExecutor(protocolsynthetic.NewExecutor(collector), sink, DurableConfig{
 		SensorID: "sensor-syn-1", MaxEnvelopeBytes: 1 << 20,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// TEST-NET-1 destination: permitted by destination policy, fails to connect
-	// (exercises durable failure spool without authorizing Sensor-local loopback).
 	payload, _ := json.Marshal(map[string]any{
 		"schemaVersion": 1, "target": "192.0.2.1", "port": 1, "timeoutMillis": 50,
 	})

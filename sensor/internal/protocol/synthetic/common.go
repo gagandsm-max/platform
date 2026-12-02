@@ -33,15 +33,31 @@ func NewCollector(l Limits) (*Collector, error) {
 		return nil, err
 	}
 	c := &Collector{limits: l, now: time.Now}
-	c.tcpDial = func(ctx context.Context, network, address string) (net.Conn, error) {
-		var d net.Dialer
-		return d.DialContext(ctx, network, address)
-	}
+	c.tcpDial = defaultTCPDial
 	c.dnsLookup = c.lookupDNS
 	c.hostLookup = func(ctx context.Context, host string) ([]net.IP, error) {
 		return net.DefaultResolver.LookupIP(ctx, "ip", host)
 	}
 	return c, nil
+}
+
+func defaultTCPDial(ctx context.Context, network, address string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, network, address)
+}
+
+// ReplaceTCPDial replaces the TCP dial implementation. Integration tests use this
+// to force a deterministic transport failure without depending on host routing to
+// TEST-NET destinations (some environments route 192.0.2.0/24 successfully).
+func (c *Collector) ReplaceTCPDial(fn func(context.Context, string, string) (net.Conn, error)) {
+	if c == nil {
+		return
+	}
+	if fn == nil {
+		c.tcpDial = defaultTCPDial
+		return
+	}
+	c.tcpDial = fn
 }
 
 func (c *Collector) Snapshot() MetricsSnapshot {
