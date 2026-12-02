@@ -19,7 +19,7 @@ PREPARATION_ONLY="${PLATFORM_DEV_PKI_PREPARATION_ONLY:-0}"
 READER_UID="${PLATFORM_DEV_CERT_READER_UID:-100}"
 READER_GID="${PLATFORM_DEV_CERT_READER_GID:-101}"
 KEYTOOL_IMAGE="${PLATFORM_DEV_CERT_KEYTOOL_IMAGE:-eclipse-temurin:21-jre-alpine}"
-# Test-only fault injection: publish:NAME / generate:after-ca / project / project:after-retire / restore
+# Test-only fault injection: publish:NAME / generate:after-ca / project / project:after-retire / restore / readers-restore
 FAIL_AT="${PLATFORM_DEV_CERTS_FAIL_AT:-}"
 
 KEYSTORE_PASS="${PLATFORM_DEV_KEYSTORE_PASS:-platform_dev_keystore_pass}"
@@ -498,6 +498,60 @@ snapshot_usable_state() {
   return 0
 }
 
+verify_canonical_matches_backup() {
+  local bak="$1"
+  local name before after
+  before="$(canonical_hash_in "${bak}")" || return 1
+  after="$(canonical_hash_in "${CERT_DIR}")" || return 1
+  if [[ "${before}" != "${after}" ]]; then
+    err "restored canonical PKI bytes do not match recovery backup"
+    return 1
+  fi
+  validate_pki_dir "${CERT_DIR}" || {
+    err "restored PKI failed semantic validation"
+    return 1
+  }
+  return 0
+}
+
+verify_readers_match_backup() {
+  local bak="$1"
+  local rel
+  if [[ ! -d "${bak}" ]]; then
+    err "reader recovery backup missing for verification"
+    return 1
+  fi
+  # Compare every backed-up projection file to the live readers tree.
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    [[ -n "${rel}" ]] || continue
+    if [[ ! -f "${READERS_DIR}/${rel}" ]]; then
+      err "restored readers missing ${rel}"
+      return 1
+    fi
+    if [[ "${PREPARATION_ONLY}" == "1" ]]; then
+      cmp -s "${bak}/${rel}" "${READERS_DIR}/${rel}" || {
+        err "restored reader bytes mismatch for ${rel}"
+        return 1
+      }
+    else
+      docker run --rm         -v "${bak}/${rel}:/a:ro"         -v "${READERS_DIR}/${rel}:/b:ro"         alpine:3.20         cmp -s /a /b || {
+          err "restored reader bytes mismatch for ${rel}"
+          return 1
+        }
+    fi
+  done < <(cd "${bak}" && find . -type f -print0 | LC_ALL=C sort -z)
+  return 0
+}
+
+restore_readers_from_backup() {
+  local bak="$1"
+  injected_fail "readers-restore" || return 1
+  docker_publish_readers_from "${bak}" || return 1
+  verify_readers_match_backup "${bak}" || return 1
+  return 0
+}
+
 restore_usable_state() {
   local src="$1"
   local name
@@ -509,18 +563,11 @@ restore_usable_state() {
     fi
   done
   if [[ -d "${src}/readers" ]]; then
-    docker_publish_readers_from "${src}/readers" || return 1
+    restore_readers_from_backup "${src}/readers" || return 1
   fi
   apply_canonical_modes || return 1
-  # Verify restored canonical set is present before declaring success.
-  for name in "${CANONICAL_FILES[@]}"; do
-    if [[ -f "${src}/${name}" ]]; then
-      if [[ ! -f "${CERT_DIR}/${name}" || ! -s "${CERT_DIR}/${name}" ]]; then
-        err "restore verification failed for ${name}"
-        return 1
-      fi
-    fi
-  done
+  # Complete restored-state integrity: hashes + semantic validation.
+  verify_canonical_matches_backup "${src}" || return 1
   return 0
 }
 
@@ -703,14 +750,16 @@ sync_reader_projections() {
 
   if (( rc != 0 )); then
     [[ -n "${tmp}" ]] && rm -rf "${tmp}"
+    local readers_restore_ok=0
     # Restore prior usable projections when promotion fails after retire.
     if [[ -n "${bak}" && -d "${bak}" ]]; then
-      if docker_publish_readers_from "${bak}"; then
+      if restore_readers_from_backup "${bak}"; then
         err "reader projection refresh failed; previous usable projections restored"
+        readers_restore_ok=1
       else
         err "CRITICAL: reader projection refresh failed and restore from backup also failed"
         if [[ -n "${retired}" && -d "${retired}" ]]; then
-          docker_publish_readers_from "${retired}" || true
+          restore_readers_from_backup "${retired}" || true
           retired=""
         fi
       fi
@@ -718,6 +767,7 @@ sync_reader_projections() {
       rm -rf "${READERS_DIR}"
       if mv "${retired}" "${READERS_DIR}"; then
         err "reader projection refresh failed; previous usable projections restored"
+        readers_restore_ok=1
         retired=""
       else
         err "CRITICAL: reader projection refresh failed and retire-restore also failed"
@@ -728,7 +778,11 @@ sync_reader_projections() {
     if [[ -n "${retired}" && -d "${retired}" ]]; then
       docker run --rm -v "$(dirname "${retired}"):/parent" alpine:3.20 rm -rf "/parent/$(basename "${retired}")" >/dev/null 2>&1 || rm -rf "${retired}" || true
     fi
-    [[ -n "${bak}" ]] && rm -rf "${bak}"
+    if (( readers_restore_ok == 1 )); then
+      [[ -n "${bak}" ]] && rm -rf "${bak}"
+    elif [[ -n "${bak}" && -d "${bak}" ]]; then
+      err "recovery backup retained at ${bak}"
+    fi
     return "${rc}"
   fi
 
@@ -1008,12 +1062,14 @@ preserve_existing() {
   fi
   if ! sync_reader_projections; then
     if [[ -n "${readers_bak}" ]]; then
-      if docker_publish_readers_from "${readers_bak}"; then
+      if restore_readers_from_backup "${readers_bak}"; then
         err "ordinary reader refresh failed; previous usable projections restored"
+        rm -rf "${readers_bak}"
       else
         err "CRITICAL: ordinary reader refresh failed and restore also failed"
+        err "recovery backup retained at ${readers_bak}"
+        # Do not discard protected recovery material after unsuccessful restoration.
       fi
-      rm -rf "${readers_bak}"
     fi
     return 1
   fi
