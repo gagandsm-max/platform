@@ -5,16 +5,28 @@
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
-# Environment files
+# Environment files — never create .env during Makefile parse/inspection.
 ENV_FILE ?= .env
-ifeq ($(wildcard $(ENV_FILE)),)
-    $(shell cp .env.example .env)
-endif
-
+ifneq ($(wildcard $(ENV_FILE)),)
 include $(ENV_FILE)
 export
+endif
 
 .PHONY: help doctor dev-build dev-up dev-down dev-restart dev-status dev-logs kafka-provision-fresh test test-unit test-static-contracts test-integration test-contract test-security-smoke test-telemetry-pipeline test-clickhouse-replay-migration test-agent-runtime-e2e evidence clean dev-reset certs post-reboot-verify dev-disk-check dev-hygiene
+
+define require_env_file
+	@if [ ! -f "$(ENV_FILE)" ]; then \
+		echo "MISSING $(ENV_FILE): copy .env.example to $(ENV_FILE) before this target"; \
+		exit 1; \
+	fi
+endef
+
+define ensure_env_file
+	@if [ ! -f "$(ENV_FILE)" ]; then \
+		cp .env.example "$(ENV_FILE)"; \
+		echo "Created $(ENV_FILE) from .env.example"; \
+	fi
+endef
 
 help: ## Show available Makefile targets
 	@echo "========================================================================"
@@ -22,10 +34,11 @@ help: ## Show available Makefile targets
 	@echo "========================================================================"
 	@grep -h -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-20s\033[0m %s\n", $$1, $$2}'
 
-certs: ## Generate local development TLS certificates if missing
+certs: ## Generate local development TLS certificates if missing; preserve existing valid PKI
 	@bash scripts/generate-dev-certs.sh
 
 doctor: ## Inspect host environment, verify Docker, Compose, ports, certs, disk, RAM
+	$(require_env_file)
 	@echo "==> Running Platform Environment Doctor..."
 	@echo -n "Checking Docker Engine... "
 	@docker --version > /dev/null 2>&1 && echo "OK ($$(docker --version))" || (echo "FAILED: Docker not found"; exit 1)
@@ -61,10 +74,12 @@ dev-hygiene: ## Safe reclaim: aged/capped build cache + dangling images (+ label
 	@bash scripts/dev-hygiene.sh
 
 dev-build: certs ## Build all Platform container images
+	$(ensure_env_file)
 	@echo "==> Building Platform containers..."
 	@docker compose build
 
 dev-up: ## Start explicitly provisioned guarded Platform services
+	$(ensure_env_file)
 	@bash deploy/docker/kafka/deployment-preflight.sh check
 	@$(MAKE) certs
 	@echo "==> Starting Platform services (profile: dev)..."
@@ -80,6 +95,7 @@ dev-restart: ## Restart Platform services
 	@bash deploy/docker/kafka/deployment-preflight.sh restart
 
 kafka-provision-fresh: ## One-time authorized NEW Kafka volume provisioning (see migration runbook)
+	$(ensure_env_file)
 	@bash deploy/docker/kafka/deployment-preflight.sh provision
 
 dev-status: ## Display status and health of Platform services

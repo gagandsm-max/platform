@@ -323,6 +323,26 @@ run_v003_only() {
   return "$status"
 }
 
+run_v004_only() {
+  local database="${1:-platform}"
+  MIGRATOR_INDEX=$((MIGRATOR_INDEX + 1))
+  local migrator="${MIGRATOR_PREFIX}-${MIGRATOR_INDEX}"
+  local status=0
+  MIGRATOR_RECORDS+=("$migrator|")
+  docker run --label "$OWNER_LABEL" --name "$migrator" --network "$NETWORK" -e CLICKHOUSE_HOST="$SERVER" -e CLICKHOUSE_NATIVE_PORT=9000 -e CLICKHOUSE_DB="$database" -e CLICKHOUSE_USER="$USER" -e CLICKHOUSE_PASSWORD="$PASSWORD" -v "$ROOT_DIR/deploy/docker/clickhouse/migrations:/migrations:ro" --entrypoint /bin/bash "$CH_IMAGE" /migrations/V004__metric_labels_map.sh || status=$?
+  if capture_container_id "$migrator"; then MIGRATOR_RECORDS[$(( ${#MIGRATOR_RECORDS[@]} - 1 ))]="$migrator|$CONTAINER_CAPTURED_ID"; fi
+  return "$status"
+}
+
+assert_legacy_counter_preserved() {
+  [[ "$(ch "SELECT count() FROM metric_counter_raw WHERE sequence_id='pre-v004-counter'")" == "1" ]] \
+    || fail "V004 changed the pre-existing Counter64 row count"
+  [[ "$(ch "SELECT value FROM metric_counter WHERE sequence_id='pre-v004-counter' FORMAT TSV")" == "18446744073709551615" ]] \
+    || fail "V004 changed the pre-existing exact Counter64 value"
+  [[ "$(ch "SELECT length(labels) FROM metric_counter WHERE sequence_id='pre-v004-counter' FORMAT TSV")" == "0" ]] \
+    || fail "V004 did not default pre-existing Counter64 labels to empty"
+}
+
 assert_counter_target() {
   [[ "$(ch "SELECT engine FROM system.tables WHERE database='platform' AND name='metric_counter_raw' FORMAT TSV")" == "ReplacingMergeTree" ]]     || fail "metric_counter_raw is not ReplacingMergeTree"
   [[ "$(ch "SELECT type FROM system.columns WHERE database='platform' AND table='metric_counter_raw' AND name='value' FORMAT TSV")" == "UInt64" ]]     || fail "metric_counter_raw.value is not UInt64"
@@ -395,9 +415,18 @@ ch "INSERT INTO metric_numeric VALUES
 ('tenant-a','entity-a','legacy.two','sensor-a','2026-09-20 01:00:01.000',2,1,0,'obs-2','snmp')"
 [[ "$(ch "SELECT count() FROM metric_numeric")" == "2" ]] || fail "legacy seed count mismatch"
 
+log "seed exact Counter64 before V004 upgrade"
+run_v003_only
+assert_counter_target
+[[ "$(ch "SELECT count() FROM system.columns WHERE database='platform' AND table='metric_counter_raw' AND name='labels'")" == "0" ]] \
+  || fail "pre-V004 fixture unexpectedly already has labels"
+ch "INSERT INTO metric_counter_raw (tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol) VALUES
+('tenant-upgrade','entity-upgrade','system.network.rx.bytes','sensor-upgrade','2026-09-20 01:00:00.000',18446744073709551615,1,0,'pre-v004-counter','AGENT_HOST')"
+
 log "migrate legacy schema"
 run_migration
 assert_target
+assert_legacy_counter_preserved
 [[ "$(ch "SELECT count() FROM metric_numeric")" == "2" ]] || fail "canonical row count changed during migration"
 [[ "$(ch "SELECT count() FROM metric_numeric_raw")" == "2" ]] || fail "raw row count changed during migration"
 
@@ -405,11 +434,12 @@ log "rerun migration to prove idempotence"
 run_migration
 assert_target
 [[ "$(ch "SELECT count() FROM metric_numeric")" == "2" ]] || fail "idempotent rerun changed canonical count"
+assert_legacy_counter_preserved
 
 log "insert same durable observation twice without insert token"
 ROW="('tenant-a','entity-r','replay.metric','sensor-a','2026-09-20 02:00:00.000',9,1,0,'tenant-a:sensor-a:42:0:replay.metric','snmp')"
-ch "INSERT INTO metric_numeric_raw VALUES ${ROW}"
-ch "INSERT INTO metric_numeric_raw VALUES ${ROW}"
+ch "INSERT INTO metric_numeric_raw (tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol) VALUES ${ROW}"
+ch "INSERT INTO metric_numeric_raw (tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol) VALUES ${ROW}"
 
 RAW_DUPES="$(ch "SELECT count() FROM metric_numeric_raw WHERE metric_id='replay.metric'")"
 CANONICAL="$(ch "SELECT count() FROM metric_numeric WHERE metric_id='replay.metric'")"
@@ -502,3 +532,33 @@ assert_counter_target
 log "rerun V003 idempotently"
 run_v003_only
 assert_counter_target
+
+log "preserve labelled numeric and Counter64 rows through V004 re-execution"
+ch "INSERT INTO metric_numeric_raw (tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol, labels) VALUES
+('tenant-label','entity-label','system.filesystem.utilization','sensor-label','2026-09-21 05:00:00.000',55,1,0,'v004-labelled-numeric','AGENT_HOST',map('device','sdb','mount','/data'))"
+ch "INSERT INTO metric_counter_raw (tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol, labels) VALUES
+('tenant-label','entity-label','system.network.rx.bytes','sensor-label','2026-09-21 05:00:00.000',9007199254740993,1,0,'v004-labelled-counter','AGENT_HOST',map('interface','eth1'))"
+run_v004_only
+assert_target
+assert_counter_target
+assert_legacy_counter_preserved
+[[ "$(ch "SELECT count() FROM metric_numeric WHERE tenant_id='tenant-label' AND entity_id='entity-label' AND sequence_id='v004-labelled-numeric' AND value=55 AND labels['device']='sdb' AND labels['mount']='/data'")" == "1" ]] \
+  || fail "V004 re-execution lost labelled numeric identity/value/dimensions"
+[[ "$(ch "SELECT count() FROM metric_counter WHERE tenant_id='tenant-label' AND entity_id='entity-label' AND sequence_id='v004-labelled-counter' AND value=toUInt64('9007199254740993') AND labels['interface']='eth1'")" == "1" ]] \
+  || fail "V004 re-execution lost labelled exact Counter64 identity/value/dimensions"
+
+log "require V004-alone refusal on an empty database"
+empty_status=0
+run_v004_only platform_v004_empty || empty_status=$?
+[[ "$empty_status" == "1" ]] || fail "V004-alone must refuse missing prerequisites with exit 1; got $empty_status"
+[[ "$(ch_raw "SELECT count() FROM system.databases WHERE name='platform_v004_empty'")" == "1" ]] \
+  || fail "V004-alone did not reach the expected database prerequisite check"
+empty_migrator_record="${MIGRATOR_RECORDS[$(( ${#MIGRATOR_RECORDS[@]} - 1 ))]}"
+empty_migrator_id="${empty_migrator_record#*|}"
+[[ "$empty_migrator_id" =~ ^[0-9a-f]{64}$ ]] || fail "V004-alone migrator identity is missing"
+empty_migrator_log="$(docker logs "$empty_migrator_id" 2>&1)" || fail "V004-alone refusal log is unavailable"
+grep -Fxq '[ch-migrate-v004] ERROR: pre-V004 state missing platform_v004_empty.metric_numeric_raw' <<< "$empty_migrator_log" \
+  || fail "V004-alone failed for a reason other than the required missing prerequisite"
+[[ "$(ch_raw "SELECT count() FROM system.tables WHERE database='platform_v004_empty' AND name IN ('metric_numeric_raw','metric_counter_raw','metric_numeric','metric_counter')")" == "0" ]] \
+  || fail "V004-alone manufactured tables or views on empty prerequisites"
+log "V004 data, labels, idempotence and prerequisite checks complete; cleanup pending"

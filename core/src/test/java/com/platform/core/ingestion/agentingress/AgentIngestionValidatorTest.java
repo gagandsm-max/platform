@@ -29,6 +29,7 @@ import java.math.BigDecimal;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -115,6 +116,103 @@ class AgentIngestionValidatorTest {
     }
 
     @Test
+    void nestedDeliveryOutsideDeclaredRangeRejectedBeforeReservation() throws Exception {
+        AgentIngressRecord record = sampleRecord(1, "sensor-infra-01", 1);
+        ((ObjectNode) record.records().get(0)).put("checksum", "a".repeat(64));
+        AgentTelemetryBatchRequest control = batchWith(record, "sensor-infra-01");
+        assertDoesNotThrow(() -> validator.validateImmutableBatch(
+                objectMapper.writeValueAsBytes(control), control, scope));
+
+        // Header declares [10,10]; nested record now declares sequence 11.
+        ((ObjectNode) record.records().get(0)).put("sequence", 11L);
+        AgentTelemetryBatchRequest mismatch = batchWith(record, "sensor-infra-01");
+        IngestionException failure = assertThrows(IngestionException.class,
+                () -> validator.validateImmutableBatch(
+                        objectMapper.writeValueAsBytes(mismatch), mismatch, scope));
+        assertEquals(HttpStatus.BAD_REQUEST, failure.getStatus());
+        assertEquals("ERR_AGENT_DELIVERY_SEQUENCE_INVALID", failure.getCode());
+        verifyNoInteractions(agentRepo, identifierRepo);
+    }
+
+    @Test
+    void nestedDeliveryGapDuplicateAndNonIntegralRejected() throws Exception {
+        String payload = """
+                {"hostId":"host-abc","collectedAt":"2026-09-11T10:00:00Z","observations":[{
+                  "observationId":"obs-1","metricKey":"cpu.util","value":42.5,
+                  "observedAt":"2026-09-11T10:00:00Z","hostId":"host-abc"
+                }]}
+                """;
+        JsonNode d10 = objectMapper.readTree("""
+                {"sequence":10,"id":"rec-10","createdAt":"2026-09-11T10:00:00Z",
+                 "checksum":"abc","payload":%s}
+                """.formatted(payload));
+        JsonNode d12 = objectMapper.readTree("""
+                {"sequence":12,"id":"rec-12","createdAt":"2026-09-11T10:00:00Z",
+                 "checksum":"def","payload":%s}
+                """.formatted(payload));
+        // Header [10,11] with nested 10 then 12: count matches, order/gap fails.
+        AgentIngressRecord gap = new AgentIngressRecord(
+                1, "ingress-1", tenantId.toString(), "agent-1",
+                "sensor-infra-01", 1, 10, 11, "agent-batch-1", "corr-1",
+                "2026-09-11T10:00:00Z",
+                qualifiedEvidence("2026-09-11T10:00:00Z", 1, objectMapper.valueToTree(0),
+                        objectMapper.valueToTree(0)),
+                List.of(d10, d12));
+        AgentTelemetryBatchRequest gapBatch = batchWith(gap, "sensor-infra-01");
+        IngestionException gapEx = assertThrows(IngestionException.class,
+                () -> validator.validateImmutableBatch(
+                        objectMapper.writeValueAsBytes(gapBatch), gapBatch, scope));
+        assertEquals("ERR_AGENT_DELIVERY_SEQUENCE_INVALID", gapEx.getCode());
+
+        JsonNode textSeq = objectMapper.readTree("""
+                {"sequence":"10","id":"rec-10","createdAt":"2026-09-11T10:00:00Z",
+                 "checksum":"abc","payload":%s}
+                """.formatted(payload));
+        AgentIngressRecord text = new AgentIngressRecord(
+                1, "ingress-1", tenantId.toString(), "agent-1",
+                "sensor-infra-01", 1, 10, 10, "agent-batch-1", "corr-1",
+                "2026-09-11T10:00:00Z",
+                qualifiedEvidence("2026-09-11T10:00:00Z", 1, objectMapper.valueToTree(0),
+                        objectMapper.valueToTree(0)),
+                List.of(textSeq));
+        AgentTelemetryBatchRequest textBatch = batchWith(text, "sensor-infra-01");
+        IngestionException textEx = assertThrows(IngestionException.class,
+                () -> validator.validateImmutableBatch(
+                        objectMapper.writeValueAsBytes(textBatch), textBatch, scope));
+        assertEquals("ERR_AGENT_DELIVERY_SEQUENCE_INVALID", textEx.getCode());
+        verifyNoInteractions(agentRepo, identifierRepo);
+    }
+
+    @Test
+    void nestedDeliveryContiguousMultiRecordAccepted() throws Exception {
+        String payload = """
+                {"hostId":"host-abc","collectedAt":"2026-09-11T10:00:00Z","observations":[{
+                  "observationId":"obs-1","metricKey":"cpu.util","value":42.5,
+                  "observedAt":"2026-09-11T10:00:00Z","hostId":"host-abc"
+                }]}
+                """;
+        JsonNode d10 = objectMapper.readTree("""
+                {"sequence":10,"id":"rec-10","createdAt":"2026-09-11T10:00:00Z",
+                 "checksum":"abc","payload":%s}
+                """.formatted(payload));
+        JsonNode d11 = objectMapper.readTree("""
+                {"sequence":11,"id":"rec-11","createdAt":"2026-09-11T10:00:00Z",
+                 "checksum":"def","payload":%s}
+                """.formatted(payload));
+        AgentIngressRecord multi = new AgentIngressRecord(
+                1, "ingress-1", tenantId.toString(), "agent-1",
+                "sensor-infra-01", 1, 10, 11, "agent-batch-1", "corr-1",
+                "2026-09-11T10:00:00Z",
+                qualifiedEvidence("2026-09-11T10:00:00Z", 1, objectMapper.valueToTree(0),
+                        objectMapper.valueToTree(0)),
+                List.of(d10, d11));
+        AgentTelemetryBatchRequest batch = batchWith(multi, "sensor-infra-01");
+        assertDoesNotThrow(() -> validator.validateImmutableBatch(
+                objectMapper.writeValueAsBytes(batch), batch, scope));
+        verifyNoInteractions(agentRepo, identifierRepo);
+    }
+
+    @Test
     void qualifiedAcceptanceRejectsMalformedAndUnboundedClockNumbers() throws Exception {
         AgentIngressRecord base = sampleRecord(1, "sensor-infra-01", 1);
         JsonNode zero = objectMapper.valueToTree(0);
@@ -136,6 +234,22 @@ class AgentIngestionValidatorTest {
             assertEquals("ERR_SENSOR_ACCEPTANCE_EVIDENCE_INVALID", failure.getCode());
         }
         verifyNoInteractions(agentRepo);
+    }
+
+    @Test
+    void qualifiedAcceptanceAcceptsInclusiveClockBoundBounds() throws Exception {
+        // PASSING_PARAMETERS / campaign: clock_max_error_ms 0..5000; clock_sync_age_ms 0..300000.
+        AgentIngressRecord base = sampleRecord(1, "sensor-infra-01", 1);
+        for (JsonNode[] values : List.of(
+                new JsonNode[]{objectMapper.valueToTree(0), objectMapper.valueToTree(0)},
+                new JsonNode[]{objectMapper.valueToTree(5000), objectMapper.valueToTree(300000)})) {
+            AgentIngressRecord record = withEvidence(base,
+                    qualifiedEvidence(base.acceptedAt(), 1, values[0], values[1]));
+            assertDoesNotThrow(() -> validator.validateImmutableBatch(
+                    objectMapper.writeValueAsBytes(batchWith(record, "sensor-infra-01")),
+                    batchWith(record, "sensor-infra-01"), scope));
+        }
+        verifyNoInteractions(agentRepo, identifierRepo);
     }
 
     @Test
@@ -849,10 +963,13 @@ class AgentIngestionValidatorTest {
     @Test
     void tenantScopeMismatchFailClosed() throws Exception {
         UUID otherTenant = UUID.fromString("018f0e0a-0000-7000-8000-000000000099");
+        // Nested delivery coverage remains valid so tenant scope is the discriminating failure.
+        AgentIngressRecord base = sampleRecord(1, "sensor-infra-01", 1);
         AgentIngressRecord record = new AgentIngressRecord(
-                1, "ingress-1", otherTenant.toString(), "agent-1",
-                "sensor-infra-01", 1, 10, 10, "agent-batch-1", "corr-1",
-                "2026-09-11T10:00:00Z", List.of()
+                base.sensorIngressSequence(), base.sensorIngressRecordId(), otherTenant.toString(),
+                base.agentId(), base.acceptingSensorId(), base.assignmentGeneration(),
+                base.agentFirstSequence(), base.agentLastSequence(), base.agentBatchId(),
+                base.correlationId(), base.acceptedAt(), base.acceptanceEvidence(), base.records()
         );
         String checksum = AgentIngestionValidator.calculateStableChecksum(List.of(record));
         AgentTelemetryBatchRequest batch = new AgentTelemetryBatchRequest(
@@ -901,5 +1018,165 @@ class AgentIngestionValidatorTest {
         assertEquals("cpu.util", obs.get(0).metricId());
         assertEquals(42.5, obs.get(0).value());
         assertEquals("sensor-infra-01", obs.get(0).sensorId());
+    }
+
+    @Test
+    void agentCounter64PreservesApprovedInterfaceLabel() throws Exception {
+        String payload = """
+                {"hostId":"host-abc","collectedAt":"2026-09-11T10:00:00Z","observations":[{
+                  "observationId":"obs-c64","metricKey":"system.network.rx.bytes",
+                  "observationKind":"COUNTER64","counterValue":"9007199254740993",
+                  "labels":{"interface":"eth0"},
+                  "observedAt":"2026-09-11T10:00:00Z","hostId":"host-abc"
+                }]}
+                """;
+        JsonNode delivery = objectMapper.readTree("""
+                {"sequence":10,"id":"rec-10","createdAt":"2026-09-11T10:00:00Z",
+                 "checksum":"abc","payload":%s}
+                """.formatted(payload));
+        AgentIngressRecord record = new AgentIngressRecord(
+                1, "ingress-1", tenantId.toString(), "agent-1",
+                "sensor-infra-01", 1, 10, 10, "agent-batch-1", "corr-1",
+                "2026-09-11T10:00:00Z",
+                new com.platform.core.ingestion.agentingress.dto.SensorAcceptanceEvidenceV1(
+                        objectMapper.valueToTree(1), "2026-09-11T10:00:00Z", "QUALIFIED",
+                        objectMapper.valueToTree(0), objectMapper.valueToTree(0),
+                        "TEST_CLOCK", "sensor-instance-1", objectMapper.valueToTree(1)),
+                List.of(delivery)
+        );
+        AgentTelemetryBatchRequest batch = batchWith(record, "sensor-infra-01");
+        stubAssignment(1, "sensor-infra-01");
+        stubEntity();
+        AgentIngestionValidator.ValidatedBatch validated = validator.validateAndSnapshot(batch, scope);
+        assertEquals(1, validated.counterObservations().size());
+        assertEquals(Map.of("interface", "eth0"), validated.counterObservations().get(0).labels());
+    }
+
+    private AgentIngressRecord counterRecord(String counterValue) throws Exception {
+        String payload = """
+                {"hostId":"host-abc","collectedAt":"2026-09-11T10:00:00Z","observations":[{
+                  "observationId":"obs-c64","metricKey":"system.network.rx.bytes",
+                  "observationKind":"COUNTER64","counterValue":"%s",
+                  "observedAt":"2026-09-11T10:00:00Z","hostId":"host-abc"
+                }]}
+                """.formatted(counterValue);
+        JsonNode delivery = objectMapper.readTree("""
+                {"sequence":10,"id":"rec-10","createdAt":"2026-09-11T10:00:00Z",
+                 "checksum":"abc","payload":%s}
+                """.formatted(payload));
+        return new AgentIngressRecord(
+                1, "ingress-1", tenantId.toString(), "agent-1",
+                "sensor-infra-01", 1, 10, 10, "agent-batch-1", "corr-1",
+                "2026-09-11T10:00:00Z",
+                new com.platform.core.ingestion.agentingress.dto.SensorAcceptanceEvidenceV1(
+                        objectMapper.valueToTree(1), "2026-09-11T10:00:00Z", "QUALIFIED",
+                        objectMapper.valueToTree(0), objectMapper.valueToTree(0),
+                        "TEST_CLOCK", "sensor-instance-1", objectMapper.valueToTree(1)),
+                List.of(delivery)
+        );
+    }
+
+    @Test
+    void agentCounter64ExactBoundariesAcceptedAndPublished() throws Exception {
+        String[] exact = {
+                "0", "1", "4294967295", "9007199254740991", "9007199254740992",
+                "9007199254740993", "18446744073709551614", "18446744073709551615"
+        };
+        for (String value : exact) {
+            AgentIngressRecord record = counterRecord(value);
+            AgentTelemetryBatchRequest batch = batchWith(record, "sensor-infra-01");
+            stubAssignment(1, "sensor-infra-01");
+            stubEntity();
+            AgentIngestionValidator.ValidatedBatch validated = validator.validateAndSnapshot(batch, scope);
+            assertTrue(validated.observations().isEmpty(), "value=" + value);
+            assertEquals(1, validated.counterObservations().size(), "value=" + value);
+            assertEquals(value, validated.counterObservations().get(0).counterValue(), "value=" + value);
+            assertEquals("COUNTER64", validated.counterObservations().get(0).observationKind());
+            assertEquals("system.network.rx.bytes", validated.counterObservations().get(0).metricId());
+        }
+
+        AgentIngressRecord record = counterRecord("18446744073709551615");
+        AgentTelemetryBatchRequest batch = batchWith(record, "sensor-infra-01");
+        stubAssignment(1, "sensor-infra-01");
+        stubEntity();
+        SensorAuthorityResolver authority = mock(SensorAuthorityResolver.class);
+        X509Certificate cert = mock(X509Certificate.class);
+        when(authority.resolve(cert)).thenReturn(scope);
+        AgentIngestionValidator realValidator = new AgentIngestionValidator(
+                objectMapper, authority, agentRepo, identifierRepo, metrics);
+        AgentIngressWatermarkStore watermarks = mock(AgentIngressWatermarkStore.class);
+        KafkaTelemetryProducer kafka = mock(KafkaTelemetryProducer.class);
+        UUID owner = UUID.fromString("018f0e0a-0000-7000-8000-00000000beef");
+        when(watermarks.reserveBatchWithBody(any(), anyString(), anyString(), anyLong(), anyLong(),
+                anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(ReplayReservation.reserved(0, UUID.randomUUID()));
+        when(watermarks.checkpointAuthority(any(), anyString(), anyString(), anyLong(), anyLong(),
+                anyString(), anyString(), anyString(), anyString(), any(), any()))
+                .thenAnswer(call -> ((java.util.function.Supplier<AgentIngressWatermarkStore.AuthorityCheckpoint>)
+                        call.getArgument(10)).get());
+        when(watermarks.claimPublisherLeaseExact(any(), anyString(), anyString(), anyLong(), anyLong(),
+                anyString(), anyString(), anyString(), anyString(), any()))
+                .thenReturn(PublisherClaimResult.claimed(owner, 1L));
+        AgentIngestionService service = new AgentIngestionService(realValidator, watermarks, kafka, metrics);
+        var ack = service.ingestAgentTelemetry(objectMapper.writeValueAsBytes(batch), batch, batch.batchId(), cert);
+        assertEquals("ACCEPTED", ack.status());
+        var published = org.mockito.ArgumentCaptor.forClass(TelemetryObservationBatch.class);
+        verify(kafka).publishBatchTransactionally(published.capture());
+        assertTrue(published.getValue().numericObservations().isEmpty());
+        assertEquals(1, published.getValue().counterObservations().size());
+        assertEquals("18446744073709551615",
+                published.getValue().counterObservations().get(0).counterValue());
+    }
+
+    @Test
+    void agentCounter64JsonNumberRejectedBeforeAck() throws Exception {
+        String payload = """
+                {"hostId":"host-abc","collectedAt":"2026-09-11T10:00:00Z","observations":[{
+                  "observationId":"obs-c64","metricKey":"system.network.rx.bytes",
+                  "observationKind":"COUNTER64","counterValue":18446744073709551615,
+                  "observedAt":"2026-09-11T10:00:00Z","hostId":"host-abc"
+                }]}
+                """;
+        JsonNode delivery = objectMapper.readTree("""
+                {"sequence":10,"id":"rec-10","createdAt":"2026-09-11T10:00:00Z",
+                 "checksum":"abc","payload":%s}
+                """.formatted(payload));
+        AgentIngressRecord record = new AgentIngressRecord(
+                1, "ingress-1", tenantId.toString(), "agent-1",
+                "sensor-infra-01", 1, 10, 10, "agent-batch-1", "corr-1",
+                "2026-09-11T10:00:00Z",
+                new com.platform.core.ingestion.agentingress.dto.SensorAcceptanceEvidenceV1(
+                        objectMapper.valueToTree(1), "2026-09-11T10:00:00Z", "QUALIFIED",
+                        objectMapper.valueToTree(0), objectMapper.valueToTree(0),
+                        "TEST_CLOCK", "sensor-instance-1", objectMapper.valueToTree(1)),
+                List.of(delivery)
+        );
+        assertRejectedBeforeCoreAck(List.of(record), "ERR_COUNTER64_JSON_NUMBER");
+    }
+
+    @Test
+    void agentCounter64WithNumericValueRejectedBeforeAck() throws Exception {
+        String payload = """
+                {"hostId":"host-abc","collectedAt":"2026-09-11T10:00:00Z","observations":[{
+                  "observationId":"obs-c64","metricKey":"system.network.rx.bytes",
+                  "observationKind":"COUNTER64","counterValue":"9007199254740993","value":1.0,
+                  "observedAt":"2026-09-11T10:00:00Z","hostId":"host-abc"
+                }]}
+                """;
+        JsonNode delivery = objectMapper.readTree("""
+                {"sequence":10,"id":"rec-10","createdAt":"2026-09-11T10:00:00Z",
+                 "checksum":"abc","payload":%s}
+                """.formatted(payload));
+        AgentIngressRecord record = new AgentIngressRecord(
+                1, "ingress-1", tenantId.toString(), "agent-1",
+                "sensor-infra-01", 1, 10, 10, "agent-batch-1", "corr-1",
+                "2026-09-11T10:00:00Z",
+                new com.platform.core.ingestion.agentingress.dto.SensorAcceptanceEvidenceV1(
+                        objectMapper.valueToTree(1), "2026-09-11T10:00:00Z", "QUALIFIED",
+                        objectMapper.valueToTree(0), objectMapper.valueToTree(0),
+                        "TEST_CLOCK", "sensor-instance-1", objectMapper.valueToTree(1)),
+                List.of(delivery)
+        );
+        assertRejectedBeforeCoreAck(List.of(record), "ERR_VALUE_KIND_MISMATCH");
     }
 }

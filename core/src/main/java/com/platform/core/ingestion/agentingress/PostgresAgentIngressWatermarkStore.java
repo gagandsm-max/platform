@@ -593,8 +593,8 @@ public class PostgresAgentIngressWatermarkStore implements AgentIngressWatermark
                     firstSeq, lastSeq, checksum, batchId, correlationId, requestSha256, reservationId);
             if (exact.size() != 1) return null;
             AuthorityCheckpoint checkpoint = validate.get();
-            if (checkpoint == null || checkpoint.observations() == null
-                    || checkpoint.observations().isEmpty() || checkpoint.bindings() == null
+            if (checkpoint == null || !checkpoint.hasCanonicalObservations()
+                    || checkpoint.bindings() == null
                     || checkpoint.bindings().size() != lastSeq - firstSeq + 1
                     || checkpoint.canonicalBatchSha256() == null
                     || !checkpoint.canonicalBatchSha256().matches("^[0-9a-f]{64}$")) {
@@ -633,7 +633,8 @@ public class PostgresAgentIngressWatermarkStore implements AgentIngressWatermark
                        AND pending_authority_state IN ('UNVALIDATED', 'LEGACY_UNKNOWN')
                     """, completeDigest, checkpoint.canonicalBatchSha256(), tenantId, sensorId, reservationId);
             if (updated != 1) throw new IllegalStateException("Agent-ingress checkpoint transition failed");
-            return new AuthorityCheckpoint(checkpoint.observations(), checkpoint.bindings(), completeDigest);
+            return new AuthorityCheckpoint(checkpoint.observations(), checkpoint.counterObservations(),
+                    checkpoint.bindings(), completeDigest);
         });
     }
 

@@ -45,12 +45,35 @@ func TestTCPValidLocalhostSuccessAndClose(t *testing.T) {
 	}
 }
 
+// Simulated transport-failure classification (injected dial). Not SEN-FC037 actual
+// unavailability evidence — see TestTCPActualLocalClosedPortRefused.
 func TestTCPConnectionRefusedClassification(t *testing.T) {
 	c := newTestCollector(t)
 	c.tcpDial = func(context.Context, string, string) (net.Conn, error) { return nil, syscall.ECONNREFUSED }
 	_, err := c.TCP(context.Background(), TCPRequest{Target: "127.0.0.1", Port: 9, Timeout: time.Second})
 	if CodeOf(err) != CodeConnectionRefused || IsTransient(err) {
 		t.Fatalf("code=%s transient=%v err=%v", CodeOf(err), IsTransient(err), err)
+	}
+}
+
+// Actual TCP unavailability: bind an assignment-owned loopback port, close it, then
+// dial through the production dial path (no ReplaceTCPDial / no dial injection).
+func TestTCPActualLocalClosedPortRefused(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c := newTestCollector(t)
+	out, err := c.TCP(context.Background(), TCPRequest{Target: "127.0.0.1", Port: port, Timeout: time.Second})
+	if err == nil || out.Success {
+		t.Fatalf("expected actual refuse out=%+v err=%v", out, err)
+	}
+	if CodeOf(err) != CodeConnectionRefused {
+		t.Fatalf("code=%s err=%v", CodeOf(err), err)
 	}
 }
 
