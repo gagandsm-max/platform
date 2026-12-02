@@ -27,7 +27,7 @@ func TestSystemdUnitMatchesLLDContract(t *testing.T) {
 	assertDirective(t, dirs, "User", "platform-agent")
 	assertDirective(t, dirs, "Group", "platform-agent")
 	assertDirective(t, dirs, "EnvironmentFile", "/etc/platform/agent.env")
-	assertDirective(t, dirs, "ExecStart", "/usr/local/bin/platform-agent-linux")
+	assertDirective(t, dirs, "ExecStart", "/opt/platform/agent/platform-agent-linux")
 	assertDirective(t, dirs, "WorkingDirectory", "/var/lib/platform/agent")
 	assertDirective(t, dirs, "StateDirectory", "platform/agent")
 	assertDirective(t, dirs, "Restart", "on-failure")
