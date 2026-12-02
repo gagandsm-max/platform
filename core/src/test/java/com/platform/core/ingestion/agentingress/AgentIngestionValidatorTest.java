@@ -1179,4 +1179,44 @@ class AgentIngestionValidatorTest {
         );
         assertRejectedBeforeCoreAck(List.of(record), "ERR_VALUE_KIND_MISMATCH");
     }
+
+    @Test
+    void existingHostDimensionsMixedWithScalarAndExactCounterKeepIdentity() throws Exception {
+        AgentIngressRecord record = sampleRecord(1, "sensor-infra-01", 1);
+        var observations = (com.fasterxml.jackson.databind.node.ArrayNode)
+                record.records().get(0).path("payload").path("observations");
+        String[][] expected = {{"system.os.id", "id", "alpine"},
+                {"system.os.version", "version", "3.24.1"},
+                {"system.os.pretty_name", "name", "Alpine Linux v3.24"},
+                {"system.kernel.release", "release", "7.0.0-44-generic"},
+                {"system.kernel.sysname", "sysname", "Linux"},
+                {"system.kernel.machine", "machine", "x86_64"}};
+        for (int i=0; i<expected.length; i++) {
+            var o = observations.addObject().put("observationId", "host-" + i)
+                    .put("metricKey", expected[i][0]).put("value", 1.0)
+                    .put("observedAt", "2026-09-11T10:00:00Z");
+            o.putObject("labels").put(expected[i][1], expected[i][2]);
+        }
+        observations.addObject().put("observationId", "max-counter")
+                .put("metricKey", "system.network.rx.bytes").put("observationKind", "COUNTER64")
+                .put("counterValue", "18446744073709551615").put("observedAt", "2026-09-11T10:00:00Z")
+                .putObject("labels").put("interface", "eth0");
+        stubAssignment(1, "sensor-infra-01"); stubEntity();
+        var result = validator.validateAndSnapshot(batchWith(record, "sensor-infra-01"), scope);
+        assertEquals(7, result.observations().size());
+        assertEquals(42.5, result.observations().get(0).value());
+        for (int i=0; i<expected.length; i++) {
+            var got = result.observations().get(i+1);
+            assertEquals(expected[i][0], got.metricId());
+            assertEquals(Map.of(expected[i][1], expected[i][2]), got.labels());
+            assertEquals("host-" + i, got.agentObservationId());
+            assertEquals(tenantId.toString(), got.tenantId());
+            assertEquals(entityId.toString(), got.entityId());
+            assertEquals(Instant.parse("2026-09-11T10:00:00Z"), got.timestamp());
+            assertEquals(1.0, got.value());
+            assertEquals(tenantId + ":sensor-infra-01:agent-1:1:10:" + (i+1) + ":" + expected[i][0], got.sequenceId());
+        }
+        assertEquals(1, result.counterObservations().size());
+        assertEquals("18446744073709551615", result.counterObservations().get(0).counterValue());
+    }
 }

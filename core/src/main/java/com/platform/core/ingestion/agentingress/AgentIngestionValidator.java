@@ -1142,7 +1142,7 @@ public class AgentIngestionValidator {
         while (fields.hasNext()) {
             var entry = fields.next();
             String key = entry.getKey() == null ? "" : entry.getKey().trim();
-            if (!ApprovedAgentDimensionKeys.isApproved(key)) {
+            if (!ApprovedAgentDimensionKeys.isApproved(obs.path("metricKey").asText(""), key)) {
                 throw new IngestionException(HttpStatus.BAD_REQUEST,
                         "ERR_AGENT_LABEL_KEY_REJECTED",
                         "Agent observation at ordinal " + ordinal

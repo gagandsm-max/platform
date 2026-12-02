@@ -26,6 +26,25 @@ public final class ApprovedAgentDimensionKeys {
     private ApprovedAgentDimensionKeys() {
     }
 
+    /** Existing producer compatibility is metric-specific; generic keys stay denied. */
+    public static boolean isApproved(String metricKey, String key) {
+        if (isApproved(key)) {
+            return true;
+        }
+        if (metricKey == null || key == null) {
+            return false;
+        }
+        return switch (metricKey.trim()) {
+            case "system.os.id" -> "id".equals(key.trim());
+            case "system.os.version" -> "version".equals(key.trim());
+            case "system.os.pretty_name" -> "name".equals(key.trim());
+            case "system.kernel.release" -> "release".equals(key.trim());
+            case "system.kernel.sysname" -> "sysname".equals(key.trim());
+            case "system.kernel.machine" -> "machine".equals(key.trim());
+            default -> false;
+        };
+    }
+
     public static boolean isApproved(String key) {
         if (key == null || key.isBlank()) {
             return false;
