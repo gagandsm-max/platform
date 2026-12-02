@@ -430,6 +430,10 @@ def write_inventory(path: Path, inventory: Mapping[int, Tuple[str, int]]) -> Non
 
 
 def run_live(args: argparse.Namespace) -> int:
+    import os
+    if os.environ.get("PLATFORM_KAFKA_OBSERVER_CLASSES"):
+        from committed_range_qualification import run_live as bounded_run_live
+        return bounded_run_live(args)
     container = args.container
     bootstrap = args.bootstrap
     topic = args.topic

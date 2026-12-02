@@ -113,6 +113,10 @@ post_envelope() {
 }
 
 kafka_end_offsets() {
+    if [[ ${PLATFORM_KAFKA_OBSERVER_CLASSES:-} ]]; then
+        python3 "${E2E_DIR}/committed_range_observer.py" snapshot --container "${PLATFORM_E2E_PREFIX}-kafka" --evidence "$EVIDENCE_DIR" --claim presence
+        return
+    fi
     docker exec ${PLATFORM_E2E_PREFIX}-kafka /opt/kafka/bin/kafka-topics.sh \
         --bootstrap-server localhost:9092 \
         --create --if-not-exists \
@@ -224,7 +228,7 @@ _kafka_obs_stderr_only_idle_timeout() {
     return 0
 }
 
-consume_since_offsets() {
+consume_since_offsets_legacy() {
     # The captured log-end offset is the next record offset, inclusive. Reading
     # one earlier would falsely count old telemetry as post-recovery delivery.
     # Completion requires: discovered live inventory matches boundary partitions,
@@ -366,12 +370,36 @@ consume_since_offsets() {
     return 0
 }
 
+# Legacy stable-ceiling controls retain their original semantics. Admitted runtime
+# runs require the staged bounded consumer; an idle timeout never proves absence.
+consume_since_offsets() {
+    if [[ ${PLATFORM_KAFKA_OBSERVER_CLASSES:-} ]]; then
+        if [[ ${3:-settled} == settled ]]; then
+            # Sensor local acceptance alone is insufficient for an absence/replay
+            # conclusion: require its durable downstream drain to be settled.
+            local settled=0 proof_file i
+            proof_file=$(mktemp "$EVIDENCE_DIR/settlement-XXXXXX.json")
+            for ((i=0;i<10;i++)); do
+                if docker exec "${PLATFORM_E2E_PREFIX}-sensor-infra" curl -fsS http://127.0.0.1:8088/health > "$proof_file" &&
+                    python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["counters"]; sys.exit(0 if all(type(c.get(k)) is int and c[k]==0 for k in ("agent_delivery_pending_records","agent_delivery_pending_bytes")) else 1)' "$proof_file"; then
+                    settled=1; break
+                fi
+                sleep 1
+            done
+            [[ $settled == 1 ]] || { echo 'KAFKA_OBS_UNSETTLED_RELEVANT_DELIVERY' >&2; return 2; }
+        fi
+        python3 "${_KAFKA_OBS_BOUNDARY_PY%/*}/committed_range_observer.py" observe --container "${PLATFORM_E2E_PREFIX}-kafka" --lower "$1" --evidence "$EVIDENCE_DIR" --claim "${3:-settled}"
+    else
+        consume_since_offsets_legacy "$@"
+    fi
+}
+
 count_kafka_since() {
     local needle="$1"
     local offset_file="$2"
     local dump
     # Observation failure must propagate; never fall back to a zero count.
-    dump="$(consume_since_offsets "${offset_file}" 8)" || return $?
+    dump="$(consume_since_offsets "${offset_file}" 8 "${3:-settled}")" || return $?
     printf '%s\n' "${dump}" > "${EVIDENCE_DIR}/kafka-dump.txt"
     # Exact top-level structured-field identity (metricId or agentId fragment).
     # Substring / whole-line regex must not match keys, labels, prefixes or
@@ -405,6 +433,7 @@ sample_agent_resources() {
 # ---------------------------------------------------------------------------
 log "========================================================================"
 log "Agent runtime E2E: Agent → Sensor → Core → Kafka"
+: "${PLATFORM_KAFKA_OBSERVER_CLASSES:?Stage the source-bound Kafka 3.8 observer using approved Compose before runtime execution}"
 log "========================================================================"
 
 # Invalid ACK cannot be emitted by the production Sensor; exercise Agent package contracts.
@@ -441,6 +470,9 @@ python3 "${E2E_DIR}/seed_authority.py" | tee "${EVIDENCE_DIR}/seed.txt"
 python3 "${E2E_DIR}/seed_authority.py" --probe | tee "${EVIDENCE_DIR}/seed-probe.txt"
 record "authority-sql-seed" "PASS"
 
+if [[ ${PLATFORM_KAFKA_OBSERVER_QUALIFY:-0} == 1 ]]; then
+    python3 "${E2E_DIR}/kafka_committed_range_live.py" run-live --bootstrap localhost:9092 --container "${PLATFORM_E2E_PREFIX}-kafka" --topic int08-qualified --evidence "${EVIDENCE_DIR}/kafka-qualification"
+fi
 log "==> capturing Kafka end offsets before Agent start"
 kafka_end_offsets | tee "${EVIDENCE_DIR}/offsets-before-agent.txt"
 
@@ -482,7 +514,7 @@ HAPPY_HITS=0
 OBS_BLOCKED=0
 for i in $(seq 1 24); do
     # Observation failure must not be counted as zero hits (DEF-LNX-012).
-    if hits="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-before-agent.txt")"; then
+    if hits="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-before-agent.txt" presence)"; then
         HAPPY_HITS="${hits}"
         if [[ "${HAPPY_HITS}" -ge 1 ]]; then
             break
@@ -556,7 +588,7 @@ fi
 UNIQUE_HITS=0
 OBS_BLOCKED=0
 for i in $(seq 1 20); do
-    if hits="$(count_kafka_since "${METRIC}" "${EVIDENCE_DIR}/offsets-unique.txt")"; then
+    if hits="$(count_kafka_since "${METRIC}" "${EVIDENCE_DIR}/offsets-unique.txt" presence)"; then
         UNIQUE_HITS="${hits}"
         if [[ "${UNIQUE_HITS}" -ge 1 ]]; then
             break
@@ -792,7 +824,7 @@ kafka_end_offsets > "${EVIDENCE_DIR}/offsets-sensor-restore.txt"
 AFTER_RESTORE=0
 OBS_BLOCKED=0
 for i in $(seq 1 20); do
-    if hits="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-sensor-restore.txt")"; then
+    if hits="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-sensor-restore.txt" presence)"; then
         AFTER_RESTORE="${hits}"
         if [[ "${AFTER_RESTORE}" -ge 1 ]]; then
             break
@@ -844,7 +876,7 @@ docker start ${PLATFORM_E2E_PREFIX}-sensor-infra >/dev/null
 wait_healthy ${PLATFORM_E2E_PREFIX}-sensor-infra 40 || true
 wait_receiver || true
 sleep 10
-if ! RESTART_HITS="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-agent-restart.txt")"; then
+if ! RESTART_HITS="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-agent-restart.txt" presence)"; then
     fail_closed "agent-restart-then-kafka" "Kafka observation blocked/incomplete after Agent restart"
 fi
 [[ "$RESTART_HITS" -ge 1 ]] || fail_closed "agent-restart-then-kafka" "No replay record observed"
@@ -887,7 +919,7 @@ sleep 8
 CORE_HITS=0
 OBS_BLOCKED=0
 for i in $(seq 1 20); do
-    if hits="$(count_kafka_since "e2e.core.pause.${RUN_ID}" "${EVIDENCE_DIR}/offsets-core-pause.txt")"; then
+    if hits="$(count_kafka_since "e2e.core.pause.${RUN_ID}" "${EVIDENCE_DIR}/offsets-core-pause.txt" presence)"; then
         CORE_HITS="${hits}"
         if [[ "${CORE_HITS}" -ge 1 ]]; then
             break
@@ -930,7 +962,7 @@ docker unpause "${PLATFORM_E2E_PREFIX}-kafka" >/dev/null
 SR_HITS=0
 OBS_BLOCKED=0
 for i in $(seq 1 24); do
-    if hits="$(count_kafka_since "e2e.sensor.restart.${RUN_ID}" "${EVIDENCE_DIR}/offsets-sensor-restart.txt")"; then
+    if hits="$(count_kafka_since "e2e.sensor.restart.${RUN_ID}" "${EVIDENCE_DIR}/offsets-sensor-restart.txt" presence)"; then
         SR_HITS="${hits}"
         if [[ "${SR_HITS}" -ge 1 ]]; then
             break

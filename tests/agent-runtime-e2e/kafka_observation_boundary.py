@@ -144,8 +144,15 @@ def parse_record(line: str) -> dict:
             f"KAFKA_OBS_MALFORMED_RECORD non_json={payload[:80]}"
         )
     try:
-        obj = json.loads(payload)
-    except json.JSONDecodeError as exc:
+        def pairs(items):
+            result = {}
+            for key, value in items:
+                if key in result: raise ValueError("duplicate JSON key")
+                result[key] = value
+            return result
+        obj = json.loads(payload, object_pairs_hook=pairs,
+                         parse_constant=lambda value: (_ for _ in ()).throw(ValueError("non-finite JSON")))
+    except (json.JSONDecodeError, ValueError) as exc:
         raise KafkaObsError(
             f"KAFKA_OBS_MALFORMED_JSON payload={payload[:80]}"
         ) from exc
@@ -234,3 +241,38 @@ if __name__ == "__main__":
     except KafkaObsError as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(2)
+
+def prove_completed_range(receipt, records):
+    """Verify finite per-partition intervals. This is not an atomic topic snapshot.
+
+    Real consumer positions, not offset differences or idle timeouts, prove progress.
+    The producer may continue beyond the captured LSO. Settled callers additionally
+    require no unresolved boundary at capture and their own causal prerequisites.
+    """
+    def reject(reason): raise KafkaObsError('KAFKA_OBS_INCONCLUSIVE '+reason)
+    def integer(value):return type(value) is int and value>=0
+    if (receipt.get('isolation')!='read_committed' or receipt.get('auto_commit') is not False
+            or receipt.get('atomic_snapshot') is not False or receipt.get('claim') not in ('presence','settled')):reject('wrong_consumer_contract')
+    if not receipt.get('topic') or not receipt.get('topic_id') or receipt.get('topic_id')!=receipt.get('after_topic_id'):reject('topic_identity_changed')
+    parts=receipt.get('partitions');seen={}
+    if not isinstance(parts,list) or not parts or len(parts)>128:reject('invalid_inventory')
+    for p in parts:
+        for k in ('partition','lower','begin','upper','high_watermark','position','after_begin','after_upper','after_high_watermark','count'):
+            if not integer(p.get(k)):reject('invalid_'+k)
+        i=p['partition']
+        if i in seen:reject('duplicate_partition')
+        seen[i]=p
+        if not (p['begin']<=p['lower']<=p['upper']<=p['position']):reject('incomplete_or_reset')
+        if p['after_begin']>p['lower'] or p['after_upper']<p['upper'] or p['after_high_watermark']<p['high_watermark']:reject('retention_or_regression')
+        if p['high_watermark']<p['upper'] or p['after_high_watermark']<p['after_upper']:reject('invalid_frontier')
+        if receipt['claim']=='settled' and p['upper']!=p['high_watermark']:reject('unresolved_transaction')
+    if sorted(seen)!=list(range(len(seen))) or receipt.get('after_partitions')!=sorted(seen):reject('inventory_changed')
+    counts={i:0 for i in seen};last={}
+    for record in records:
+        i=record.get('partition');off=record.get('offset')
+        if i not in seen or not integer(off):reject('invalid_record_partition_or_offset')
+        p=seen[i]
+        if not p['lower']<=off<p['upper'] or (i in last and off<=last[i]):reject('record_outside_interval_or_duplicate')
+        parse_record(record['payload']);last[i]=off;counts[i]+=1
+    if not integer(receipt.get('record_count')) or receipt['record_count']!=len(records):reject('record_count_mismatch')
+    if any(counts[i]!=seen[i]['count'] for i in seen):reject('partition_count_mismatch')

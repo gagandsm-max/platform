@@ -323,6 +323,16 @@ class Matrix:
             raise RuntimeError(str(exc)) from exc
 
     def kafka_metric(self, metric):
+        import os
+        if os.environ.get("PLATFORM_KAFKA_OBSERVER_CLASSES"):
+            from committed_range_observer import observe
+            _, rows = observe(self.prefix + "-kafka", evidence=self.evidence,
+                              claim="settled")
+            return [parse_record(row["payload"]) for row in rows
+                    if parse_record(row["payload"]).get("metricId") == metric]
+        return self.kafka_metric_legacy(metric)
+
+    def kafka_metric_legacy(self, metric):
         """Fail-closed Kafka observation (DEF-LNX-012 / CORE-X-021 / CUR-CORE-02E).
 
         Exit status 0 is the only accepted successful consumer termination.

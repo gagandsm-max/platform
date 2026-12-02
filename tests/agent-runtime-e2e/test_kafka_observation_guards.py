@@ -77,10 +77,10 @@ def load_python_helpers():
             definitions.extend(
                 child for child in node.body
                 if isinstance(child, ast.FunctionDef)
-                and child.name in {"kafka_metric", "_kafka_discover_inventory"}
+                and child.name in {"kafka_metric_legacy", "_kafka_discover_inventory"}
             )
     names = {node.name for node in definitions if isinstance(node, ast.FunctionDef)}
-    if names != {"_stderr_only_idle_timeout", "kafka_metric", "_kafka_discover_inventory"}:
+    if names != {"_stderr_only_idle_timeout", "kafka_metric_legacy", "_kafka_discover_inventory"}:
         raise AssertionError(f"actual Python Kafka helpers were not found: {names}")
     # Import boundary helpers into the extracted namespace the same way the module does.
     import kafka_observation_boundary as boundary
@@ -131,7 +131,7 @@ def observe_python(parts, commands=None, live_before=None, live_after=None,
     namespace["subprocess"] = SimpleNamespace(run=fake_run, TimeoutExpired=subprocess.TimeoutExpired)
     matrix = SimpleNamespace(prefix="guard-fixture")
     matrix._kafka_discover_inventory = namespace["_kafka_discover_inventory"].__get__(matrix)
-    matrix.kafka_metric = namespace["kafka_metric"].__get__(matrix)
+    matrix.kafka_metric = namespace["kafka_metric_legacy"].__get__(matrix)
     try:
         hits = matrix.kafka_metric(TARGET)
         return True, len(hits), calls, ""
