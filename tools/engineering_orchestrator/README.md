@@ -24,7 +24,7 @@ Included:
 - Path/lane ownership checks
 - Migration **reservation model only** (permission-gated; no migration files)
 - Append-only journal with replay/validate (reconcile-only HEAD/base changes)
-- Single atomic `bundle.json` store with generation CAS (one writer process)
+- Single atomic `bundle.json` store with process-serialized generation CAS (local POSIX)
 - Structured manual handoffs (`codex_enabled` default **false**)
 - Founder status projection, readiness vs 100%-pass
 - Network-free CLI (`argparse`)
@@ -60,7 +60,7 @@ Writer cannot self-certify readiness. CI alone never promotes readiness.
 
 Single `bundle.json` (`schema_version`, `generation`, `task`, `journal`,
 `evidence`, `lanes`, `migrations`, `handoffs`). Mutations use temp + `os.replace`
-with `expected_generation` CAS. **Phase 1 assumes one writer process.**
+with `expected_generation` CAS. **Cooperating local POSIX writers are serialized; stale snapshots are rejected.**
 
 ## CLI
 
@@ -172,8 +172,8 @@ files. `release` records completion/cancellation; restart restores reservations.
 Legacy init/claim entry points also check protection and cannot steal assignment
 lane IDs. Recovery checks assignment/lane agreement. This is logical coordination,
 not filesystem enforcement, distributed locking or coordination between stores.
-Existing generation CAS assumes one writer process; do not use simultaneous
-processes as if it were a mutex. Exception revocation removes permission on the
+Generation CAS now serializes cooperating local POSIX mutations under the
+store-local lock described below; stale snapshots fail and must be reloaded. Exception revocation removes permission on the
 next check-write; it does not kill an already running writer or edit source.
 
 Governance mutations append a hash-linked audit entry with payload and projection
@@ -219,3 +219,93 @@ complete fixture evidence, stops at the manual boundary, applies fixture-only
 logical approval, registers a synthetic baseline, rejects an unrelated path
 reservation and proves reports deterministic and non-mutating. It does not access
 the real 2,051 + 40 catalogue or resolve its 550 pending applicability entries.
+
+### GOV04 descendant, retry and authoritative inventory controls
+
+Reports preserve `own_states` separately from effective `states`. A wrapper can
+pass only when its own required result and every applicable mandatory descendant
+pass. A failed descendant makes its ancestors fail; incomplete descendants make
+otherwise passing ancestors pending. Excluded definitions remain in `exclusions`
+and require matching supplied applicability evidence during assessment. Excluding
+an ancestor while requiring its descendant is contradictory. `wrappers` and
+`leaves` identify inventory nodes; neither repetitions nor wrappers create new
+leaf definitions.
+
+Attempt identities are per test and frozen plan: positive consecutive integers
+starting at one. Evidence may arrive out of order, but missing predecessors,
+duplicate identities and changed execution bindings prevent admission. Interrupted
+attempts use PENDING with explicit execution/exit fields. A valid successful retry
+can replace the current outcome, while `attempt_history` and
+`historical_failures` retain preceding outcomes. Historical invalid evidence still
+appears in issues and blocks admission. Requirement comparison includes all
+supplied authoritative rows applicable to the plan phase/profile, not only rows
+already mapped in the plan. New baseline registration rechecks the latest supplied authoritative inventory and
+execution evidence even after historical fixture admission. A new mandatory
+requirement HOLD therefore cannot be bypassed with an old fixture receipt. This
+input comparison does not authenticate authority or discover unsupplied changes.
+
+### Opt-in deterministic observation evaluation
+
+Existing plans and execution envelopes remain compatible. A test may additionally
+freeze an `evaluation` object before execution. It contains:
+
+- `assertions`: unique `{id, comparator, expected, unit}` predicates; comparator is
+  `eq`, `le` or `ge`. Numeric bounds must be supplied by the plan, never inferred.
+- `execution_profile`: a nonempty exact string map supplied by the plan.
+- `artifacts`: unique `{id, sha256}` required payload identities.
+- `diagnostics`: required diagnostic IDs.
+- `required_defect_checks`: required defect IDs.
+
+Its completed result must include `observations`, bound inside the hashed JSON
+execution envelope. Observation fields are `assertions` (unique
+`{id, status, observed, unit}`), `execution_profile`, `artifacts` and `diagnostics`
+(each unique `{id, path, sha256}`), and `defects` (unique `{id, status}`). The
+required inventories must match exactly. PASS requires every assertion to satisfy
+its frozen comparator with matching units, all required defects RESOLVED, the
+exact execution profile, actual contained nonsymlink artifact/diagnostic files
+and verified digests. OPEN defects, missing observations, duplicate IDs, nonfinite
+numbers, boolean numeric substitutions, incomplete assertions and prepared-only
+receipts cannot pass. Explicit observed failures remain separate from incomplete
+execution. A FAIL receipt without a validated failed assertion remains incomplete;
+a nonzero setup exit alone cannot establish the declared predicate failure. Legacy plans without `evaluation` do not gain these stronger assertion
+semantics automatically; they retain their prior envelope-only evidence tier.
+
+This is deterministic verification of supplied observations and file bytes. It
+neither proves a physical execution nor authenticates a writer. No production SLO
+or business limit is selected here.
+
+### Local cooperating-process mutation guarantee
+
+The store now serializes the generation comparison and atomic publication under
+POSIX `flock` on a persistent store-local `.bundle.lock` inode. It never unlinks
+that inode on release. Stale snapshots are rejected; callers must reload and
+reconcile before retrying. File fsync precedes replacement and directory fsync
+follows it. Failure before replacement preserves the previous bundle. A failure
+after replacement can leave the new complete bundle visible; callers must reload
+and inspect after that ambiguous durability error, not assume rollback. Readers
+observe complete old/new bundles. Process exit releases the kernel lock.
+
+This applies to cooperating local POSIX processes using the same store and stable
+lock inode on a filesystem supporting these facilities. Unsupported platforms
+fail mutation rather than claim cross-process safety. It is not distributed/NFS
+coordination, a security boundary against a party that can replace the store or
+lock, or proof of host-crash/power-loss durability. Separate stores are unrelated.
+This lock is separate from the existing Docker runtime lease; these controls do
+not acquire the shared runtime.
+
+### External Master request and claimed receipt boundary
+
+`stage master-request` takes `{plan_id}` after a prior assessment. It rechecks
+execution evidence, authoritative inputs, prerequisites and source; returns a
+canonical digest binding plan/stage/profile/source, result inventory and current
+assessment; and does not mutate store generation. HOLD is CLI exit 2.
+
+`stage external-receipt` takes `{plan_id, record}`, with record fields
+`receipt_id`, `issuer`, `decision` (`APPROVE`, `HOLD`, `REJECTED`) and
+`request_digest`. Binding mismatches and repeated receipt identities are rejected.
+A bound receipt is retained in the existing receipts registry/audit history as
+`UNATTESTED_EXTERNAL_CLAIM`. An APPROVE claim with complete evidence still returns
+MANUAL_MASTER_REQUIRED, never ADMITTED. An incomplete or negative claim returns
+HOLD. Real external authentication, detached custody and trusted promotion are
+not configured. Actor labels and request digests supply no approval authority;
+no credentials, signing keys or competing trust service are created.

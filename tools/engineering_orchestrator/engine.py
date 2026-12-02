@@ -757,7 +757,7 @@ class OrchestratorEngine:
         """Stage workflow in this atomic bundle; no authenticated admission.
 
         All cooperating local assignments must use this same store. Generation
-        CAS retains the existing single-writer-process assumption.
+        CAS is serialized across cooperating local POSIX processes in the store.
         """
         from pathlib import Path
         from .stage_governance import apply_action, empty_governance
@@ -767,14 +767,14 @@ class OrchestratorEngine:
         result = apply_action(candidate.governance, candidate.lanes, action, payload,
                               Path(artifact_root) if artifact_root is not None else self.store.root,
                               repository_root=Path(repository_root) if repository_root is not None else None)
-        if action not in {"report", "reuse", "impact", "source", "check-write"}:
+        if action not in {"report", "reuse", "impact", "source", "check-write", "master-request"}:
             self._commit(candidate)
         return result
 
     def _check_governed_paths(self, task_id: str, lane_id: str, paths: list[str]) -> None:
         from .stage_governance import check_protected, require
+        require(not lane_id.startswith('assignment:'), 'assignment lanes reserved for governed assignment lifecycle')
         if not self.governance:
             return
         check_protected(list(self.governance['baselines'].values()), task_id, paths,
                         list(self.governance['exceptions'].values()))
-        require(not lane_id.startswith('assignment:'), 'assignment lanes reserved for governed assignment lifecycle')

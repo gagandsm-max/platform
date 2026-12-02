@@ -69,6 +69,96 @@ def plan_digest(plan: dict) -> str:
                                          if k not in {'digest', 'state'}}).encode()).hexdigest()
 
 
+def scalar(value: Any) -> bool:
+    import math
+    return type(value) in {str, bool, int} or (type(value) is float and math.isfinite(value))
+
+
+def indexed(rows: Any, label: str) -> dict:
+    require(isinstance(rows, list), label + ': array required')
+    require(all(isinstance(row, dict) and text(row.get('id')) for row in rows), label + ': invalid identity')
+    require(len({row['id'] for row in rows}) == len(rows), label + ': duplicate identity')
+    return {row['id']: row for row in rows}
+
+
+def validate_evaluation(value: Any) -> None:
+    """Opt-in frozen predicates; legacy receipts retain their bounded semantics."""
+    exact_keys(value, {'assertions', 'execution_profile', 'artifacts', 'diagnostics', 'required_defect_checks'}, 'evaluation')
+    assertions = indexed(value['assertions'], 'evaluation.assertions')
+    require(bool(assertions), 'evaluation: no assertion inventory')
+    for assertion in assertions.values():
+        exact_keys(assertion, {'id', 'comparator', 'expected', 'unit'}, 'assertion definition')
+        require(assertion['comparator'] in {'eq', 'le', 'ge'} and scalar(assertion['expected'])
+                and text(assertion['unit']), 'assertion: invalid predicate')
+        if assertion['comparator'] != 'eq':
+            require(type(assertion['expected']) in {int, float}, 'assertion: numeric limit required')
+    profile = value['execution_profile']
+    require(isinstance(profile, dict) and bool(profile) and all(text(k) and text(v) for k, v in profile.items()),
+            'evaluation: required execution profile')
+    for artifact in indexed(value['artifacts'], 'evaluation.artifacts').values():
+        exact_keys(artifact, {'id', 'sha256'}, 'required artifact')
+        require(hex_id(artifact['sha256'], 64), 'required artifact digest invalid')
+    unique_strings(value['diagnostics'], 'evaluation.diagnostics', nonempty=False)
+    unique_strings(value['required_defect_checks'], 'evaluation.required_defect_checks', nonempty=False)
+
+
+def verify_observation_file(row: dict, artifact_root: Path) -> None:
+    exact_keys(row, {'id', 'path', 'sha256'}, 'observation file')
+    path = validate_relative_path(row['path'])
+    require(path == row['path'] and hex_id(row['sha256'], 64), 'observation file identity invalid')
+    root = artifact_root.resolve(strict=True)
+    candidate = root / path
+    require(not any(part.is_symlink() for part in [candidate, *candidate.parents] if part != root.parent),
+            'observation file symlink rejected')
+    resolved = candidate.resolve(strict=True)
+    require(resolved.is_relative_to(root) and resolved.is_file(), 'observation file outside evidence root')
+    require(hashlib.sha256(resolved.read_bytes()).hexdigest() == row['sha256'], 'observation file digest mismatch')
+
+
+def verify_observations(evaluation: dict, result: dict, artifact_root: Path) -> None:
+    observed = result.get('observations')
+    exact_keys(observed, {'assertions', 'execution_profile', 'artifacts', 'diagnostics', 'defects'}, 'observations')
+    require(observed['execution_profile'] == evaluation['execution_profile'], 'observed execution profile mismatch')
+    assertions = indexed(observed['assertions'], 'observed assertions')
+    expected = indexed(evaluation['assertions'], 'expected assertions')
+    require(assertions.keys() == expected.keys(), 'required assertion inventory mismatch')
+    for identity, definition in expected.items():
+        row = assertions[identity]
+        exact_keys(row, {'id', 'status', 'observed', 'unit'}, 'assertion observation')
+        require(row['status'] in {'PASS', 'FAIL', 'PENDING'} and scalar(row['observed']), 'invalid assertion observation')
+        require(row['unit'] == definition['unit'], 'assertion unit mismatch')
+        actual, target = row['observed'], definition['expected']
+        if definition['comparator'] == 'eq':
+            satisfies = type(actual) is type(target) and actual == target
+        else:
+            require(type(actual) in {int, float}, 'numeric observation required')
+            satisfies = actual <= target if definition['comparator'] == 'le' else actual >= target
+        require(row['status'] == 'PENDING' or (row['status'] == 'PASS') == satisfies,
+                'assertion status contradicts observation')
+        if result['status'] == 'PASS':
+            require(row['status'] == 'PASS', 'required assertion incomplete or failed')
+    if result['status'] == 'FAIL':
+        require(any(row['status'] == 'FAIL' for row in assertions.values()),
+                'failure without observed failed assertion is incomplete')
+    artifacts = indexed(observed['artifacts'], 'observed artifacts')
+    required = indexed(evaluation['artifacts'], 'expected artifacts')
+    require(artifacts.keys() == required.keys(), 'required artifact inventory mismatch')
+    for identity, row in artifacts.items():
+        require(row.get('sha256') == required[identity]['sha256'], 'required artifact identity mismatch')
+        verify_observation_file(row, artifact_root)
+    diagnostics = indexed(observed['diagnostics'], 'observed diagnostics')
+    require(set(diagnostics) == set(evaluation['diagnostics']), 'required diagnostic inventory mismatch')
+    for row in diagnostics.values():
+        verify_observation_file(row, artifact_root)
+    defects = indexed(observed['defects'], 'observed defects')
+    require(set(defects) == set(evaluation['required_defect_checks']), 'required defect checks missing')
+    for row in defects.values():
+        exact_keys(row, {'id', 'status'}, 'defect observation')
+        require(row['status'] in {'OPEN', 'RESOLVED'}, 'invalid defect state')
+        if result['status'] == 'PASS':
+            require(row['status'] == 'RESOLVED', 'outstanding required defect')
+
+
 def validate_plan(plan: dict) -> dict:
     exact_keys(plan, PLAN_KEYS, 'plan')
     for key in ['plan_id', 'phase', 'profile', 'owner']:
@@ -95,7 +185,9 @@ def validate_plan(plan: dict) -> dict:
     require(isinstance(plan['tests'], list) and bool(plan['tests']), 'tests: zero inventory prohibited')
     test_ids = []
     for test in plan['tests']:
-        exact_keys(test, TEST_KEYS, 'test')
+        exact_keys(test, TEST_KEYS | ({'evaluation'} if 'evaluation' in test else set()), 'test')
+        if 'evaluation' in test:
+            validate_evaluation(test['evaluation'])
         for key in ['id', 'acceptance', 'environment']:
             require(text(test[key]), f'test.{key}: required')
         unique_strings(test['requirements'], 'test.requirements')
@@ -151,9 +243,26 @@ def traceability(plan: dict, authoritative: dict) -> list[str]:
             issues.append('authority: malformed or duplicate requirement')
         else:
             mapping[row.get('id')] = row
+            try:
+                exact_keys(row, REQUIREMENT_KEYS, 'authoritative requirement')
+                require(all(text(row[k]) for k in ['id', 'document', 'build', 'phase']), 'incomplete authority')
+                unique_strings(row['profiles'], 'authority.profiles')
+                if row['phase'] == plan['phase'] and plan['profile'] in row['profiles']:
+                    if row['id'] not in {r['id'] for r in plan['requirements']}:
+                        issues.append('mandatory authoritative requirement unmapped: ' + row['id'])
+            except (ValueError, TypeError, KeyError):
+                issues.append('authority: malformed applicability: ' + row['id'])
     for req in plan['requirements']:
         if mapping.get(req['id']) != req:
             issues.append('requirement unresolved/contradictory: ' + req['id'])
+    tests = {test['id']: test for test in plan['tests']}
+    for test in tests.values():
+        ancestor = test['parent']
+        while ancestor is not None:
+            if (test['applicability'] == 'REQUIRED'
+                    and tests[ancestor]['applicability'] == 'NOT_APPLICABLE_WITH_EVIDENCE'):
+                issues.append('contradictory excluded ancestor of required test: ' + test['id'])
+            ancestor = tests[ancestor]['parent']
     approvals = authoritative.get('applicability', {}) if isinstance(authoritative, dict) else {}
     for test in plan['tests']:
         if test['applicability'] == 'PENDING':
@@ -166,7 +275,7 @@ def traceability(plan: dict, authoritative: dict) -> list[str]:
 
 
 def verify_result(plan: dict, test: dict, result: dict, artifact_root: Path) -> None:
-    exact_keys(result, RESULT_KEYS, 'result')
+    exact_keys(result, RESULT_KEYS | ({'observations'} if 'observations' in result else set()), 'result')
     require(text(result['status']) and result['status'] in RESULTS, 'result: unsupported legacy/unknown status')
     require(type(result['attempt']) is int and result['attempt'] > 0, 'result: positive attempt required')
     require(type(result['executed']) is bool, 'result: executed must be boolean')
@@ -200,9 +309,12 @@ def verify_result(plan: dict, test: dict, result: dict, artifact_root: Path) -> 
         raw = resolved.read_bytes()
         require(hashlib.sha256(raw).hexdigest() == artifact['sha256'], 'artifact: digest mismatch')
         payload = load_json_bytes(raw)
-        exact_keys(payload, BINDINGS | {'evidence_class'}, 'artifact payload')
-        require(all(payload[k] == result[k] for k in BINDINGS), 'artifact: payload binding mismatch')
+        bindings = set(result) - {'artifacts'}
+        exact_keys(payload, bindings | {'evidence_class'}, 'artifact payload')
+        require(all(payload[k] == result[k] for k in bindings), 'artifact: payload binding mismatch')
         require(payload['evidence_class'] == artifact['evidence_class'], 'artifact: payload class mismatch')
+    if 'evaluation' in test:
+        verify_observations(test['evaluation'], result, artifact_root)
 
 
 def load_json_bytes(raw: bytes) -> Any:
@@ -245,6 +357,9 @@ def reconcile(plan: dict, results: list[dict], artifact_root: Path) -> dict:
     statuses = {}
     for test_id, test in inventory.items():
         rows = sorted(grouped[test_id], key=lambda r: r['attempt'])
+        if rows and [r['attempt'] for r in rows] != list(range(1, len(rows) + 1)):
+            poisoned.add(test_id)
+            issues.append('attempt lineage missing or duplicated predecessor: ' + test_id)
         for row in rows:
             try:
                 verify_result(plan, test, row, artifact_root)
@@ -268,11 +383,33 @@ def reconcile(plan: dict, results: list[dict], artifact_root: Path) -> dict:
                 status = 'PENDING'
         if status not in {'PASS', 'FAIL'}:
             status = status if status in {'NOT_RUN', 'BLOCKED'} else 'PENDING'
-            totals['Pending'] += 1
-        else:
-            totals['Pass' if status == 'PASS' else 'Fail'] += 1
         statuses[test_id] = status
-    return dict(totals, exclusions=sorted(excluded), states=statuses,
+    own_states = dict(statuses)
+    children = {test_id: [] for test_id in inventory}
+    for test in inventory.values():
+        if test['parent'] is not None:
+            children[test['parent']].append(test['id'])
+    def aggregate(test_id):
+        descendants = [aggregate(child) for child in children[test_id]]
+        if test_id in excluded:
+            return None
+        required = [s for s in descendants if s is not None]
+        own = own_states[test_id]
+        status = ('FAIL' if own == 'FAIL' or 'FAIL' in required else
+                  'PASS' if own == 'PASS' and all(s == 'PASS' for s in required) else 'PENDING')
+        statuses[test_id] = status
+        return status
+    for test in inventory.values():
+        if test['parent'] is None:
+            aggregate(test['id'])
+    for status in statuses.values():
+        totals['Pass' if status == 'PASS' else 'Fail' if status == 'FAIL' else 'Pending'] += 1
+    return dict(totals, exclusions=sorted(excluded), states=statuses, own_states=own_states,
+                wrappers=sorted(i for i in inventory if children[i]),
+                leaves=sorted(i for i in inventory if not children[i]),
+                attempt_history={i: [dict(attempt=r['attempt'], status=r.get('status'),
+                                         executed=r.get('executed')) for r in sorted(rows, key=lambda r:r['attempt'])]
+                                 for i, rows in grouped.items()},
                 parents=sum(t['parent'] is None for t in inventory.values()),
                 subtests=sum(t['parent'] is not None for t in inventory.values()),
                 repetitions=sum(max(0, len(rows)-1) for rows in grouped.values()),
@@ -441,6 +578,8 @@ ACTIONS = {
     'reuse': {'old', 'new'},
     'report': set(),
     'manual-receipt': {'plan_id', 'receipt', 'decision'},
+    'master-request': {'plan_id'},
+    'external-receipt': {'plan_id', 'record'},
     'impact': {'plan_id', 'paths', 'dependencies', 'impact_known'},
     'source': {'paths'},
     'check-write': {'task_id', 'owner', 'paths'},
@@ -453,7 +592,7 @@ def all_results(value: dict, plan_id: str) -> list[dict]:
 
 def apply_action(value: dict, lanes: LaneRegistry, action: str, payload: dict, root: Path,
                  *, repository_root: Path | None = None) -> dict:
-    """Mutate a deep-copied existing bundle; Engine commits with generation CAS.
+    """Mutate a deep-copied existing bundle; Engine commits with process-serialized generation CAS.
 
     Assignments share one local store and LaneRegistry. They are reservations,
     not OS access controls or locks. Separate stores/machines are uncoordinated.
@@ -528,6 +667,14 @@ def apply_action(value: dict, lanes: LaneRegistry, action: str, payload: dict, r
     elif action == 'baseline':
         p = plans[payload['plan_id']]
         require(p['state'] == 'ADMITTED' and p['plan_id'] in value['receipts'], 'baseline requires fixture acceptance')
+        saved = value['assessments'].get(p['plan_id'])
+        require(saved is not None, 'baseline requires current assessment')
+        inputs = saved['inputs']
+        admitted = [pid for pid, prior in plans.items() if prior['state'] == 'ADMITTED'
+                    and prior['profile'] == p['profile']]
+        fresh = assess_admission(p, all_results(value, p['plan_id']), root,
+                                 inputs['authority'], inputs['source'], admitted)
+        require(not fresh['issues'], 'baseline: current requirement/evidence assessment incomplete')
         require(payload['baseline_id'] not in value['baselines'], 'duplicate baseline identity')
         require(set(payload['evidence']) <= value['runs'].keys(), 'baseline references unknown evidence')
         require(all(value['runs'][r]['plan_id'] == p['plan_id'] for r in payload['evidence']), 'baseline evidence from wrong plan')
@@ -603,6 +750,38 @@ def apply_action(value: dict, lanes: LaneRegistry, action: str, payload: dict, r
         lanes.release(assignment['lane_id'])
         assignment['state'] = 'CANCELLED' if payload['reason'] == 'cancelled' else 'RELEASED'
         result = assignment
+    elif action in {'master-request', 'external-receipt'}:
+        p = plans[payload['plan_id']]
+        saved = value['assessments'].get(p['plan_id'])
+        require(saved is not None, 'Master request requires prior assessment')
+        inputs = saved['inputs']
+        admitted = [pid for pid, prior in plans.items() if prior['state'] == 'ADMITTED'
+                    and prior['profile'] == p['profile']]
+        observed = None
+        if p['profile'] != 'SYNTHETIC_FIXTURE' and repository_root is not None:
+            observed = inspect_source(repository_root, sorted({x for t in p['tests'] for x in t['paths']}))['source']
+        rows = all_results(value, p['plan_id'])
+        fresh = assess_admission(p, rows, root, inputs['authority'], inputs['source'], admitted,
+                                 observed_source=observed)
+        request = dict(plan_id=p['plan_id'], plan_digest=p['digest'], source=p['source'],
+                       stage=p['stage'], profile=p['profile'], assessment=fresh, decision=fresh['decision'],
+                       results_digest=hashlib.sha256(canonical_json(rows).encode()).hexdigest(),
+                       authority_digest=hashlib.sha256(canonical_json(inputs['authority']).encode()).hexdigest(),
+                       formal_admission=False, trust='UNATTESTED; external authentication unavailable')
+        request['request_digest'] = hashlib.sha256(canonical_json(request).encode()).hexdigest()
+        if action == 'master-request':
+            return request
+        record = payload['record']
+        exact_keys(record, {'receipt_id', 'issuer', 'decision', 'request_digest'}, 'external receipt')
+        require(text(record['receipt_id']) and text(record['issuer']), 'external receipt identity required')
+        require(record['decision'] in {'APPROVE', 'HOLD', 'REJECTED'}, 'external receipt decision unsupported')
+        require(record['request_digest'] == request['request_digest'], 'external receipt binding mismatch')
+        key = 'external:' + record['receipt_id']
+        require(key not in value['receipts'], 'external receipt replay')
+        result = dict(record=copy.deepcopy(record), request=request, formal_admission=False,
+                      decision='HOLD' if fresh['issues'] or record['decision'] != 'APPROVE' else 'MANUAL_MASTER_REQUIRED',
+                      attestation='UNATTESTED_EXTERNAL_CLAIM')
+        value['receipts'][key] = result
     elif action == 'manual-receipt':
         p = plans[payload['plan_id']]
         require(p['state'] == 'FROZEN_PENDING_ADMISSION', 'manual receipt requires frozen pending plan')

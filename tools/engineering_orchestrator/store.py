@@ -6,7 +6,8 @@ evidence, lanes, migrations, handoffs.
 Mutation model: load → deep-copy candidate → validate → mutate → generation+1
 → temp file + os.replace → only then publish in memory.
 
-Phase 1 assumes ONE writer process. Cross-process locking is Phase 2.
+Cooperating local POSIX writers serialize generation CAS with flock.
+This is not distributed coordination or an authentication boundary.
 No compatibility migration for the prior six-file draft store.
 """
 
@@ -16,6 +17,8 @@ import copy
 import json
 import os
 import tempfile
+from contextlib import contextmanager
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
@@ -143,7 +146,14 @@ class OrchestratorStore:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, indent=2, sort_keys=True, ensure_ascii=False)
                 fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp_name, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         finally:
             if os.path.exists(tmp_name):
                 try:
@@ -169,6 +179,22 @@ class OrchestratorStore:
         except (ValidationError, ValueError) as exc:
             raise StoreError(f"bundle validation failed: {exc}") from exc
 
+    @contextmanager
+    def _mutation_lock(self):
+        """Persistent store-local inode; never unlink on release. POSIX only."""
+        try:
+            import fcntl
+        except ImportError as exc:
+            raise StoreError("process-safe store mutations require POSIX flock") from exc
+        fd = os.open(self.root / '.bundle.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise StoreError("store mutation lock must be a regular file")
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
     def commit_bundle(
         self,
         candidate: BundleState,
@@ -180,21 +206,23 @@ class OrchestratorStore:
         On success returns the published state (generation = expected + 1).
         Failed atomic replace leaves the previous bundle intact.
         """
-        current = self.load_bundle()
-        if current.generation != expected_generation:
-            raise StoreError(
-                f"stale generation: expected {expected_generation}, "
-                f"on-disk {current.generation}"
-            )
-        candidate.schema_version = BUNDLE_SCHEMA_VERSION
-        candidate.generation = expected_generation + 1
-        payload = candidate.to_dict()
-        try:
-            validate_bundle(payload)
-        except ValidationError as exc:
-            raise StoreError(f"candidate bundle invalid: {exc}") from exc
-        self._atomic_write_json(self._bundle_path(), payload)
-        return candidate
+        with self._mutation_lock():
+            current = self.load_bundle()
+            if current.generation != expected_generation:
+                raise StoreError(
+                    f"stale generation: expected {expected_generation}, "
+                    f"on-disk {current.generation}"
+                )
+            candidate.schema_version = BUNDLE_SCHEMA_VERSION
+            candidate.generation = expected_generation + 1
+            payload = candidate.to_dict()
+            try:
+                validate_bundle(payload)
+            except ValidationError as exc:
+                raise StoreError(f"candidate bundle invalid: {exc}") from exc
+            self._atomic_write_json(self._bundle_path(), payload)
+            return candidate
+
 
     def validate_user_path_ref(self, path: str) -> str:
         """User-supplied payload_ref / instructions_ref must be relative-safe."""
