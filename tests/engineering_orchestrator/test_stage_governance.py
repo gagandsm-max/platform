@@ -423,12 +423,28 @@ class GOV04SourceAndCustody(unittest.TestCase):
 
 
 class GOV07CustodyRegression(unittest.TestCase):
+    def test_attempt_two_without_predecessor_is_rejected(self):
+        # Negative control (Master fixture-correction condition 4): attempt=2 on a new
+        # plan without a required predecessor remains rejected. Does not relax GOV-04.
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d); helper=GOV10BoundaryRegression(); engine=helper.setup_fixture(root)
+            p=plan(); p['plan_id']='fixture-S00-v2-attempt2'; p['version']=2
+            engine.govern('propose',p); engine.govern('freeze',dict(plan_id=p['plan_id']))
+            p=engine.governance['plans'][p['plan_id']]; r=result(p,root,attempt=2)
+            engine.govern('record-run',dict(plan_id=p['plan_id'],run_id='run2',results=[r]))
+            engine.govern('assess',dict(plan_id=p['plan_id'],authority=authority(p),source=p['source'],predecessors=[]),artifact_root=root)
+            with self.assertRaises(ValueError):
+                engine.govern('fixture-admit',dict(writer='codex',reviewer='antigravity',plan_id=p['plan_id'],master_receipt='Master fixture'),artifact_root=root)
+
     def test_baseline_cannot_reference_incomplete_run_or_late_mutation(self):
+        # Master-approved fixture correction (Bible §2.3): fixture-S00-v2 is a new plan
+        # with no prior results, so the first execution must be attempt=1 (not attempt=2).
+        # All custody assertions below are unchanged.
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); helper=GOV10BoundaryRegression(); engine=helper.setup_fixture(root)
             p=plan(); p['plan_id']='fixture-S00-v2'; p['version']=2
             engine.govern('propose',p); engine.govern('freeze',dict(plan_id=p['plan_id']))
-            p=engine.governance['plans'][p['plan_id']]; r=result(p,root,attempt=2)
+            p=engine.governance['plans'][p['plan_id']]; r=result(p,root,attempt=1)
             engine.govern('record-run',dict(plan_id=p['plan_id'],run_id='run2',results=[r]))
             engine.govern('assess',dict(plan_id=p['plan_id'],authority=authority(p),source=p['source'],predecessors=[]),artifact_root=root)
             engine.govern('fixture-admit',dict(writer='codex',reviewer='antigravity',plan_id=p['plan_id'],master_receipt='Master fixture'),artifact_root=root)
