@@ -72,6 +72,7 @@ public class EntityMetricObservationController {
     }
 
     private static ObservationItem toItem(MetricObservationRow row) {
+        var labels = row.labels() == null || row.labels().isEmpty() ? null : row.labels();
         if (row.counterValue() != null) {
             return new ObservationItem(
                     row.timestamp().toString(),
@@ -81,7 +82,8 @@ public class EntityMetricObservationController {
                     row.flags(),
                     row.sensorId(),
                     row.sequenceId(),
-                    row.sourceProtocol()
+                    row.sourceProtocol(),
+                    labels
             );
         }
         return new ObservationItem(
@@ -92,7 +94,8 @@ public class EntityMetricObservationController {
                 row.flags(),
                 row.sensorId(),
                 row.sequenceId(),
-                row.sourceProtocol()
+                row.sourceProtocol(),
+                labels
         );
     }
 }

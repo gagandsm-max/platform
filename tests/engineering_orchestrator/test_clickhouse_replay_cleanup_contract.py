@@ -19,6 +19,11 @@ def mock_docker(args):
     state_file = Path(os.environ["FIXTURE_STATE"])
     state = json.loads(state_file.read_text())
     resources = state["resources"]
+    schema = state.setdefault("schema", {
+        "counter_ready": False, "counter_labels": False, "numeric_labels": False,
+        "pre_v004_counter": False, "labelled_numeric": False, "labelled_counter": False,
+        "empty_database": False,
+    })
     mode = os.environ["FIXTURE_MODE"]
     kind, action, *rest = args if args[0] in ("container", "network", "volume") else (
         "container", *args
@@ -115,6 +120,38 @@ def mock_docker(args):
             print(resources[name]["id"])
         if mode == "signal_migrator_int" and "-migrate-" in name:
             os.kill(os.getppid(), signal.SIGINT)
+        if "-migrate-" in name:
+            migration = rest[-1]
+            database = next((arg.partition("=")[2] for arg in rest
+                             if arg.startswith("CLICKHOUSE_DB=")), "platform")
+            status = 0
+            if migration == "/migrations/V003__metric_counter_exact_uint64.sh":
+                schema["counter_ready"] = True
+            elif migration == "/migrations/run-all.sh":
+                schema.update(counter_ready=True, counter_labels=True, numeric_labels=True)
+            elif migration == "/migrations/V004__metric_labels_map.sh":
+                if database == "platform_v004_empty":
+                    schema["empty_database"] = mode != "v004_database_error"
+                    resources[name]["logs"] = (
+                        "[ch-migrate-v004] ERROR: ClickHouse not reachable"
+                        if mode in ("v004_unrelated_error", "v004_database_error") else
+                        "[ch-migrate-v004] ERROR: pre-V004 state missing "
+                        "platform_v004_empty.metric_numeric_raw"
+                    )
+                    status = 1
+                else:
+                    schema.update(counter_labels=True, numeric_labels=True)
+            else:
+                raise AssertionError(f"unexpected migration: {migration}")
+            record(["migration", migration, database, status])
+            return status
+        return 0
+    if action == "logs":
+        _, item = matching(rest[-1])
+        if item is None or "logs" not in item:
+            print("fixture migrator log unavailable", file=sys.stderr)
+            return 1
+        print(item["logs"])
         return 0
     if action == "rm":
         for ref in (value for value in rest if not value.startswith("-")):
@@ -146,6 +183,45 @@ def mock_docker(args):
         sql = option("--query")
         if "must.fail" in sql:
             return 1
+        if sql.startswith("INSERT INTO"):
+            if "'pre-v004-counter'" in sql:
+                if not schema["counter_ready"] or schema["counter_labels"]:
+                    raise AssertionError("pre-V004 counter seed requires V003 without labels")
+                schema["pre_v004_counter"] = "18446744073709551615" in sql
+            elif "'v004-labelled-numeric'" in sql:
+                schema["labelled_numeric"] = (
+                    schema["numeric_labels"] and "map('device','sdb','mount','/data')" in sql
+                )
+            elif "'v004-labelled-counter'" in sql:
+                schema["labelled_counter"] = (
+                    schema["counter_labels"] and "9007199254740993" in sql
+                    and "map('interface','eth1')" in sql
+                )
+            record(["insert", sql])
+            return 0
+        if "FROM system.columns" in sql and "name='labels'" in sql:
+            print(int(schema["counter_labels"]))
+            return 0
+        if "FROM system.databases" in sql and "name='platform_v004_empty'" in sql:
+            print(int(schema["empty_database"]))
+            return 0
+        if "FROM system.tables" in sql and "database='platform_v004_empty'" in sql:
+            print(0)
+            return 0
+        if "'pre-v004-counter'" in sql:
+            if sql.startswith("SELECT count()"):
+                print(int(schema["pre_v004_counter"]))
+            elif sql.startswith("SELECT value") and schema["pre_v004_counter"]:
+                print("18446744073709551615")
+            elif sql.startswith("SELECT length(labels)") and schema["counter_labels"]:
+                print(0)
+            return 0
+        if sql.startswith("SELECT count()") and "'v004-labelled-numeric'" in sql:
+            print(int(schema["labelled_numeric"] and schema["numeric_labels"]))
+            return 0
+        if sql.startswith("SELECT count()") and "'v004-labelled-counter'" in sql:
+            print(int(schema["labelled_counter"] and schema["counter_labels"]))
+            return 0
         if sql.startswith("SELECT engine"):
             print("View" if "name='metric_numeric'" in sql or "name='metric_counter'" in sql else "ReplacingMergeTree")
         elif sql.startswith("SELECT sorting_key"):
@@ -179,7 +255,7 @@ class ClickHouseReplayCleanupContract(unittest.TestCase):
             state = fixture / "state.json"
             state.write_text('{"resources": {}, "events": []}')
             bash = shutil.which("bash")
-            for utility in ("cat", "seq", "timeout", "od", "tr", "python3"):
+            for utility in ("cat", "seq", "timeout", "od", "tr", "python3", "grep"):
                 (fixture / utility).symlink_to(shutil.which(utility))
             if mode == "hang_volume_remove":
                 timeout_wrapper = fixture / "timeout"
@@ -282,6 +358,20 @@ class ClickHouseReplayCleanupContract(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertNotIn(" PASS", result.stdout)
         self.assertIn(next(iter(state["resources"])), result.stdout)
+
+    def test_unrelated_v004_failure_is_not_accepted_as_prerequisite_refusal(self):
+        for mode, diagnostic in (
+            ("v004_database_error", "did not reach the expected database prerequisite check"),
+            ("v004_unrelated_error", "failed for a reason other than the required missing prerequisite"),
+        ):
+            with self.subTest(mode=mode):
+                result, state = self.run_fixture(mode)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn(" PASS", result.stdout)
+                self.assertFalse(state["resources"], state)
+                self.assertIn(["migration", "/migrations/V004__metric_labels_map.sh",
+                               "platform_v004_empty", 1], state["events"])
 
     def test_successful_removal_response_with_residue(self):
         result, state = self.run_fixture("silent_residue")

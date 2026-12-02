@@ -543,6 +543,16 @@ read_records issue223-transactions 8 "$TASK/transactions-before"
 [[ $(grep -c '^committed-transaction$' "$TASK/transactions-before") == 8 ]]
 transaction > "$TASK/transaction-before"
 grep -q 'CompleteCommit' "$TASK/transaction-before"
+# CUR-CORE-02E live committed-range observation on a dedicated topic (issue223
+# topics untouched). Covers read_committed visibility, aborted-txn control gaps
+# (offset delta ≠ record count), empty partitions, discovered partition count ≠ 3,
+# unstable ceiling / incomplete inventory fail-closed, exact metricId/agentId.
+python3 "$REPO/tests/agent-runtime-e2e/kafka_committed_range_live.py" run-live \
+    --container "$PROJECT-kafka" \
+    --bootstrap kafka:9092 \
+    --topic curcore02e-obs \
+    --evidence "$TASK/curcore02e-obs"
+echo 'PASS CUR-CORE-02E live committed-range observation'
 cli kafka-topics.sh --describe --topic issue223-records > "$TASK/topic-before"
 "${DC[@]}" exec -T kafka sha256sum /var/lib/kafka/data/logs/meta.properties /var/lib/kafka/data/logs/bootstrap.checkpoint > "$TASK/identity-before"
 "${DC[@]}" exec -T kafka bash -c 'test -s /var/lib/kafka/data/logs/meta.properties; test -d /var/lib/kafka/data/logs/__cluster_metadata-0; test -d /var/lib/kafka/data/logs/issue223-records-0; compgen -G "/var/lib/kafka/data/logs/__consumer_offsets-*"; compgen -G "/var/lib/kafka/data/logs/__transaction_state-*"; test ! -e /tmp/kafka-logs; test ! -e /tmp/kraft-combined-logs' > "$TASK/physical-paths"

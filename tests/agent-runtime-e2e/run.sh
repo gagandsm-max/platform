@@ -125,37 +125,258 @@ kafka_end_offsets() {
         --time -1
 }
 
+# Fail-closed Kafka observation (DEF-LNX-012 / CORE-X-021 / CUR-CORE-02E).
+# Unavailable, truncated, malformed or incomplete observation must never
+# collapse into "zero matching records" / absence PASS.
+# Topic creation default remains 3; observation discovers live inventory.
+KAFKA_NUMERIC_PARTITIONS="${KAFKA_NUMERIC_PARTITIONS:-3}"
+_KAFKA_OBS_BOUNDARY_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/kafka_observation_boundary.py"
+
+_kafka_obs_validate_inventory() {
+    # Structural validation only — partition count comes from the file / live
+    # broker inventory, never a hardcoded range(3) / fixed expected N alone.
+    # Prints discovered partition count on success.
+    local offset_file="$1"
+    python3 "${_KAFKA_OBS_BOUNDARY_PY}" validate-inventory "${offset_file}"
+}
+
+_kafka_obs_fetch_end_offsets() {
+    local topic="$1"
+    local out_file="$2"
+    docker exec ${PLATFORM_E2E_PREFIX}-kafka /opt/kafka/bin/kafka-get-offsets.sh \
+        --bootstrap-server localhost:9092 \
+        --topic "${topic}" \
+        --time -1 >"${out_file}"
+}
+
+_kafka_obs_topic_from_inventory() {
+    local offset_file="$1"
+    local topic
+    IFS=: read -r topic _ < "${offset_file}" || true
+    printf '%s' "${topic}"
+}
+
+_kafka_obs_reconcile_live_inventory() {
+    local boundary_file="$1"
+    local live_file="$2"
+    # Discard count stdout so it cannot contaminate record dumps.
+    python3 "${_KAFKA_OBS_BOUNDARY_PY}" reconcile-inventories \
+        "${boundary_file}" "${live_file}" >/dev/null
+}
+
+_kafka_obs_prove_stable_ceiling() {
+    local before_file="$1"
+    local after_file="$2"
+    python3 "${_KAFKA_OBS_BOUNDARY_PY}" prove-stable-ceiling \
+        "${before_file}" "${after_file}" >/dev/null
+}
+
+_kafka_obs_validate_record_line() {
+    # Console consumer emits key|json when print.key=true, else bare JSON.
+    local line="$1"
+    local payload="${line}"
+    if [[ "${line}" == *"|"* && "${line}" != "{"* ]]; then
+        payload="${line#*|}"
+    fi
+    if [[ "${payload}" != "{"* ]]; then
+        printf 'KAFKA_OBS_MALFORMED_RECORD non_json=%s\n' "${payload:0:80}" >&2
+        return 2
+    fi
+    if ! printf '%s' "${payload}" | python3 -c '
+import json, sys
+record = json.load(sys.stdin)
+metric_id = record.get("metricId") if isinstance(record, dict) else None
+if not isinstance(metric_id, str) or not metric_id.strip():
+    sys.exit("KAFKA_OBS_INVALID_METRIC_ID")
+'; then
+        printf 'KAFKA_OBS_MALFORMED_RECORD invalid_json_or_metric_id=%s\n' "${payload:0:80}" >&2
+        return 2
+    fi
+    return 0
+}
+
+# Benign idle stderr is ONLY the Kafka console consumer TimeoutException class.
+# Substring presence of "TimeoutException" must never mask RecordDeserializationException
+# or any other ERROR/Exception (DEF-LNX-012-R1 / SH_12 / PY_06).
+_kafka_obs_stderr_only_idle_timeout() {
+    local err_file="$1"
+    local tokens base line
+    # apache/kafka:3.8.0 logs this ERROR wrapper on normal idle termination.
+    # Other ERROR/FATAL lines cannot be excused by a TimeoutException elsewhere.
+    local idle_error='^(\[[^]]+\][[:space:]]+)?ERROR Error processing message, terminating consumer process:[[:space:]]+\(org\.apache\.kafka\.tools\.consumer\.ConsoleConsumer\)[[:space:]]*$'
+    tokens="$(grep -Eo '([A-Za-z0-9_]+\.)*[A-Za-z0-9]+(Exception|Error)' "${err_file}" || true)"
+    if [[ -z "${tokens}" ]]; then
+        return 1
+    fi
+    while IFS= read -r tok || [[ -n "${tok}" ]]; do
+        [[ -z "${tok}" ]] && continue
+        base="${tok##*.}"
+        if [[ "${base}" != "TimeoutException" ]]; then
+            return 1
+        fi
+    done <<< "${tokens}"
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        if printf '%s\n' "${line}" | grep -Eiq '(^|[^[:alnum:]_])(ERROR|FATAL)($|[^[:alnum:]_])' \
+            && [[ ! "${line}" =~ ${idle_error} ]]; then
+            return 1
+        fi
+    done < "${err_file}"
+    return 0
+}
+
 consume_since_offsets() {
     # The captured log-end offset is the next record offset, inclusive. Reading
     # one earlier would falsely count old telemetry as post-recovery delivery.
+    # Completion requires: discovered live inventory matches boundary partitions,
+    # every partition observed, processed==captured, and a stable committed end
+    # ceiling. Idle timeout + count match alone is insufficient (CUR-CORE-02E).
+    # Record counts are never derived by subtracting offsets.
     local offset_file="$1"
     local idle_seconds="${2:-6}"
     local idle_ms=$((idle_seconds * 1000))
     local topic part off start
-    while IFS=: read -r topic part off; do
-        [[ -n "${part}" && -n "${off}" ]] || continue
+    local part_out part_err rc line
+    local summary_count reported_records captured_records
+    local summary_marker='(^|[^[:alnum:]_])processed[[:space:]]+a[[:space:]]+total($|[^[:alnum:]_])'
+    local summary_line='^Processed a total of (0|[1-9][0-9]*) messages$'
+    local observed=0
+    local expected_partitions
+    local live_before live_after inventory_topic
+
+    expected_partitions="$(_kafka_obs_validate_inventory "${offset_file}")" || return $?
+
+    inventory_topic="$(_kafka_obs_topic_from_inventory "${offset_file}")"
+    if [[ -z "${inventory_topic}" ]]; then
+        printf 'KAFKA_OBS_EMPTY_INVENTORY\n' >&2
+        return 2
+    fi
+    live_before="$(mktemp)"
+    live_after="$(mktemp)"
+    if ! _kafka_obs_fetch_end_offsets "${inventory_topic}" "${live_before}"; then
+        rm -f "${live_before}" "${live_after}"
+        printf 'KAFKA_OBS_INVENTORY_DISCOVERY_FAILED topic=%s\n' "${inventory_topic}" >&2
+        return 2
+    fi
+    if ! _kafka_obs_reconcile_live_inventory "${offset_file}" "${live_before}"; then
+        rm -f "${live_before}" "${live_after}"
+        return 2
+    fi
+
+    while IFS=: read -r topic part off || [[ -n "${topic}${part}${off}" ]]; do
+        [[ -z "${topic}" && -z "${part}" && -z "${off}" ]] && continue
         start="${off}"
-        [[ "$off" =~ ^[0-9]+$ ]] || return 1
+        part_out="$(mktemp)"
+        part_err="$(mktemp)"
+        rc=0
         docker exec ${PLATFORM_E2E_PREFIX}-kafka \
             /opt/kafka/bin/kafka-console-consumer.sh \
             --bootstrap-server localhost:9092 \
             --topic "${topic}" \
             --partition "${part}" \
             --offset "${start}" \
+            --isolation-level read_committed \
             --timeout-ms "${idle_ms}" \
             --property print.key=true \
             --property key.separator='|' \
-            2>/dev/null || true
+            >"${part_out}" 2>"${part_err}" || rc=$?
+        if [[ "${rc}" -ne 0 ]]; then
+            cat "${part_err}" >&2 || true
+            printf 'KAFKA_OBS_CONSUMER_FAILED topic=%s part=%s offset=%s rc=%s\n' \
+                "${topic}" "${part}" "${start}" "${rc}" >&2
+            rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
+            return "${rc}"
+        fi
+        if [[ -s "${part_err}" ]]; then
+            # apache/kafka console consumer logs TimeoutException to stderr on
+            # normal --timeout-ms idle completion (exit 0). Only that exact
+            # exception class is expected termination. Any other Exception/Error
+            # class (even if TimeoutException appears as nested text) fails closed.
+            if grep -Eiq 'Authentication|Authorization|unauthorized|UnknownTopic|offset out of range|BrokerNotAvailable|SaslAuthentication|TopicAuthorization|GroupAuthorization' "${part_err}"; then
+                cat "${part_err}" >&2 || true
+                printf 'KAFKA_OBS_CONSUMER_STDERR topic=%s part=%s\n' "${topic}" "${part}" >&2
+                rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
+                return 1
+            fi
+            if grep -Eiq 'ERROR|FATAL|Exception' "${part_err}" \
+                && ! _kafka_obs_stderr_only_idle_timeout "${part_err}"; then
+                cat "${part_err}" >&2 || true
+                printf 'KAFKA_OBS_CONSUMER_STDERR topic=%s part=%s\n' "${topic}" "${part}" >&2
+                rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
+                return 1
+            fi
+        fi
+        # Kafka 3.8.0 ConsoleConsumer reports every received record once from
+        # finally. Reconcile each partition before accepting its observation.
+        summary_count=0
+        reported_records=""
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            if [[ "${line,,}" =~ ${summary_marker} ]]; then
+                if [[ ! "${line}" =~ ${summary_line} ]]; then
+                    printf 'KAFKA_OBS_COUNT_SUMMARY topic=%s part=%s invalid_summary\n' "${topic}" "${part}" >&2
+                    rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
+                    return 2
+                fi
+                reported_records="${BASH_REMATCH[1]}"
+                summary_count=$((summary_count + 1))
+            fi
+        done < "${part_err}"
+        if [[ "${summary_count}" -ne 1 ]]; then
+            printf 'KAFKA_OBS_COUNT_SUMMARY topic=%s part=%s summaries=%s expected=1\n' \
+                "${topic}" "${part}" "${summary_count}" >&2
+            rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
+            return 2
+        fi
+        captured_records=0
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            [[ -z "${line}" ]] && continue
+            if ! _kafka_obs_validate_record_line "${line}"; then
+                rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
+                return 2
+            fi
+            captured_records=$((captured_records + 1))
+            printf '%s\n' "${line}"
+        done < "${part_out}"
+        if [[ "${captured_records}" != "${reported_records}" ]]; then
+            printf 'KAFKA_OBS_COUNT_MISMATCH topic=%s part=%s reported=%s captured=%s\n' \
+                "${topic}" "${part}" "${reported_records}" "${captured_records}" >&2
+            rm -f "${part_out}" "${part_err}" "${live_before}" "${live_after}"
+            return 2
+        fi
+        rm -f "${part_out}" "${part_err}"
+        observed=$((observed + 1))
     done < "${offset_file}"
+
+    if [[ "${observed}" -ne "${expected_partitions}" ]]; then
+        printf 'KAFKA_OBS_INCOMPLETE observed=%s expected=%s\n' \
+            "${observed}" "${expected_partitions}" >&2
+        rm -f "${live_before}" "${live_after}"
+        return 2
+    fi
+
+    if ! _kafka_obs_fetch_end_offsets "${inventory_topic}" "${live_after}"; then
+        rm -f "${live_before}" "${live_after}"
+        printf 'KAFKA_OBS_INVENTORY_DISCOVERY_FAILED topic=%s phase=after\n' "${inventory_topic}" >&2
+        return 2
+    fi
+    if ! _kafka_obs_prove_stable_ceiling "${live_before}" "${live_after}"; then
+        rm -f "${live_before}" "${live_after}"
+        return 2
+    fi
+    rm -f "${live_before}" "${live_after}"
+    return 0
 }
 
 count_kafka_since() {
     local needle="$1"
     local offset_file="$2"
     local dump
-    dump="$(consume_since_offsets "${offset_file}" 8)"
+    # Observation failure must propagate; never fall back to a zero count.
+    dump="$(consume_since_offsets "${offset_file}" 8)" || return $?
     printf '%s\n' "${dump}" > "${EVIDENCE_DIR}/kafka-dump.txt"
-    printf '%s\n' "${dump}" | grep -c "${needle}" || true
+    # Exact top-level structured-field identity (metricId or agentId fragment).
+    # Substring / whole-line regex must not match keys, labels, prefixes or
+    # nested fields; JSON spacing must not miss valid records (CUR-CORE-02E).
+    printf '%s\n' "${dump}" | python3 "${_KAFKA_OBS_BOUNDARY_PY}" count-identity "${needle}"
 }
 
 dump_evidence() {
@@ -258,15 +479,24 @@ sample_agent_resources started
 # Happy path: real collectors → spool → mTLS → Sensor ACK → Core → Kafka
 log "==> waiting for real Agent host telemetry on telemetry.numeric.v1"
 HAPPY_HITS=0
+OBS_BLOCKED=0
 for i in $(seq 1 24); do
-    HAPPY_HITS="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-before-agent.txt")"
-    if [[ "${HAPPY_HITS}" -ge 1 ]]; then
-        break
+    # Observation failure must not be counted as zero hits (DEF-LNX-012).
+    if hits="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-before-agent.txt")"; then
+        HAPPY_HITS="${hits}"
+        if [[ "${HAPPY_HITS}" -ge 1 ]]; then
+            break
+        fi
+    else
+        OBS_BLOCKED=1
     fi
     sleep 5
 done
 if [[ "${HAPPY_HITS}" -lt 1 ]]; then
     dump_evidence
+    if [[ "${OBS_BLOCKED}" -eq 1 ]]; then
+        fail_closed "happy-path-kafka" "Kafka observation blocked/incomplete (not proven empty) since offsets $(tr '\n' ' ' < "${EVIDENCE_DIR}/offsets-before-agent.txt")"
+    fi
     fail_closed "happy-path-kafka" "no new AGENT Kafka records for agent-e2e-01 since offsets $(tr '\n' ' ' < "${EVIDENCE_DIR}/offsets-before-agent.txt")"
 fi
 record "happy-path-kafka" "PASS" "agentId=agent-e2e-01 new_hits=${HAPPY_HITS} topic=telemetry.numeric.v1 partitions=$(tr '\n' ',' < "${EVIDENCE_DIR}/offsets-before-agent.txt")"
@@ -324,14 +554,22 @@ fi
 
 # Unique batch must reach Kafka (Sensor drain) before lost-ACK replay.
 UNIQUE_HITS=0
+OBS_BLOCKED=0
 for i in $(seq 1 20); do
-    UNIQUE_HITS="$(count_kafka_since "${METRIC}" "${EVIDENCE_DIR}/offsets-unique.txt")"
-    if [[ "${UNIQUE_HITS}" -ge 1 ]]; then
-        break
+    if hits="$(count_kafka_since "${METRIC}" "${EVIDENCE_DIR}/offsets-unique.txt")"; then
+        UNIQUE_HITS="${hits}"
+        if [[ "${UNIQUE_HITS}" -ge 1 ]]; then
+            break
+        fi
+    else
+        OBS_BLOCKED=1
     fi
     sleep 3
 done
 if [[ "${UNIQUE_HITS}" -lt 1 ]]; then
+    if [[ "${OBS_BLOCKED}" -eq 1 ]]; then
+        fail_closed "injected-batch-kafka" "Kafka observation blocked/incomplete for metric ${METRIC}"
+    fi
     fail_closed "injected-batch-kafka" "metric ${METRIC} not observed on Kafka"
 fi
 record "injected-batch-kafka" "PASS" "metricId=${METRIC} hits=${UNIQUE_HITS}"
@@ -420,7 +658,10 @@ if echo "${MUTATED_ACK}" | grep -q 'ERR_REPLAY_CONFLICT'; then
 else
     fail_closed "mutated-replay-conflict" "${MUTATED_ACK}"
 fi
-MUTATED_KAFKA="$(consume_since_offsets "${EVIDENCE_DIR}/offsets-before-mutated.txt" 6 || true)"
+if ! MUTATED_KAFKA="$(consume_since_offsets "${EVIDENCE_DIR}/offsets-before-mutated.txt" 6)"; then
+    dump_evidence
+    fail_closed "mutated-replay-no-new-downstream" "Kafka observation incomplete or unavailable after mutated replay"
+fi
 if echo "${MUTATED_KAFKA}" | grep -q '"value":99'; then
     fail_closed "mutated-replay-no-new-downstream" "mutated replay produced a new Kafka payload"
 fi
@@ -455,7 +696,12 @@ fi
 FORGED_HITS=0
 FORGED_METRIC="e2e.forged.payload.${RUN_ID}"
 for i in $(seq 1 20); do
-    dump="$(consume_since_offsets "${EVIDENCE_DIR}/offsets-forged.txt" 8)"
+    # Observation failure must not abort under set -e without diagnostics (DEF-LNX-012-R3).
+    if ! dump="$(consume_since_offsets "${EVIDENCE_DIR}/offsets-forged.txt" 8)"; then
+        dump_evidence
+        fail_closed "tenant-payload-not-authoritative" \
+            "Kafka observation blocked/incomplete while waiting for forged payload metric"
+    fi
     if echo "${dump}" | grep -q "${FORGED_METRIC}"; then
         echo "${dump}" | grep "${FORGED_METRIC}" > "${EVIDENCE_DIR}/forged-payload-kafka.txt"
         if echo "${dump}" | grep "${FORGED_METRIC}" | grep -q "${TENANT}" \
@@ -544,15 +790,22 @@ fi
 wait_receiver || true
 kafka_end_offsets > "${EVIDENCE_DIR}/offsets-sensor-restore.txt"
 AFTER_RESTORE=0
+OBS_BLOCKED=0
 for i in $(seq 1 20); do
-    AFTER_RESTORE="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-sensor-restore.txt")"
-    if [[ "${AFTER_RESTORE}" -ge 1 ]]; then
-        break
+    if hits="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-sensor-restore.txt")"; then
+        AFTER_RESTORE="${hits}"
+        if [[ "${AFTER_RESTORE}" -ge 1 ]]; then
+            break
+        fi
+    else
+        OBS_BLOCKED=1
     fi
     sleep 3
 done
 if [[ "${AFTER_RESTORE}" -ge 1 ]]; then
     record "sensor-restore-drain" "PASS" "new kafka hits after restore=${AFTER_RESTORE}"
+elif [[ "${OBS_BLOCKED}" -eq 1 ]]; then
+    record "sensor-restore-drain" "FAIL" "Kafka observation blocked/incomplete after Sensor restore"
 else
     record "sensor-restore-drain" "FAIL" "no new agent Kafka records after Sensor restore"
 fi
@@ -591,7 +844,9 @@ docker start ${PLATFORM_E2E_PREFIX}-sensor-infra >/dev/null
 wait_healthy ${PLATFORM_E2E_PREFIX}-sensor-infra 40 || true
 wait_receiver || true
 sleep 10
-RESTART_HITS="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-agent-restart.txt")"
+if ! RESTART_HITS="$(count_kafka_since '"agentId":"agent-e2e-01"' "${EVIDENCE_DIR}/offsets-agent-restart.txt")"; then
+    fail_closed "agent-restart-then-kafka" "Kafka observation blocked/incomplete after Agent restart"
+fi
 [[ "$RESTART_HITS" -ge 1 ]] || fail_closed "agent-restart-then-kafka" "No replay record observed"
 record "agent-restart-then-kafka" "PASS" "kafka hits since sensor-down offset=${RESTART_HITS}"
 
@@ -630,15 +885,22 @@ record "core-down-sensor-spool-retained" "PASS" "agent-spool files=${SPOOL_DURIN
 docker unpause ${PLATFORM_E2E_PREFIX}-core >/dev/null
 sleep 8
 CORE_HITS=0
+OBS_BLOCKED=0
 for i in $(seq 1 20); do
-    CORE_HITS="$(count_kafka_since "e2e.core.pause.${RUN_ID}" "${EVIDENCE_DIR}/offsets-core-pause.txt")"
-    if [[ "${CORE_HITS}" -ge 1 ]]; then
-        break
+    if hits="$(count_kafka_since "e2e.core.pause.${RUN_ID}" "${EVIDENCE_DIR}/offsets-core-pause.txt")"; then
+        CORE_HITS="${hits}"
+        if [[ "${CORE_HITS}" -ge 1 ]]; then
+            break
+        fi
+    else
+        OBS_BLOCKED=1
     fi
     sleep 3
 done
 if [[ "${CORE_HITS}" -ge 1 ]]; then
     record "core-restore-kafka" "PASS" "e2e.core.pause.${RUN_ID} hits=${CORE_HITS}"
+elif [[ "${OBS_BLOCKED}" -eq 1 ]]; then
+    record "core-restore-kafka" "FAIL" "Kafka observation blocked/incomplete after Core restore"
 else
     record "core-restore-kafka" "FAIL" "accepted-before-core-outage batch never reached Kafka"
 fi
@@ -666,15 +928,22 @@ wait_receiver || true
 docker unpause ${PLATFORM_E2E_PREFIX}-core >/dev/null
 docker unpause "${PLATFORM_E2E_PREFIX}-kafka" >/dev/null
 SR_HITS=0
+OBS_BLOCKED=0
 for i in $(seq 1 24); do
-    SR_HITS="$(count_kafka_since "e2e.sensor.restart.${RUN_ID}" "${EVIDENCE_DIR}/offsets-sensor-restart.txt")"
-    if [[ "${SR_HITS}" -ge 1 ]]; then
-        break
+    if hits="$(count_kafka_since "e2e.sensor.restart.${RUN_ID}" "${EVIDENCE_DIR}/offsets-sensor-restart.txt")"; then
+        SR_HITS="${hits}"
+        if [[ "${SR_HITS}" -ge 1 ]]; then
+            break
+        fi
+    else
+        OBS_BLOCKED=1
     fi
     sleep 3
 done
 if [[ "${SR_HITS}" -ge 1 ]]; then
     record "sensor-restart-recovers-accepted-batch" "PASS" "e2e.sensor.restart.${RUN_ID} hits=${SR_HITS}"
+elif [[ "${OBS_BLOCKED}" -eq 1 ]]; then
+    record "sensor-restart-recovers-accepted-batch" "FAIL" "Kafka observation blocked/incomplete after Sensor restart"
 else
     record "sensor-restart-recovers-accepted-batch" "FAIL" "accepted batch did not reach Kafka after Sensor restart"
 fi
@@ -709,7 +978,10 @@ kafka_end_offsets > "${EVIDENCE_DIR}/offsets-forged-host.txt"
 python3 "${E2E_DIR}/identity_probe.py" "$PLATFORM_E2E_PREFIX" \
     "https://127.0.0.1:${RECEIVER_PORT}/api/v1/agent/telemetry" "$RUN_ID" "$EVIDENCE_DIR" \
     || fail_closed "agent-canonical-entity-binding" "See retained Sensor ACK and Core typed rejection evidence"
-consume_since_offsets "${EVIDENCE_DIR}/offsets-forged-host.txt" 8 > "${EVIDENCE_DIR}/forged-host-kafka.txt"
+if ! consume_since_offsets "${EVIDENCE_DIR}/offsets-forged-host.txt" 8 > "${EVIDENCE_DIR}/forged-host-kafka.txt"; then
+    dump_evidence
+    fail_closed "agent-canonical-entity-binding" "Kafka observation blocked/incomplete after identity probe"
+fi
 docker exec "${PLATFORM_E2E_PREFIX}-clickhouse" sh -c \
     'exec clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --query "$1"' sh \
     "SELECT tenant_id, entity_id, metric_id FROM platform.metric_numeric WHERE startsWith(metric_id,'e2e.forged.') FORMAT JSONEachRow" \
@@ -721,16 +993,25 @@ p = Path(sys.argv[1])
 evidence = json.loads((p / 'identity-fixtures.json').read_text())
 metrics = {r['metric'] for r in evidence['results']}
 for file, key in (('forged-host-kafka.txt', 'metricId'), ('forged-host-clickhouse.jsonl', 'metric_id')):
-    for line in (p / file).read_text().splitlines():
-        try: row = json.loads(line.split('|', 1)[-1])
-        except ValueError: continue
+    for raw in (p / file).read_text().splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        payload = line.split('|', 1)[-1]
+        try:
+            row = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            # DEF-LNX-012-R2 / SH_14: never treat corrupt observation as empty absence.
+            raise SystemExit(f"KAFKA_OBS_MALFORMED_JSON file={file}: {payload[:80]}") from exc
+        if not isinstance(row, dict):
+            raise SystemExit(f"KAFKA_OBS_MALFORMED_RECORD file={file}: {payload[:80]}")
         assert row.get(key) not in metrics, row
 assert len(evidence['results']) == 2
 PYPROBE
 then
     record "agent-canonical-entity-binding" "PASS" "A claims HostB and B claims HostA: durable Core terminal ERR_AGENT_IDENTITY_CONFLICT, no Kafka/ClickHouse metric for either entity; Sensor custody ACK preserved"
 else
-    fail_closed "agent-canonical-entity-binding" "Forged metric reached downstream storage"
+    fail_closed "agent-canonical-entity-binding" "Forged metric reached downstream storage or observation was malformed"
 fi
 
 dump_evidence
