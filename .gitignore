@@ -10,6 +10,12 @@ deploy/docker/certs/*.key
 deploy/docker/certs/*.pem
 deploy/docker/certs/*.crt
 deploy/docker/certs/*.srl
+deploy/docker/certs/*.new
+deploy/docker/certs/readers/
+deploy/docker/certs/.publish-*/
+deploy/docker/certs/.backup-*/
+deploy/docker/certs/.generate-*/
+deploy/docker/certs/.readers-*/
 
 # Java / Maven build artifacts
 core/target/

@@ -244,7 +244,12 @@ services:
     ports:
       - "127.0.0.1:${PLATFORM_CORE_HOST_PORT:-28443}:8443"
     volumes:
-      - ./deploy/docker/certs:/certs:ro
+      # Narrow reader projection: stores + public enrollment certs + public CA only.
+      - ./deploy/docker/certs/readers/core/ca.crt:/certs/ca.crt:ro
+      - ./deploy/docker/certs/readers/core/core-keystore.p12:/certs/core-keystore.p12:ro
+      - ./deploy/docker/certs/readers/core/core-truststore.p12:/certs/core-truststore.p12:ro
+      - ./deploy/docker/certs/readers/core/sensor-net.crt:/certs/sensor-net.crt:ro
+      - ./deploy/docker/certs/readers/core/sensor-infra.crt:/certs/sensor-infra.crt:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -303,7 +308,11 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       SPRING_KAFKA_LISTENER_AUTO_STARTUP: "true"
     volumes:
-      - ./deploy/docker/certs:/certs:ro
+      - ./deploy/docker/certs/readers/core/ca.crt:/certs/ca.crt:ro
+      - ./deploy/docker/certs/readers/core/core-keystore.p12:/certs/core-keystore.p12:ro
+      - ./deploy/docker/certs/readers/core/core-truststore.p12:/certs/core-truststore.p12:ro
+      - ./deploy/docker/certs/readers/core/sensor-net.crt:/certs/sensor-net.crt:ro
+      - ./deploy/docker/certs/readers/core/sensor-infra.crt:/certs/sensor-infra.crt:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -346,7 +355,10 @@ services:
     ports:
       - "127.0.0.1:${PLATFORM_UI_HOST_PORT:-23000}:443"
     volumes:
-      - ./deploy/docker/certs:/etc/nginx/certs:ro
+      # UI receives only its server identity and public CA (never CA private key).
+      - ./deploy/docker/certs/readers/ui/platform-dev.crt:/etc/nginx/certs/platform-dev.crt:ro
+      - ./deploy/docker/certs/readers/ui/platform-dev.key:/etc/nginx/certs/platform-dev.key:ro
+      - ./deploy/docker/certs/readers/ui/ca.crt:/etc/nginx/certs/ca.crt:ro
     depends_on:
       core:
         condition: service_healthy
@@ -411,9 +423,9 @@ services:
       PLATFORM_SENSOR_UPLOAD_BATCH_BYTES: "1048576"
     volumes:
       - platform_sensor_net_spool:/var/lib/platform/sensor/spool
-      - ./deploy/docker/certs/sensor-net.crt:/certs/sensor-net.crt:ro
-      - ./deploy/docker/certs/sensor-net.key:/certs/sensor-net.key:ro
-      - ./deploy/docker/certs/ca.crt:/certs/ca.crt:ro
+      - ./deploy/docker/certs/readers/sensor-net/sensor-net.crt:/certs/sensor-net.crt:ro
+      - ./deploy/docker/certs/readers/sensor-net/sensor-net.key:/certs/sensor-net.key:ro
+      - ./deploy/docker/certs/readers/sensor-net/ca.crt:/certs/ca.crt:ro
     depends_on:
       core:
         condition: service_healthy
@@ -478,9 +490,9 @@ services:
       PLATFORM_SENSOR_UPLOAD_BATCH_BYTES: "1048576"
     volumes:
       - platform_sensor_infra_spool:/var/lib/platform/sensor/spool
-      - ./deploy/docker/certs/sensor-infra.crt:/certs/sensor-infra.crt:ro
-      - ./deploy/docker/certs/sensor-infra.key:/certs/sensor-infra.key:ro
-      - ./deploy/docker/certs/ca.crt:/certs/ca.crt:ro
+      - ./deploy/docker/certs/readers/sensor-infra/sensor-infra.crt:/certs/sensor-infra.crt:ro
+      - ./deploy/docker/certs/readers/sensor-infra/sensor-infra.key:/certs/sensor-infra.key:ro
+      - ./deploy/docker/certs/readers/sensor-infra/ca.crt:/certs/ca.crt:ro
     depends_on:
       core:
         condition: service_healthy
@@ -545,9 +557,9 @@ services:
       PLATFORM_SENSOR_UPLOAD_BATCH_BYTES: "1048576"
     volumes:
       - platform_sensor_net_spool:/var/lib/platform/sensor/spool
-      - ./deploy/docker/certs/sensor-net.crt:/certs/sensor-net.crt:ro
-      - ./deploy/docker/certs/sensor-net.key:/certs/sensor-net.key:ro
-      - ./deploy/docker/certs/ca.crt:/certs/ca.crt:ro
+      - ./deploy/docker/certs/readers/sensor-net/sensor-net.crt:/certs/sensor-net.crt:ro
+      - ./deploy/docker/certs/readers/sensor-net/sensor-net.key:/certs/sensor-net.key:ro
+      - ./deploy/docker/certs/readers/sensor-net/ca.crt:/certs/ca.crt:ro
     depends_on:
       core:
         condition: service_healthy
