@@ -35,6 +35,9 @@ public final class ApprovedAgentDimensionKeys {
             return false;
         }
         return switch (metricKey.trim()) {
+            case "system.disk.collection.invalid_rows", "system.network.collection.invalid_rows",
+                    "system.disk.collection.truncated_devices", "system.network.collection.truncated_interfaces" ->
+                    "quality".equals(key.trim());
             case "system.os.id" -> "id".equals(key.trim());
             case "system.os.version" -> "version".equals(key.trim());
             case "system.os.pretty_name" -> "name".equals(key.trim());

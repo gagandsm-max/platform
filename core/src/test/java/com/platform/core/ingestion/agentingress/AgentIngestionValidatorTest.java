@@ -1219,4 +1219,23 @@ class AgentIngestionValidatorTest {
         assertEquals(1, result.counterObservations().size());
         assertEquals("18446744073709551615", result.counterObservations().get(0).counterValue());
     }
+
+    @Test
+    void partialDiskAndNetworkDiagnosticsDoNotRejectLegitimateBatch() throws Exception {
+        AgentIngressRecord record = sampleRecord(1, "sensor-infra-01", 1);
+        ObjectNode payload = (ObjectNode) record.records().get(0).path("payload").deepCopy();
+        var observations = (com.fasterxml.jackson.databind.node.ArrayNode) payload.path("observations");
+        for (String metric : new String[]{"system.disk.collection.invalid_rows", "system.network.collection.invalid_rows",
+                "system.disk.collection.truncated_devices", "system.network.collection.truncated_interfaces"}) {
+            ObjectNode obs = observations.addObject().put("observationId", metric).put("metricKey", metric)
+                    .put("value", 1).put("unit", "count").put("observedAt", "2026-09-11T10:00:00Z");
+            obs.putObject("labels").put("quality", "PARTIAL");
+        }
+        AgentTelemetryBatchRequest batch = batchWith(withPayload(record, payload), "sensor-infra-01");
+        stubAssignment(1, "sensor-infra-01");
+        stubEntity();
+        var result = validator.validateAndExtract("{}".getBytes(), batch, scope);
+        assertEquals(5, result.size());
+        assertEquals(4, result.stream().filter(o -> "PARTIAL".equals(o.labels().get("quality"))).count());
+    }
 }

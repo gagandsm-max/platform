@@ -124,4 +124,29 @@ class DefLnx016LabelPersistenceTest {
         assertEquals("ERR_AGENT_LABELS_CARDINALITY", assertThrows(IngestionException.class,
                 () -> AgentIngestionValidator.extractApprovedLabels(obs, 0)).getCode());
     }
+
+    @Test
+    void partialCollectionQualityIsMetricSpecificAndFinite() {
+        assertFalse(ApprovedAgentDimensionKeys.isApproved("quality"));
+        for (String metric : new String[]{"system.disk.collection.invalid_rows", "system.network.collection.invalid_rows",
+                "system.disk.collection.truncated_devices", "system.network.collection.truncated_interfaces"}) {
+            ObjectNode obs = mapper.createObjectNode().put("metricKey", metric);
+            obs.putObject("labels").put("quality", "PARTIAL");
+            assertEquals(Map.of("quality", "PARTIAL"), AgentIngestionValidator.extractApprovedLabels(obs, 0));
+            for (String invalid : new String[]{"COMPLETE", "GOOD", "partial", "", "x".repeat(129), "PAR\nTIAL"}) {
+                obs.putObject("labels").put("quality", invalid);
+                assertEquals("ERR_AGENT_LABELS_INVALID", assertThrows(IngestionException.class,
+                        () -> AgentIngestionValidator.extractApprovedLabels(obs, 0)).getCode());
+            }
+            obs.putObject("labels").put("quality", 1);
+            assertEquals("ERR_AGENT_LABELS_INVALID", assertThrows(IngestionException.class,
+                    () -> AgentIngestionValidator.extractApprovedLabels(obs, 0)).getCode());
+        }
+        for (String metric : new String[]{"system.cpu.utilization", "system.disk.io.read_bytes", "system.network.rx.bytes", ""}) {
+            ObjectNode obs = mapper.createObjectNode().put("metricKey", metric);
+            obs.putObject("labels").put("quality", "PARTIAL");
+            assertEquals("ERR_AGENT_LABEL_KEY_REJECTED", assertThrows(IngestionException.class,
+                    () -> AgentIngestionValidator.extractApprovedLabels(obs, 0)).getCode());
+        }
+    }
 }

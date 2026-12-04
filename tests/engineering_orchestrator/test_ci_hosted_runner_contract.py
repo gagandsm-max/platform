@@ -975,6 +975,99 @@ printf 'header\n/tmp 100000000 1 99999999 1%% /tmp\n'
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(calls.count("measurement"), 4)
 
+    def test_provisioning_waits_for_nested_process_group_exit(self) -> None:
+        """GNU timeout only kills its PGID; provisioning owns the whole session."""
+        workflow = WORKFLOW_PATH.read_text("utf-8")
+        step = workflow.split("      - name: Explicitly provision fresh run-scoped Kafka storage\n", 1)[1]
+        step = textwrap.dedent(step.split("      - name:", 1)[0].split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp)
+            (wd / ".env").write_text("PLATFORM_KAFKA_DATA_VOLUME=ci_12_3_kafka_data\n")
+            # A nested process group stays in the owned session, just like a
+            # descendant GNU timeout. Its redirected output cannot make capture
+            # pipes accidentally wait for it and conceal the missing exit barrier.
+            self._write_workload(wd, """\
+if [[ "$1" != volume || "$2" != inspect ]]; then exit 1; fi
+python3 -c 'import os, subprocess, time
+p = subprocess.Popen(["sleep", "30"], process_group=0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+open("nested.pid", "w").write(str(p.pid))
+time.sleep(30)'
+""", "docker")
+            pid = None
+            try:
+                cutoff = int(time.time()) + 3
+                result = subprocess.run(["bash", "-c", step], cwd=wd,
+                    env=dict(os.environ, PATH=f"{wd}:{os.environ['PATH']}", RUN_ID="12", RUN_ATTEMPT="3",
+                        PLATFORM_CI_WORK_CUTOFF_EPOCH=str(cutoff),
+                        PLATFORM_CI_JOB_DEADLINE_EPOCH=str(cutoff + 360)),
+                    capture_output=True, text=True, timeout=9, start_new_session=True)
+                self.assertIn(result.returncode, (124, 137), result.stdout + result.stderr)
+                pid = int((wd / "nested.pid").read_text())
+                try:
+                    state = Path(f"/proc/{pid}/status").read_text()
+                except FileNotFoundError:
+                    pass
+                else:
+                    self.assertRegex(state, r"(?m)^State:\s+Z\b", "step returned with live owned descendant")
+            finally:
+                if pid is None and (wd / "nested.pid").exists():
+                    pid = int((wd / "nested.pid").read_text())
+                if pid is not None:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def test_provisioning_cancel_reaps_owned_session_only(self) -> None:
+        workflow = WORKFLOW_PATH.read_text("utf-8")
+        step = workflow.split("      - name: Explicitly provision fresh run-scoped Kafka storage\n", 1)[1]
+        step = textwrap.dedent(step.split("      - name:", 1)[0].split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp)
+            (wd / ".env").write_text("PLATFORM_KAFKA_DATA_VOLUME=ci_12_3_kafka_data\n")
+            self._write_workload(wd, 'echo "$$" > owned.pid\nexec sleep 30\n', "docker")
+            self._write_workload(wd, """\
+touch cleanup-entered
+until [[ -f allow-reap ]]; do sleep 0.01; done
+exec /bin/ps "$@"
+""", "ps")
+            unrelated = subprocess.Popen(["sleep", "30"], start_new_session=True)
+            proc = subprocess.Popen(["bash", "-c", step], cwd=wd,
+                env=dict(os.environ, PATH=f"{wd}:{os.environ['PATH']}", RUN_ID="12", RUN_ATTEMPT="3"),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            try:
+                deadline = time.monotonic() + 5
+                while not (wd / "owned.pid").exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue((wd / "owned.pid").exists(), "owned workload never started")
+                pid = int((wd / "owned.pid").read_text())
+                proc.terminate()
+                deadline = time.monotonic() + 5
+                while not (wd / "cleanup-entered").exists() and proc.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue((wd / "cleanup-entered").exists(), "cleanup never started")
+                proc.terminate()  # Follow-up cancellation must not interrupt owned cleanup.
+                (wd / "allow-reap").touch()
+                out, err = proc.communicate(timeout=5)
+                self.assertEqual(proc.returncode, 130, out + err)
+                self.assertIsNone(unrelated.poll(), "foreign session was signalled")
+                try:
+                    state = Path(f"/proc/{pid}/status").read_text()
+                except FileNotFoundError:
+                    pass
+                else:
+                    self.assertRegex(state, r"(?m)^State:\s+Z\b")
+            finally:
+                (wd / "allow-reap").touch()
+                self._reap_session(proc)
+                unrelated.kill()
+                unrelated.wait(timeout=5)
+                if (wd / "owned.pid").exists():
+                    try:
+                        os.kill(int((wd / "owned.pid").read_text()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
     def test_provisioning_deadline_kills_term_resistant_docker(self) -> None:
         workflow = WORKFLOW_PATH.read_text("utf-8")
         step = workflow.split("      - name: Explicitly provision fresh run-scoped Kafka storage\n", 1)[1]

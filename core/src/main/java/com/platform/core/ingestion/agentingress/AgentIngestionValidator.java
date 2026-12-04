@@ -1162,6 +1162,13 @@ public class AgentIngestionValidator {
                         "Agent observation at ordinal " + ordinal
                                 + " label key/value outside bounds");
             }
+            // The four collection diagnostics emit only PARTIAL. This is bounded
+            // producer metadata, not permission for arbitrary quality dimensions.
+            if ("quality".equals(key) && !"PARTIAL".equals(value)) {
+                throw new IngestionException(HttpStatus.BAD_REQUEST,
+                        "ERR_AGENT_LABELS_INVALID",
+                        "Agent collection diagnostic quality must be PARTIAL");
+            }
             if (out.put(key, value) != null) {
                 throw new IngestionException(HttpStatus.BAD_REQUEST,
                         "ERR_AGENT_LABELS_INVALID",

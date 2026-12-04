@@ -228,7 +228,7 @@ func TestMountsAndVmstatNoSilentTruncation(t *testing.T) {
 	if len(vmData) != vm.Len() {
 		t.Fatalf("vmstat silent truncation: got %d want %d", len(vmData), vm.Len())
 	}
-	samples, err := parseVmstatSamples(strings.NewReader(string(vmData)+"\npgfault 9\n"))
+	samples, err := parseVmstatSamples(strings.NewReader(string(vmData) + "\npgfault 9\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,5 +241,48 @@ func TestInputExceedingAdmittedBoundsFailsClosed(t *testing.T) {
 	huge := strings.Repeat("x", int(mountsReadLimit)+1)
 	if _, err := readBounded(strings.NewReader(huge), mountsReadLimit, "MOUNTS"); err == nil || !strings.Contains(err.Error(), "INPUT_LIMIT_EXCEEDED") {
 		t.Fatalf("expected bound failure, got %v", err)
+	}
+}
+
+// PR382-D02: syscall success does not imply synchronized clock state.
+func TestTimeSyncCollectorKernelStates(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		state                   int
+		err                     error
+		available, synchronized float64
+	}{
+		{"TIME_OK", 0, nil, 1, 1}, {"TIME_INS", 1, nil, 1, 1},
+		{"TIME_DEL", 2, nil, 1, 1}, {"TIME_OOP", 3, nil, 1, 1},
+		{"TIME_WAIT", 4, nil, 1, 1}, {"TIME_ERROR", 5, nil, 1, 0},
+		{"unknown", 6, nil, 1, 0}, {"negative", -1, nil, 1, 0},
+		{"unavailable", -1, syscall.EPERM, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewTimeSyncCollector()
+			c.statTimesyncMarker = func() (os.FileInfo, error) { return nil, os.ErrNotExist }
+			c.adjtimex = func(tx *syscall.Timex) (int, error) { return tc.state, tc.err }
+			samples, err := c.Collect(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			byKey := map[string]float64{}
+			for _, s := range samples {
+				byKey[s.MetricKey] = s.Value
+			}
+			if byKey["system.time.adjtimex.available"] != tc.available {
+				t.Fatalf("availability: %+v", byKey)
+			}
+			synchronized, present := byKey["system.time.synchronized"]
+			if tc.err != nil {
+				if present {
+					t.Fatal("unavailable syscall fabricated synchronization evidence")
+				}
+				return
+			}
+			if !present || synchronized != tc.synchronized {
+				t.Fatalf("state=%d synchronized=%v present=%v want=%v", tc.state, synchronized, present, tc.synchronized)
+			}
+		})
 	}
 }

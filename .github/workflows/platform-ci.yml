@@ -827,8 +827,48 @@ jobs:
           RUN_IDENTITY="${RUN_ID}_${RUN_ATTEMPT}"
           EXPECTED_VOLUME="ci_${RUN_IDENTITY}_kafka_data"
           grep -Fxq "PLATFORM_KAFKA_DATA_VOLUME=${EXPECTED_VOLUME}" .env
-          # Include the existing-volume probe in the cap. Kill the entire timeout
-          # group at expiry even if the provisioning shell exits ahead of its children.
+          # Include the existing-volume probe in the cap. GNU timeout can return
+          # before killed descendants exit, and nested groups remain in its session.
+          # Keep ownership until every live session member has exited (as in the
+          # disk watchdog); only this step's session may be signalled.
+          provision_pid=""
+          provision_residual=0
+          provision_members() {
+            ps -eo sid=,pid=,stat= | awk -v sid="$provision_pid" '$1 == sid && $3 !~ /^Z/ {print $2}'
+          }
+          reap_provision_session() {
+            local members pid deadline=$((SECONDS + ${PLATFORM_CI_TERM_GRACE_SECONDS:-15}))
+            while :; do
+              members=$(provision_members) || return 75
+              # Cover cancellation between asynchronous launch and setsid exec.
+              if [[ -z "$members" && -r "/proc/$provision_pid/status" ]] &&
+                 ! grep -q '^State:.*Z' "/proc/$provision_pid/status"; then
+                members=$provision_pid
+              fi
+              [[ -n "$members" ]] || break
+              provision_residual=1
+              for pid in $members; do kill -KILL "$pid" 2>/dev/null || true; done
+              if (( SECONDS >= deadline )); then
+                echo "::error::Kafka provisioning session cleanup incomplete"
+                return 75
+              fi
+              sleep 0.1
+            done
+            wait "$provision_pid" 2>/dev/null || true
+          }
+          finish_provision() {
+            local status=$?
+            trap - EXIT
+            trap '' INT TERM
+            provision_pid=${provision_pid:-${!:-}}
+            if [[ -n "$provision_pid" ]]; then
+              reap_provision_session || status=75
+              if (( status == 0 && provision_residual != 0 )); then status=75; fi
+            fi
+            exit "$status"
+          }
+          trap finish_provision EXIT
+          trap 'exit 130' INT TERM
           now=$EPOCHREALTIME
           budget_ms=180000
           for deadline in "${PLATFORM_CI_WORK_CUTOFF_EPOCH:-}" "${PLATFORM_CI_JOB_DEADLINE_EPOCH:-}"; do
@@ -838,7 +878,7 @@ jobs:
           done
           (( budget_ms > 0 )) || { echo "::error::Hosted work cutoff reached; reserved diagnostics/cleanup headroom must remain"; exit 75; }
           printf -v duration '%d.%03ds' "$((budget_ms / 1000))" "$((budget_ms % 1000))"
-          timeout --signal=KILL "$duration" bash -euo pipefail -c '
+          ( exec setsid timeout --signal=KILL "$duration" bash -euo pipefail -c '
             RUN_IDENTITY=$1
             EXPECTED_VOLUME=$2
             # Never adopt an existing volume, including a partial earlier attempt.
@@ -858,7 +898,11 @@ jobs:
             PLATFORM_KAFKA_NEW_VOLUME_CONFIRM="${STORAGE_ID}" \
               bash deploy/docker/kafka/deployment-preflight.sh provision
             bash deploy/docker/kafka/deployment-preflight.sh check
-          ' bash "$RUN_IDENTITY" "$EXPECTED_VOLUME"
+          ' bash "$RUN_IDENTITY" "$EXPECTED_VOLUME" ) &
+          provision_pid=$!
+          status=0
+          wait "$provision_pid" || status=$?
+          (( status == 0 )) || exit "$status"
           for deadline in "${PLATFORM_CI_WORK_CUTOFF_EPOCH:-}" "${PLATFORM_CI_JOB_DEADLINE_EPOCH:-}"; do
             if [[ -n "$deadline" ]] && (( EPOCHSECONDS >= deadline )); then
               echo "::error::Hosted work cutoff reached during Kafka provisioning"

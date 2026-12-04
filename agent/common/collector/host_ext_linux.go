@@ -494,8 +494,10 @@ func (c *TimeSyncCollector) Collect(ctx context.Context) ([]telemetry.Sample, er
 		maxErrMs = 5000
 	}
 	synchronized := 0.0
-	if state >= 0 {
-		// TIME_OK == 0; negative return codes indicate staff/error conditions on some kernels.
+	if state >= 0 && state <= 4 {
+		// Linux TIME_OK, TIME_INS, TIME_DEL, TIME_OOP and TIME_WAIT (0..4)
+		// are synchronized/leap-second states. TIME_ERROR (5) and unknown
+		// states must not become healthy merely because the syscall succeeded.
 		synchronized = 1
 	}
 	samples = append(samples,
