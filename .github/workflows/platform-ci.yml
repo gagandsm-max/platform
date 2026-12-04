@@ -43,8 +43,39 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - &verify-source-provenance
+        name: Verify exact source provenance
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$CI_EVENT_NAME" in
+            pull_request) expected_sha="$CI_PR_HEAD_SHA"; qualification=source-head ;;
+            push) expected_sha="$CI_EVENT_SHA"; qualification=main-revision ;;
+            *) echo "::error::Unsupported source qualification event"; exit 1 ;;
+          esac
+          if [[ ! "$expected_sha" =~ ^[0-9a-f]{40}$ || ! "$CI_EVENT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Missing or malformed source provenance SHA"
+            exit 1
+          fi
+          actual_sha=$(git rev-parse --verify 'HEAD^{commit}')
+          if [[ "$actual_sha" != "$expected_sha" ]]; then
+            echo "::error::Checked-out source does not match the event source commit"
+            exit 1
+          fi
+          source_tree=$(git rev-parse --verify 'HEAD^{tree}')
+          # Read raw headers so the UI job's shallow checkout still records parents.
+          source_parents=$(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p' | paste -sd ' ' -)
+          printf 'Qualification=%s event=%s event_revision=%s source_commit=%s source_tree=%s parents=%s\n' \
+            "$qualification" "$CI_EVENT_NAME" "$CI_EVENT_SHA" "$actual_sha" "$source_tree" "$source_parents" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Source-head qualification is not integration-candidate qualification." | tee -a "$GITHUB_STEP_SUMMARY"
 
       - &install-compose
         name: Install and verify job-local Docker Compose 5.5.0
@@ -154,8 +185,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - *verify-source-provenance
 
       - *install-compose
 
@@ -221,7 +255,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+
+      - *verify-source-provenance
 
       - name: Fresh lockfile install, UI tests, and build
         run: |
@@ -280,8 +317,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - *verify-source-provenance
 
       - *install-compose
 

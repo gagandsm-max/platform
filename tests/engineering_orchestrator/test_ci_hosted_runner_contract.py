@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -29,6 +30,12 @@ CANONICAL_JOBS = {
     "ui-build": "UI test and production build", "integration-security": "Integration, PostgreSQL, contract, security",
 }
 COMPOSE_JOBS = ("static-contracts", "unit", "integration-security")
+SOURCE_REF = "${{ github.event.pull_request.head.sha || github.sha }}"
+SOURCE_ENV = {
+    "CI_EVENT_NAME": "${{ github.event_name }}",
+    "CI_PR_HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+    "CI_EVENT_SHA": "${{ github.sha }}",
+}
 _ECHO_ONLY_RE = re.compile(r"^(?:echo|printf)\b(?![^#\n]*(?:\||&&|\|\||;))")
 _OP_COMPOSE_RE = re.compile(
     r"\bdocker\s+compose\s+(?!-?-?version\b)|run-kafka-storage-contract-test\.sh\b"
@@ -126,6 +133,28 @@ def _whitespace_step_script(workflow: str) -> str:
     return _step_run_raw(step)
 
 
+def _source_identity_errors(workflow: str) -> list[str]:
+    """Check the maintained workflow shape; execution cases below test the guard."""
+    _, _, jobs, errors = _parse_workflow(workflow)
+    errors = list(errors)
+    for jid, steps in jobs.items():
+        checkouts = [i for i, step in enumerate(steps) if "uses: actions/checkout@" in step]
+        guards = [i for i, step in enumerate(steps) if "name: Verify exact source provenance" in step]
+        if len(checkouts) != 1 or guards != [checkouts[0] + 1]:
+            errors.append(f"{jid}: exactly one source guard must immediately follow checkout")
+            continue
+        checkout, guard = steps[checkouts[0]], steps[guards[0]]
+        refs = re.findall(r"(?m)^          ref: (.+)$", checkout)
+        if refs != [SOURCE_REF]:
+            errors.append(f"{jid}: checkout must pin the immutable event source SHA")
+        for key, value in SOURCE_ENV.items():
+            if re.findall(rf"(?m)^          {key}: (.+)$", guard) != [value]:
+                errors.append(f"{jid}: missing exact event binding for {key}")
+        if re.search(r"(?m)^        (?:if|continue-on-error):", checkout + guard):
+            errors.append(f"{jid}: source checkout/guard must be unconditional and fail closed")
+    return errors
+
+
 def evaluate_contract(wf: str, makefile: str, run_all: str) -> dict[str, list[str]]:
     header, jobs, job_steps, p_errs = _parse_workflow(wf)
     res: dict[str, list[str]] = {
@@ -201,6 +230,7 @@ def evaluate_contract(wf: str, makefile: str, run_all: str) -> dict[str, list[st
                 res["security"].append(f"Job {jid!r} 'actions/checkout' must pin a 40-hex SHA.")
             if not re.search(r"(?m)^\s+persist-credentials:\s*false\b", s):
                 res["security"].append(f"Job {jid!r} 'actions/checkout' must set 'persist-credentials: false'.")
+    res["security"].extend(_source_identity_errors(wf))
 
     # Watchdog: setsid isolation, session TERM→KILL reap, sticky failure before TERM,
     # no hardcoded sampler_status=143. Only when hosted disk wrapper heredoc is present.
@@ -381,7 +411,11 @@ def evaluate_contract(wf: str, makefile: str, run_all: str) -> dict[str, list[st
 
 
 def _job(jid: str, name: str, steps: str) -> str:
-    return f"  {jid}:\n    name: {name}\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n        with:\n          persist-credentials: false\n{steps}"
+    # This fixture supplies shape only; the real workflow guard is executed below.
+    provenance = "      - name: Verify exact source provenance\n        env:\n"
+    provenance += "".join(f"          {key}: {value}\n" for key, value in SOURCE_ENV.items())
+    provenance += "        run: echo fixture-source-identity\n"
+    return f"  {jid}:\n    name: {name}\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n        with:\n          ref: {SOURCE_REF}\n          persist-credentials: false\n{provenance}{steps}"
 
 
 COMPLIANT_FIXTURE = (
@@ -484,6 +518,190 @@ class TestCIHostedRunnerContractMutations(unittest.TestCase):
         )
         errs = evaluate_contract(mut, self.makefile, self.run_all)["security"]
         self.assertTrue(any("pull_request_target" in e for e in errs) and any("write" in e for e in errs) and any("persist-credentials" in e for e in errs), errs)
+
+
+class TestCISourceIdentity(unittest.TestCase):
+    def test_all_jobs_pin_source_and_verify_before_work(self):
+        workflow = WORKFLOW_PATH.read_text()
+        self.assertEqual(_source_identity_errors(workflow), [])
+        _, _, jobs, errors = _parse_workflow(workflow)
+        self.assertFalse(errors)
+        guards = [next(s for s in steps if "name: Verify exact source provenance" in s)
+                  for steps in jobs.values()]
+        self.assertEqual(len(guards), 4)
+        self.assertEqual(len({_step_run_raw(s) for s in guards}), 1)
+
+    def test_missing_mutable_conditional_or_displaced_source_binding_rejected(self):
+        workflow = WORKFLOW_PATH.read_text()
+        mutations = [
+            workflow.replace(f"          ref: {SOURCE_REF}\n", "", 1),
+            workflow.replace(f"          ref: {SOURCE_REF}", "          ref: main", 1),
+            workflow.replace("          CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}",
+                             "          CI_PR_HEAD_SHA: ${{ github.sha }}", 1),
+            workflow.replace("        name: Verify exact source provenance",
+                             "        name: Verify exact source provenance\n        if: false", 1),
+            workflow.replace("        name: Verify exact source provenance",
+                             "        name: Verify exact source provenance\n        continue-on-error: true", 1),
+            workflow.replace("      - *verify-source-provenance\n", "", 1),
+            workflow.replace("      - &verify-source-provenance",
+                             "      - run: echo work-before-verification\n      - &verify-source-provenance", 1),
+        ]
+        for mutation in mutations:
+            with self.subTest(mutation=mutations.index(mutation)):
+                self.assertTrue(_source_identity_errors(mutation))
+
+    def test_actual_guard_qualifies_source_and_fails_closed(self):
+        _, _, jobs, errors = _parse_workflow(WORKFLOW_PATH.read_text())
+        self.assertFalse(errors)
+        guard = next(s for s in jobs["static-contracts"] if "name: Verify exact source provenance" in s)
+        script = _step_run_raw(guard)
+        with tempfile.TemporaryDirectory() as tmp:
+            wd = Path(tmp)
+            def git(*args):
+                result = subprocess.run(["git", *args], cwd=wd, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout.strip()
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            (wd / "source").write_text("base\n")
+            git("add", "source")
+            git("commit", "-qm", "base")
+            parent = git("rev-parse", "HEAD")
+            (wd / "source").write_text("candidate\n")
+            git("commit", "-qam", "source candidate")
+            head, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+            summary = wd / "summary"
+            def run(event, pr_sha, event_sha):
+                summary.unlink(missing_ok=True)
+                return subprocess.run(["bash", "-c", script], cwd=wd, text=True, capture_output=True,
+                                      env={**os.environ, "CI_EVENT_NAME": event, "CI_PR_HEAD_SHA": pr_sha,
+                                           "CI_EVENT_SHA": event_sha, "GITHUB_STEP_SUMMARY": str(summary)})
+            # A PR event revision can differ from the actual source head.
+            for event, pr_sha, event_sha, kind in (
+                ("pull_request", head, parent, "source-head"),
+                ("push", "", head, "main-revision"),
+            ):
+                result = run(event, pr_sha, event_sha)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                receipt = summary.read_text()
+                for token in (f"Qualification={kind}", f"source_commit={head}", f"source_tree={tree}",
+                              f"parents={parent}", f"event_revision={event_sha}",
+                              "not integration-candidate qualification"):
+                    self.assertIn(token, receipt)
+            # The UI checkout remains shallow: Git's pretty parent view is truncated,
+            # but the recorded provenance must retain the actual commit header.
+            (wd / ".git/shallow").write_text(head + "\n")
+            self.assertEqual(git("show", "-s", "--format=%P", "HEAD"), "")
+            result = run("pull_request", head, parent)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"parents={parent}", summary.read_text())
+            for event, pr_sha, event_sha in (
+                ("pull_request", parent, head), ("push", "", parent),
+                ("pull_request", "", head), ("pull_request", "not-a-sha", head),
+                ("pull_request", head, ""), ("push", "", "f" * 40),
+                ("workflow_dispatch", head, head),
+            ):
+                with self.subTest(event=event, pr_sha=pr_sha, event_sha=event_sha):
+                    result = run(event, pr_sha, event_sha)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse(summary.exists(), "failed identity must not emit a success receipt")
+
+
+class TestHostRuntimeIsolationChecker(unittest.TestCase):
+    """Disposable PATH/HOME fixtures; no project runtime or Docker execution."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        realpath = shutil.which("realpath")
+        self.assertIsNotNone(realpath)
+        (self.tools / "realpath").symlink_to(realpath)
+        self.fixture_home = self.root / "home"
+        self.wrapper = self.fixture_home / ".cache/codex-runtimes/codex-primary-runtime/dependencies/bin/fallback/pnpm"
+        self.checker = ROOT / "scripts/check-host-runtime-isolation.sh"
+
+    def executable(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o700)
+        return path
+
+    def run_checker(self, path, home, *, private_predicate=False):
+        env = {**os.environ, "PATH": f"{path.parent}:{self.tools}"}
+        # HOME is modeled only in the disposable child; the caller is unchanged.
+        env.pop("HOME", None)
+        if home is not None:
+            env["HOME"] = str(home)
+        if private_predicate:
+            source = self.checker.read_text().split('if [ "${1:-}" = "--synthetic-test" ]; then')[0]
+            args = ["bash", "-c", source + '\nis_private_bundle "$1"\n', "fixture", str(path)]
+        else:
+            args = ["bash", str(self.checker)]
+        return subprocess.run(args, env=env, executable="/bin/bash", text=True, capture_output=True)
+
+    def test_verified_exact_wrapper_and_trailing_home_preserve_exemption(self):
+        self.executable(self.wrapper)
+        for home in (str(self.fixture_home), str(self.fixture_home) + "/"):
+            with self.subTest(home=home):
+                result = self.run_checker(self.wrapper, home)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unset_empty_or_other_home_does_not_broaden_wrapper_exemption(self):
+        self.executable(self.wrapper)
+        for home in (None, "", self.root / "other-home"):
+            with self.subTest(home=home):
+                result = self.run_checker(self.wrapper, home)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"pnpm:{self.wrapper}", result.stdout)
+
+    def test_generic_cache_and_nearby_runtime_paths_remain_prohibited(self):
+        for relative in (".cache/custom/bin/node", ".cache/codex-runtimes/custom/bin/pnpm",
+                         ".cache/codex-runtimes/codex-primary-runtime/dependencies/bin/pnpm",
+                         ".cache/codex-runtimes/codex-primary-runtime/dependencies/bin/fallback/node"):
+            with self.subTest(relative=relative):
+                path = self.executable(self.fixture_home / relative)
+                result = self.run_checker(path, self.fixture_home)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"{path.name}:{path}", result.stdout)
+                path.unlink()
+
+    def test_only_symlink_resolving_to_verified_wrapper_is_exempted(self):
+        self.executable(self.wrapper)
+        alias = self.root / "alias/pnpm"
+        alias.parent.mkdir()
+        alias.symlink_to(self.wrapper)
+        result = self.run_checker(alias, self.fixture_home)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.wrapper.unlink()
+        outside = self.executable(self.root / "external/pnpm")
+        self.wrapper.symlink_to(outside)
+        result = self.run_checker(alias, self.fixture_home)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"pnpm:{alias}", result.stdout)
+
+    def test_missing_nonexecutable_and_unresolvable_wrapper_not_exempted(self):
+        for kind in ("missing", "nonexecutable", "broken-symlink", "realpath-failure"):
+            with self.subTest(kind=kind):
+                self.wrapper.unlink(missing_ok=True)
+                if kind == "nonexecutable":
+                    self.executable(self.wrapper).chmod(0o600)
+                elif kind == "broken-symlink":
+                    self.wrapper.symlink_to(self.root / "missing-target")
+                elif kind == "realpath-failure":
+                    self.executable(self.wrapper)
+                    (self.tools / "realpath").unlink()
+                    self.executable(self.tools / "realpath").write_text("#!/bin/sh\nexit 1\n")
+                result = self.run_checker(self.wrapper, self.fixture_home, private_predicate=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_legacy_private_bundle_behavior_survives_unset_home(self):
+        path = self.executable(self.root / ".cursor/bin/node")
+        for home in (None, "", str(self.fixture_home) + "/"):
+            result = self.run_checker(path, home)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class TestCIChangedFileWhitespaceGate(unittest.TestCase):

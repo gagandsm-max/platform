@@ -36,6 +36,14 @@ Material code, packaging and mother-document changes enter through short-lived b
 
 Build containers and base images are pinned. Language dependency lockfiles are mandatory. CI must record source commit, dependency graph, build image digest, compiler/runtime versions, package checksums and signing metadata.
 
+#### 3.3.1 Source-head and integration qualification — AUD-CODEX-005 candidate
+
+The proposed workflow successor checks out `github.event.pull_request.head.sha` for `pull_request`, and `github.sha` for the existing main-only `push`. Every mandatory job immediately verifies the checked-out commit against the event's full SHA and records the actual source commit, tree, parents, event revision and qualification kind in its log/job summary before build/test steps. Missing/malformed identity or a mismatch fails closed. The GitHub PR event/check-run revision may remain synthetic; it must not be reported as the executed source revision. This candidate is not merged or CI-qualified by documenting it.
+
+Source-head qualification is **not** integration-candidate qualification. Preserve the four literal required job names, read-only token, PR/main triggers, PR-only cancellation, hosted runner selectors, pinned inputs, all mandatory tests and owned diagnostics/cleanup. Protected strict up-to-date checks and independent integration/readback remain required; source-head green cannot waive them. No PR-label trigger, new dispatch workflow, cache or runner change is selected here.
+
+For separate integration evidence, the existing `pull_request` mechanism can test an Auditor-authorized actual integration commit as its source head: record the current main and all constituent source heads, exact integration commit/tree/parents and independent review, then qualify that candidate once using the same four-job workflow. A run on an individual source head must not be reused as that integration run. The existing main-push run supplies separate actual-main readback after governed merge. No integration branch, PR, merge or hosted execution is authorized by this documentation; these are subsequent governed actions. A requirement for additional automatic synthetic-merge or merge-queue/dispatch coverage needs a separately reviewed trigger/policy proposal, not a second copy of the four jobs. Reuse applies only where source/tree, tested scope and policy applicability are established; failed run `46941002608` remains failed.
+
 ### 3.4 Artifacts
 
 Separate versioned artifacts: Core `.deb/.rpm`, Sensor `.deb/.rpm`, Linux Agent `.deb/.rpm`, Windows Agent EXE/MSI/BAT wrappers, optional container images for engineering/test, SBOMs, notices, checksums, provenance and release notes.
