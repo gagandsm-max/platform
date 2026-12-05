@@ -43,8 +43,39 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - &verify-source-provenance
+        name: Verify exact source provenance
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          CI_EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          case "$CI_EVENT_NAME" in
+            pull_request) expected_sha="$CI_PR_HEAD_SHA"; qualification=source-head ;;
+            push) expected_sha="$CI_EVENT_SHA"; qualification=main-revision ;;
+            *) echo "::error::Unsupported source qualification event"; exit 1 ;;
+          esac
+          if [[ ! "$expected_sha" =~ ^[0-9a-f]{40}$ || ! "$CI_EVENT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Missing or malformed source provenance SHA"
+            exit 1
+          fi
+          actual_sha=$(git rev-parse --verify 'HEAD^{commit}')
+          if [[ "$actual_sha" != "$expected_sha" ]]; then
+            echo "::error::Checked-out source does not match the event source commit"
+            exit 1
+          fi
+          source_tree=$(git rev-parse --verify 'HEAD^{tree}')
+          # Read raw headers so the UI job's shallow checkout still records parents.
+          source_parents=$(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p' | paste -sd ' ' -)
+          printf 'Qualification=%s event=%s event_revision=%s source_commit=%s source_tree=%s parents=%s\n' \
+            "$qualification" "$CI_EVENT_NAME" "$CI_EVENT_SHA" "$actual_sha" "$source_tree" "$source_parents" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Source-head qualification is not integration-candidate qualification." | tee -a "$GITHUB_STEP_SUMMARY"
 
       - &install-compose
         name: Install and verify job-local Docker Compose 5.5.0
@@ -154,8 +185,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - *verify-source-provenance
 
       - *install-compose
 
@@ -196,6 +230,10 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 tests/engineering_orchestrator/run_tests.py
 
+      - name: Run Kafka observation and wrapper lifecycle regression
+        working-directory: tests/agent-runtime-e2e
+        run: python3 -m unittest -v test_kafka_observation_guards test_committed_range test_wrapper_lifecycle
+
   ui-build:
     name: UI test and production build
     runs-on: ubuntu-24.04
@@ -217,7 +255,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+
+      - *verify-source-provenance
 
       - name: Fresh lockfile install, UI tests, and build
         run: |
@@ -276,8 +317,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - *verify-source-provenance
 
       - *install-compose
 
@@ -783,8 +827,48 @@ jobs:
           RUN_IDENTITY="${RUN_ID}_${RUN_ATTEMPT}"
           EXPECTED_VOLUME="ci_${RUN_IDENTITY}_kafka_data"
           grep -Fxq "PLATFORM_KAFKA_DATA_VOLUME=${EXPECTED_VOLUME}" .env
-          # Include the existing-volume probe in the cap. Kill the entire timeout
-          # group at expiry even if the provisioning shell exits ahead of its children.
+          # Include the existing-volume probe in the cap. GNU timeout can return
+          # before killed descendants exit, and nested groups remain in its session.
+          # Keep ownership until every live session member has exited (as in the
+          # disk watchdog); only this step's session may be signalled.
+          provision_pid=""
+          provision_residual=0
+          provision_members() {
+            ps -eo sid=,pid=,stat= | awk -v sid="$provision_pid" '$1 == sid && $3 !~ /^Z/ {print $2}'
+          }
+          reap_provision_session() {
+            local members pid deadline=$((SECONDS + ${PLATFORM_CI_TERM_GRACE_SECONDS:-15}))
+            while :; do
+              members=$(provision_members) || return 75
+              # Cover cancellation between asynchronous launch and setsid exec.
+              if [[ -z "$members" && -r "/proc/$provision_pid/status" ]] &&
+                 ! grep -q '^State:.*Z' "/proc/$provision_pid/status"; then
+                members=$provision_pid
+              fi
+              [[ -n "$members" ]] || break
+              provision_residual=1
+              for pid in $members; do kill -KILL "$pid" 2>/dev/null || true; done
+              if (( SECONDS >= deadline )); then
+                echo "::error::Kafka provisioning session cleanup incomplete"
+                return 75
+              fi
+              sleep 0.1
+            done
+            wait "$provision_pid" 2>/dev/null || true
+          }
+          finish_provision() {
+            local status=$?
+            trap - EXIT
+            trap '' INT TERM
+            provision_pid=${provision_pid:-${!:-}}
+            if [[ -n "$provision_pid" ]]; then
+              reap_provision_session || status=75
+              if (( status == 0 && provision_residual != 0 )); then status=75; fi
+            fi
+            exit "$status"
+          }
+          trap finish_provision EXIT
+          trap 'exit 130' INT TERM
           now=$EPOCHREALTIME
           budget_ms=180000
           for deadline in "${PLATFORM_CI_WORK_CUTOFF_EPOCH:-}" "${PLATFORM_CI_JOB_DEADLINE_EPOCH:-}"; do
@@ -794,7 +878,7 @@ jobs:
           done
           (( budget_ms > 0 )) || { echo "::error::Hosted work cutoff reached; reserved diagnostics/cleanup headroom must remain"; exit 75; }
           printf -v duration '%d.%03ds' "$((budget_ms / 1000))" "$((budget_ms % 1000))"
-          timeout --signal=KILL "$duration" bash -euo pipefail -c '
+          ( exec setsid timeout --signal=KILL "$duration" bash -euo pipefail -c '
             RUN_IDENTITY=$1
             EXPECTED_VOLUME=$2
             # Never adopt an existing volume, including a partial earlier attempt.
@@ -814,7 +898,11 @@ jobs:
             PLATFORM_KAFKA_NEW_VOLUME_CONFIRM="${STORAGE_ID}" \
               bash deploy/docker/kafka/deployment-preflight.sh provision
             bash deploy/docker/kafka/deployment-preflight.sh check
-          ' bash "$RUN_IDENTITY" "$EXPECTED_VOLUME"
+          ' bash "$RUN_IDENTITY" "$EXPECTED_VOLUME" ) &
+          provision_pid=$!
+          status=0
+          wait "$provision_pid" || status=$?
+          (( status == 0 )) || exit "$status"
           for deadline in "${PLATFORM_CI_WORK_CUTOFF_EPOCH:-}" "${PLATFORM_CI_JOB_DEADLINE_EPOCH:-}"; do
             if [[ -n "$deadline" ]] && (( EPOCHSECONDS >= deadline )); then
               echo "::error::Hosted work cutoff reached during Kafka provisioning"
@@ -833,6 +921,9 @@ jobs:
 
       - name: Run 20-test integration suite
         run: '"$RUNNER_TEMP/platform-ci-disk" make test-integration'
+
+      - name: Prove labelled ClickHouse write and readback
+        run: '"$RUNNER_TEMP/platform-ci-disk" bash tests/run-labelled-clickhouse-readback-test.sh'
 
       - name: Run mandatory PostgreSQL suite
         run: '"$RUNNER_TEMP/platform-ci-disk" ./tests/run-core-day02-tests.sh'

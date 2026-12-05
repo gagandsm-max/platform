@@ -37,9 +37,52 @@ DC=(docker compose -p "$PLATFORM_E2E_PREFIX" -f "$PLATFORM_E2E_ISOLATED_CONFIG")
 [[ -z $(docker volume ls -q --filter "name=^$PLATFORM_E2E_PREFIX-") ]]
 [[ -z $(docker network ls -q --filter "name=^$PLATFORM_E2E_PREFIX-") ]]
 [[ -z $(docker ps -aq --filter "name=^/$PLATFORM_E2E_PREFIX-") ]]
+# Each admitted setup/workload command owns a separate session. The wrapper's
+# session and all foreign sessions are excluded from group termination.
+owned_pid= phase=setup workload_exit=NOT_STARTED cancellation=NONE
+stop_owned() {
+    [[ -n $owned_pid ]] || return 0
+    local pid=$owned_pid i
+    if kill -0 -- "-$pid" 2>/dev/null; then
+        kill -TERM -- "-$pid" 2>/dev/null || :
+        for ((i=0; i<50; i++)); do
+            kill -0 -- "-$pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        if kill -0 -- "-$pid" 2>/dev/null; then kill -KILL -- "-$pid" 2>/dev/null || :; fi
+    fi
+    wait "$pid" 2>/dev/null || :
+    owned_pid=
+}
+cancel() {
+    local code=$1
+    cancellation=$2
+    # Preserve the first cancellation and finish owned cleanup once.
+    trap '' INT TERM
+    if [[ $phase == workload ]]; then workload_exit=$code; fi
+    stop_owned
+    exit "$code"
+}
+run_owned() {
+    local rc
+    setsid "$@" &
+    owned_pid=$!
+    printf 'phase=%s owned_group=%s\n' "$phase" "$owned_pid" >> "$PLATFORM_E2E_RUN_DIR/workload-processes.log"
+    if wait "$owned_pid"; then rc=0; else rc=$?; fi
+    # A returned leader does not license surviving descendants.
+    if kill -0 -- "-$owned_pid" 2>/dev/null; then
+        stop_owned
+        [[ $rc != 0 ]] || rc=1
+    else
+        owned_pid=
+    fi
+    return "$rc"
+}
 cleanup() {
     local rc=$? cleanup_rc=0
     trap - EXIT
+    trap '' INT TERM
+    stop_owned
     "${DC[@]}" logs --no-color > "$PLATFORM_E2E_RUN_DIR/stack.log" 2>&1 || cleanup_rc=1
     mkdir -p "$PLATFORM_E2E_RUN_DIR/container-state"
     for cid in $(docker ps -aq --filter "label=com.docker.compose.project=$PLATFORM_E2E_PREFIX"); do
@@ -62,20 +105,25 @@ cleanup() {
     for kind in containers volumes networks; do
         [[ ! -s "$PLATFORM_E2E_RUN_DIR/remaining-$kind.txt" ]] || cleanup_rc=1
     done
-    printf 'workload_exit=%s\ncleanup_exit=%s\n' "$rc" "$cleanup_rc" > "$PLATFORM_E2E_RUN_DIR/exits.txt"
+    printf 'workload_exit=%s\ncleanup_exit=%s\ninvocation_exit=%s\nphase=%s\nsignal=%s\n' "$workload_exit" "$cleanup_rc" "$rc" "$phase" "$cancellation" > "$PLATFORM_E2E_RUN_DIR/exits.txt"
     date -u +%FT%TZ > "$PLATFORM_E2E_RUN_DIR/end.utc"
     if [[ $cleanup_rc != 0 ]]; then exit 1; fi
     exit "$rc"
 }
 trap cleanup EXIT
+trap 'cancel 143 SIGTERM' TERM
+trap 'cancel 130 SIGINT' INT
 # Use the existing PKI generator in a private projection; no shared cert mutation.
 mkdir -p "$PLATFORM_E2E_RUN_DIR/pki/scripts"
 cp scripts/generate-dev-certs.sh "$PLATFORM_E2E_RUN_DIR/pki/scripts/"
-bash "$PLATFORM_E2E_RUN_DIR/pki/scripts/generate-dev-certs.sh" > "$PLATFORM_E2E_RUN_DIR/pki.log" 2>&1
-bash tests/agent-runtime-e2e/generate-certs.sh >> "$PLATFORM_E2E_RUN_DIR/pki.log" 2>&1
-bash deploy/docker/kafka/deployment-preflight.sh provision -p "$PLATFORM_E2E_PREFIX" -f "$PLATFORM_E2E_ISOLATED_CONFIG" > "$PLATFORM_E2E_RUN_DIR/kafka-provision.log" 2>&1
+run_owned bash "$PLATFORM_E2E_RUN_DIR/pki/scripts/generate-dev-certs.sh" > "$PLATFORM_E2E_RUN_DIR/pki.log" 2>&1
+run_owned bash tests/agent-runtime-e2e/generate-certs.sh >> "$PLATFORM_E2E_RUN_DIR/pki.log" 2>&1
+run_owned bash deploy/docker/kafka/deployment-preflight.sh provision -p "$PLATFORM_E2E_PREFIX" -f "$PLATFORM_E2E_ISOLATED_CONFIG" > "$PLATFORM_E2E_RUN_DIR/kafka-provision.log" 2>&1
 # Buildx may parallelize a multi-service build even with COMPOSE_PARALLEL_LIMIT.
 for service in core sensor-infra agent-runtime; do
-    "${DC[@]}" build "$service" > "$PLATFORM_E2E_RUN_DIR/build-$service.log" 2>&1
+    run_owned "${DC[@]}" build "$service" > "$PLATFORM_E2E_RUN_DIR/build-$service.log" 2>&1
 done
-bash tests/agent-runtime-e2e/run.sh
+phase=workload
+if run_owned bash tests/agent-runtime-e2e/run.sh; then workload_exit=0; else workload_exit=$?; fi
+phase=complete
+exit "$workload_exit"

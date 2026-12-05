@@ -2,6 +2,8 @@ package com.platform.core.ingestion.agentingress;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.platform.core.agentcontrol.AgentAssignmentStatus;
 import com.platform.core.agentcontrol.AgentControlRepository;
 import com.platform.core.agentcontrol.AgentSensorAssignment;
@@ -15,24 +17,32 @@ import com.platform.core.ingestion.agentingress.dto.AgentTelemetryBatchRequest;
 import com.platform.core.ingestion.agentingress.dto.SensorAcceptanceEvidenceV1;
 import com.platform.core.ingestion.authority.SensorAuthorityResolver;
 import com.platform.core.ingestion.authority.SensorScope;
+import com.platform.core.ingestion.dto.CanonicalCounterObservation;
 import com.platform.core.ingestion.dto.CanonicalObservation;
+import com.platform.core.ingestion.dto.TelemetryObservationBatch;
 import com.platform.core.persistence.EntityIdentifierRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 
+import java.math.BigInteger;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.time.DateTimeException;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.regex.Pattern;
 
@@ -42,6 +52,8 @@ public class AgentIngestionValidator {
     public static final int MAX_BATCH_BYTES = 2 * 1024 * 1024;
     public static final int MAX_RECORDS = 1000;
     public static final int MAX_RECORD_BYTES = 512 * 1024;
+    /** Nested Agent delivery records per Sensor ingress row (schemas/edge AGENT_MAX_RECORDS). */
+    public static final int MAX_AGENT_DELIVERY_RECORDS = 100;
 
     public static final String AGENT_ENTITY_NAMESPACE = "platform.agent";
     public static final String AGENT_HOST_ID_TYPE = "HOST_ID";
@@ -64,11 +76,22 @@ public class AgentIngestionValidator {
             EntityIdentifierRepository entityIdentifierRepository,
             IngestionMetrics metrics
     ) {
-        this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
+        this.objectMapper = objectMapper != null ? objectMapper : digestCapableFallbackMapper();
         this.authorityResolver = authorityResolver;
         this.agentControlRepository = agentControlRepository;
         this.entityIdentifierRepository = entityIdentifierRepository;
         this.metrics = metrics != null ? metrics : new IngestionMetrics();
+    }
+
+    /**
+     * Fallback when no Spring ObjectMapper is injected. Instant must serialize
+     * deterministically as ISO-8601 strings (matches {@code @JsonFormat STRING}).
+     */
+    static ObjectMapper digestCapableFallbackMapper() {
+        ObjectMapper mapper = new ObjectMapper();
+        mapper.registerModule(new JavaTimeModule());
+        mapper.disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        return mapper;
     }
 
     public SensorScope resolveAuthority(X509Certificate clientCert) {
@@ -277,7 +300,100 @@ public class AgentIngestionValidator {
                 );
             }
         }
+        // Nested Agent delivery coverage must match declared agentFirst/Last before
+        // checksum/authority reservation (Issue #365 / CORE-X-014).
+        for (AgentIngressRecord record : batch.records()) {
+            validateNestedAgentDelivery(record);
+        }
         validateChecksum(batch);
+    }
+
+    /**
+     * Enforce contiguous ascending nested Agent delivery sequences against the
+     * declared agentFirstSequence/agentLastSequence header. Outer Sensor ingress
+     * coverage alone is insufficient (DEF / Issue #365).
+     */
+    void validateNestedAgentDelivery(AgentIngressRecord ingress) {
+        if (ingress == null) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST, "ERR_MALFORMED_RECORD",
+                    "Null Agent ingress record is not allowed");
+        }
+        long first = ingress.agentFirstSequence();
+        long last = ingress.agentLastSequence();
+        if (!TransportSequenceLimits.isValidWireSequence(first)
+                || !TransportSequenceLimits.isValidWireSequence(last)) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_AGENT_DELIVERY_SEQUENCE_INVALID",
+                    "agentFirstSequence/agentLastSequence must be within 1..9007199254740991");
+        }
+        if (last < first) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_AGENT_DELIVERY_SEQUENCE_INVALID",
+                    "agentLastSequence cannot be less than agentFirstSequence");
+        }
+        List<JsonNode> deliveries = ingress.records();
+        if (deliveries == null || deliveries.isEmpty()) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_AGENT_DELIVERY_SEQUENCE_INVALID",
+                    "Agent ingress record " + ingress.sensorIngressSequence()
+                            + " has no nested delivery records");
+        }
+        if (deliveries.size() > MAX_AGENT_DELIVERY_RECORDS) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_AGENT_DELIVERY_SEQUENCE_INVALID",
+                    "Nested delivery count exceeds maximum of " + MAX_AGENT_DELIVERY_RECORDS);
+        }
+        long expectedCount = last - first + 1;
+        if (deliveries.size() != expectedCount) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_AGENT_DELIVERY_SEQUENCE_INVALID",
+                    "Nested delivery count " + deliveries.size()
+                            + " does not match agent sequence range [" + first + ".." + last + "]");
+        }
+        long firstNested = requireNestedDeliverySequence(deliveries.get(0), 0);
+        long lastNested = requireNestedDeliverySequence(deliveries.get(deliveries.size() - 1),
+                deliveries.size() - 1);
+        if (firstNested != first || lastNested != last) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_AGENT_DELIVERY_SEQUENCE_INVALID",
+                    "Nested delivery endpoints [" + firstNested + ".." + lastNested
+                            + "] do not match declared agent range [" + first + ".." + last + "]");
+        }
+        long expected = first;
+        for (int i = 0; i < deliveries.size(); i++) {
+            long seq = requireNestedDeliverySequence(deliveries.get(i), i);
+            if (seq != expected) {
+                throw new IngestionException(HttpStatus.BAD_REQUEST,
+                        "ERR_AGENT_DELIVERY_SEQUENCE_INVALID",
+                        "Nested delivery sequence gap or out-of-order at index " + i
+                                + ": expected " + expected + ", got " + seq);
+            }
+            expected++;
+        }
+    }
+
+    private static long requireNestedDeliverySequence(JsonNode delivery, int index) {
+        if (delivery == null || !delivery.isObject()) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_AGENT_DELIVERY_SEQUENCE_INVALID",
+                    "Nested delivery at index " + index + " must be a JSON object");
+        }
+        JsonNode seqNode = delivery.get("sequence");
+        if (seqNode == null || seqNode.isNull() || !seqNode.isIntegralNumber()
+                || !seqNode.canConvertToLong()) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_AGENT_DELIVERY_SEQUENCE_INVALID",
+                    "Nested delivery sequence at index " + index
+                            + " must be a positive integral JSON number");
+        }
+        long seq = seqNode.longValue();
+        if (!TransportSequenceLimits.isValidWireSequence(seq)) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_AGENT_DELIVERY_SEQUENCE_INVALID",
+                    "Nested delivery sequence " + seq + " at index " + index
+                            + " is outside 1..9007199254740991");
+        }
+        return seq;
     }
 
     public void validateChecksum(AgentTelemetryBatchRequest batch) {
@@ -365,9 +481,34 @@ public class AgentIngestionValidator {
         return validateAndSnapshot(batch, scope).observations();
     }
 
-    /** Binding rows are ordered by ingress sequence and checkpointed with the canonical digest. */
+    /**
+     * Binding rows are ordered by ingress sequence and checkpointed with the canonical digest.
+     * Exact Counter64 observations are carried separately from IEEE-754 numeric gauges.
+     */
     public record ValidatedBatch(List<CanonicalObservation> observations,
-            List<PendingCanonicalBindingV1> bindings) {}
+            List<CanonicalCounterObservation> counterObservations,
+            List<PendingCanonicalBindingV1> bindings) {
+        public ValidatedBatch {
+            observations = observations == null ? List.of() : List.copyOf(observations);
+            counterObservations = counterObservations == null
+                    ? List.of() : List.copyOf(counterObservations);
+            bindings = bindings == null ? List.of() : List.copyOf(bindings);
+        }
+
+        /** Numeric-only batch (existing callers / gauges-only Sensor drains). */
+        public ValidatedBatch(List<CanonicalObservation> observations,
+                List<PendingCanonicalBindingV1> bindings) {
+            this(observations, List.of(), bindings);
+        }
+
+        public boolean hasCanonicalObservations() {
+            return !observations.isEmpty() || !counterObservations.isEmpty();
+        }
+
+        public TelemetryObservationBatch toTelemetryBatch() {
+            return new TelemetryObservationBatch(observations, counterObservations);
+        }
+    }
 
     public ValidatedBatch validateAndSnapshot(AgentTelemetryBatchRequest batch, SensorScope scope) {
         return validateAndSnapshot(batch, scope, false);
@@ -380,6 +521,7 @@ public class AgentIngestionValidator {
     private ValidatedBatch validateAndSnapshot(AgentTelemetryBatchRequest batch, SensorScope scope,
             boolean requireHistoricalEntityProof) {
         List<CanonicalObservation> results = new ArrayList<>();
+        List<CanonicalCounterObservation> counterResults = new ArrayList<>();
         List<PendingCanonicalBindingV1> bindings = new ArrayList<>();
         Instant ingestTime = Instant.now();
         String authoritativeSensorId = scope.sensorId();
@@ -504,23 +646,49 @@ public class AgentIngestionValidator {
             bindings.add(canonical);
 
             for (JsonNode deliveryRecord : ingress.records()) {
-                results.addAll(extractFromDeliveryRecord(
+                ExtractedDelivery extracted = extractFromDeliveryRecord(
                         deliveryRecord,
                         canonical.entityId(), !historical, hostId,
                         ingress,
                         authoritativeSensorId,
                         recordTenantId,
                         ingestTime,
-                        batch.correlationId()
-                ));
+                        batch.correlationId(),
+                        true
+                );
+                results.addAll(extracted.numeric());
+                counterResults.addAll(extracted.counters());
             }
         }
-        return new ValidatedBatch(List.copyOf(results), List.copyOf(bindings));
+        return new ValidatedBatch(results, counterResults, bindings);
     }
 
     /** Exact validated retry uses only the persisted canonical binding snapshot. */
     public List<CanonicalObservation> extractValidatedSnapshot(
             AgentTelemetryBatchRequest batch, SensorScope scope, List<PendingCanonicalBindingV1> bindings) {
+        return extractValidatedBatch(batch, scope, bindings).observations();
+    }
+
+    /** Exact validated retry including exact Counter64 observations. */
+    public ValidatedBatch extractValidatedBatch(
+            AgentTelemetryBatchRequest batch, SensorScope scope, List<PendingCanonicalBindingV1> bindings) {
+        return extractValidatedBatch(batch, scope, bindings, true);
+    }
+
+    /**
+     * Reconstruct the pre-label canonical effect, not a new authorization decision.
+     * The service may publish this reconstruction only when it contains no counters
+     * and its complete binding digest equals the exact persisted authority checkpoint.
+     * Old extraction ignored labels, including keys outside the new allowlist.
+     */
+    ValidatedBatch extractLegacyValidatedBatch(
+            AgentTelemetryBatchRequest batch, SensorScope scope, List<PendingCanonicalBindingV1> bindings) {
+        return extractValidatedBatch(batch, scope, bindings, false);
+    }
+
+    private ValidatedBatch extractValidatedBatch(
+            AgentTelemetryBatchRequest batch, SensorScope scope, List<PendingCanonicalBindingV1> bindings,
+            boolean preserveLabels) {
         if (bindings == null || bindings.size() != batch.records().size()) {
             throw new IngestionException(HttpStatus.SERVICE_UNAVAILABLE,
                     "ERR_AGENT_AUTHORITY_CHECKPOINT_UNAVAILABLE", "Validated entity snapshot is incomplete");
@@ -528,6 +696,7 @@ public class AgentIngestionValidator {
         List<AgentIngressRecord> sorted = new ArrayList<>(batch.records());
         sorted.sort(Comparator.comparingLong(AgentIngressRecord::sensorIngressSequence));
         List<CanonicalObservation> results = new ArrayList<>();
+        List<CanonicalCounterObservation> counters = new ArrayList<>();
         Instant ingestTime = Instant.now();
         for (int i = 0; i < sorted.size(); i++) {
             AgentIngressRecord ingress = sorted.get(i);
@@ -546,23 +715,61 @@ public class AgentIngestionValidator {
                         "ERR_AGENT_AUTHORITY_CHECKPOINT_UNAVAILABLE", "Validated record snapshot is incomplete");
             }
             for (JsonNode delivery : ingress.records()) {
-                results.addAll(extractFromDeliveryRecord(delivery, binding.entityId(), false, binding.hostId(),
-                        ingress, scope.sensorId(), scope.tenantId(), ingestTime, batch.correlationId()));
+                ExtractedDelivery extracted = extractFromDeliveryRecord(delivery, binding.entityId(), false,
+                        binding.hostId(), ingress, scope.sensorId(), scope.tenantId(), ingestTime,
+                        batch.correlationId(), preserveLabels);
+                results.addAll(extracted.numeric());
+                counters.addAll(extracted.counters());
             }
         }
-        return results;
+        return new ValidatedBatch(results, counters, bindings);
     }
 
-    /** Stable canonical effect digest excludes only the per-attempt Core ingest time. */
+    /**
+     * Stable canonical effect digest excludes only the per-attempt Core ingest time.
+     * Numeric-only batches retain the historical observation-list digest bytes so
+     * already-checkpointed Agent ingress reservations remain replayable.
+     */
     public String canonicalBatchDigest(List<CanonicalObservation> observations) {
         try {
-            List<CanonicalObservation> stable = observations.stream().map(o -> new CanonicalObservation(
+            List<CanonicalObservation> stable = observations == null ? List.of()
+                    : observations.stream().map(o -> new CanonicalObservation(
                     o.tenantId(), o.entityId(), o.metricId(), o.sensorId(), o.timestamp(),
                     o.value(), o.quality(), o.flags(), o.sequenceId(), o.sourceProtocol(),
                     o.sourceType(), o.agentId(), o.assignmentGeneration(), o.agentObservationId(),
-                    o.agentSourceSequence(), o.agentSourceRecordId(), o.correlationId(), null)).toList();
+                    o.agentSourceSequence(), o.agentSourceRecordId(), o.correlationId(), null,
+                    o.labels())).toList();
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                     .digest(objectMapper.writeValueAsBytes(stable)));
+        } catch (Exception e) {
+            throw new IngestionException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "ERR_AGENT_CANONICAL_DIGEST_UNAVAILABLE", "Canonical observation digest could not be computed", e);
+        }
+    }
+
+    /**
+     * Digest for mixed gauge + Counter64 batches. Empty counter lists delegate to the
+     * historical numeric-only digest so pending authority checkpoints stay compatible.
+     */
+    public String canonicalBatchDigest(List<CanonicalObservation> observations,
+            List<CanonicalCounterObservation> counterObservations) {
+        if (counterObservations == null || counterObservations.isEmpty()) {
+            return canonicalBatchDigest(observations);
+        }
+        try {
+            List<CanonicalObservation> stableNumeric = observations == null ? List.of()
+                    : observations.stream().map(o -> new CanonicalObservation(
+                    o.tenantId(), o.entityId(), o.metricId(), o.sensorId(), o.timestamp(),
+                    o.value(), o.quality(), o.flags(), o.sequenceId(), o.sourceProtocol(),
+                    o.sourceType(), o.agentId(), o.assignmentGeneration(), o.agentObservationId(),
+                    o.agentSourceSequence(), o.agentSourceRecordId(), o.correlationId(), null,
+                    o.labels())).toList();
+            // LinkedHashMap keeps mixed-payload key order stable across JVMs (HashMap does not).
+            Map<String, Object> payload = new LinkedHashMap<>();
+            payload.put("numericObservations", stableNumeric);
+            payload.put("counterObservations", List.copyOf(counterObservations));
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                    .digest(objectMapper.writeValueAsBytes(payload)));
         } catch (Exception e) {
             throw new IngestionException(HttpStatus.SERVICE_UNAVAILABLE,
                     "ERR_AGENT_CANONICAL_DIGEST_UNAVAILABLE", "Canonical observation digest could not be computed", e);
@@ -742,7 +949,10 @@ public class AgentIngestionValidator {
         }
     }
 
-    private List<CanonicalObservation> extractFromDeliveryRecord(
+    private record ExtractedDelivery(List<CanonicalObservation> numeric,
+            List<CanonicalCounterObservation> counters) {}
+
+    private ExtractedDelivery extractFromDeliveryRecord(
             JsonNode deliveryRecord,
             UUID canonicalEntityId,
             boolean validateCurrentHostEvidence,
@@ -751,13 +961,15 @@ public class AgentIngestionValidator {
             String authoritativeSensorId,
             UUID tenantId,
             Instant ingestTime,
-            String batchCorrelationId
+            String batchCorrelationId,
+            boolean preserveLabels
     ) {
         if (deliveryRecord == null || !deliveryRecord.isObject()) {
             throw new IngestionException(HttpStatus.BAD_REQUEST,
                     "ERR_MALFORMED_RECORD", "Delivery record must be a JSON object");
         }
-        long agentSeq = deliveryRecord.path("sequence").asLong(0);
+        // Strict integral sequence — never coerce missing/text/fractional to 0.
+        long agentSeq = requireNestedDeliverySequence(deliveryRecord, 0);
         String agentRecordId = deliveryRecord.path("id").asText("").trim();
         JsonNode collection = collectionNode(deliveryRecord);
 
@@ -805,6 +1017,7 @@ public class AgentIngestionValidator {
         }
 
         List<CanonicalObservation> out = new ArrayList<>();
+        List<CanonicalCounterObservation> counters = new ArrayList<>();
         int ordinal = 0;
         for (JsonNode obs : observations) {
             if (!obs.isObject()) {
@@ -822,6 +1035,43 @@ public class AgentIngestionValidator {
                         "Agent observation missing metricKey"
                 );
             }
+            Instant ts = requireObservationTimestamp(obs, collection);
+            String agentObsId = obs.path("observationId").asText("").trim();
+            String stableSeqId = tenantId + ":"
+                    + authoritativeSensorId + ":"
+                    + ingress.agentId().trim() + ":"
+                    + ingress.assignmentGeneration() + ":"
+                    + agentSeq + ":"
+                    + ordinal + ":"
+                    + metricId;
+
+            Map<String, String> labels = preserveLabels ? extractApprovedLabels(obs, ordinal) : Map.of();
+
+            if (isCounter64Observation(obs)) {
+                BigInteger exact = parseAgentCounter64(obs, ordinal);
+                // Mutually exclusive with IEEE-754 value — never dual-emit.
+                if (obs.has("value") && !obs.get("value").isNull()) {
+                    throw new IngestionException(HttpStatus.BAD_REQUEST,
+                            "ERR_VALUE_KIND_MISMATCH",
+                            "Agent COUNTER64 observation must not also carry numeric value");
+                }
+                counters.add(new CanonicalCounterObservation(
+                        tenantId.toString(),
+                        entityId,
+                        metricId,
+                        authoritativeSensorId,
+                        ts,
+                        exact,
+                        1,
+                        0,
+                        stableSeqId,
+                        SOURCE_PROTOCOL_AGENT_HOST,
+                        labels
+                ));
+                ordinal++;
+                continue;
+            }
+
             JsonNode valueNode = obs.path("value");
             if (!valueNode.isNumber()) {
                 throw new IngestionException(
@@ -838,33 +1088,6 @@ public class AgentIngestionValidator {
                         "Agent observation value is not finite"
                 );
             }
-            Instant ts;
-            String observedAt = obs.path("observedAt").asText(collection.path("collectedAt").asText(""));
-            if (observedAt == null || observedAt.isBlank()) {
-                throw new IngestionException(
-                        HttpStatus.BAD_REQUEST,
-                        "ERR_INVALID_TIMESTAMP",
-                        "Agent observation observedAt/collectedAt is required"
-                );
-            }
-            try {
-                ts = Instant.parse(observedAt);
-            } catch (Exception e) {
-                throw new IngestionException(
-                        HttpStatus.BAD_REQUEST,
-                        "ERR_INVALID_TIMESTAMP",
-                        "Invalid Agent observation timestamp"
-                );
-            }
-
-            String agentObsId = obs.path("observationId").asText("").trim();
-            String stableSeqId = tenantId + ":"
-                    + authoritativeSensorId + ":"
-                    + ingress.agentId().trim() + ":"
-                    + ingress.assignmentGeneration() + ":"
-                    + agentSeq + ":"
-                    + ordinal + ":"
-                    + metricId;
 
             out.add(new CanonicalObservation(
                     tenantId.toString(),
@@ -884,10 +1107,148 @@ public class AgentIngestionValidator {
                     agentSeq > 0 ? agentSeq : null,
                     agentRecordId.isBlank() ? null : agentRecordId,
                     correlation,
-                    ingestTime
+                    ingestTime,
+                    labels
             ));
             ordinal++;
         }
-        return out;
+        return new ExtractedDelivery(List.copyOf(out), List.copyOf(counters));
+    }
+
+    /**
+     * DEF-LNX-016: persist only allowlisted multi-instance dimensions. Unknown keys
+     * fail closed. Values inherit Agent wire bounds (non-empty, no controls, ≤128).
+     */
+    static Map<String, String> extractApprovedLabels(JsonNode obs, int ordinal) {
+        JsonNode labelsNode = obs.get("labels");
+        if (labelsNode == null || labelsNode.isNull()) {
+            return Map.of();
+        }
+        if (!labelsNode.isObject()) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_AGENT_LABELS_INVALID",
+                    "Agent observation at ordinal " + ordinal + " labels must be a JSON object");
+        }
+        if (labelsNode.isEmpty()) {
+            return Map.of();
+        }
+        if (labelsNode.size() > 16) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_AGENT_LABELS_CARDINALITY",
+                    "Agent observation at ordinal " + ordinal + " exceeds max 16 labels");
+        }
+        Map<String, String> out = new TreeMap<>();
+        var fields = labelsNode.fields();
+        while (fields.hasNext()) {
+            var entry = fields.next();
+            String key = entry.getKey() == null ? "" : entry.getKey().trim();
+            if (!ApprovedAgentDimensionKeys.isApproved(obs.path("metricKey").asText(""), key)) {
+                throw new IngestionException(HttpStatus.BAD_REQUEST,
+                        "ERR_AGENT_LABEL_KEY_REJECTED",
+                        "Agent observation at ordinal " + ordinal
+                                + " has unapproved label key (DEF-LNX-016 allowlist)");
+            }
+            JsonNode valueNode = entry.getValue();
+            if (valueNode == null || !valueNode.isTextual()) {
+                throw new IngestionException(HttpStatus.BAD_REQUEST,
+                        "ERR_AGENT_LABELS_INVALID",
+                        "Agent observation at ordinal " + ordinal
+                                + " label values must be strings");
+            }
+            String value = valueNode.asText("").trim();
+            if (value.isEmpty() || value.length() > 128 || containsControl(key) || containsControl(value)) {
+                throw new IngestionException(HttpStatus.BAD_REQUEST,
+                        "ERR_AGENT_LABELS_INVALID",
+                        "Agent observation at ordinal " + ordinal
+                                + " label key/value outside bounds");
+            }
+            // The four collection diagnostics emit only PARTIAL. This is bounded
+            // producer metadata, not permission for arbitrary quality dimensions.
+            if ("quality".equals(key) && !"PARTIAL".equals(value)) {
+                throw new IngestionException(HttpStatus.BAD_REQUEST,
+                        "ERR_AGENT_LABELS_INVALID",
+                        "Agent collection diagnostic quality must be PARTIAL");
+            }
+            if (out.put(key, value) != null) {
+                throw new IngestionException(HttpStatus.BAD_REQUEST,
+                        "ERR_AGENT_LABELS_INVALID",
+                        "Agent observation at ordinal " + ordinal
+                                + " has duplicate normalized label key");
+            }
+        }
+        return Collections.unmodifiableMap(out);
+    }
+
+    private static boolean containsControl(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            if (Character.isISOControl(value.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isCounter64Observation(JsonNode obs) {
+        String kind = obs.path("observationKind").asText("").trim();
+        if (kind.isEmpty()) {
+            kind = obs.path("kind").asText("").trim();
+        }
+        if (CanonicalCounterObservation.KIND.equals(kind)) {
+            return true;
+        }
+        return obs.has("counterValue") && !obs.get("counterValue").isNull();
+    }
+
+    private static BigInteger parseAgentCounter64(JsonNode obs, int ordinal) {
+        JsonNode c64Node = obs.get("counterValue");
+        if (c64Node == null || c64Node.isNull()) {
+            // Allow Agent wire alias matching Sensor SNMP payload field name.
+            c64Node = obs.get("counter64");
+        }
+        if (c64Node == null || c64Node.isNull()) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_MALFORMED_COUNTER64",
+                    "Agent COUNTER64 observation at ordinal " + ordinal + " has empty Counter64 value");
+        }
+        if (!c64Node.isTextual()) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_COUNTER64_JSON_NUMBER",
+                    "Agent COUNTER64 observation at ordinal " + ordinal
+                            + " Counter64 must be a decimal string, not a JSON Number");
+        }
+        String c64Str = c64Node.asText();
+        if (c64Str.isEmpty()) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_MALFORMED_COUNTER64",
+                    "Agent COUNTER64 observation at ordinal " + ordinal + " has empty Counter64 value");
+        }
+        try {
+            return CanonicalCounterObservation.parseExactUnsigned64(c64Str);
+        } catch (IllegalArgumentException ex) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_MALFORMED_COUNTER64",
+                    "Agent COUNTER64 observation at ordinal " + ordinal
+                            + " has invalid Counter64 representation");
+        }
+    }
+
+    private static Instant requireObservationTimestamp(JsonNode obs, JsonNode collection) {
+        String observedAt = obs.path("observedAt").asText(collection.path("collectedAt").asText(""));
+        if (observedAt == null || observedAt.isBlank()) {
+            throw new IngestionException(
+                    HttpStatus.BAD_REQUEST,
+                    "ERR_INVALID_TIMESTAMP",
+                    "Agent observation observedAt/collectedAt is required"
+            );
+        }
+        try {
+            return Instant.parse(observedAt);
+        } catch (Exception e) {
+            throw new IngestionException(
+                    HttpStatus.BAD_REQUEST,
+                    "ERR_INVALID_TIMESTAMP",
+                    "Invalid Agent observation timestamp"
+            );
+        }
     }
 }

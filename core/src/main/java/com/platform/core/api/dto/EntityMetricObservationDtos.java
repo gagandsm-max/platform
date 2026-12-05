@@ -3,6 +3,7 @@ package com.platform.core.api.dto;
 import com.fasterxml.jackson.annotation.JsonInclude;
 
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 public final class EntityMetricObservationDtos {
@@ -18,7 +19,8 @@ public final class EntityMetricObservationDtos {
             long flags,
             String sensorId,
             String sequenceId,
-            String sourceProtocol
+            String sourceProtocol,
+            Map<String, String> labels
     ) {
     }
 

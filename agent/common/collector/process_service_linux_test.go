@@ -637,7 +637,7 @@ func TestDefaultCollectorsUnchangedByProcessSource(t *testing.T) {
 			t.Fatal("process/service source must not register as HostCollector")
 		}
 	}
-	for _, need := range []string{"cpu", "memory", "filesystem", "pressure", "diskio", "net", "osfacts"} {
+	for _, need := range []string{"cpu", "memory", "filesystem", "pressure", "diskio", "net", "osfacts", "tcp", "hostidentity", "timesync", "thermal"} {
 		if !names[need] {
 			t.Fatalf("missing collector %s", need)
 		}

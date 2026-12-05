@@ -44,10 +44,19 @@ is_distro_os_utility() {
 is_private_bundle() {
     local bin_path="$1"
     local real_path
+    local private_home="${HOME:-}"
     real_path=$(realpath -m "${bin_path}" 2>/dev/null || echo "${bin_path}")
 
     # Constrained application-private roots only (no generic */.cache/*, */Code*/*, */cursor*/*).
     case "${real_path}" in
+        "${private_home%/}"/.cache/codex-runtimes/codex-primary-runtime/dependencies/bin/fallback/pnpm)
+            # This exact application-private wrapper must resolve successfully.
+            # Do not grant the new exemption through the legacy fallback path.
+            if [ -n "${private_home}" ] && [ -f "${real_path}" ] && [ -x "${real_path}" ] &&
+                [ "$(realpath -e -- "${bin_path}" 2>/dev/null)" = "${real_path}" ]; then
+                return 0
+            fi
+            ;;
         */.cursor/*|*/.cursor-server/*) return 0 ;;
         */.local/share/cursor-agent/*|*/.local/share/cursor/*) return 0 ;;
         */snap/cursor/*) return 0 ;;
