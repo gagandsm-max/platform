@@ -11,7 +11,7 @@
   --control-border: #7b8798;
   --text: #172033;
   --text-muted: #5b6678;
-  --text-soft: #8492a6;
+  --text-soft: #5f6c80;
   --accent: #1d4ed8;
   --accent-soft: #e8efff;
   --accent-strong: #173eaa;
@@ -64,7 +64,7 @@
   --control-border: #6b7a92;
   --text: #f8fafc;
   --text-muted: #a8b4c7;
-  --text-soft: #7f8ca2;
+  --text-soft: #8b98ad;
   --accent: #75a7ff;
   --accent-soft: #172554;
   --accent-strong: #9ec1ff;
@@ -191,7 +191,7 @@ button:disabled {
   height: 32px;
   border-radius: 9px;
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
   font-weight: 800;
 }
 
@@ -913,7 +913,7 @@ kbd {
 .workspace-secondary-nav__link:hover,
 .workspace-secondary-nav__link:focus-visible {
   background: color-mix(in srgb, var(--accent, #2563eb) 12%, transparent);
-  outline: 2px solid var(--accent, #2563eb);
+  outline: 3px solid var(--accent, #2563eb);
   outline-offset: 1px;
 }
 
@@ -1207,7 +1207,9 @@ kbd {
 
 .category-landing {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
+  min-width: 0;
 }
 
 .category-landing__section-title {
@@ -1220,7 +1222,14 @@ kbd {
   margin: 0;
   padding: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.35rem;
+}
+
+.category-landing__workspace-list .workspace-secondary-nav__link {
+  max-width: 100%;
+  white-space: normal;
+  text-align: left;
 }
 
 /* UI-010 entity metric observation panel (PR246 contract) */

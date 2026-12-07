@@ -209,7 +209,8 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
       ) : null}
 
       {formOpen ? (
-        <section id="provisioning-discovery-form" className="provisioning__panel" aria-labelledby="provisioning-discovery-form-heading">
+        <section id="provisioning-discovery-form" className="provisioning__panel" aria-labelledby="provisioning-discovery-form-heading"
+          onKeyDown={(event) => { if (event.key === 'Escape' && !(event.target instanceof HTMLSelectElement)) closeForm(); }}>
           <h3 id="provisioning-discovery-form-heading" ref={formHeadingRef} tabIndex={-1}>New discovery</h3>
           <form className="provisioning__form" onSubmit={submit} noValidate>
             <div className="provisioning__field">
