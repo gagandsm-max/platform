@@ -15,6 +15,7 @@
   --accent: #1d4ed8;
   --accent-soft: #e8efff;
   --accent-strong: #173eaa;
+  --on-accent: #ffffff;
   --focus: #2563eb;
   --success: #166534;
   --success-soft: #ecfdf3;
@@ -67,6 +68,7 @@
   --accent: #75a7ff;
   --accent-soft: #172554;
   --accent-strong: #9ec1ff;
+  --on-accent: #0b1220;
   --focus: #93c5fd;
   --success: #86efac;
   --success-soft: #123322;
@@ -610,7 +612,7 @@ kbd {
 .button--primary {
   border-color: var(--accent);
   background: var(--accent);
-  color: #fff;
+  color: var(--on-accent);
 }
 
 .button--primary:hover {
@@ -1600,8 +1602,14 @@ kbd {
 }
 
 .provisioning__table-scroll {
+  position: relative;
   max-width: 100%;
   overflow-x: auto;
+}
+
+.provisioning__table-scroll:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
 }
 
 .provisioning__tabpanel input,
@@ -1654,7 +1662,7 @@ kbd {
   cursor: pointer;
 }
 
-.provisioning__tabpanel button.provisioning__row-link[aria-pressed='true'] {
+.provisioning__tabpanel button.provisioning__row-link[aria-current='true'] {
   text-decoration: underline;
 }
 

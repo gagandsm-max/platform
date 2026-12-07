@@ -42,6 +42,7 @@ interface ReviewQueuePanelProps {
 export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, tenantId }) => {
   const [stateFilter, setStateFilter] = useState<string>('PENDING_APPROVAL');
   const [page, setPage] = useState(1);
+  const [pagedByUser, setPagedByUser] = useState(false);
   const [listKey, setListKey] = useState(0);
   const [list, setList] = useState<{ loading: boolean; failure: CoreFailure | null; page: Page<OnboardingCandidateRecord> | null }>(
     { loading: true, failure: null, page: null },
@@ -236,11 +237,12 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
         ) : null}
         {list.page ? (
           <div className="provisioning__pager" role="group" aria-label="Candidate pages">
-            <button type="button" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>Previous</button>
+            <button type="button" disabled={page <= 1} onClick={() => { setPagedByUser(true); setPage((p) => Math.max(1, p - 1)); }}>Previous</button>
             <span>Page {list.page.page} · {list.page.total} in total</span>
-            <button type="button" disabled={!list.page.hasMore} onClick={() => setPage((p) => p + 1)}>Next</button>
+            <button type="button" disabled={!list.page.hasMore} onClick={() => { setPagedByUser(true); setPage((p) => p + 1); }}>Next</button>
           </div>
         ) : null}
+        <span className="sr-only" role="status">{pagedByUser && list.page ? `Page ${list.page.page} shown` : ''}</span>
       </section>
 
       <section className="provisioning__column" aria-labelledby="provisioning-candidate-heading">

@@ -133,6 +133,22 @@ const pressKey = async (key, keyCode) => {
   await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key, windowsVirtualKeyCode: keyCode });
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode: keyCode });
 };
+const contrastOf = (selector) => evaluate(`(() => {
+  const parse = (c) => (c.match(/[\\d.]+/g) || []).map(Number);
+  const lum = ([r, g, b]) => [r, g, b].map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; })
+    .reduce((a, v, i) => a + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const over = (top, under) => { const a = top[3] ?? 1; return [0, 1, 2].map((i) => top[i] * a + under[i] * (1 - a)); };
+  const el = document.querySelector(${JSON.stringify(selector)});
+  if (!el) throw new Error('no ' + ${JSON.stringify(selector)});
+  for (const c of [getComputedStyle(el).color, getComputedStyle(el).backgroundColor]) if (!/^rgba?\\(/.test(c)) throw new Error('unparsed colour ' + c);
+  let bg = [255, 255, 255];
+  const chain = [];
+  for (let n = el; n; n = n.parentElement) chain.unshift(parse(getComputedStyle(n).backgroundColor));
+  for (const c of chain) if ((c[3] ?? 1) > 0) bg = over(c, bg);
+  const fg = over(parse(getComputedStyle(el).color), bg);
+  const [l1, l2] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+  return (l1 + 0.05) / (l2 + 0.05);
+})()`);
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const AWAITING_PREFLIGHT = 'Approved. Monitoring setup is waiting for pre-activation checks; this device is not yet actively monitored.';
 
@@ -375,25 +391,16 @@ const tests = [
     assert.equal(await evaluate('document.querySelectorAll("#provisioning-panel-recurring form, #provisioning-panel-recurring input").length'), 0);
     await shot('p05-recurring-source-unavailable');
   }],
-  ['status pill text meets 4.5:1 contrast in both themes', async () => {
+  ['status pills and primary buttons meet 4.5:1 text contrast in both themes', async () => {
     for (const theme of ['dark', 'light']) {
       await open({ ...FIXTURE, route: '/provisioning', theme });
       await waitFor('document.querySelector(".workspace-header .status-pill")', 'status pill');
-      const ratio = await evaluate(`(() => {
-        const parse = (c) => (c.match(/[\\d.]+/g) || []).map(Number);
-        const lum = ([r, g, b]) => [r, g, b].map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; })
-          .reduce((a, v, i) => a + v * [0.2126, 0.7152, 0.0722][i], 0);
-        const over = (top, under) => { const a = top[3] ?? 1; return [0, 1, 2].map((i) => top[i] * a + under[i] * (1 - a)); };
-        const pill = document.querySelector('.workspace-header .status-pill');
-        let bg = [255, 255, 255];
-        const chain = [];
-        for (let el = pill; el; el = el.parentElement) chain.unshift(parse(getComputedStyle(el).backgroundColor));
-        for (const c of chain) if ((c[3] ?? 1) > 0) bg = over(c, bg);
-        const fg = over(parse(getComputedStyle(pill).color), bg);
-        const [l1, l2] = [lum(fg), lum(bg)].sort((a, b) => b - a);
-        return (l1 + 0.05) / (l2 + 0.05);
-      })()`);
-      assert.ok(ratio >= 4.5, `${theme} pill contrast ${ratio.toFixed(2)}:1`);
+      const pill = await contrastOf('.workspace-header .status-pill');
+      assert.ok(pill >= 4.5, `${theme} pill contrast ${pill.toFixed(2)}:1`);
+      await clickText('[role=tab]', 'Credential profiles');
+      await waitFor('[...document.querySelectorAll(".button--primary")].some((b) => b.textContent.includes("New credential profile"))', 'primary button');
+      const primary = await contrastOf('.button--primary');
+      assert.ok(primary >= 4.5, `${theme} primary button contrast ${primary.toFixed(2)}:1`);
     }
   }],
   ['provisioning reflows at 320 CSS px without horizontal page scroll', async () => {
@@ -401,11 +408,36 @@ const tests = [
     try {
       await open({ ...FIXTURE, route: '/provisioning' });
       await waitFor('document.querySelector(".provisioning__row-link")', 'candidate rows');
-      const [scroll, client] = await evaluate('[document.documentElement.scrollWidth, document.documentElement.clientWidth]');
-      assert.ok(scroll <= client + 1, `page ${scroll}px wide in a ${client}px viewport`);
+      const fits = async (where) => {
+        const [scroll, client] = await evaluate('[document.documentElement.scrollWidth, document.documentElement.clientWidth]');
+        assert.ok(scroll <= client + 1, `${where}: page ${scroll}px wide in a ${client}px viewport`);
+      };
+      await fits('review queue');
       assert.equal(await evaluate('document.querySelector(".provisioning__table-scroll")?.getAttribute("role")'), 'region');
+      await clickText('[role=tab]', 'Discovery');
+      await waitFor('document.querySelector(".provisioning__row-link")', 'discovery rows');
+      await fits('discovery list');
+      await clickText('button', 'New discovery');
+      await waitFor('document.getElementById("provisioning-discovery-name")', 'discovery form');
+      await fits('discovery form');
+      await clickText('[role=tab]', 'Credential profiles');
+      await waitFor('document.querySelector(".provisioning__table-scroll")', 'credential table');
+      await fits('credential list');
+      await clickText('button', 'New credential profile');
+      await waitFor('document.getElementById("provisioning-credential-name")', 'credential form');
+      await fits('credential form');
     } finally {
       await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+    }
+  }],
+  ['selected review row is visibly marked, not only exposed as aria-current', async () => {
+    for (const theme of ['dark', 'light']) {
+      await open({ ...FIXTURE, route: '/provisioning', theme });
+      await waitFor('document.querySelector(".provisioning__row-link")', 'candidate rows');
+      await clickText('.provisioning__row-link', 'edge-sw-9');
+      await waitFor('document.querySelector(".provisioning__row-link[aria-current=true]")', 'selected row');
+      assert.match(await evaluate('getComputedStyle(document.querySelector(".provisioning__row-link[aria-current=true]")).textDecorationLine'), /underline/);
+      assert.doesNotMatch(await evaluate('getComputedStyle(document.querySelector(".provisioning__row-link:not([aria-current=true])")).textDecorationLine'), /underline/);
     }
   }],
   ['field names exclude hints, counters and errors; credential errors are linked and focused', async () => {

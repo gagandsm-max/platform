@@ -65,6 +65,7 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
   const confirmHeadingRef = useRef<HTMLHeadingElement>(null);
   const outcomeRef = useRef<HTMLDivElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
+  const summaryRef = useRef<HTMLDivElement>(null);
   const listHeadingRef = useRef<HTMLHeadingElement>(null);
   const [focusOutcome, setFocusOutcome] = useState(0);
 
@@ -138,7 +139,7 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
     const found = credentialFieldIssues(draft);
     if (Object.keys(found).length > 0) {
       setFieldIssues(found);
-      setTimeout(() => formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(), 0);
+      setTimeout(() => (formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]') ?? summaryRef.current)?.focus(), 0);
       return;
     }
     const input = credentialInputFromDraft(draft);
@@ -248,7 +249,7 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
             <p className="provisioning__hint">Rotation replaces all secret values. Enter the complete new credentials.</p>
           ) : null}
           {Object.keys(fieldIssues).length > 0 ? (
-            <div className="provisioning__outcome provisioning__outcome--error">
+            <div ref={summaryRef} tabIndex={-1} className="provisioning__outcome provisioning__outcome--error">
               <strong>Check these details</strong>
               <ul>{Object.entries(fieldIssues).map(([field, issue]) => <li key={field}>{issue}</li>)}</ul>
             </div>

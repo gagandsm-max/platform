@@ -43,6 +43,7 @@ interface DiscoveryPanelProps {
 
 export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantId }) => {
   const [page, setPage] = useState(1);
+  const [pagedByUser, setPagedByUser] = useState(false);
   const [listKey, setListKey] = useState(0);
   const [list, setList] = useState<Read<DiscoveryRequestRecord>>(LOADING);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -240,7 +241,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
               </span>
               {fieldError('targets')}
             </div>
-            <fieldset aria-describedby={describedBy('methods')}>
+            <fieldset>
               <legend>Methods</legend>
               <label className="provisioning__choice">
                 <input id="provisioning-discovery-methods" type="checkbox" checked={draft.icmp}
@@ -382,11 +383,12 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
           ) : null}
           {list.page ? (
             <div className="provisioning__pager" role="group" aria-label="Discovery request pages">
-              <button type="button" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>Previous</button>
+              <button type="button" disabled={page <= 1} onClick={() => { setPagedByUser(true); setPage((p) => Math.max(1, p - 1)); }}>Previous</button>
               <span>Page {list.page.page} · {list.page.total} in total</span>
-              <button type="button" disabled={!list.page.hasMore} onClick={() => setPage((p) => p + 1)}>Next</button>
+              <button type="button" disabled={!list.page.hasMore} onClick={() => { setPagedByUser(true); setPage((p) => p + 1); }}>Next</button>
             </div>
           ) : null}
+          <span className="sr-only" role="status">{pagedByUser && list.page ? `Page ${list.page.page} shown` : ''}</span>
         </section>
 
         <section className="provisioning__column" aria-labelledby="provisioning-discovery-detail-heading">

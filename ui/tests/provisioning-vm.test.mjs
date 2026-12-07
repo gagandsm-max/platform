@@ -268,4 +268,19 @@ test('credential issues attach to the field they describe, never to a secret val
   const legacy = credentialFieldIssues({ ...EMPTY_CREDENTIAL_DRAFT, displayName: 'lab', sensorIdsText: 's1', version: '2c', community: 'community1' });
   assert.ok(legacy.legacy, 'legacy acknowledgement issue');
   assert.deepEqual(Object.keys(credentialFieldIssues({ ...EMPTY_CREDENTIAL_DRAFT, displayName: 'lab', sensorIdsText: 's1', version: '3', username: 'ops', authSecret: 'authpass1', privacySecret: 'privpass1' })), []);
+  for (const version of ['1', '2c', '3']) {
+    for (const securityLevel of ['AUTH_PRIV', 'AUTH_NO_PRIV', 'NO_AUTH_NO_PRIV']) {
+      for (const authProtocol of ['SHA256', 'MD5', 'SHA']) {
+        for (const privacyProtocol of ['AES', 'DES']) {
+          for (const filled of [false, true]) {
+            const value = filled ? 'secretpass1' : '';
+            const draft = { ...EMPTY_CREDENTIAL_DRAFT, version, securityLevel, authProtocol, privacyProtocol,
+              displayName: filled ? 'lab' : '', sensorIdsText: filled ? 's1' : '', community: value, username: filled ? 'ops' : '',
+              authSecret: value, privacySecret: value, contextName: filled ? 'ctx' : '', legacyAcknowledged: filled };
+            assert.equal(credentialFieldIssues(draft).form, undefined, JSON.stringify({ version, securityLevel, authProtocol, privacyProtocol, filled }));
+          }
+        }
+      }
+    }
+  }
 });
