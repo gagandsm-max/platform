@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ENTITY_EVIDENCE_STATUS_LABELS,
   HEALTH_OVERVIEW_STATE_LABELS,
@@ -13,7 +13,16 @@ interface HealthOverviewLayoutProps {
   readonly model: HealthOverviewVm;
   readonly onRetry?: () => void;
   readonly onDiagnostic?: () => void;
+  /** Present only when an explicit provider classifies the bound values. */
+  readonly evidenceLabel?: string;
+  /** Bound OP-DAF-HLT quality fields — never invent Device Down from these alone. */
+  readonly qualityReason?: string;
+  readonly coverage?: string;
+  readonly freshness?: string;
+  readonly semanticState?: string;
 }
+
+const UNBOUND_PANEL_LABELS = new Set(['Not connected', 'Unknown', 'Source unavailable']);
 
 const toPageStateKind = (kind: HealthOverviewVm['presentationState']): PageStateKind => kind;
 
@@ -52,10 +61,33 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
   model,
   onRetry,
   onDiagnostic,
+  evidenceLabel,
+  qualityReason,
+  coverage,
+  freshness,
+  semanticState,
 }) => {
   const stateLabel = HEALTH_OVERVIEW_STATE_LABELS[model.presentationState];
-  const showTable = model.rows.length > 0;
   const pageKind = toPageStateKind(model.presentationState);
+  const [siteFilter, setSiteFilter] = useState<string>('all');
+  const qualityVisible = Boolean(qualityReason || coverage || semanticState);
+
+  const siteOptions = useMemo(() => {
+    const values = Array.from(
+      new Set(model.rows.map((row) => row.siteLabel).filter((label) => label.trim().length > 0)),
+    ).sort();
+    return values;
+  }, [model.rows]);
+
+  const visibleRows = useMemo(() => {
+    if (siteFilter === 'all') {
+      return model.rows;
+    }
+    return model.rows.filter((row) => row.siteLabel === siteFilter);
+  }, [model.rows, siteFilter]);
+
+  const showTable = visibleRows.length > 0;
+  const clientFilterEnabled = model.dataBound && model.rows.length > 0;
 
   return (
     <div
@@ -64,6 +96,10 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
       data-workspace-id={model.workspaceId}
       data-presentation-state={model.presentationState}
       data-data-bound={model.dataBound ? 'true' : 'false'}
+      data-quality-reason={qualityReason ?? undefined}
+      data-coverage={coverage ?? undefined}
+      data-freshness={freshness ?? undefined}
+      data-semantic-state={semanticState ?? undefined}
     >
       <section
         className="health-overview__state-banner"
@@ -78,6 +114,16 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
           <span aria-hidden="true"> · </span>
           Live data binding: {model.dataBound ? 'bound' : 'not bound'}
         </p>
+        {evidenceLabel ? <p data-evidence-label="true">{evidenceLabel}</p> : null}
+        {qualityVisible ? (
+          <p data-testid="health-overview-evidence-quality">
+            Evidence quality reason: {qualityReason ?? 'UNSPECIFIED'}
+            ; coverage {coverage ?? 'UNSPECIFIED'}
+            ; freshness {freshness ?? 'UNSPECIFIED'}
+            ; semantic state {semanticState ?? 'UNSPECIFIED'}
+            . No Data and unavailable alert evidence are not Device Down.
+          </p>
+        ) : null}
       </section>
 
       <PageState
@@ -100,16 +146,23 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
       />
 
       <section className="health-overview__panels" aria-label={`${model.domain} health summary panels`}>
-        {model.panels.map((panel) => (
-          <article key={panel.id} className="health-overview__panel surface-card">
-            <h3>{panel.title}</h3>
-            <p className="health-overview__panel-value" data-placeholder="true">
-              {panel.valueLabel}
-            </p>
-            <p className="health-overview__panel-purpose">{panel.purpose}</p>
-            <p className="health-overview__panel-note">{panel.evidenceNote}</p>
-          </article>
-        ))}
+        {model.panels.map((panel) => {
+          const isPlaceholder = UNBOUND_PANEL_LABELS.has(panel.valueLabel);
+          return (
+            <article key={panel.id} className="health-overview__panel surface-card">
+              <h3>{panel.title}</h3>
+              <p
+                className="health-overview__panel-value"
+                data-placeholder={isPlaceholder ? 'true' : 'false'}
+                data-panel-id={panel.id}
+              >
+                {panel.valueLabel}
+              </p>
+              <p className="health-overview__panel-purpose">{panel.purpose}</p>
+              <p className="health-overview__panel-note">{panel.evidenceNote}</p>
+            </article>
+          );
+        })}
       </section>
 
       <section className="health-overview__table-region" aria-label={`${model.label} entity table`}>
@@ -119,6 +172,24 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
             Column contract prepared for future server-side pagination and filtering.
             Large estates must not be loaded entirely into the browser.
           </p>
+          {clientFilterEnabled ? (
+            <label className="health-overview__client-filter">
+              Site (client-side presentation filter)
+              <select
+                value={siteFilter}
+                onChange={(event) => setSiteFilter(event.target.value)}
+                data-filter-kind="client-presentation"
+                aria-description="Filters already-bound rows in the browser. This is not a live server query."
+              >
+                <option value="all">All sites</option>
+                {siteOptions.map((site) => (
+                  <option key={site} value={site}>
+                    {site}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
         </div>
 
         <div
@@ -143,7 +214,7 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
             </thead>
             <tbody>
               {showTable ? (
-                model.rows.map((row) => (
+                visibleRows.map((row) => (
                   <tr key={row.id} data-evidence-status={row.status}>
                     {model.columns.map((column) => (
                       <td key={column.id}>{cellValue(column, row)}</td>

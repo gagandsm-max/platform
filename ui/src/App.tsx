@@ -13,11 +13,21 @@ import {
   visiblePrimaryNav,
 } from './platform/navigation';
 import type { PrimaryNavDestination } from './platform/navigation';
+import { readMonitoringSession } from './platform/monitoring-session';
+import {
+  beginBrowserLogin,
+  BrowserSessionState,
+  createBrowserMonitoringTransport,
+  CurrentPrincipalState,
+  endBrowserSession,
+  loadBrowserSession,
+  loadCurrentPrincipal,
+} from './platform/browser-session';
 import './App.css';
 
 /**
- * Foundation-only presentation context used until the real authenticated session bridge exists.
- * It carries no tenant/user identity and is never an authorization source; Core remains authoritative.
+ * Foundation presentation context. It carries no tenant or user identity and is never an authorization source.
+ * Authenticated monitoring uses the browser session transport only after Core reports an authenticated session.
  */
 const FOUNDATION_ACCESS: AccessContext = {
   workspacePermissions: ALL_WORKSPACE_PRESENTATION_PERMISSIONS,
@@ -88,6 +98,57 @@ export const App: React.FC = () => {
   const [currentPath, setCurrentPath] = useState(window.location.pathname || '/');
   const [theme, setTheme] = useState<ThemeMode>(readThemePreference);
   const [density, setDensity] = useState<DensityMode>(readDensityPreference);
+  const [browserSession, setBrowserSession] = useState<BrowserSessionState>({ status: 'unavailable' });
+  const [currentPrincipal, setCurrentPrincipal] = useState<CurrentPrincipalState>({ status: 'unavailable' });
+  const browserTransport = useMemo(
+    () => (
+      browserSession.status === 'authenticated'
+        && currentPrincipal.status !== 'anonymous'
+        ? createBrowserMonitoringTransport(() => {
+          setBrowserSession({ status: 'anonymous' });
+          setCurrentPrincipal({ status: 'anonymous' });
+        })
+        : null
+    ),
+    [browserSession.status, currentPrincipal.status],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    loadBrowserSession().then((next) => {
+      if (!cancelled) {
+        setBrowserSession(next);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (browserSession.status !== 'authenticated') {
+      setCurrentPrincipal(
+        browserSession.status === 'anonymous' ? { status: 'anonymous' } : { status: 'unavailable' },
+      );
+      return () => {
+        cancelled = true;
+      };
+    }
+    loadCurrentPrincipal().then((next) => {
+      if (cancelled) {
+        return;
+      }
+      setCurrentPrincipal(next);
+      // /api/v1/me is authoritative for subject/scopes; AUTH_REQUIRED clears protected session state.
+      if (next.status === 'anonymous') {
+        setBrowserSession({ status: 'anonymous' });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [browserSession]);
 
   const routeResolution = useMemo(
     () => resolveAppRoute(currentPath, FOUNDATION_ACCESS),
@@ -192,12 +253,18 @@ export const App: React.FC = () => {
         onThemeChange={changeTheme}
         density={density}
         onDensityChange={changeDensity}
+        browserSession={browserSession.status}
+        onBrowserLogin={beginBrowserLogin}
+        onBrowserLogout={() => {
+          void endBrowserSession();
+        }}
       >
         {routeResolution.kind === 'workspace' ? (
           <WorkspacePage
             workspace={routeResolution.workspace}
             access={FOUNDATION_ACCESS}
             onNavigate={(workspace) => navigateTo(workspace.path)}
+            monitoringSession={readMonitoringSession() ?? browserTransport}
           />
         ) : routeResolution.kind === 'primary' ? (
           <CategoryLanding
@@ -208,6 +275,7 @@ export const App: React.FC = () => {
             studioChildren={
               routeResolution.destination.id === 'studios' ? studioChildren : []
             }
+            monitoringSession={readMonitoringSession() ?? browserTransport}
           />
         ) : routeResolution.kind === 'permission-restricted' ? (
           <PageState

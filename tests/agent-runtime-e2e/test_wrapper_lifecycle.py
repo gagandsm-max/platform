@@ -3,6 +3,9 @@
 No product deployment or network access. Isolation invariants have their own suite.
 """
 import os
+import fcntl
+import hashlib
+import json
 from pathlib import Path
 import shutil
 import signal
@@ -31,6 +34,8 @@ class WrapperLifecycleTest(unittest.TestCase):
             (root / 'deploy/docker/kafka').mkdir(parents=True)
             (root / 'bin').mkdir()
             shutil.copyfile(WRAPPER, scripts / 'run-isolated.sh')
+            helper=root/'scripts/runtime_owner.py'
+            shutil.copyfile(WRAPPER.parents[1].parent/'scripts/runtime_owner.py', helper)
             (scripts / 'isolation.py').write_text('import sys\nif sys.argv[1] == "render": print("{}")\n')
             workload = '''#!/bin/bash
 set -eu
@@ -69,10 +74,22 @@ esac
             env = dict(os.environ, PATH=str(root/'bin')+':'+os.environ['PATH'],
                        PLATFORM_E2E_RUN_DIR=str(root/'run'), CASE_ROOT=str(root),
                        CASE_MODE=mode, CASE_CLEANUP_FAIL=str(int(cleanup_fail)))
+            # Fixture-only inherited custody; exercise the real production checker while
+            # retaining every wrapper exit/signal/foreign-resource assertion below.
+            lock=root/'fixture.lock';lock.write_text('{}')
+            fd=os.open(lock,os.O_RDWR);fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            identity=os.fstat(fd)
+            context=dict(fd=fd,lock=str(lock),inode=identity.st_ino,device=identity.st_dev,
+                         operation_id='wrapper-fixture',pid=os.getpid(),root=str(root),
+                         project='agent-e2e-fixture',compose=str(root/'run/compose.json'),
+                         helper_sha256=hashlib.sha256(helper.read_bytes()).hexdigest())
+            metadata=dict(context,status='HELD',cleanup_verified=False)
+            os.write(fd,json.dumps(metadata).encode())
+            env.update(PLATFORM_RUNTIME_CONTEXT=json.dumps(context),COMPOSE_PROJECT_NAME=context['project'],COMPOSE_FILE=context['compose'])
             # A genuinely foreign sentinel must survive wrapper cancellation/cleanup.
             foreign = subprocess.Popen(['sleep', '120'], start_new_session=True)
             proc = subprocess.Popen(['bash', str(scripts/'run-isolated.sh')], env=env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(fd,))
             try:
                 if cancellation:
                     deadline = time.monotonic()+10
@@ -116,6 +133,7 @@ esac
                         try: os.kill(pid, signal.SIGKILL)
                         except ProcessLookupError: pass
                 foreign.terminate(); foreign.wait()
+                os.close(fd)
 
     def test_success(self): self.exercise('success')
     def test_workload_failure(self): self.exercise('failure')

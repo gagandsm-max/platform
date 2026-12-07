@@ -33,6 +33,13 @@ public class AuthorizationRouteMapper {
         String normalized = normalize(path);
         Matcher tenantScoped = TENANT_SCOPED.matcher(normalized);
         if (!tenantScoped.matches()) {
+            if ("/api/v1/me".equals(normalized)) {
+                if (!HttpMethod.GET.matches(method)) {
+                    return Optional.of(AuthorizationDecision.deny(AuthorizationDecision.DenyReason.PERMISSION_DENIED));
+                }
+                // Authenticated self-read: any Platform principal may read own subject/scopes.
+                return Optional.of(AuthorizationDecision.allow());
+            }
             if ("/api/v1/tenants".equals(normalized)) {
                 return Optional.of(evaluateTenantCollection(principal, method));
             }
@@ -192,9 +199,24 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
+        if (remainder.equals("/query/health:summary") || remainder.equals("/query/health:grid")) {
+            if (isGet) {
+                return PlatformPermissions.HEALTH_READ;
+            }
+            return null;
+        }
+        if (remainder.equals("/alerts") || ALERT_NAMED.matcher(remainder).matches()) {
+            if (isGet) {
+                return PlatformPermissions.ALERTS_READ;
+            }
+            return null;
+        }
         return null;
     }
 
+    private static final Pattern ALERT_NAMED = Pattern.compile(
+            "^/alerts/[0-9a-fA-F-]{36}$"
+    );
     private static final Pattern ENTITY_IDENTIFIER_NAMED = Pattern.compile(
             "^/entities/[0-9a-fA-F-]{36}/identifiers/([0-9a-fA-F-]{36})$"
     );

@@ -926,6 +926,12 @@ DNS.2 = core
 DNS.3 = platform-core
 DNS.4 = ui
 DNS.5 = platform-ui
+DNS.6 = auth.localhost
+DNS.7 = auth.platform.test
+DNS.8 = keycloak
+DNS.9 = keycloak-proxy
+DNS.10 = platform-keycloak
+DNS.11 = platform-keycloak-proxy
 IP.1 = 127.0.0.1
 EOF
 
