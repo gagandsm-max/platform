@@ -14,6 +14,7 @@ public record SnmpCredentialMaterial(String version,String community,String user
             if (community==null || community.isEmpty() || !legacyAcknowledged || username!=null || authSecret!=null || privacySecret!=null || securityLevel!=null || authProtocol!=null || privacyProtocol!=null || contextName!=null) invalid();
             return;
         }
+        if (contextName!=null && contextName.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>255) invalid();
         if (community!=null || username==null || username.isBlank() || username.length()>64
                 || !Set.of("NO_AUTH_NO_PRIV","AUTH_NO_PRIV","AUTH_PRIV").contains(securityLevel==null?"":securityLevel)) invalid();
         boolean auth=!"NO_AUTH_NO_PRIV".equals(securityLevel), privacy="AUTH_PRIV".equals(securityLevel);
