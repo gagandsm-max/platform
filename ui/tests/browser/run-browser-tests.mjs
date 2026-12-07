@@ -501,8 +501,11 @@ if (existsSync(suitesDir)) {
   }
 }
 
+// BROWSER_TEST_FILTER=<regex> runs a subset (lane development only; gates run the full suite).
+const only = process.env.BROWSER_TEST_FILTER ? new RegExp(process.env.BROWSER_TEST_FILTER) : null;
 const results = [];
 for (const [name, run] of tests) {
+  if (only && !only.test(name)) continue;
   const started = Date.now();
   try {
     await run();
