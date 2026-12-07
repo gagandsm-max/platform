@@ -1,0 +1,722 @@
+package com.platform.core.domain.reporting;
+
+import com.platform.core.api.PageResult;
+import com.platform.core.api.dto.HealthQueryDtos.HealthGridItemDto;
+import com.platform.core.api.dto.HealthQueryDtos.HealthGridPage;
+import com.platform.core.api.dto.HealthQueryDtos.HealthSummaryDto;
+import com.platform.core.domain.DomainException;
+import com.platform.core.domain.alert.AlertCurrent;
+import com.platform.core.domain.alert.AlertLifecycleEvent;
+import com.platform.core.domain.alert.AlertPolicy;
+import com.platform.core.domain.health.HealthQueryService;
+import com.platform.core.domain.incident.Incident;
+import com.platform.core.domain.incident.RcaInvestigation;
+import com.platform.core.domain.incident.RcaRevision;
+import com.platform.core.domain.reporting.ReportRenderer.RenderedReport;
+import com.platform.core.domain.reporting.ReportRenderer.ReportRow;
+import com.platform.core.domain.tenant.TenantService;
+import com.platform.core.id.UuidV7;
+import com.platform.core.persistence.AlertCurrentRepository;
+import com.platform.core.persistence.AlertLifecycleEventRepository;
+import com.platform.core.persistence.AlertPolicyRepository;
+import com.platform.core.persistence.IncidentRepository;
+import com.platform.core.persistence.RcaRepository;
+import com.platform.core.persistence.ReportRepository;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * Operational reporting engine (Platform_17 §119.12, §9F).
+ * Computes real operational health, alert/incident summaries, availability, monitoring coverage,
+ * historical performance, RCA evidence, and response/resolution (MTTA/MTTR) strictly from observed
+ * platform telemetry and persistence state — never fabricating coverage or savings numbers.
+ */
+@Service
+public class ReportingService {
+
+    public static final Set<String> VALID_FORMATS = Set.of("PDF", "CSV");
+    public static final Set<String> VALID_TYPES = Set.of(
+            "HEALTH_SUMMARY",
+            "ALERT_INCIDENT_SUMMARY",
+            "AVAILABILITY",
+            "MONITORING_COVERAGE",
+            "HISTORICAL_PERFORMANCE",
+            "RCA_EVIDENCE",
+            "RESPONSE_RESOLUTION",
+            "OPERATIONAL_EXECUTIVE"
+    );
+    private static final Duration ARTIFACT_TTL = Duration.ofDays(7);
+
+    private final TenantService tenants;
+    private final ReportRepository reportRepo;
+    private final HealthQueryService healthQueries;
+    private final AlertCurrentRepository alertRepo;
+    private final AlertLifecycleEventRepository alertEventRepo;
+    private final AlertPolicyRepository policyRepo;
+    private final IncidentRepository incidentRepo;
+    private final RcaRepository rcaRepo;
+    private final Clock clock;
+
+    @Autowired
+    public ReportingService(
+            TenantService tenants,
+            ReportRepository reportRepo,
+            HealthQueryService healthQueries,
+            AlertCurrentRepository alertRepo,
+            AlertLifecycleEventRepository alertEventRepo,
+            AlertPolicyRepository policyRepo,
+            IncidentRepository incidentRepo,
+            RcaRepository rcaRepo
+    ) {
+        this(tenants, reportRepo, healthQueries, alertRepo, alertEventRepo,
+                policyRepo, incidentRepo, rcaRepo, Clock.systemUTC());
+    }
+
+    ReportingService(
+            TenantService tenants,
+            ReportRepository reportRepo,
+            HealthQueryService healthQueries,
+            AlertCurrentRepository alertRepo,
+            AlertLifecycleEventRepository alertEventRepo,
+            AlertPolicyRepository policyRepo,
+            IncidentRepository incidentRepo,
+            RcaRepository rcaRepo,
+            Clock clock
+    ) {
+        this.tenants = tenants;
+        this.reportRepo = reportRepo;
+        this.healthQueries = healthQueries;
+        this.alertRepo = alertRepo;
+        this.alertEventRepo = alertEventRepo;
+        this.policyRepo = policyRepo;
+        this.incidentRepo = incidentRepo;
+        this.rcaRepo = rcaRepo;
+        this.clock = clock;
+    }
+
+    @Transactional
+    public ReportDefinition createDefinition(
+            UUID tenantId,
+            String name,
+            String type,
+            Map<String, Object> scope,
+            Map<String, Object> periodSpec,
+            String format,
+            String brandingRef
+    ) {
+        tenants.requireExists(tenantId);
+        if (name == null || name.isBlank() || name.trim().length() > 160) {
+            throw new DomainException("VALIDATION_FAILED", "Report name must be 1..160 characters");
+        }
+        String normType = normalizeType(type);
+        String normFormat = normalizeFormat(format);
+        Instant now = Instant.now(clock);
+        UUID defId = UuidV7.generate();
+        Map<String, Object> safeScope = scope == null ? Map.of() : Map.copyOf(scope);
+        Map<String, Object> safePeriod = periodSpec == null ? Map.of() : Map.copyOf(periodSpec);
+        ReportDefinition def = new ReportDefinition(
+                defId, tenantId, name.trim(), normType, safeScope, safePeriod,
+                normFormat, blankToNull(brandingRef), 1, 1L, now, now);
+        Map<String, Object> snapshot = Map.of(
+                "name", def.name(),
+                "type", def.type(),
+                "scope", safeScope,
+                "periodSpec", safePeriod,
+                "format", def.format()
+        );
+        reportRepo.insertDefinition(def, snapshot, sha256(snapshot.toString()));
+        return def;
+    }
+
+    public List<ReportDefinition> listDefinitions(UUID tenantId, Integer limit, Integer page) {
+        tenants.requireExists(tenantId);
+        int normLimit = PageResult.normalizeLimit(limit);
+        int normPage = PageResult.normalizePage(page == null ? 1 : page);
+        return reportRepo.listDefinitions(tenantId, normLimit, PageResult.offset(normPage, normLimit));
+    }
+
+    public ReportDefinition getDefinition(UUID tenantId, UUID reportDefId) {
+        tenants.requireExists(tenantId);
+        return reportRepo.findDefinition(tenantId, reportDefId)
+                .orElseThrow(() -> new DomainException("REPORT_NOT_FOUND", "Report definition not found"));
+    }
+
+    @Transactional
+    public ReportDefinition updateDefinition(
+            UUID tenantId,
+            UUID reportDefId,
+            long expectedVersion,
+            String name,
+            Map<String, Object> scope,
+            Map<String, Object> periodSpec,
+            String format,
+            String brandingRef
+    ) {
+        ReportDefinition existing = getDefinition(tenantId, reportDefId);
+        if (existing.version() != expectedVersion) {
+            throw new DomainException("STALE_VERSION", "Report definition version conflict");
+        }
+        String normFormat = format == null ? null : normalizeFormat(format);
+        int nextVerNo = existing.currentVersionNo() + 1;
+        Instant now = Instant.now(clock);
+        int rows = reportRepo.updateDefinitionWithVersionCheck(
+                tenantId, reportDefId, blankToNull(name), scope, periodSpec,
+                normFormat, blankToNull(brandingRef), nextVerNo, expectedVersion, now);
+        if (rows == 0) {
+            throw new DomainException("STALE_VERSION", "Report definition modified concurrently");
+        }
+        ReportDefinition updated = getDefinition(tenantId, reportDefId);
+        Map<String, Object> snapshot = Map.of(
+                "name", updated.name(),
+                "type", updated.type(),
+                "scope", updated.scope(),
+                "periodSpec", updated.periodSpec(),
+                "format", updated.format()
+        );
+        reportRepo.insertDefinitionVersion(
+                reportDefId, tenantId, nextVerNo, snapshot, sha256(snapshot.toString()), now);
+        return updated;
+    }
+
+    @Transactional
+    public ReportObligation createObligation(
+            UUID tenantId,
+            UUID reportDefId,
+            String rrule,
+            String timezone,
+            List<String> recipients,
+            String delivery,
+            String actorId
+    ) {
+        getDefinition(tenantId, reportDefId);
+        if (rrule == null || rrule.isBlank() || rrule.trim().length() > 256) {
+            throw new DomainException("VALIDATION_FAILED", "rrule is required (<=256 chars)");
+        }
+        Instant now = Instant.now(clock);
+        ReportObligation ob = new ReportObligation(
+                UuidV7.generate(), tenantId, reportDefId, rrule.trim(),
+                (timezone == null || timezone.isBlank()) ? "UTC" : timezone.trim(),
+                recipients == null ? List.of() : List.copyOf(recipients),
+                (delivery == null || delivery.isBlank()) ? "ARTIFACT_ONLY" : delivery.trim().toUpperCase(Locale.ROOT),
+                "ACTIVE", actorId == null ? "system" : actorId, 1L, now, now);
+        reportRepo.insertObligation(ob);
+        return ob;
+    }
+
+    public List<ReportObligation> listObligations(UUID tenantId, Integer limit, Integer page) {
+        tenants.requireExists(tenantId);
+        int normLimit = PageResult.normalizeLimit(limit);
+        int normPage = PageResult.normalizePage(page == null ? 1 : page);
+        return reportRepo.listObligations(tenantId, normLimit, PageResult.offset(normPage, normLimit));
+    }
+
+    @Transactional
+    public ReportObligation updateObligation(
+            UUID tenantId, UUID obligationId, long expectedVersion,
+            String rrule, String timezone, List<String> recipients, String delivery
+    ) {
+        tenants.requireExists(tenantId);
+        ReportObligation existing = reportRepo.findObligation(tenantId, obligationId)
+                .orElseThrow(() -> new DomainException("OBLIGATION_NOT_FOUND", "Report obligation not found"));
+        if (existing.version() != expectedVersion) {
+            throw new DomainException("STALE_VERSION", "Report obligation version conflict");
+        }
+        int rows = reportRepo.updateObligation(
+                tenantId, obligationId, blankToNull(rrule), blankToNull(timezone),
+                recipients, blankToNull(delivery), null, expectedVersion, Instant.now(clock));
+        if (rows == 0) {
+            throw new DomainException("STALE_VERSION", "Report obligation modified concurrently");
+        }
+        return reportRepo.findObligation(tenantId, obligationId).orElseThrow();
+    }
+
+    @Transactional
+    public ReportObligation transitionObligation(
+            UUID tenantId, UUID obligationId, long expectedVersion, String targetState
+    ) {
+        tenants.requireExists(tenantId);
+        ReportObligation existing = reportRepo.findObligation(tenantId, obligationId)
+                .orElseThrow(() -> new DomainException("OBLIGATION_NOT_FOUND", "Report obligation not found"));
+        if (existing.version() != expectedVersion) {
+            throw new DomainException("STALE_VERSION", "Report obligation version conflict");
+        }
+        if ("CANCELLED".equals(existing.state())) {
+            throw new DomainException("INVALID_TRANSITION", "Cancelled obligation cannot transition");
+        }
+        int rows = reportRepo.updateObligation(
+                tenantId, obligationId, null, null, null, null, targetState, expectedVersion, Instant.now(clock));
+        if (rows == 0) {
+            throw new DomainException("STALE_VERSION", "Report obligation modified concurrently");
+        }
+        return reportRepo.findObligation(tenantId, obligationId).orElseThrow();
+    }
+
+    @Transactional
+    public ReportRunExecution executeRun(
+            UUID tenantId,
+            UUID definitionId,
+            Integer requestedVersion,
+            Instant from,
+            Instant to,
+            String siteId,
+            String groupId,
+            String domain,
+            String actorId
+    ) {
+        ReportDefinition def = getDefinition(tenantId, definitionId);
+        int verNo = requestedVersion == null ? def.currentVersionNo() : requestedVersion;
+        if (verNo < 1 || verNo > def.currentVersionNo()) {
+            throw new DomainException("VERSION_NOT_FOUND", "Report definition version not found");
+        }
+        Instant now = Instant.now(clock);
+        Instant effectiveTo = to == null ? now : to;
+        Instant effectiveFrom = from == null ? effectiveTo.minus(Duration.ofDays(7)) : from;
+        if (!effectiveTo.isAfter(effectiveFrom)) {
+            throw new DomainException("VALIDATION_FAILED", "Report period 'to' must be after 'from'");
+        }
+        if (Duration.between(effectiveFrom, effectiveTo).compareTo(Duration.ofDays(90)) > 0) {
+            throw new DomainException("QUERY_LIMITED", "Report window exceeds 90-day maximum bound");
+        }
+
+        String effSite = siteId != null ? siteId : stringScope(def.scope(), "siteId");
+        String effGroup = groupId != null ? groupId : stringScope(def.scope(), "groupId");
+        String effDomain = domain != null ? domain : stringScope(def.scope(), "domain");
+
+        ComputedReportData data = buildReportData(
+                tenantId, def.type(), effSite, effGroup, effDomain, effectiveFrom, effectiveTo, now);
+
+        RenderedReport rendered;
+        try {
+            rendered = ReportRenderer.render(
+                    def.format(),
+                    def.name(),
+                    def.type(),
+                    tenantId.toString(),
+                    def.brandingRef(),
+                    now.toString(),
+                    data.qualityBanner(),
+                    data.rows()
+            );
+        } catch (RuntimeException ex) {
+            throw new DomainException("RENDER_FAILED", "Unable to render report artifact: " + ex.getMessage());
+        }
+
+        UUID runId = UuidV7.generate();
+        String finalState = data.partialData() ? "PARTIAL" : "SUCCEEDED";
+        ReportRun run = new ReportRun(
+                runId, tenantId, def.reportDefId(), verNo, null, null,
+                actorId == null ? "system" : actorId,
+                finalState, data.qualityMetadata(),
+                data.partialData() ? "PARTIAL_EVIDENCE_COVERAGE" : null,
+                null, 1L, now, now);
+        reportRepo.insertRun(run);
+
+        UUID artifactId = UuidV7.generate();
+        String ext = "CSV".equals(def.format()) ? "csv" : "pdf";
+        ReportArtifact artifact = new ReportArtifact(
+                artifactId, tenantId, runId, def.format(), rendered.sha256(),
+                rendered.payload().length,
+                "db://report_artifact/" + artifactId + "." + ext,
+                rendered.payload(), def.brandingRef(), "AVAILABLE",
+                now.plus(ARTIFACT_TTL), now);
+        reportRepo.insertArtifact(artifact);
+
+        return new ReportRunExecution(run, artifact);
+    }
+
+    public List<ReportRun> listRuns(
+            UUID tenantId, UUID definitionId, UUID obligationId, String state,
+            Instant from, Instant to, Integer limit, Integer page
+    ) {
+        tenants.requireExists(tenantId);
+        int normLimit = PageResult.normalizeLimit(limit);
+        int normPage = PageResult.normalizePage(page == null ? 1 : page);
+        return reportRepo.listRuns(
+                tenantId, definitionId, obligationId, blankToNull(state),
+                from, to, normLimit, PageResult.offset(normPage, normLimit));
+    }
+
+    public ReportRunExecution getRun(UUID tenantId, UUID runId) {
+        tenants.requireExists(tenantId);
+        ReportRun run = reportRepo.findRun(tenantId, runId)
+                .orElseThrow(() -> new DomainException("REPORT_NOT_FOUND", "Report run not found"));
+        ReportArtifact artifact = reportRepo.findArtifactByRun(tenantId, runId).orElse(null);
+        return new ReportRunExecution(run, artifact);
+    }
+
+    @Transactional
+    public ReportRun cancelRun(UUID tenantId, UUID runId, long expectedVersion, String reason) {
+        tenants.requireExists(tenantId);
+        ReportRun existing = reportRepo.findRun(tenantId, runId)
+                .orElseThrow(() -> new DomainException("REPORT_NOT_FOUND", "Report run not found"));
+        if (existing.version() != expectedVersion) {
+            throw new DomainException("STALE_VERSION", "Report run version conflict");
+        }
+        if ("SUCCEEDED".equals(existing.state()) || "PARTIAL".equals(existing.state())
+                || "FAILED".equals(existing.state()) || "CANCELLED".equals(existing.state())
+                || "EXPIRED".equals(existing.state())) {
+            throw new DomainException("INVALID_TRANSITION", "Cannot cancel report run in terminal state " + existing.state());
+        }
+        int rows = reportRepo.updateRunStateWithVersionCheck(
+                tenantId, runId, "CANCELLED", existing.quality(), "CANCELLED_BY_OPERATOR",
+                expectedVersion, Instant.now(clock));
+        if (rows == 0) {
+            throw new DomainException("STALE_VERSION", "Report run modified concurrently");
+        }
+        return reportRepo.findRun(tenantId, runId).orElseThrow();
+    }
+
+    public ReportArtifact downloadArtifact(UUID tenantId, UUID runId) {
+        tenants.requireExists(tenantId);
+        reportRepo.findRun(tenantId, runId)
+                .orElseThrow(() -> new DomainException("REPORT_NOT_FOUND", "Report run not found"));
+        ReportArtifact artifact = reportRepo.findArtifactByRun(tenantId, runId)
+                .orElseThrow(() -> new DomainException("REPORT_NOT_FOUND", "Report artifact not found"));
+        Instant now = Instant.now(clock);
+        if ("EXPIRED".equals(artifact.state()) || "REVOKED".equals(artifact.state())
+                || artifact.expiresAt().isBefore(now)) {
+            throw new DomainException("ARTIFACT_EXPIRED", "Report artifact has expired or been revoked");
+        }
+        return artifact;
+    }
+
+    private ComputedReportData buildReportData(
+            UUID tenantId,
+            String type,
+            String siteId,
+            String groupId,
+            String domain,
+            Instant from,
+            Instant to,
+            Instant now
+    ) {
+        List<ReportRow> rows = new ArrayList<>();
+        boolean partial = false;
+        Map<String, Object> quality = new LinkedHashMap<>();
+        quality.put("reportType", type);
+        quality.put("periodFrom", from.toString());
+        quality.put("periodTo", to.toString());
+        quality.put("evaluatedAt", now.toString());
+
+        boolean includeAll = "OPERATIONAL_EXECUTIVE".equals(type);
+
+        HealthSummaryDto healthSummary = null;
+        HealthGridPage healthGrid = null;
+        if (includeAll || "HEALTH_SUMMARY".equals(type) || "AVAILABILITY".equals(type) || "MONITORING_COVERAGE".equals(type)) {
+            healthSummary = healthQueries.summary(tenantId, siteId, groupId, null, null, null);
+            healthGrid = healthQueries.grid(tenantId, siteId, groupId, null, null, domain, null, PageResult.MAX_LIMIT, null);
+            String cov = healthSummary.dataQuality().coverage();
+            if (!HealthQueryService.COVERAGE_FULL.equals(cov)) {
+                partial = true;
+            }
+            quality.put("healthCoverage", cov);
+            quality.put("healthQualityReason", healthSummary.dataQuality().reason());
+            quality.put("healthFreshness", healthSummary.dataQuality().freshness());
+        }
+
+        if (includeAll || "HEALTH_SUMMARY".equals(type)) {
+            rows.add(new ReportRow("HEALTH", "Scope Semantic State", healthSummary.scopeId(),
+                    healthSummary.semanticState(), healthSummary.semanticState(),
+                    healthSummary.dataQuality().coverage(), healthSummary.dataQuality().reason()));
+            for (Map.Entry<String, Long> e : healthSummary.countsByState().entrySet()) {
+                rows.add(new ReportRow("HEALTH", "State Count: " + e.getKey(), healthSummary.scopeId(),
+                        String.valueOf(e.getValue()), e.getKey(), healthSummary.dataQuality().coverage(), ""));
+            }
+            for (HealthGridItemDto item : healthGrid.items()) {
+                rows.add(new ReportRow("HEALTH_ENTITY", item.name(), item.id(),
+                        "alerts=" + valueOrUnevidenced(item.openAlerts()) + ",incidents=" + valueOrUnevidenced(item.openIncidents()),
+                        item.semanticState(),
+                        "collector=" + item.collectorHealth() + ",freshness=" + item.freshness(), ""));
+            }
+        }
+
+        if (includeAll || "MONITORING_COVERAGE".equals(type)) {
+            Map<String, Integer> collectorCounts = new LinkedHashMap<>();
+            Map<String, Integer> freshnessCounts = new LinkedHashMap<>();
+            for (HealthGridItemDto item : healthGrid.items()) {
+                collectorCounts.merge(item.collectorHealth(), 1, Integer::sum);
+                freshnessCounts.merge(item.freshness(), 1, Integer::sum);
+            }
+            for (Map.Entry<String, Integer> c : collectorCounts.entrySet()) {
+                rows.add(new ReportRow("COVERAGE", "Collector Health: " + c.getKey(), tenantId.toString(),
+                        String.valueOf(c.getValue()), c.getKey(), healthGrid.dataQuality().coverage(), ""));
+            }
+            for (Map.Entry<String, Integer> f : freshnessCounts.entrySet()) {
+                rows.add(new ReportRow("COVERAGE", "Telemetry Freshness: " + f.getKey(), tenantId.toString(),
+                        String.valueOf(f.getValue()), f.getKey(), healthGrid.dataQuality().coverage(), ""));
+            }
+            List<AlertPolicy> activePolicies = policyRepo.listPolicies(tenantId, "ACTIVE", PageResult.MAX_LIMIT, 0);
+            long evalStates = policyRepo.countEvaluatedStates(tenantId);
+            rows.add(new ReportRow("COVERAGE", "Active Alert Policies", tenantId.toString(),
+                    String.valueOf(activePolicies.size()), activePolicies.isEmpty() ? "NONE" : "ACTIVE",
+                    "eval_states=" + evalStates, ""));
+            quality.put("activePolicyCount", activePolicies.size());
+            quality.put("evaluatedStateCount", evalStates);
+        }
+
+        if (includeAll || "AVAILABILITY".equals(type)) {
+            int total = healthGrid.items().size();
+            int unevaluated = 0;
+            int available = 0;
+            int degraded = 0;
+            int unavailable = 0;
+            for (HealthGridItemDto item : healthGrid.items()) {
+                String st = item.semanticState();
+                if (HealthQueryService.SEMANTIC_NO_DATA.equals(st) || HealthQueryService.SEMANTIC_UNKNOWN.equals(st)
+                        || HealthQueryService.SEMANTIC_STALE.equals(st) || HealthQueryService.SEMANTIC_MONITORING_DEGRADED.equals(st)) {
+                    unevaluated++;
+                } else if (HealthQueryService.SEMANTIC_DOWN.equals(st)) {
+                    unavailable++;
+                } else if (HealthQueryService.SEMANTIC_DEGRADED.equals(st)
+                        || HealthQueryService.SEMANTIC_SLA_DEGRADED.equals(st)
+                        || HealthQueryService.SEMANTIC_REDUNDANCY_LOST.equals(st)) {
+                    degraded++;
+                } else {
+                    available++;
+                }
+            }
+            int measured = total - unevaluated;
+            String availPct = measured == 0
+                    ? "UNEVALUATED"
+                    : String.format(Locale.ROOT, "%.2f%%", (available * 100.0) / measured);
+            if (measured == 0 || unevaluated > 0) {
+                partial = true;
+            }
+            rows.add(new ReportRow("AVAILABILITY", "Evaluated Entity Availability", tenantId.toString(),
+                    availPct, measured == 0 ? "UNEVALUATED" : "MEASURED",
+                    "measured=" + measured + "/" + total + ",unevaluated=" + unevaluated,
+                    "available=" + available + ",degraded=" + degraded + ",down=" + unavailable));
+            quality.put("availabilityMeasuredEntities", measured);
+            quality.put("availabilityUnevaluatedEntities", unevaluated);
+        }
+
+        List<AlertCurrent> allAlerts = List.of();
+        List<Incident> allIncidents = List.of();
+        if (includeAll || "ALERT_INCIDENT_SUMMARY".equals(type) || "HISTORICAL_PERFORMANCE".equals(type) || "RESPONSE_RESOLUTION".equals(type)) {
+            allAlerts = alertRepo.listFiltered(tenantId, null, null, null, null, null, null, null, PageResult.MAX_LIMIT, 0);
+            allIncidents = incidentRepo.listByTenant(tenantId, null, null, null, PageResult.MAX_LIMIT, 0);
+        }
+
+        if (includeAll || "ALERT_INCIDENT_SUMMARY".equals(type)) {
+            Map<String, Integer> bySev = new LinkedHashMap<>();
+            Map<String, Integer> byLifecycle = new LinkedHashMap<>();
+            for (AlertCurrent a : allAlerts) {
+                bySev.merge(a.severity(), 1, Integer::sum);
+                byLifecycle.merge(a.lifecycleState(), 1, Integer::sum);
+            }
+            rows.add(new ReportRow("ALERTS", "Total Alerts", tenantId.toString(),
+                    String.valueOf(allAlerts.size()), "CURRENT", "AUTHORITATIVE_STORE", ""));
+            for (Map.Entry<String, Integer> e : bySev.entrySet()) {
+                rows.add(new ReportRow("ALERTS", "Severity " + e.getKey(), tenantId.toString(),
+                        String.valueOf(e.getValue()), e.getKey(), "AUTHORITATIVE_STORE", ""));
+            }
+            for (Map.Entry<String, Integer> e : byLifecycle.entrySet()) {
+                rows.add(new ReportRow("ALERTS", "Lifecycle " + e.getKey(), tenantId.toString(),
+                        String.valueOf(e.getValue()), e.getKey(), "AUTHORITATIVE_STORE", ""));
+            }
+
+            Map<String, Integer> incByState = new LinkedHashMap<>();
+            Map<String, Integer> incByPrio = new LinkedHashMap<>();
+            for (Incident inc : allIncidents) {
+                incByState.merge(inc.state(), 1, Integer::sum);
+                incByPrio.merge(inc.priority(), 1, Integer::sum);
+            }
+            rows.add(new ReportRow("INCIDENTS", "Total Incidents", tenantId.toString(),
+                    String.valueOf(allIncidents.size()), "CURRENT", "AUTHORITATIVE_STORE", ""));
+            for (Map.Entry<String, Integer> e : incByState.entrySet()) {
+                rows.add(new ReportRow("INCIDENTS", "State " + e.getKey(), tenantId.toString(),
+                        String.valueOf(e.getValue()), e.getKey(), "AUTHORITATIVE_STORE", ""));
+            }
+            for (Map.Entry<String, Integer> e : incByPrio.entrySet()) {
+                rows.add(new ReportRow("INCIDENTS", "Priority " + e.getKey(), tenantId.toString(),
+                        String.valueOf(e.getValue()), e.getKey(), "AUTHORITATIVE_STORE", ""));
+            }
+        }
+
+        if (includeAll || "HISTORICAL_PERFORMANCE".equals(type)) {
+            int alertsInWindow = 0;
+            int totalOccurrences = 0;
+            int flappingAlerts = 0;
+            for (AlertCurrent a : allAlerts) {
+                if (!a.firstFiredAt().isBefore(from) && !a.firstFiredAt().isAfter(to)) {
+                    alertsInWindow++;
+                    totalOccurrences += Math.max(1, a.occurrenceCount());
+                    if (a.overlayFlags() != null && a.overlayFlags().contains("FLAPPING")) {
+                        flappingAlerts++;
+                    }
+                }
+            }
+            int incidentsInWindow = (int) allIncidents.stream()
+                    .filter(i -> !i.openedAt().isBefore(from) && !i.openedAt().isAfter(to))
+                    .count();
+            rows.add(new ReportRow("HISTORY", "Alerts Fired in Window", from + ".." + to,
+                    String.valueOf(alertsInWindow), "OBSERVED", "occurrences=" + totalOccurrences,
+                    "flapping=" + flappingAlerts));
+            rows.add(new ReportRow("HISTORY", "Incidents Opened in Window", from + ".." + to,
+                    String.valueOf(incidentsInWindow), "OBSERVED", "AUTHORITATIVE_STORE", ""));
+        }
+
+        if (includeAll || "RCA_EVIDENCE".equals(type)) {
+            List<RcaInvestigation> investigations = rcaRepo.listInvestigations(tenantId, 200);
+            int concluded = 0;
+            int inconclusive = 0;
+            for (RcaInvestigation inv : investigations) {
+                List<RcaRevision> revs = rcaRepo.listRevisions(tenantId, inv.rcaId());
+                if (revs.isEmpty()) {
+                    continue;
+                }
+                RcaRevision latest = revs.get(0);
+                if ("CONCLUDED".equals(latest.outcome())) {
+                    concluded++;
+                } else {
+                    inconclusive++;
+                }
+                String causeSummary = latest.likelyCause() != null && latest.likelyCause().get("entityId") != null
+                        ? String.valueOf(latest.likelyCause().get("entityId"))
+                        : "NONE";
+                rows.add(new ReportRow("RCA", "Incident " + inv.incidentId(), inv.rcaId().toString(),
+                        "rev=" + latest.revisionNo() + ",cause=" + causeSummary,
+                        latest.outcome(), "confidence=" + latest.confidence(),
+                        "supporting=" + latest.supportingRefs().size()
+                                + ",contradicting=" + latest.contradictingRefs().size()
+                                + ",missing=" + latest.missingRefs().size()));
+            }
+            rows.add(new ReportRow("RCA_SUMMARY", "RCA Investigations", tenantId.toString(),
+                    String.valueOf(investigations.size()), "OBSERVED",
+                    "concluded=" + concluded + ",inconclusive=" + inconclusive, ""));
+            quality.put("rcaInvestigationCount", investigations.size());
+        }
+
+        if (includeAll || "RESPONSE_RESOLUTION".equals(type)) {
+            List<AlertLifecycleEvent> events = alertEventRepo.listByTenant(tenantId, 5000);
+            Map<UUID, Instant> firstResolvedByAlert = new HashMap<>();
+            for (AlertLifecycleEvent ev : events) {
+                if ("RESOLVED".equals(ev.toState())) {
+                    firstResolvedByAlert.merge(ev.alertId(), ev.occurredAt(),
+                            (a, b) -> a.isBefore(b) ? a : b);
+                }
+            }
+            long ackSumSec = 0L;
+            int ackCount = 0;
+            long resSumSec = 0L;
+            int resCount = 0;
+            for (AlertCurrent a : allAlerts) {
+                if (a.ackedAt() != null && !a.ackedAt().isBefore(a.firstFiredAt())) {
+                    ackSumSec += Duration.between(a.firstFiredAt(), a.ackedAt()).getSeconds();
+                    ackCount++;
+                }
+                Instant resAt = firstResolvedByAlert.get(a.alertId());
+                if (resAt != null && !resAt.isBefore(a.firstFiredAt())) {
+                    resSumSec += Duration.between(a.firstFiredAt(), resAt).getSeconds();
+                    resCount++;
+                }
+            }
+            long incMttrSumSec = 0L;
+            int incMttrCount = 0;
+            for (Incident inc : allIncidents) {
+                if (inc.resolvedAt() != null && !inc.resolvedAt().isBefore(inc.openedAt())) {
+                    incMttrSumSec += Duration.between(inc.openedAt(), inc.resolvedAt()).getSeconds();
+                    incMttrCount++;
+                }
+            }
+            String mttaVal = ackCount == 0 ? "UNEVALUATED" : (ackSumSec / ackCount) + "s";
+            String alertMttrVal = resCount == 0 ? "UNEVALUATED" : (resSumSec / resCount) + "s";
+            String incMttrVal = incMttrCount == 0 ? "UNEVALUATED" : (incMttrSumSec / incMttrCount) + "s";
+            rows.add(new ReportRow("RESPONSE_MTTA", "Mean Time To Acknowledge (Alerts)", tenantId.toString(),
+                    mttaVal, ackCount == 0 ? "INSUFFICIENT_COHORT" : "MEASURED",
+                    "cohort=" + ackCount + "/" + allAlerts.size(), "OBSERVED_TIMESTAMP_DELTAS_ONLY"));
+            rows.add(new ReportRow("RESOLUTION_MTTR", "Mean Time To Resolve (Alerts)", tenantId.toString(),
+                    alertMttrVal, resCount == 0 ? "INSUFFICIENT_COHORT" : "MEASURED",
+                    "cohort=" + resCount + "/" + allAlerts.size(), "OBSERVED_TIMESTAMP_DELTAS_ONLY"));
+            rows.add(new ReportRow("INCIDENT_MTTR", "Mean Time To Resolve (Incidents)", tenantId.toString(),
+                    incMttrVal, incMttrCount == 0 ? "INSUFFICIENT_COHORT" : "MEASURED",
+                    "cohort=" + incMttrCount + "/" + allIncidents.size(), "OBSERVED_TIMESTAMP_DELTAS_ONLY"));
+            quality.put("mttaSampleCount", ackCount);
+            quality.put("alertMttrSampleCount", resCount);
+            quality.put("incidentMttrSampleCount", incMttrCount);
+            quality.put("responseMethodology", "OBSERVED_TIMESTAMP_DELTAS_ONLY");
+        }
+
+        if (rows.isEmpty()) {
+            partial = true;
+            rows.add(new ReportRow(type, "No Qualifying Evidence", tenantId.toString(),
+                    "0", "NO_DATA", "NONE", "No monitored entities or alerts in selected scope"));
+        }
+
+        String qualityBanner = "partial=" + partial + ", type=" + type
+                + (healthSummary != null ? ", coverage=" + healthSummary.dataQuality().coverage()
+                + ", reason=" + healthSummary.dataQuality().reason() : "");
+        return new ComputedReportData(rows, partial, quality, qualityBanner);
+    }
+
+    private static String normalizeType(String type) {
+        String norm = type == null ? "" : type.trim().toUpperCase(Locale.ROOT);
+        if (!VALID_TYPES.contains(norm)) {
+            throw new DomainException("VALIDATION_FAILED", "Unsupported report type: " + type);
+        }
+        return norm;
+    }
+
+    private static String normalizeFormat(String format) {
+        String norm = format == null ? "" : format.trim().toUpperCase(Locale.ROOT);
+        if (!VALID_FORMATS.contains(norm)) {
+            throw new DomainException("UNSUPPORTED_FORMAT", "Report format must be PDF or CSV");
+        }
+        return norm;
+    }
+
+    private static String blankToNull(String value) {
+        return (value == null || value.isBlank()) ? null : value.trim();
+    }
+
+    private static String stringScope(Map<String, Object> scope, String key) {
+        if (scope == null || !scope.containsKey(key) || scope.get(key) == null) {
+            return null;
+        }
+        return scope.get(key).toString();
+    }
+
+    private static String valueOrUnevidenced(Integer n) {
+        return n == null ? "unevidenced" : String.valueOf(n);
+    }
+
+    private static byte[] sha256(String s) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    public static String hex(byte[] bytes) {
+        return bytes == null ? "" : HexFormat.of().formatHex(bytes);
+    }
+
+    public record ReportRunExecution(ReportRun run, ReportArtifact artifact) {
+    }
+
+    private record ComputedReportData(
+            List<ReportRow> rows,
+            boolean partialData,
+            Map<String, Object> qualityMetadata,
+            String qualityBanner
+    ) {
+    }
+}

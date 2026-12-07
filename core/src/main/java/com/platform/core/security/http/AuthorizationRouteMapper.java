@@ -205,9 +205,111 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
-        if (remainder.equals("/alerts") || ALERT_NAMED.matcher(remainder).matches()) {
+        if (remainder.equals("/alerts") || remainder.startsWith("/alerts/") || remainder.equals("/alerts:bulk-action")) {
             if (isGet) {
                 return PlatformPermissions.ALERTS_READ;
+            }
+            if (isPost) {
+                if (remainder.equals("/alerts:bulk-action") || remainder.endsWith(":acknowledge")) {
+                    return PlatformPermissions.ALERTS_ACK;
+                }
+                if (remainder.endsWith(":assign")) {
+                    return PlatformPermissions.ALERTS_ASSIGN;
+                }
+                if (remainder.endsWith(":note")) {
+                    return PlatformPermissions.ALERTS_NOTE;
+                }
+                if (remainder.endsWith(":close") || remainder.endsWith(":resolve")) {
+                    return PlatformPermissions.ALERTS_CLOSE;
+                }
+                if (remainder.endsWith(":mute")) {
+                    return PlatformPermissions.ALERTS_MUTE;
+                }
+                return null;
+            }
+            if (HttpMethod.DELETE.matches(method) && remainder.endsWith("/mute")) {
+                return PlatformPermissions.ALERTS_MUTE;
+            }
+            return null;
+        }
+        if (remainder.startsWith("/maintenance-windows")) {
+            if (isGet) {
+                return PlatformPermissions.ALERTS_READ;
+            }
+            if (isPost || HttpMethod.PATCH.matches(method)) {
+                return PlatformPermissions.MAINTENANCE_MANAGE;
+            }
+            return null;
+        }
+        if (remainder.startsWith("/suppression-rules")) {
+            if (isGet) {
+                return PlatformPermissions.POLICY_READ;
+            }
+            if (isPost || HttpMethod.PATCH.matches(method)) {
+                return PlatformPermissions.POLICY_MANAGE;
+            }
+            return null;
+        }
+        if (remainder.equals("/alert-policies") || remainder.startsWith("/alert-policies/") || remainder.equals("/alert-policies:evaluate")) {
+            if (isGet) {
+                return PlatformPermissions.POLICY_READ;
+            }
+            if (isPost) {
+                return PlatformPermissions.POLICY_MANAGE;
+            }
+            return null;
+        }
+        if (remainder.equals("/incidents") || remainder.startsWith("/incidents/") || remainder.equals("/incidents:correlate")) {
+            if (isGet) {
+                return remainder.endsWith("/rca") ? PlatformPermissions.RCA_VIEW : PlatformPermissions.INCIDENTS_READ;
+            }
+            if (isPost) {
+                if (remainder.endsWith(":reopen")) {
+                    return PlatformPermissions.INCIDENTS_REOPEN;
+                }
+                if (remainder.endsWith("/rca:evaluate")) {
+                    return PlatformPermissions.RCA_VIEW;
+                }
+                return PlatformPermissions.INCIDENTS_MANAGE;
+            }
+            return null;
+        }
+        if (remainder.startsWith("/rca/")) {
+            if (isGet) {
+                return PlatformPermissions.RCA_VIEW;
+            }
+            if (isPost) {
+                return PlatformPermissions.RCA_FEEDBACK;
+            }
+            return null;
+        }
+        if (remainder.startsWith("/query/topology") || remainder.startsWith("/topology") || remainder.startsWith("/services")) {
+            if (isGet) {
+                return PlatformPermissions.TOPOLOGY_READ;
+            }
+            if (isPost) {
+                return PlatformPermissions.ENTITY_UPDATE;
+            }
+            return null;
+        }
+        if (remainder.equals("/report-definitions") || remainder.startsWith("/report-definitions/")
+                || remainder.equals("/report-obligations") || remainder.startsWith("/report-obligations/")) {
+            if (isGet) {
+                return PlatformPermissions.REPORTS_RUN;
+            }
+            if (isPost || HttpMethod.PATCH.matches(method)) {
+                return PlatformPermissions.REPORTS_MANAGE;
+            }
+            return null;
+        }
+        if (remainder.equals("/report-runs") || remainder.startsWith("/report-runs/")) {
+            if (isGet) {
+                return remainder.endsWith("/artifact")
+                        ? PlatformPermissions.REPORTS_DOWNLOAD
+                        : PlatformPermissions.REPORTS_RUN;
+            }
+            if (isPost) {
+                return PlatformPermissions.REPORTS_RUN;
             }
             return null;
         }

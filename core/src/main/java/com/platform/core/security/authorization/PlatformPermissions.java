@@ -48,6 +48,28 @@ public final class PlatformPermissions {
 
     /** Platform_17 OP-ALERT-LIST/GET (journey 119.4). */
     public static final Permission ALERTS_READ = Permission.of("alerts.read");
+    public static final Permission ALERTS_ACK = Permission.of("alerts.ack");
+    public static final Permission ALERTS_ASSIGN = Permission.of("alerts.assign");
+    public static final Permission ALERTS_NOTE = Permission.of("alerts.note");
+    public static final Permission ALERTS_CLOSE = Permission.of("alerts.close");
+    public static final Permission ALERTS_MUTE = Permission.of("alerts.mute");
+
+    public static final Permission POLICY_READ = Permission.of("policy.read");
+    public static final Permission POLICY_MANAGE = Permission.of("policy.manage");
+    public static final Permission MAINTENANCE_MANAGE = Permission.of("maintenance.manage");
+
+    public static final Permission INCIDENTS_READ = Permission.of("incidents.read");
+    public static final Permission INCIDENTS_MANAGE = Permission.of("incidents.manage");
+    public static final Permission INCIDENTS_REOPEN = Permission.of("incidents.reopen");
+
+    public static final Permission RCA_VIEW = Permission.of("rca.view");
+    public static final Permission RCA_FEEDBACK = Permission.of("rca.feedback");
+
+    public static final Permission TOPOLOGY_READ = Permission.of("topology.read");
+
+    public static final Permission REPORTS_MANAGE = Permission.of("reports.manage");
+    public static final Permission REPORTS_RUN = Permission.of("reports.run");
+    public static final Permission REPORTS_DOWNLOAD = Permission.of("reports.download");
 
     private PlatformPermissions() {
     }

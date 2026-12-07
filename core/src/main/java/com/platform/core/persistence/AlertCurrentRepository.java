@@ -88,6 +88,58 @@ public class AlertCurrentRepository {
         return rows.stream().findFirst();
     }
 
+    public Optional<AlertCurrent> findByTenantAndIdForUpdate(UUID tenantId, UUID alertId) {
+        List<AlertCurrent> rows = jdbc.query(
+                """
+                SELECT * FROM platform.alert_current
+                 WHERE tenant_id = :tenantId AND alert_id = :alertId
+                   FOR UPDATE
+                """,
+                Map.of("tenantId", tenantId, "alertId", alertId),
+                MAPPER
+        );
+        return rows.stream().findFirst();
+    }
+
+    public Optional<AlertCurrent> findOpenByTenantAndKeyForUpdate(UUID tenantId, String alertKey) {
+        List<AlertCurrent> rows = jdbc.query(
+                """
+                SELECT * FROM platform.alert_current
+                 WHERE tenant_id = :tenantId AND alert_key = :alertKey AND lifecycle_state <> 'CLOSED'
+                   FOR UPDATE
+                """,
+                Map.of("tenantId", tenantId, "alertKey", alertKey),
+                MAPPER
+        );
+        return rows.stream().findFirst();
+    }
+
+    public int updateAlertWithExpectedVersion(AlertCurrent alert, long expectedVersion) {
+        MapSqlParameterSource params = params(alert).addValue("expectedVersion", expectedVersion);
+        return jdbc.update("""
+                UPDATE platform.alert_current
+                   SET policy_version_no = :policyVersionNo,
+                       semantic_state = :semanticState,
+                       severity = :severity,
+                       confidence = :confidence,
+                       lifecycle_state = :lifecycleState,
+                       assignee_ref = :assigneeRef,
+                       acked_by = :ackedBy,
+                       acked_at = :ackedAt,
+                       overlay_flags = :overlayFlags,
+                       occurrence_count = :occurrenceCount,
+                       first_fired_at = :firstFiredAt,
+                       last_evaluated_at = :lastEvaluatedAt,
+                       evidence_ref = :evidenceRef,
+                       incident_id = :incidentId,
+                       version = version + 1,
+                       updated_at = :updatedAt
+                 WHERE tenant_id = :tenantId
+                   AND alert_id = :alertId
+                   AND version = :expectedVersion
+                """, params);
+    }
+
     public long countFiltered(
             UUID tenantId,
             String lifecycleState,
