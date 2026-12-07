@@ -26,6 +26,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("postgres")
 class MigrationIntegrationTest {
 
+    static final int FULL_CATALOGUE_MIGRATION_COUNT = 27;
+
     private PostgresTestSupport pg;
 
     @BeforeEach
@@ -75,7 +77,7 @@ class MigrationIntegrationTest {
         List<Map<String, Object>> history = jdbc.queryForList(
                 "SELECT version, checksum FROM platform.schema_history ORDER BY version"
         );
-        assertEquals(22, history.size());
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, history.size());
         assertEquals("V001", history.get(0).get("version"));
         assertEquals("V002", history.get(1).get("version"));
         assertEquals("V003", history.get(2).get("version"));
@@ -98,11 +100,16 @@ class MigrationIntegrationTest {
         assertEquals("V020", history.get(19).get("version"));
         assertEquals("V021", history.get(20).get("version"));
         assertEquals("V022", history.get(21).get("version"));
+        assertEquals("V023", history.get(22).get("version"));
+        assertEquals("V024", history.get(23).get("version"));
+        assertEquals("V025", history.get(24).get("version"));
+        assertEquals("V026", history.get(25).get("version"));
+        assertEquals("V027", history.get(26).get("version"));
         String checksum = String.valueOf(history.get(0).get("checksum"));
         assertTrue(checksum.matches("[a-f0-9]{64}"));
 
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
 
         jdbc.update("UPDATE platform.schema_history SET checksum='deadbeef' WHERE version='V001'");
         MigrationException ex = assertThrows(MigrationException.class, pg::migrate);
@@ -212,7 +219,7 @@ class MigrationIntegrationTest {
 
         // 10. Assert restart is idempotent and does not alter data
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM platform.tenant", Integer.class));
 
         // 11. V001→V018 combined upgrade must materialize Sensor/Agent Control/Capability Pack,
@@ -1284,7 +1291,7 @@ class MigrationIntegrationTest {
         // Full catalogue migrate advances the V015 checkpoint through IAM V016, audit-intent V017
         // and incarnation V018.
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject(
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V016'", Integer.class));
@@ -1501,7 +1508,7 @@ class MigrationIntegrationTest {
 
         pg.migrate();
 
-        assertEquals(22, jdbc.queryForObject(
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V018'", Integer.class));
@@ -1532,7 +1539,7 @@ class MigrationIntegrationTest {
         assertTrue(v018Checksum.matches("[a-f0-9]{64}"));
 
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject(
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
                 "Successful repeat must remain idempotent at twenty-one history rows");
     }
@@ -1696,5 +1703,48 @@ class MigrationIntegrationTest {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Concurrent migration interrupted", e);
         }
+    }
+}
+
+
+/** Source-only guard: fixed reviewed version identities, independent of database state. */
+@Tag("source-only")
+class MigrationCatalogueSourceContractTest {
+    private static final List<String> REVIEWED_VERSIONS = List.of(
+            "V001", "V002", "V003", "V004", "V005", "V006", "V007", "V008", "V009", "V010", "V011", "V012", "V013", "V014", "V015", "V016", "V017", "V018", "V019", "V020", "V021", "V022", "V023", "V024", "V025", "V026", "V027");
+
+    @Test
+    void maintainedFullCatalogueCountsMatchReviewedVersionIdentities() {
+        assertEquals(REVIEWED_VERSIONS.size(), MigrationIntegrationTest.FULL_CATALOGUE_MIGRATION_COUNT);
+        assertEquals(REVIEWED_VERSIONS.size(), G0IamMigrationIntegrationTest.FULL_CATALOGUE_MIGRATION_COUNT);
+    }
+
+    @Test
+    void orderedManifestMatchesReviewedVersionIdentities() throws Exception {
+        try (var input = getClass().getClassLoader().getResourceAsStream("db/migrations/manifest.txt")) {
+            assertNotNull(input, "migration manifest must be present");
+            try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8))) {
+                var versions = reader.lines().map(String::trim)
+                        .filter(line -> !line.isEmpty() && !line.startsWith("#"))
+                        .map(line -> line.substring(0, line.indexOf("__"))).toList();
+                assertEquals(REVIEWED_VERSIONS, versions, "review every added, missing or reordered migration");
+            }
+        }
+    }
+
+    @Test
+    void driftedVersionInventoriesAreRejected() {
+        var missing = new java.util.ArrayList<>(REVIEWED_VERSIONS);
+        missing.remove(missing.size() - 1);
+        assertThrows(AssertionError.class, () -> assertEquals(REVIEWED_VERSIONS, missing));
+        var extra = new java.util.ArrayList<>(REVIEWED_VERSIONS);
+        extra.add("V999");
+        assertThrows(AssertionError.class, () -> assertEquals(REVIEWED_VERSIONS, extra));
+        var reordered = new java.util.ArrayList<>(REVIEWED_VERSIONS);
+        java.util.Collections.swap(reordered, 0, 1);
+        assertThrows(AssertionError.class, () -> assertEquals(REVIEWED_VERSIONS, reordered));
+        var duplicated = new java.util.ArrayList<>(REVIEWED_VERSIONS);
+        duplicated.set(1, duplicated.get(0));
+        assertThrows(AssertionError.class, () -> assertEquals(REVIEWED_VERSIONS, duplicated));
     }
 }
