@@ -106,8 +106,10 @@ class Owner:
         self.fd = None
         self.acquired = False
         self.lease_started = False
+        self.ready = False
         self.project_available = False
         self.cancel = 0
+        self.session_expired = False
         self.phase = 'acquire'
         self.errors = []
         self.commands = []
@@ -181,6 +183,10 @@ class Owner:
             raise Cancelled()
 
     def alarm(self, _signum, _frame):
+        # A session deadline must not interrupt bounded TERM/KILL and descriptor reaping.
+        if self.phase == 'stopping':
+            self.session_expired = True
+            return
         raise Deadline()
 
     def source_evidence(self):
@@ -238,7 +244,7 @@ class Owner:
         if self.cleanup_deadline is not None:
             limit = min(limit, self.cleanup_deadline-time.monotonic()-2*self.term_grace)
         begin = time.monotonic(); before = stamp(); code = 124; out_text = ''; cancelled = False
-        proc = None
+        proc = None; timeout_scope = None
         # Temporary output capture avoids pipe deadlocks and keeps cleanup runnable if evidence paths fail.
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             try:
@@ -254,25 +260,36 @@ class Owner:
                     self.stop_group(proc); code = code or 70
             except Cancelled:
                 cancelled = True; code = 128+self.cancel
-            except (subprocess.TimeoutExpired, Deadline):
-                code = 124
+            except subprocess.TimeoutExpired:
+                code = 124; timeout_scope = 'command'
+            except Deadline:
+                code = 124; timeout_scope = 'session'
             except Exception as ex:
                 self.errors.append(type(ex).__name__+': '+str(ex)); code = 70
             finally:
                 if proc is not None and proc.poll() is None:
                     self.stop_group(proc)
+            if self.session_expired:
+                code = 124; timeout_scope = 'session'; self.session_expired = False
             out.seek(0); err.seek(0); raw_out=out.read(); raw_err=err.read(); out_text=raw_out.decode(errors='replace')
             self.auxiliary(lambda: (self.e/(label+'.stdout')).write_bytes(raw_out))
             self.auxiliary(lambda: (self.e/(label+'.stderr')).write_bytes(raw_err))
+        source_observation = 'REUSED_PRE_CLEANUP' if self.phase == 'cleanup' else 'CURRENT_COMMAND'
         if self.phase != 'cleanup':
-            self.last_source = self.auxiliary(self.source_evidence)
+            try:
+                self.last_source = self.auxiliary(self.source_evidence)
+            except Deadline:
+                code = 124; timeout_scope = 'session'
+                source_observation = 'REUSED_SESSION_TIMEOUT'
         result = dict(label=label, argv=argv, cwd=str(cwd or self.root), start=before, finish=stamp(),
-                      seconds=time.monotonic()-begin, exit=code, lock_inode=self.inode, lease_pid=os.getpid(),
-                      source=self.last_source, source_observation='REUSED_PRE_CLEANUP' if self.phase == 'cleanup' else 'CURRENT_COMMAND')
+                      seconds=time.monotonic()-begin, exit=code, timeout_scope=timeout_scope, lock_inode=self.inode, lease_pid=os.getpid(),
+                      source=self.last_source, source_observation=source_observation)
         self.commands.append(result)
         self.emit(self.base('COMMAND_COMPLETED', **result), label+'.json')
         self.auxiliary(lambda: (self.e/'command-ledger.json').write_text(json.dumps(self.commands, indent=2)+'\n'))
         if cancelled: raise Cancelled()
+        # Preserve termination/output receipts before propagating the session budget.
+        if timeout_scope == 'session': raise Deadline()
         return code, out_text
 
     def child_environment(self):
@@ -397,11 +414,13 @@ class Owner:
             if self.errors:
                 self.work_exit = EVIDENCE
                 return EVIDENCE
+            self.project_available = True
             data = self.base('RUNTIME_ACQUIRED', status='HELD', cleanup_verified=False, acquired_at=acquired_at, wait_seconds=waited)
             data['utc'] = acquired_at
             self.metadata(data); self.lease_started = True; self.emit(data, 'lease-acquired.json')
-            self.project_available = True; self.phase = 'work'
+            self.phase = 'work'
             self.emit(self.base('RUNTIME_READY'))
+            self.ready = True
             if self.errors: self.work_exit = EVIDENCE
             elif execute:
                 code, _ = self.record('workload', execute)
@@ -417,6 +436,8 @@ class Owner:
             self.work_exit = 128+self.cancel
         except Deadline:
             self.work_exit = 124
+            self.emit(self.base('RUNTIME_SESSION_TIMEOUT', stage='admitted' if self.ready else 'pre_ready',
+                                kernel_acquired=self.acquired, admitted=self.lease_started), 'session-timeout.json')
         except Exception as ex:
             self.work_exit = 70
             self.emit(self.base('RUNTIME_ERROR', reason=type(ex).__name__+': '+str(ex)))

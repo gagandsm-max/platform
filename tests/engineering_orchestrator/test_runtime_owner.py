@@ -135,7 +135,158 @@ class LifecycleTests(unittest.TestCase):
     def test_foreign_compose_project_rejected(self):
         p,e=self.ready();self.command(p,'foreign',['docker','compose','-p','other','-f',str(self.compose),'down']);code,r=self.finish(p,e,input='');self.assertNotEqual(code,0);self.assertNotIn('other',r['fake_docker_calls'])
     def test_idle_campaign_deadline_still_performs_cleanup(self):
-        p,e=self.ready(session_timeout=.5);time.sleep(.6);code,r=self.finish(p,e,input='');self.assertEqual(code,124);self.assertTrue(r['metadata']['cleanup_verified'])
+        # Keep stdin open until the real session timer fires. Use the normal fixture
+        # budget so preflight scheduling is not squeezed into half a second.
+        p,e=self.ready();p.wait(timeout=10);code,r=self.finish(p,e,input='');self.assertEqual(code,124);self.assertTrue(r['metadata']['cleanup_verified'])
+        self.assertEqual(json.loads((e/'session-timeout.json').read_text())['stage'],'admitted')
+
+    def slow_preflight(self, seconds):
+        # Wrap only the disposable fake client, never the real Docker executable.
+        docker = self.bin/'docker'
+        fake = self.bin/'fixture-docker'
+        docker.rename(fake)
+        marker = self.b/'preflight-child'
+        docker.write_text('#!'+sys.executable+'\nimport os,sys,time\nfrom pathlib import Path\n'
+            +'if sys.argv[1:3] == ["ps", "-aq"] and not Path('+repr(str(marker))+').exists():\n'
+            +' Path('+repr(str(marker))+').write_text(str(os.getpid()))\n'
+            +' print("preflight-started", flush=True)\n'
+            +' time.sleep('+repr(seconds)+')\n'
+            +'os.execv('+repr(str(fake))+', ['+repr(str(fake))+']+sys.argv[1:])\n')
+        docker.chmod(0o755)
+        return marker
+
+    def test_session_deadline_during_preflight_is_not_inventory_refusal(self):
+        marker = self.slow_preflight(.3)
+        prior = self.lock.read_bytes()
+        p,e = self.start(session_timeout=.25)
+        code,r = self.finish(p,e,input='')
+        self.assertEqual(code,124,r)
+        self.assertEqual(self.lock.read_bytes(),prior)
+        self.assertTrue(flock_is_free(self.lock))
+        self.assertNotIn('PREFLIGHT_REFUSED',r['stdout_tail'])
+        self.assertNotIn('RUNTIME_READY',r['stdout_tail'])
+        self.assertNotIn('down',r['fake_docker_calls'])
+        timeout = json.loads((e/'session-timeout.json').read_text())
+        self.assertEqual(timeout['stage'],'pre_ready')
+        self.assertTrue(timeout['kernel_acquired'])
+        self.assertFalse(timeout['admitted'])
+        command = json.loads((e/'initial-containers.json').read_text())
+        self.assertEqual(command['exit'],124)
+        self.assertEqual(command['timeout_scope'],'session')
+        if marker.exists():
+            with self.assertRaises(ProcessLookupError):os.kill(int(marker.read_text()),0)
+            self.assertIn('preflight-started',(e/'initial-containers.stdout').read_text())
+        # A timed-out preflight cannot poison a legitimate next admission.
+        q,qe = self.ready();self.assertEqual(self.finish(q,qe)[0],0)
+
+    def test_command_timeout_during_preflight_remains_refusal(self):
+        self.slow_preflight(.3)
+        prior = self.lock.read_bytes()
+        p,e = self.start(command_timeout=.15,session_timeout=3)
+        code,r = self.finish(p,e,input='')
+        self.assertEqual(code,76,r)
+        self.assertEqual(self.lock.read_bytes(),prior)
+        self.assertIn('PREFLIGHT_REFUSED',r['stdout_tail'])
+        self.assertFalse((e/'session-timeout.json').exists())
+        command = json.loads((e/'initial-containers.json').read_text())
+        self.assertEqual(command['exit'],124)
+        self.assertEqual(command['timeout_scope'],'command')
+
+    def test_session_deadline_during_admitted_command_retains_receipt_and_cleans(self):
+        p,e = self.ready()
+        marker = self.b/'session-child'
+        # Send the same signal as ITIMER_REAL only after the owned child starts.
+        body = 'import os,signal,time;from pathlib import Path;Path('+repr(str(marker))+').write_text(str(os.getpid()));os.kill(os.getppid(),signal.SIGALRM);time.sleep(8)'
+        self.command(p,'session-child',[sys.executable,'-c',body])
+        code,r = self.finish(p,e,input='')
+        self.assertEqual(code,124,r)
+        self.assertTrue(r['metadata']['cleanup_verified'])
+        self.assertEqual(r['metadata']['workload_exit'],124)
+        self.assertTrue(flock_is_free(self.lock))
+        timeout = json.loads((e/'session-timeout.json').read_text())
+        self.assertEqual(timeout['stage'],'admitted')
+        self.assertTrue(timeout['admitted'])
+        command = json.loads((e/'session-child.json').read_text())
+        self.assertEqual(command['exit'],124)
+        self.assertEqual(command['timeout_scope'],'session')
+        self.assertIn('down',r['fake_docker_calls'])
+        with self.assertRaises(ProcessLookupError):os.kill(int(marker.read_text()),0)
+
+    def test_session_expiry_during_command_termination_preserves_bounded_reaping(self):
+        p,e = self.ready()
+        marker = self.b/'terminating-child'
+        body = ('import os,signal,time;from pathlib import Path;'
+                'signal.signal(signal.SIGTERM,lambda *_:os.kill(os.getppid(),signal.SIGALRM));'
+                'Path('+repr(str(marker))+').write_text(str(os.getpid()));time.sleep(8)')
+        self.command(p,'terminating-child',[sys.executable,'-c',body],timeout=.5)
+        try:
+            code,r = self.finish(p,e,input='')
+            self.assertEqual(code,124,r)
+            self.assertTrue(r['metadata']['cleanup_verified'])
+            command = json.loads((e/'terminating-child.json').read_text())
+            self.assertEqual(command['timeout_scope'],'session')
+            self.assertEqual(json.loads((e/'session-timeout.json').read_text())['stage'],'admitted')
+            with self.assertRaises(ProcessLookupError):os.kill(int(marker.read_text()),0)
+            self.assertTrue(flock_is_free(self.lock))
+        finally:
+            # Failure-path disposal is restricted to this fixture's known process group.
+            if marker.exists():
+                try:os.killpg(int(marker.read_text()),signal.SIGKILL)
+                except ProcessLookupError:pass
+
+    def injected_deadline(self, site):
+        f,e = self.config()
+        body = ("import importlib.util,sys\n"
+                "spec=importlib.util.spec_from_file_location('owner',"+repr(str(SOURCE))+");m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\n"
+                "original_emit=m.Owner.emit;original_source=m.Owner.source_evidence;calls=0\n"
+                "def emit(self,data,name=None):\n"
+                " original_emit(self,data,name)\n"
+                " if "+repr(site)+" == 'acquired' and data['event']=='RUNTIME_ACQUIRED':raise m.Deadline()\n"
+                "def source(self):\n"
+                " global calls\n"
+                " calls+=1\n"
+                " if "+repr(site)+" == 'source' and calls==2:raise m.Deadline()\n"
+                " return original_source(self)\n"
+                "m.Owner.emit=emit;m.Owner.source_evidence=source;sys.exit(m.main())\n")
+        p = subprocess.Popen([sys.executable,'-B','-c',body,'--config',str(f),'--disposable-fixture'],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=self.env)
+        self.processes.append(p)
+        return p,e
+
+    def test_expiry_after_custody_write_before_ready_is_pre_ready_and_cleans(self):
+        p,e = self.injected_deadline('acquired')
+        code,r = self.finish(p,e,input='')
+        self.assertEqual(code,124,r)
+        timeout = json.loads((e/'session-timeout.json').read_text())
+        self.assertEqual(timeout['stage'],'pre_ready')
+        self.assertTrue(timeout['admitted'])
+        self.assertNotIn('RUNTIME_READY',r['stdout_tail'])
+        self.assertTrue(r['metadata']['cleanup_verified'])
+        self.assertIn('down',r['fake_docker_calls'])
+        self.assertTrue(flock_is_free(self.lock))
+
+    def test_expiry_during_command_source_observation_preserves_receipt(self):
+        prior = self.lock.read_bytes()
+        p,e = self.injected_deadline('source')
+        code,r = self.finish(p,e,input='')
+        self.assertEqual(code,124,r)
+        command = json.loads((e/'initial-containers.json').read_text())
+        self.assertEqual(command['timeout_scope'],'session')
+        self.assertEqual(command['source_observation'],'REUSED_SESSION_TIMEOUT')
+        self.assertEqual(self.lock.read_bytes(),prior)
+        self.assertNotIn('PREFLIGHT_REFUSED',r['stdout_tail'])
+        self.assertNotIn('down',r['fake_docker_calls'])
+
+    def test_wait_deadline_remains_busy_without_session_timeout(self):
+        p,e = self.ready();prior = self.lock.read_bytes()
+        q,qe = self.start(wait_seconds=.15,session_timeout=.01)
+        code,r = self.finish(q,qe,input='')
+        self.assertEqual(code,75,r)
+        self.assertEqual(self.lock.read_bytes(),prior)
+        self.assertFalse((qe/'session-timeout.json').exists())
+        self.assertFalse((qe/'command-ledger.json').exists())
+        self.assertEqual(json.loads((qe/'runtime-wait-blocker.json').read_text())['reason'],'Deadline')
+        self.assertEqual(self.finish(p,e)[0],0)
 
     def test_lock_remains_held_through_owned_cleanup(self):
         p,e=self.ready();self.behave(down_delay=.5);p.stdin.write('{"action":"release"}\n');p.stdin.flush();end=time.monotonic()+3
