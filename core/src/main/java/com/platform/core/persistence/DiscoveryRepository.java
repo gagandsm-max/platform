@@ -304,7 +304,15 @@ public class DiscoveryRepository {
                 """, batchSources);
     }
 
+    @Transactional("transactionManager")
     public void upsertCandidate(DiscoveryCandidate candidate) {
+        OnboardingRepository onboarding=new OnboardingRepository(jdbc);
+        onboarding.lockTenant(candidate.tenantId());
+        // Preserve permanent exclusions before creating any new legacy review item.
+        if (onboarding.isExcluded(candidate)) {
+            onboarding.observeBound(candidate,candidate.candidateId());
+            return;
+        }
         String protocolsJson = toJson(candidate.evidencedProtocols().stream().map(Enum::name).toList());
         String attrsJson = toJson(candidate.attributes() == null ? Map.of() : candidate.attributes());
         MapSqlParameterSource params = new MapSqlParameterSource()
@@ -317,7 +325,7 @@ public class DiscoveryRepository {
                 .addValue("conflictDetails", candidate.conflictDetails()).addValue("siteId", candidate.siteId())
                 .addValue("firstSeenAt", Timestamp.from(candidate.firstSeenAt())).addValue("lastSeenAt", Timestamp.from(candidate.lastSeenAt()))
                 .addValue("createdAt", Timestamp.from(candidate.createdAt())).addValue("updatedAt", Timestamp.from(candidate.updatedAt()));
-        jdbc.update("""
+        UUID persistedCandidateId=jdbc.queryForObject("""
                 INSERT INTO platform.discovery_candidate (
                     candidate_id,tenant_id,request_id,target_address,discovered_name,sys_object_id,sys_descr,
                     evidenced_protocols,attributes_json,confidence,review_status,conflict_detected,conflict_details,
@@ -335,7 +343,10 @@ public class DiscoveryRepository {
                        confidence=EXCLUDED.confidence, conflict_detected=EXCLUDED.conflict_detected,
                        conflict_details=EXCLUDED.conflict_details, last_seen_at=EXCLUDED.last_seen_at,
                        updated_at=EXCLUDED.updated_at
-                """, params);
+                RETURNING candidate_id
+                """, params,UUID.class);
+        if (persistedCandidateId==null) throw new IllegalStateException("Discovery candidate persistence returned no identity");
+        onboarding.observeBound(candidate,persistedCandidateId);
     }
 
     public PageResult<DiscoveryCandidate> listCandidates(UUID tenantId, UUID requestId, int page, int limit) {

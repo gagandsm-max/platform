@@ -76,6 +76,13 @@ public class DiscoveryPlacementService {
                 );
             }
 
+            // Pool membership is not yet represented by Sensor Control. Never treat a
+            // requested pool as permission to place onto an arbitrary enrolled Sensor.
+            if (request.sensorPoolId() != null) {
+                throw new DomainException("DISCOVERY_POOL_PLACEMENT_UNAVAILABLE",
+                        "Requested Sensor pool cannot be resolved by the current placement contract");
+            }
+
             List<SensorPrincipal> eligible = sensorRepository.listActivePrincipalsByTenant(tenantId).stream()
                     .filter(s -> SensorCapability.roleAllows(s.role(), SensorCapability.DISCOVERY))
                     .filter(s -> siteCompatible(request.siteId(), s.siteId()))

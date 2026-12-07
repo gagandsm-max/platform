@@ -20,7 +20,6 @@ import (
 	"platform/sensor/internal/health"
 	"platform/sensor/internal/observation"
 	"platform/sensor/internal/packsync"
-	sensorruntime "platform/sensor/internal/runtime"
 	"platform/sensor/internal/scheduler"
 	"platform/sensor/internal/spool"
 	"platform/sensor/internal/supportability"
@@ -30,7 +29,7 @@ import (
 // newProductionScheduler constructs the single production-owned scheduler.
 // The caller supplies the registry shared with the Universal Sensor runtime
 // (NETWORK bootstrap registers real SNMP/ICMP routes; other roles remain empty).
-func newProductionScheduler(rt config.RuntimeConfig, registry *sensorruntime.ExecutorRegistry, logger *slog.Logger) (*scheduler.Scheduler, error) {
+func newProductionScheduler(rt config.RuntimeConfig, registry scheduler.Executor, logger *slog.Logger) (*scheduler.Scheduler, error) {
 	if registry == nil {
 		return nil, fmt.Errorf("SENSOR_RUNTIME_INVALID_CONFIG: executor registry is required")
 	}
@@ -209,6 +208,14 @@ func main() {
 	discoveryExecutor := discovery.NewExecutor(rt.SensorID, discovery.DefaultMaxConcurrent, logger)
 	discoveryService := discovery.NewService(rt.SensorID, client, discoveryExecutor, cfg.PollInterval, logger)
 	discoveryService.Start(ctx)
+	recurringRuntime, err := startRecurringRuntime(ctx, rt, cfg.PollInterval, bootstrap, client, logger)
+	if err != nil {
+		logger.Error("Recurring schedule initialization refused", "error_code", "SENSOR_RECURRING_INIT_FAILED")
+		cancel()
+		discoveryService.Stop()
+		_ = shutdownBootstrap(bootstrap, rt.Scheduler.ShutdownGracePeriod)
+		os.Exit(1)
+	}
 
 	var packSyncer *packsync.Syncer
 	packDir, packDirErr := packsync.ResolveCapabilityPackDir(cfg.CapabilityPackDir, rt.SpoolPath)
@@ -337,6 +344,13 @@ func main() {
 		}
 	}
 	discoveryService.Stop()
+	if recurringRuntime != nil {
+		recurringCtx, recurringCancel := context.WithTimeout(context.Background(), rt.Scheduler.ShutdownGracePeriod)
+		if err := recurringRuntime.Shutdown(recurringCtx); err != nil {
+			logger.Warn("Recurring schedule shutdown incomplete", "error_code", "SENSOR_RECURRING_SHUTDOWN_FAILED")
+		}
+		recurringCancel()
+	}
 	if packSyncer != nil {
 		packCtx, packCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer packCancel()

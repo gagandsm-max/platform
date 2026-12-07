@@ -31,9 +31,50 @@ import java.util.UUID;
 public class DiscoveryController {
 
     private final DiscoveryService discoveryService;
+    private final com.platform.core.sensorcontrol.DiscoveryPlacementService placement;
+
 
     public DiscoveryController(DiscoveryService discoveryService) {
         this.discoveryService = discoveryService;
+        this.placement = null;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public DiscoveryController(DiscoveryService discoveryService,
+            com.platform.core.sensorcontrol.DiscoveryPlacementService placement) {
+        this.discoveryService = discoveryService;
+        this.placement = placement;
+    }
+
+    @PostMapping("/requests")
+    public ResponseEntity<DiscoveryResponse> createAndPlace(
+            @PathVariable UUID tenantId, @RequestBody CreateDiscoveryRequest request,
+            @RequestHeader("Idempotency-Key") String idempotencyKey,
+            @RequestHeader(value="X-Correlation-ID", required=false) String correlationId) {
+        if (idempotencyKey.isBlank()) throw new DomainException("VALIDATION_FAILED", "Idempotency-Key is required");
+        String actor = com.platform.core.security.http.PlatformSecurityContext.requirePrincipal().subjectId();
+        var authoritative = new CreateDiscoveryRequest(request.name(), request.targets(), request.requestedMethods(),
+            request.credentialProfileRef(), request.siteId(), request.sensorPoolId(), request.snmpPort(),
+            request.timeoutMs(), request.maxRetries(), idempotencyKey, actor);
+        DiscoveryResponse created = create(tenantId, authoritative, idempotencyKey, correlationId).getBody();
+        if (created != null && "PENDING".equals(created.status()) && created.assignedSensorId() == null && placement != null) {
+            try {
+                return ResponseEntity.accepted().body(toResponse(placement.placePendingRequest(tenantId, created.requestId())));
+            } catch (DomainException ex) {
+                if ("ERR_NO_ELIGIBLE_SENSOR".equals(ex.getCode())
+                        || "DISCOVERY_POOL_PLACEMENT_UNAVAILABLE".equals(ex.getCode())) {
+                    return ResponseEntity.accepted().body(toResponse(discoveryService.recordPlacementDeferred(
+                        tenantId, created.requestId(), ex.getCode())));
+                }
+                if ("ERR_DISCOVERY_PLACEMENT_CONFLICT".equals(ex.getCode())
+                        || "DISCOVERY_PLACEMENT_CONFLICT".equals(ex.getCode())
+                        || "ERR_DISCOVERY_REQUEST_NOT_PLACEABLE".equals(ex.getCode())) {
+                    return ResponseEntity.accepted().body(toResponse(discoveryService.getRequest(tenantId, created.requestId())));
+                }
+                throw ex;
+            }
+        }
+        return ResponseEntity.accepted().body(created);
     }
 
     @PostMapping
@@ -75,18 +116,20 @@ public class DiscoveryController {
                 request.maxRetries(),
                 effectiveIdempotencyKey,
                 correlationIdHeader,
-                request.createdBy()
+                com.platform.core.security.http.PlatformSecurityContext.currentPrincipal()
+                        .map(com.platform.core.security.authorization.PrincipalContext::subjectId)
+                        .orElse(request.createdBy())
         );
 
         return ResponseEntity.status(HttpStatus.CREATED).body(toResponse(created));
     }
 
-    @GetMapping("/{requestId}")
+    @GetMapping({"/{requestId}", "/requests/{requestId}"})
     public DiscoveryResponse get(@PathVariable UUID tenantId, @PathVariable UUID requestId) {
         return toResponse(discoveryService.getRequest(tenantId, requestId));
     }
 
-    @GetMapping
+    @GetMapping({"", "/requests"})
     public PageResult<DiscoveryResponse> list(
             @PathVariable UUID tenantId,
             @RequestParam(defaultValue = "1") int page,
@@ -104,7 +147,7 @@ public class DiscoveryController {
         return toResponse(discoveryService.cancelRequest(tenantId, requestId));
     }
 
-    @GetMapping("/{requestId}/candidates")
+    @GetMapping({"/{requestId}/candidates", "/requests/{requestId}/candidates"})
     public PageResult<CandidateResponse> listCandidates(
             @PathVariable UUID tenantId,
             @PathVariable UUID requestId,
@@ -118,7 +161,7 @@ public class DiscoveryController {
         );
     }
 
-    @GetMapping("/{requestId}/evidence")
+    @GetMapping({"/{requestId}/evidence", "/requests/{requestId}/evidence"})
     public PageResult<EvidenceResponse> listEvidence(
             @PathVariable UUID tenantId,
             @PathVariable UUID requestId,

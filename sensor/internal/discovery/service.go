@@ -35,12 +35,17 @@ type Service struct {
 	stopCh       chan struct{}
 	mu           sync.Mutex
 	state        lifecycleState
+	cancel       context.CancelFunc
 	wg           sync.WaitGroup
 }
 
 func NewService(sensorID string, client CoreDiscoveryClient, executor *Executor, pollInterval time.Duration, logger *slog.Logger) *Service {
-	if pollInterval <= 0 { pollInterval = 5 * time.Second }
-	if logger == nil { logger = slog.Default() }
+	if pollInterval <= 0 {
+		pollInterval = 5 * time.Second
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
 	return &Service{
 		sensorID: sensorID, client: client, executor: executor, pollInterval: pollInterval,
 		logger: logger, stopCh: make(chan struct{}),
@@ -55,6 +60,7 @@ func (s *Service) Start(ctx context.Context) {
 	if s.state != lifecycleIdle {
 		return
 	}
+	ctx, s.cancel = context.WithCancel(ctx)
 	s.state = lifecycleRunning
 	s.logger.Info("Starting sensor discovery worker loop",
 		"safe_context", map[string]any{"interval_ms": s.pollInterval.Milliseconds()})
@@ -82,10 +88,16 @@ func (s *Service) Start(ctx context.Context) {
 // PollOnce is serialized by the service loop. Core atomically claims one assigned task and
 // supplies the authoritative assignment fence; no local autonomous target discovery occurs.
 func (s *Service) PollOnce(ctx context.Context) error {
-	if s.client == nil || s.executor == nil { return fmt.Errorf("DISCOVERY_RUNTIME_NOT_INITIALIZED") }
+	if s.client == nil || s.executor == nil {
+		return fmt.Errorf("DISCOVERY_RUNTIME_NOT_INITIALIZED")
+	}
 	taskResp, err := s.client.FetchDiscoveryTask(ctx)
-	if err != nil { return err }
-	if !taskResp.HasTask { return nil }
+	if err != nil {
+		return err
+	}
+	if !taskResp.HasTask {
+		return nil
+	}
 	if taskResp.RequestID == "" || taskResp.TenantID == "" || taskResp.AssignmentVersion == 0 {
 		return fmt.Errorf("DISCOVERY_TASK_CONTRACT_INVALID")
 	}
@@ -99,7 +111,9 @@ func (s *Service) PollOnce(ctx context.Context) error {
 		})
 
 	targets := make([]Target, len(taskResp.Targets))
-	for i, address := range taskResp.Targets { targets[i] = Target{Address: address, Type: targetType(address)} }
+	for i, address := range taskResp.Targets {
+		targets[i] = Target{Address: address, Type: targetType(address)}
+	}
 	task := Task{
 		TaskID: taskResp.RequestID, RequestID: taskResp.RequestID, TenantID: taskResp.TenantID,
 		CorrelationID: taskResp.CorrelationID, AssignmentVersion: taskResp.AssignmentVersion,
@@ -108,15 +122,21 @@ func (s *Service) PollOnce(ctx context.Context) error {
 		Timeout: time.Duration(taskResp.TimeoutMS) * time.Millisecond, MaxRetries: taskResp.MaxRetries,
 	}
 	payload, err := json.Marshal(task)
-	if err != nil { return fmt.Errorf("DISCOVERY_TASK_ENCODE_FAILED") }
+	if err != nil {
+		return fmt.Errorf("DISCOVERY_TASK_ENCODE_FAILED")
+	}
 	execution, err := s.executor.Execute(ctx, scheduler.Job{
 		JobID: scheduler.JobID(task.RequestID), AssignmentKey: scheduler.AssignmentKey("discovery:" + task.RequestID),
 		TenantID: scheduler.TenantID(task.TenantID), Kind: JobKindDiscovery, Class: scheduler.ClassDiscovery,
 		AssignmentVersion: task.AssignmentVersion, Timeout: task.Timeout, Payload: payload,
 	})
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	var result Result
-	if err := json.Unmarshal(execution.Payload, &result); err != nil { return fmt.Errorf("DISCOVERY_RESULT_DECODE_FAILED") }
+	if err := json.Unmarshal(execution.Payload, &result); err != nil {
+		return fmt.Errorf("DISCOVERY_RESULT_DECODE_FAILED")
+	}
 
 	evidencePayloads := make([]coreclient.DiscoveryEvidencePayload, len(result.Evidence))
 	for i, ev := range result.Evidence {
@@ -131,9 +151,15 @@ func (s *Service) PollOnce(ctx context.Context) error {
 		Status: result.Status, FailureReason: result.FailureReason, Evidence: evidencePayloads,
 	}
 	ack, err := s.client.SubmitDiscoveryResults(ctx, submission, task.CorrelationID)
-	if err != nil { return err }
-	if ack.RequestID != task.RequestID { return fmt.Errorf("DISCOVERY_ACK_REQUEST_MISMATCH") }
-	if ack.Status != "ACCEPTED" && ack.Status != "ALREADY_ACCEPTED" { return fmt.Errorf("DISCOVERY_ACK_INVALID") }
+	if err != nil {
+		return err
+	}
+	if ack.RequestID != task.RequestID {
+		return fmt.Errorf("DISCOVERY_ACK_REQUEST_MISMATCH")
+	}
+	if ack.Status != "ACCEPTED" && ack.Status != "ALREADY_ACCEPTED" {
+		return fmt.Errorf("DISCOVERY_ACK_INVALID")
+	}
 	s.logger.Info("Discovery result acknowledged by Core",
 		"request_id", ack.RequestID,
 		"result", ack.Status)
@@ -142,18 +168,30 @@ func (s *Service) PollOnce(ctx context.Context) error {
 
 func targetType(address string) string {
 	if ip := net.ParseIP(address); ip != nil {
-		if ip.To4() != nil { return "IPV4" }
+		if ip.To4() != nil {
+			return "IPV4"
+		}
 		return "IPV6"
 	}
 	return "HOSTNAME"
 }
 
 func safeErrorCode(err error) string {
-	if err == nil { return "" }
-	if coreclient.IsCode(err, coreclient.CodeAuthentication) { return string(coreclient.CodeAuthentication) }
-	if coreclient.IsCode(err, coreclient.CodeAuthorization) { return string(coreclient.CodeAuthorization) }
-	if coreclient.IsCode(err, coreclient.CodeTimeout) { return string(coreclient.CodeTimeout) }
-	if coreclient.IsTransient(err) { return "DISCOVERY_CORE_TEMPORARY" }
+	if err == nil {
+		return ""
+	}
+	if coreclient.IsCode(err, coreclient.CodeAuthentication) {
+		return string(coreclient.CodeAuthentication)
+	}
+	if coreclient.IsCode(err, coreclient.CodeAuthorization) {
+		return string(coreclient.CodeAuthorization)
+	}
+	if coreclient.IsCode(err, coreclient.CodeTimeout) {
+		return string(coreclient.CodeTimeout)
+	}
+	if coreclient.IsTransient(err) {
+		return "DISCOVERY_CORE_TEMPORARY"
+	}
 	return "DISCOVERY_OPERATION_FAILED"
 }
 
@@ -165,6 +203,7 @@ func (s *Service) Stop() {
 	switch s.state {
 	case lifecycleStopped:
 		s.mu.Unlock()
+		s.wg.Wait()
 		return
 	case lifecycleIdle:
 		s.state = lifecycleStopped
@@ -172,6 +211,9 @@ func (s *Service) Stop() {
 		return
 	case lifecycleRunning:
 		close(s.stopCh)
+		if s.cancel != nil {
+			s.cancel()
+		}
 		s.state = lifecycleStopped
 		s.mu.Unlock()
 		s.wg.Wait()

@@ -21,3 +21,5 @@ V020__agent_ingress_terminal_settlement.sql|Core-authoritative Agent-ingress ter
 V021__agent_ingress_pending_release_guard.sql|Legacy pending preservation, exact authority checkpoint, publisher claim fence, and unpublished release identity
 V022__entity_agent_binding_history.sql|Immutable Agent-to-entity binding intervals for historical ingress authority; no legacy backfill
 V023__alert_current_read_foundation.sql|MIG-PLAN-004 bounded alert_current read foundation for OP-ALERT-LIST/GET; deferred policy/incident FKs
+V024__governed_discovery_onboarding.sql|Governed discovery candidate review decisions and durable exclusion
+V025__sensor_recurring_schedule_assignment.sql|Core-authoritative recurring Sensor assignments and applied generation

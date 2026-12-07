@@ -89,6 +89,20 @@ public class AuthorizationRouteMapper {
         boolean isPost = HttpMethod.POST.matches(method);
         boolean isPut = HttpMethod.PUT.matches(method);
 
+        if (JOURNEY_DISCOVERY_READ.matcher(remainder).matches() && isGet
+                || JOURNEY_DISCOVERY_CREATE.matcher(remainder).matches() && isPost
+                || JOURNEY_DISCOVERY_CANCEL.matcher(remainder).matches() && isPost) {
+            return PlatformPermissions.DISCOVERY_RUN;
+        }
+        if (JOURNEY_ONBOARDING_READ.matcher(remainder).matches() && isGet
+                || JOURNEY_ONBOARDING_DECIDE.matcher(remainder).matches() && isPost) {
+            return PlatformPermissions.ONBOARDING_REVIEW;
+        }
+        if (JOURNEY_RECURRING.matcher(remainder).matches()) {
+            return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ
+                    : isPut ? PlatformPermissions.MONITORING_SCHEDULE_ASSIGN : null;
+        }
+
         if (remainder.isEmpty() || remainder.equals("/")) {
             // GET/PUT /api/v1/tenants/{id}
             if (isGet) {
@@ -213,6 +227,14 @@ public class AuthorizationRouteMapper {
         }
         return null;
     }
+
+    private static final String JOURNEY_UUID = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+    private static final Pattern JOURNEY_DISCOVERY_READ = Pattern.compile("^/discovery(?:/requests)?(?:/" + JOURNEY_UUID + "(?:/(?:candidates|evidence))?)?$");
+    private static final Pattern JOURNEY_DISCOVERY_CREATE = Pattern.compile("^/discovery(?:/requests)?$");
+    private static final Pattern JOURNEY_DISCOVERY_CANCEL = Pattern.compile("^/discovery/" + JOURNEY_UUID + "/cancel$");
+    private static final Pattern JOURNEY_ONBOARDING_READ = Pattern.compile("^/onboarding/candidates(?:/" + JOURNEY_UUID + ")?$");
+    private static final Pattern JOURNEY_ONBOARDING_DECIDE = Pattern.compile("^/onboarding/candidates/" + JOURNEY_UUID + ":decide$");
+    private static final Pattern JOURNEY_RECURRING = Pattern.compile("^/sensors/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/recurring-assignments$");
 
     private static final Pattern ALERT_NAMED = Pattern.compile(
             "^/alerts/[0-9a-fA-F-]{36}$"

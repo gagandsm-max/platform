@@ -57,6 +57,17 @@ class DiscoveryServiceTest {
     }
 
     @Test
+    void deferredPlacementCannotOverwriteAnAssignedRequest() {
+        UUID id = UUID.randomUUID();
+        var assigned = new DiscoveryRequest(id, tenantId, "scan", DiscoveryStatus.ASSIGNED, "corr", "key",
+            null, null, "sensor-a", List.of(DiscoveryMethod.ICMP), null, 161, 1000, 0, "actor",
+            Instant.now(), null, null, Map.of(), null);
+        when(repository.findByIdForUpdate(tenantId,id)).thenReturn(Optional.of(assigned));
+        assertEquals(assigned, service.recordPlacementDeferred(tenantId,id,"ERR_NO_ELIGIBLE_SENSOR"));
+        verify(repository, never()).updateStatus(any(),any(),any(),any(),any(),any(),any());
+    }
+
+    @Test
     void validateTargetLimits_Max256EnforcedAsDefensiveGuard() {
         List<String> tooMany = new ArrayList<>();
         for (int i = 0; i < 257; i++) {

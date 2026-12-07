@@ -102,6 +102,18 @@ public class DiscoveryService {
         return request;
     }
 
+    /** A deferred placement is visible and never overwrites a concurrent assignment. */
+    @Transactional("transactionManager")
+    public DiscoveryRequest recordPlacementDeferred(UUID tenantId, UUID requestId, String reason) {
+        DiscoveryRequest current = getRequestForUpdate(tenantId, requestId);
+        if (current.status() == DiscoveryStatus.PENDING && current.assignedSensorId() == null) {
+            repository.updateStatus(tenantId, requestId, DiscoveryStatus.PENDING, null, null,
+                    boundedRequired(reason, 512, "Placement reason"), current.summary());
+            return getRequest(tenantId, requestId);
+        }
+        return current;
+    }
+
     public DiscoveryRequest getRequest(UUID tenantId, UUID requestId) {
         tenantService.get(tenantId);
         return repository.findById(tenantId, requestId)

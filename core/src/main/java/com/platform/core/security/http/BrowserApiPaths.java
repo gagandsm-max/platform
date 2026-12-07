@@ -17,6 +17,13 @@ public final class BrowserApiPaths {
     private static final java.util.regex.Pattern ALERTS = java.util.regex.Pattern.compile(
             "^/api/v1/tenants/" + UUID + "/alerts(?:/" + UUID + ")?$");
 
+    private static final java.util.regex.Pattern DISCOVERY = java.util.regex.Pattern.compile(
+            "^/api/v1/tenants/" + UUID + "/discovery(?:/requests)?(?:/" + UUID + "(?:/(?:candidates|evidence))?)?$");
+    private static final java.util.regex.Pattern ONBOARDING = java.util.regex.Pattern.compile(
+            "^/api/v1/tenants/" + UUID + "/onboarding/candidates(?:/" + UUID + ")?$");
+    private static final java.util.regex.Pattern RECURRING = java.util.regex.Pattern.compile(
+            "^/api/v1/tenants/" + UUID + "/sensors/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/recurring-assignments$");
+
     private BrowserApiPaths() {
     }
 
@@ -24,7 +31,7 @@ public final class BrowserApiPaths {
      * @return the Core path to forward, including a safe query string, or null when the request is not allowlisted
      */
     public static String target(String method, String requestUri, String query) {
-        if (!"GET".equals(method) || requestUri == null || !safeQuery(query)) {
+        if (requestUri == null || !safeQuery(query)) {
             return null;
         }
         if (requestUri.contains("%") || requestUri.contains("\\") || requestUri.contains("//") || requestUri.contains("..")) {
@@ -34,7 +41,7 @@ public final class BrowserApiPaths {
             return null;
         }
         String path = requestUri.substring("/browser".length());
-        if (!coreRead(method, path, query)) {
+        if (!coreRead(method, path, query) && !coreWrite(method, path, query)) {
             return null;
         }
         if (query == null || query.isEmpty()) {
@@ -58,7 +65,20 @@ public final class BrowserApiPaths {
                 || TENANT.matcher(path).matches()
                 || ENTITY.matcher(path).matches()
                 || HEALTH_QUERY.matcher(path).matches()
-                || ALERTS.matcher(path).matches();
+                || ALERTS.matcher(path).matches()
+                || DISCOVERY.matcher(path).matches()
+                || ONBOARDING.matcher(path).matches()
+                || RECURRING.matcher(path).matches();
+    }
+
+    // Browser mutations still pass the browser session's CSRF filter and the
+    // same tenant permission mapper as direct bearer requests.
+    public static boolean coreWrite(String method, String path, String query) {
+        if (path == null || query != null && !query.isEmpty()) return false;
+        String root = "^/api/v1/tenants/" + UUID;
+        return "POST".equals(method) && (path.matches(root + "/discovery/requests$")
+                || path.matches(root + "/onboarding/candidates/" + UUID + ":decide$"))
+                || "PUT".equals(method) && RECURRING.matcher(path).matches();
     }
 
     private static boolean safeQuery(String query) {

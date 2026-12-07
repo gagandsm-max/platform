@@ -49,6 +49,12 @@ public final class PlatformPermissions {
     /** Platform_17 OP-ALERT-LIST/GET (journey 119.4). */
     public static final Permission ALERTS_READ = Permission.of("alerts.read");
 
+    public static final Permission DISCOVERY_RUN = Permission.of("discovery.run");
+    public static final Permission ONBOARDING_REVIEW = Permission.of("onboarding.review");
+    public static final Permission EXCLUSION_REOPEN = Permission.of("onboarding.exclusion.reopen");
+    public static final Permission MONITORING_SCHEDULE_READ = Permission.of("monitoring.schedule.read");
+    public static final Permission MONITORING_SCHEDULE_ASSIGN = Permission.of("monitoring.schedule.assign");
+
     private PlatformPermissions() {
     }
 }
