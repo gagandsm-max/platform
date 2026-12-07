@@ -21,6 +21,7 @@
     { candidateId: '018f0e0a-0000-7000-8000-0000000000b1', discoveredName: 'edge-sw-9 (fixture)', lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'NONE', revision: 1 },
     { candidateId: '018f0e0a-0000-7000-8000-0000000000b2', discoveredName: 'branch-fw-2 (fixture)', lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'HOSTNAME_COLLISION', revision: 3 },
     { candidateId: '018f0e0a-0000-7000-8000-0000000000b3', discoveredName: 'old-printer (fixture)', lifecycleState: 'EXCLUDED', identityConflictState: 'NONE', revision: 2 },
+    ...(mode === 'manypages' ? Array.from({ length: 30 }, (_, i) => ({ candidateId: `018f0e0a-0000-7000-8000-0000000001${String(i).padStart(2, '0')}`, discoveredName: `bulk-host-${i} (fixture)`, lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'NONE', revision: 1 })) : []),
   ].map((c) => ({ tenantId: T, sourceType: 'NETWORK_DISCOVERY', sourceRef: null, entityId: null, proposedDisplayName: null, proposedSiteId: null, firstSeenAt: now, lastSeenAt: now, ...c }));
   const discoveryRecord = (o) => ({ tenantId: T, correlationId: 'fixture-corr', idempotencyKey: null, siteId: null, sensorPoolId: null, assignedSensorId: null, requestedMethods: ['ICMP'], credentialProfileRef: null, snmpPort: 161, timeoutMs: 1000, maxRetries: 1, createdBy: null, createdAt: now, startedAt: null, completedAt: null, summary: {}, failureReason: null, ...o });
   const discoveries = [discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d7', name: 'Lab sweep (fixture)', status: 'COMPLETED', assignedSensorId: 'fixture-sensor-1', startedAt: now, completedAt: now })];
@@ -92,6 +93,7 @@
     calls.total += 1;
     calls.byPath[p] = (calls.byPath[p] || 0) + 1;
     if (mode === 'slow') await delay(900);
+    if (mode === 'manypages' && p.endsWith('/onboarding/candidates')) await delay(500);
     if (mode === 'slowdecide' && p.endsWith(':decide')) await delay(1200);
     const provisioned = provisioningRoute(url, init);
     if (provisioned) return provisioned;

@@ -181,6 +181,7 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
               value={stateFilter}
               onChange={(event) => {
                 setStateFilter(event.target.value);
+                setPagedByUser(false);
                 setPage(1);
               }}
             >
@@ -242,7 +243,7 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
             <button type="button" disabled={!list.page.hasMore} onClick={() => { setPagedByUser(true); setPage((p) => p + 1); }}>Next</button>
           </div>
         ) : null}
-        <span className="sr-only" role="status">{pagedByUser && list.page ? `Page ${list.page.page} shown` : ''}</span>
+        <span className="sr-only" role="status">{pagedByUser && !list.loading && list.page?.page === page ? `Page ${page} shown` : ''}</span>
       </section>
 
       <section className="provisioning__column" aria-labelledby="provisioning-candidate-heading">

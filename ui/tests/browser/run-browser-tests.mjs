@@ -134,13 +134,13 @@ const pressKey = async (key, keyCode) => {
   await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode: keyCode });
 };
 const contrastOf = (selector) => evaluate(`(() => {
-  const parse = (c) => (c.match(/[\\d.]+/g) || []).map(Number);
+  const parse = (c) => { const n = (c.match(/[\\d.]+/g) || []).map(Number); return c.startsWith('color(srgb') ? [n[0] * 255, n[1] * 255, n[2] * 255, n[3] ?? 1] : n; };
   const lum = ([r, g, b]) => [r, g, b].map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; })
     .reduce((a, v, i) => a + v * [0.2126, 0.7152, 0.0722][i], 0);
   const over = (top, under) => { const a = top[3] ?? 1; return [0, 1, 2].map((i) => top[i] * a + under[i] * (1 - a)); };
   const el = document.querySelector(${JSON.stringify(selector)});
   if (!el) throw new Error('no ' + ${JSON.stringify(selector)});
-  for (const c of [getComputedStyle(el).color, getComputedStyle(el).backgroundColor]) if (!/^rgba?\\(/.test(c)) throw new Error('unparsed colour ' + c);
+  for (let n = el; n; n = n.parentElement) for (const c of [n === el ? getComputedStyle(n).color : 'rgb(0,0,0)', getComputedStyle(n).backgroundColor]) if (!/^(rgba?\\(|color\\(srgb )/.test(c)) throw new Error('unparsed colour ' + c + ' on ' + n.className);
   let bg = [255, 255, 255];
   const chain = [];
   for (let n = el; n; n = n.parentElement) chain.unshift(parse(getComputedStyle(n).backgroundColor));
@@ -429,6 +429,20 @@ const tests = [
     } finally {
       await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
     }
+  }],
+  ['pager announces only the loaded page, and only after user paging', async () => {
+    await open({ ...FIXTURE, route: '/provisioning', mode: 'manypages' });
+    await waitFor('document.querySelector(".provisioning__row-link")', 'candidate rows');
+    const status = 'document.querySelector(".provisioning__tabpanel .sr-only[role=status]")';
+    await evaluate(`(() => { window.__pageAnnouncements = []; const s = ${status}; new MutationObserver(() => window.__pageAnnouncements.push(s.textContent)).observe(s, { childList: true, characterData: true, subtree: true }); return true; })()`);
+    assert.equal(await evaluate(`${status}.textContent`), '');
+    await clickText('[aria-label="Candidate pages"] button', 'Next');
+    await waitFor(`${status}.textContent === "Page 2 shown"`, 'page 2 announcement', 4000);
+    assert.deepEqual((await evaluate('window.__pageAnnouncements')).filter(Boolean), ['Page 2 shown']);
+    await evaluate('window.__pageAnnouncements.length = 0');
+    await fill('#provisioning-queue-state', '');
+    await waitFor('document.querySelector("[aria-label=\\"Candidate pages\\"]")?.textContent.includes("Page 1")', 'filter reload', 4000);
+    assert.deepEqual((await evaluate('window.__pageAnnouncements')).filter(Boolean), []);
   }],
   ['selected review row is visibly marked, not only exposed as aria-current', async () => {
     for (const theme of ['dark', 'light']) {

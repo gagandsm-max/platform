@@ -160,6 +160,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
       setDraft(EMPTY_DISCOVERY_DRAFT);
       setFormOpen(false);
       setPage(1);
+      setPagedByUser(false);
       setListKey((key) => key + 1);
       setSelectedId(result.request.requestId);
       setDetailKey((key) => key + 1);
@@ -388,7 +389,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
               <button type="button" disabled={!list.page.hasMore} onClick={() => { setPagedByUser(true); setPage((p) => p + 1); }}>Next</button>
             </div>
           ) : null}
-          <span className="sr-only" role="status">{pagedByUser && list.page ? `Page ${list.page.page} shown` : ''}</span>
+          <span className="sr-only" role="status">{pagedByUser && !list.loading && list.page?.page === page ? `Page ${page} shown` : ''}</span>
         </section>
 
         <section className="provisioning__column" aria-labelledby="provisioning-discovery-detail-heading">
