@@ -288,6 +288,141 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(json.loads((qe/'runtime-wait-blocker.json').read_text())['reason'],'Deadline')
         self.assertEqual(self.finish(p,e)[0],0)
 
+    def spawn_interruption(self, mode, pre_ready=False, orphan=False):
+        marker = self.b/'spawn-child.json'; escaped = self.b/'child-after-cleanup'
+        # The child observes custody itself; it must never execute after a new clean
+        # completion. Only this fixture's known process group is disposed on failure.
+        child = ('import importlib.util,json,os,signal,time\nfrom pathlib import Path\n'
+            +'spec=importlib.util.spec_from_file_location("owner",'+repr(str(SOURCE))+');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\n'
+            +'context_ok=False\n'
+            +('m.check_context('+repr(str(self.root))+');context_ok=True\n' if not pre_ready else '')
+            +'Path('+repr(str(marker))+').write_text(json.dumps(dict(pid=os.getpid(),pgid=os.getpgrp(),context_ok=context_ok,context_present=m.CONTEXT in os.environ,blocked=[int(x) for x in signal.pthread_sigmask(signal.SIG_BLOCK,[])])))\n'
+            +'end=time.monotonic()+8\nwhile time.monotonic()<end:\n'
+            +' try:clean=json.loads(Path('+repr(str(self.lock))+').read_text()).get("status")=="RELEASE_READY"\n'
+            +' except ValueError:clean=False\n'
+            +' if clean:Path('+repr(str(escaped))+').write_text("executing after verified completion")\n'
+            +' time.sleep(.01)\n')
+        if pre_ready:
+            docker=self.bin/'docker';fake=self.bin/'fixture-docker';docker.rename(fake)
+            docker.write_text('#!'+sys.executable+'\nimport os,sys\n'
+                +'if sys.argv[1:3]==["ps","-aq"] and not os.path.exists('+repr(str(marker))+'):\n'
+                +' exec('+repr(child)+')\n'
+                +'else:os.execv('+repr(str(fake))+',['+repr(str(fake))+']+sys.argv[1:])\n')
+            docker.chmod(0o755)
+        launch=child
+        if orphan:
+            launch=('import json,os,subprocess,sys,time\nfrom pathlib import Path\n'
+                +'fd=json.loads(os.environ['+repr(m.CONTEXT)+'])["fd"]\n'
+                +'subprocess.Popen([sys.executable,"-c",'+repr(child)+'],pass_fds=(fd,))\n'
+                +'end=time.monotonic()+2\n'
+                +'while not Path('+repr(str(marker))+').exists() and time.monotonic()<end:time.sleep(.005)\n')
+        f,e=self.config();prior=self.lock.read_bytes()
+        # Pause at the actual CPython post-fork/pre-Popen-return seam, rather than
+        # replacing Popen with a stub that never creates a real descriptor holder.
+        body=('import importlib.util,json,os,signal,subprocess,sys,time\nfrom pathlib import Path\n'
+            +'spec=importlib.util.spec_from_file_location("owner",'+repr(str(SOURCE))+');m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\n'
+            +'original=subprocess.Popen._close_pipe_fds;fired=False\n'
+            +'def close(self,*args,**kwargs):\n original(self,*args,**kwargs)\n global fired\n'
+            +' selected='+('self.args[:2]==["docker","ps"]' if pre_ready else 'self.args[-1]=="spawn-lifecycle-child"')+'\n'
+            +' if not selected or fired:return\n fired=True\n end=time.monotonic()+2\n'
+            +' while not Path('+repr(str(marker))+').exists() and time.monotonic()<end:time.sleep(.005)\n'
+            +' if not Path('+repr(str(marker))+').exists():raise RuntimeError("fixture child did not start")\n'
+            +(' while self.poll() is None and time.monotonic()<end:time.sleep(.005)\n if self.poll() is None:raise RuntimeError("fixture direct child did not exit")\n' if orphan else '')
+            +' Path('+repr(str(e/'spawn-pid'))+').write_text(str(self.pid))\n'
+            +(' signal.setitimer(signal.ITIMER_REAL,.02)\n' if mode in ('alarm','both') else '')
+            +(' os.kill(os.getpid(),signal.SIGTERM)\n' if mode in ('term','both') else '')
+            +(' os.kill(os.getpid(),signal.SIGINT)\n' if mode=='int' else '')
+            +(' raise RuntimeError("fixture construction error after fork")\n' if mode=='error' else ' time.sleep(.06)\n')
+            +'subprocess.Popen._close_pipe_fds=close\nsys.exit(m.main())\n')
+        p=subprocess.Popen([sys.executable,'-B','-c',body,'--config',str(f),'--disposable-fixture'],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=self.env)
+        self.processes.append(p);previous=None;observations={}
+        try:
+            if not pre_ready:
+                self.until(p,'RUNTIME_READY')
+                self.command(p,'before-spawn',[sys.executable,'-c','print("previous-evidence")'])
+                end=time.monotonic()+2
+                while not (e/'before-spawn.json').exists() and time.monotonic()<end:time.sleep(.005)
+                self.assertTrue((e/'before-spawn.json').exists())
+                previous=(e/'before-spawn.json').read_bytes()
+                self.command(p,'spawn-child',[sys.executable,'-c',launch,'spawn-lifecycle-child'])
+            code,r=self.finish(p,e,input='')
+            # Give the unchanged-source counterexample a bounded chance to record
+            # actual execution following its misleading clean metadata publication.
+            end=time.monotonic()+.15
+            while not escaped.exists() and time.monotonic()<end:time.sleep(.005)
+            data=json.loads(marker.read_text());pid=data['pid']
+            try:alive=Path('/proc/'+str(pid)+'/stat').read_text().rsplit(')',1)[1].split()[0]!='Z'
+            except FileNotFoundError:alive=False
+            observations=dict(mode=mode,pre_ready=pre_ready,owner_exit=code,child=data,
+                child_alive_at_owner_exit=alive,flock_free_at_owner_exit=flock_is_free(self.lock),
+                child_ran_after_verified_cleanup=escaped.exists(),metadata=r['metadata'],
+                evidence_files={x.name:x.read_text() for x in e.iterdir() if x.is_file()})
+            self.assertEqual(data['pgid'],int((e/'spawn-pid').read_text()))
+            self.assertLess(r['finish_wait_seconds'],4)
+            self.assertFalse(set(data['blocked']) & {signal.SIGALRM,signal.SIGTERM,signal.SIGINT})
+            self.assertEqual(data['context_present'],not pre_ready)
+            if previous is not None:self.assertEqual((e/'before-spawn.json').read_bytes(),previous)
+            if mode=='error':
+                self.assertEqual(code,76,observations)
+                self.assertFalse(r['metadata']['cleanup_verified'],observations)
+                self.assertEqual(r['metadata']['status'],'CLEANUP_INCOMPLETE')
+                self.assertEqual(r['metadata']['workload_exit'],70)
+                self.assertEqual(json.loads((e/'spawn-child.json').read_text())['exit'],70)
+                self.assertFalse(escaped.exists(),observations)
+                q,qe=self.start();self.assertEqual(self.finish(q,qe,input='')[0],75)
+            else:
+                expected=124 if mode=='alarm' else 130 if mode=='int' else 143
+                self.assertEqual(code,expected,r)
+                self.assertFalse(alive,observations)
+                self.assertTrue(observations['flock_free_at_owner_exit'],observations)
+                self.assertFalse(escaped.exists(),observations)
+                label='initial-containers' if pre_ready else 'spawn-child'
+                command=json.loads((e/(label+'.json')).read_text())
+                self.assertEqual(command['exit'],expected)
+                self.assertEqual(command['timeout_scope'],'session' if mode=='alarm' else None)
+                if pre_ready:
+                    self.assertEqual(self.lock.read_bytes(),prior)
+                    self.assertNotIn('down',r['fake_docker_calls'])
+                    self.assertNotIn('RUNTIME_READY',r['stdout_tail'])
+                else:
+                    self.assertTrue(data['context_ok'])
+                    self.assertTrue(r['metadata']['cleanup_verified'])
+                    self.assertEqual(r['metadata']['workload_exit'],expected)
+        finally:
+            (RECEIPTS/(self._testMethodName+'-spawn-observation.json')).write_text(json.dumps(observations,indent=2)+'\n')
+            if marker.exists():
+                pid=json.loads(marker.read_text())['pgid']
+                try:os.killpg(pid,signal.SIGKILL)
+                except ProcessLookupError:pass
+                end=time.monotonic()+1
+                while not flock_is_free(self.lock) and time.monotonic()<end:time.sleep(.005)
+                self.assertTrue(flock_is_free(self.lock))
+
+    def test_session_expiry_during_admitted_spawn_accounts_for_child(self):
+        self.spawn_interruption('alarm')
+
+    def test_sigterm_during_admitted_spawn_accounts_for_child(self):
+        self.spawn_interruption('term')
+
+    def test_sigint_during_admitted_spawn_accounts_for_child(self):
+        self.spawn_interruption('int')
+
+    def test_session_expiry_during_pre_ready_spawn_preserves_custody(self):
+        self.spawn_interruption('alarm',pre_ready=True)
+
+    def test_sigterm_during_pre_ready_spawn_preserves_custody(self):
+        self.spawn_interruption('term',pre_ready=True)
+
+    def test_spawn_cancellation_and_deadline_keep_cancellation_receipt(self):
+        self.spawn_interruption('both')
+
+    def test_unaccounted_spawn_error_cannot_verify_cleanup(self):
+        self.spawn_interruption('error')
+
+    def test_spawn_interruption_reaps_descendants_after_direct_child_exit(self):
+        self.spawn_interruption('term',orphan=True)
+
     def test_lock_remains_held_through_owned_cleanup(self):
         p,e=self.ready();self.behave(down_delay=.5);p.stdin.write('{"action":"release"}\n');p.stdin.flush();end=time.monotonic()+3
         while time.monotonic()<end:

@@ -183,8 +183,8 @@ class Owner:
             raise Cancelled()
 
     def alarm(self, _signum, _frame):
-        # A session deadline must not interrupt bounded TERM/KILL and descriptor reaping.
-        if self.phase == 'stopping':
+        # Bind a created child before unwinding, and finish bounded TERM/KILL reaping.
+        if self.phase in ('spawning', 'stopping'):
             self.session_expired = True
             return
         raise Deadline()
@@ -250,8 +250,24 @@ class Owner:
             try:
                 if limit <= 0: raise subprocess.TimeoutExpired(argv, 0)
                 if (self.lock.stat().st_dev, self.lock.stat().st_ino) != (self.device, self.inode): raise RuntimeError('Canonical inode changed')
-                proc = subprocess.Popen(argv, cwd=cwd or self.root, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                        start_new_session=True, pass_fds=(self.fd,), env=self.child_environment())
+                # Capture admitted context before entering the interruption-deferred
+                # phase; masking signals here would also mask them in the child.
+                child_env = self.child_environment()
+                previous_phase = self.phase; self.phase = 'spawning'
+                try:
+                    proc = subprocess.Popen(argv, cwd=cwd or self.root, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                            start_new_session=True, pass_fds=(self.fd,), env=child_env)
+                except BaseException:
+                    # A failed constructor may have forked without returning its
+                    # handle. Absence/reaping is unverified: never certify cleanup.
+                    self.process_cleanup_failed = True
+                    raise
+                finally:
+                    self.phase = previous_phase
+                if self.cancel and self.phase in ('acquire', 'work'): raise Cancelled()
+                if self.session_expired:
+                    self.session_expired = False
+                    raise Deadline()
                 code = proc.wait(timeout=limit)
                 # Reap/terminate command background descendants before owned cleanup/release.
                 try: os.killpg(proc.pid, 0)
@@ -267,10 +283,18 @@ class Owner:
             except Exception as ex:
                 self.errors.append(type(ex).__name__+': '+str(ex)); code = 70
             finally:
-                if proc is not None and proc.poll() is None:
-                    self.stop_group(proc)
+                if proc is not None:
+                    if proc.poll() is None:
+                        self.stop_group(proc)
+                    else:
+                        # The direct child may have exited during deferred spawning
+                        # while descendants still execute and retain its custody fd.
+                        try: os.killpg(proc.pid, 0)
+                        except ProcessLookupError: pass
+                        else: self.stop_group(proc)
             if self.session_expired:
-                code = 124; timeout_scope = 'session'; self.session_expired = False
+                if not cancelled: code = 124; timeout_scope = 'session'
+                self.session_expired = False
             out.seek(0); err.seek(0); raw_out=out.read(); raw_err=err.read(); out_text=raw_out.decode(errors='replace')
             self.auxiliary(lambda: (self.e/(label+'.stdout')).write_bytes(raw_out))
             self.auxiliary(lambda: (self.e/(label+'.stderr')).write_bytes(raw_err))
