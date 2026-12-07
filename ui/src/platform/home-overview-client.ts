@@ -89,6 +89,12 @@ async function readTenantScopes(session: MonitoringSession): Promise<readonly st
   }
 }
 
+function unavailableReason(source: string, status: number): string {
+  if (status === 401) return 'Your session has expired. Sign in again to see this.';
+  if (status === 403) return `Your role does not include access to ${source.toLowerCase()}.`;
+  return `${source} could not be reached. Try again shortly.`;
+}
+
 async function readInventory(session: MonitoringSession, tenantId: string): Promise<HomeOverview['inventory']> {
   try {
     const response = await session.transport(
@@ -96,7 +102,7 @@ async function readInventory(session: MonitoringSession, tenantId: string): Prom
       { method: 'GET' },
     );
     if (!response.ok) {
-      return { state: 'unavailable', reason: `Inventory request failed (HTTP ${response.status}).` };
+      return { state: 'unavailable', reason: unavailableReason('Inventory', response.status) };
     }
     const page = parseEntityPage(await readJson(response), tenantId, 1, 1);
     return { state: 'ready', total: page.total };
@@ -135,7 +141,7 @@ async function readHealth(session: MonitoringSession, tenantId: string): Promise
   try {
     const response = await session.transport(healthSummaryPath(tenantId), { method: 'GET' });
     if (!response.ok) {
-      return { state: 'unavailable', reason: `Health summary request failed (HTTP ${response.status}).` };
+      return { state: 'unavailable', reason: unavailableReason('Health evidence', response.status) };
     }
     const body = asRecord(await readJson(response));
     const quality = asRecord(body?.dataQuality);

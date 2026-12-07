@@ -6,7 +6,7 @@ import {
   type HealthOverviewPresentationState,
   type HealthOverviewRowPlaceholder,
 } from '../../platform/health-overview';
-import type { ScreenDataState } from '../../platform/screen-state';
+import type { HealthBindingDataState } from '../../platform/health-overview/types';
 import type { WorkspaceDefinition } from '../../platform/navigation';
 import { HealthOverviewLayout } from './HealthOverviewLayout';
 
@@ -14,7 +14,7 @@ interface NetworkHealthOverviewProps {
   readonly workspace: WorkspaceDefinition;
   readonly activeTab?: string;
   /** Optional live screen data-state from a future query layer. */
-  readonly dataState?: ScreenDataState;
+  readonly dataState?: HealthBindingDataState;
   /** Explicit presentation override for controlled demos/tests only. */
   readonly presentationState?: HealthOverviewPresentationState;
   readonly dataBound?: boolean;

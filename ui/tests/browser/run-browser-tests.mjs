@@ -1,0 +1,261 @@
+// Browser behaviour tests against the production build (dist/) in headless Chrome over CDP.
+// Usage: node tests/browser/run-browser-tests.mjs [screenshotDir]
+// Requires `vite build` output in ui/dist and google-chrome on PATH. No extra dependencies.
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { join, dirname, extname, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import assert from 'node:assert/strict';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const dist = join(here, '..', '..', 'dist');
+const fixtures = join(here, 'fixtures');
+const shotDir = process.argv[2] ?? null;
+if (shotDir) mkdirSync(shotDir, { recursive: true });
+if (!existsSync(join(dist, 'index.html'))) {
+  console.error('dist/index.html missing: run the production build first');
+  process.exit(2);
+}
+
+const TYPES = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.png': 'image/png', '.svg': 'image/svg+xml' };
+const indexHtml = readFileSync(join(dist, 'index.html'), 'utf8');
+
+function testPage(url) {
+  const shims = (url.searchParams.get('shims') || '').split(',').filter(Boolean);
+  const route = url.searchParams.get('route') || '/';
+  const theme = url.searchParams.get('theme') || 'dark';
+  const tags = [
+    `<script>localStorage.setItem('platform.theme', ${JSON.stringify(theme)}); history.replaceState({}, '', ${JSON.stringify(route)} + location.search);</script>`,
+    ...shims.map((name) => `<script src="/__fixtures/${encodeURIComponent(name)}.js"></script>`),
+  ].join('\n');
+  return indexHtml.replace('<script type="module"', `${tags}\n<script type="module"`);
+}
+
+const server = createServer((req, res) => {
+  const url = new URL(req.url, 'http://127.0.0.1');
+  if (url.pathname === '/__test__') {
+    res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' });
+    res.end(testPage(url));
+    return;
+  }
+  let file;
+  if (url.pathname.startsWith('/__fixtures/')) {
+    file = join(fixtures, normalize(url.pathname.slice('/__fixtures/'.length)).replace(/^(\.\.[/\\])+/, ''));
+  } else {
+    file = join(dist, normalize(url.pathname).replace(/^(\.\.[/\\])+/, ''));
+  }
+  if (!file.startsWith(fixtures) && !file.startsWith(dist)) {
+    res.writeHead(403).end();
+    return;
+  }
+  if (!existsSync(file) || url.pathname === '/' || !extname(file)) {
+    res.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' });
+    res.end(indexHtml);
+    return;
+  }
+  res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'cache-control': 'no-store' });
+  res.end(readFileSync(file));
+});
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const base = `http://127.0.0.1:${server.address().port}`;
+
+const port = 9400 + Math.floor(Math.random() * 400);
+const profile = `/tmp/amrudai-browser-tests-${process.pid}`;
+const chrome = spawn('google-chrome', ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+  `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, '--window-size=1440,1000', 'about:blank'], { stdio: 'ignore' });
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let targets;
+for (let i = 0; i < 75 && !targets; i++) {
+  try { targets = await (await fetch(`http://127.0.0.1:${port}/json`)).json(); } catch { await sleep(200); }
+}
+const ws = new WebSocket(targets.find((t) => t.type === 'page').webSocketDebuggerUrl);
+await new Promise((r) => ws.addEventListener('open', r));
+let seq = 0;
+const pending = new Map();
+const consoleErrors = [];
+ws.addEventListener('message', (ev) => {
+  const m = JSON.parse(ev.data);
+  if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); }
+  if (m.method === 'Runtime.exceptionThrown') consoleErrors.push(m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text);
+  if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') consoleErrors.push(m.params.args.map((a) => a.value ?? a.description).join(' '));
+});
+const send = (method, params = {}) => new Promise((r) => { const i = ++seq; pending.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+const evaluate = async (expression) => {
+  const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  if (r.result?.exceptionDetails) throw new Error(`evaluate failed: ${r.result.exceptionDetails.exception?.description ?? expression}`);
+  return r.result?.result?.value;
+};
+await send('Page.enable');
+await send('Runtime.enable');
+await send('Network.enable');
+await send('Network.setCacheDisabled', { cacheDisabled: true });
+await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+
+async function open(query) {
+  consoleErrors.length = 0;
+  await send('Page.navigate', { url: `${base}/__test__?${new URLSearchParams(query)}` });
+  await waitFor('document.readyState === "complete" && document.querySelector("#root")?.children.length > 0', 'app mounted');
+}
+async function waitFor(expression, what, timeoutMs = 6000) {
+  const end = Date.now() + timeoutMs;
+  for (;;) {
+    if (await evaluate(`Boolean(${expression})`)) return;
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}: ${expression}`);
+    await sleep(80);
+  }
+}
+const text = () => evaluate('document.body.innerText');
+const clickText = (selector, contains) => evaluate(`(() => { const el = [...document.querySelectorAll(${JSON.stringify(selector)})].find((e) => e.textContent.includes(${JSON.stringify(contains)})); if (!el) throw new Error('no ' + ${JSON.stringify(selector + ' ' + contains)}); el.click(); return true; })()`);
+async function shot(name) {
+  if (!shotDir) return;
+  await evaluate('window.scrollTo(0, 0)');
+  const metrics = (await send('Page.getLayoutMetrics')).result;
+  const height = Math.min(4000, Math.ceil(metrics.cssContentSize.height));
+  const r = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true, clip: { x: 0, y: 0, width: 1440, height, scale: 1 } });
+  writeFileSync(join(shotDir, `${name}.png`), Buffer.from(r.result.data, 'base64'));
+}
+
+const FIXTURE = { shims: 'fixture-data,fixture-session' };
+const BFF = (bff, extra = {}) => ({ shims: 'fixture-data,bff-stub', bff, ...extra });
+
+const tests = [
+  ['fixture sessions are always labelled and never shown as live', async () => {
+    await open({ ...FIXTURE, route: '/alert-console' });
+    await waitFor('document.querySelector(".alert-console__row-link")', 'alert rows');
+    const body = await text();
+    assert.match(body, /Fixture — not live/);
+    assert.match(body, /Controlled fixture — not live product telemetry/);
+    assert.doesNotMatch(await evaluate('document.querySelector(".workspace-header")?.innerText ?? ""'), /\bLive\b/);
+  }],
+  ['alert detail moves focus to its heading and restores it to the row on close', async () => {
+    await open({ ...FIXTURE, route: '/alert-console' });
+    await waitFor('document.querySelector(".alert-console__row-link")', 'alert rows');
+    await clickText('.alert-console__row-link', 'fixture-alert-2');
+    await waitFor('document.activeElement?.id === "alert-detail-heading"', 'focus on detail heading');
+    await waitFor('document.body.innerText.includes("fixture-policy-2")', 'detail loaded');
+    await clickText('button', 'Close');
+    await waitFor('document.activeElement?.dataset?.alertId === "018f0e0a-0000-7000-8000-0000000000c2"', 'focus restored to originating row');
+    assert.equal(await evaluate('document.getElementById("alert-detail-heading")'), null);
+  }],
+  ['alert selection clears when the alert list reloads', async () => {
+    await open({ ...FIXTURE, route: '/alert-console' });
+    await waitFor('document.querySelector(".alert-console__row-link")', 'alert rows');
+    await clickText('.alert-console__row-link', 'fixture-alert-1');
+    await waitFor('document.getElementById("alert-detail-heading")', 'detail open');
+    const before = await evaluate('globalThis.__fixtureCalls.byPath[`/api/v1/tenants/${globalThis.__fixtureTenant}/alerts`]');
+    await evaluate(`(() => { const s = document.getElementById('alert-severity-filter'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(s, 'CRITICAL'); s.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+    await clickText('button', 'Apply filters');
+    await waitFor(`globalThis.__fixtureCalls.byPath[\`/api/v1/tenants/\${globalThis.__fixtureTenant}/alerts\`] > ${before}`, 'alert list re-read');
+    await waitFor('document.querySelector(".alert-console__row-link")', 'rows back');
+    await waitFor('!document.getElementById("alert-detail-heading")', 'detail cleared');
+  }],
+  ['raw quality codes are not the primary text and remain in technical details', async () => {
+    await open({ ...FIXTURE, route: '/alert-console' });
+    await waitFor('document.querySelector("[data-testid=alert-console-customer-quality]")', 'customer quality line');
+    const primary = await evaluate('document.querySelector("[data-testid=alert-console-customer-quality]").innerText');
+    assert.match(primary, /Alert evaluation: Not yet evaluated\. Data: Up to date\./);
+    assert.doesNotMatch(primary, /UNEVALUATED|STORAGE_ONLY/);
+    assert.equal(await evaluate('document.querySelector(".alert-console details.technical-details").open'), false);
+    assert.match(await evaluate('document.querySelector("[data-testid=alert-console-evidence-quality]").textContent'), /STORAGE_ONLY_NO_EVALUATION/);
+    assert.doesNotMatch(await text(), /coverage UNEVALUATED/);
+  }],
+  ['home retry re-reads a failed source and transitions to ready', async () => {
+    await open({ ...FIXTURE, route: '/', mode: 'flaky' });
+    const card = 'document.querySelector("section[aria-labelledby=home-alerts-title]")';
+    await waitFor(`${card}?.dataset.sourceState === "unavailable"`, 'alerts card unavailable after failed read');
+    assert.doesNotMatch(await evaluate(`${card}.innerText`), /\b0\b|No open alerts/);
+    await shot('b01-home-alert-source-failed');
+    await clickText('button', 'Refresh');
+    await waitFor(`${card}?.dataset.sourceState === "ready"`, 'alerts card ready after retry');
+    assert.match(await evaluate(`${card}.innerText`), /3\s*stored/);
+  }],
+  ['loading is announced as busy and resolves', async () => {
+    await open({ ...FIXTURE, route: '/', mode: 'slow' });
+    await waitFor('document.querySelector("[aria-busy=true]")', 'busy loading state', 3000);
+    await waitFor('!document.querySelector("[aria-busy=true]") && document.querySelector(".home-overview__cards")', 'loaded', 9000);
+  }],
+  ['an unconnected workspace is source-unavailable, never an empty estate', async () => {
+    await open({ ...FIXTURE, route: '/executive-cio-overview' });
+    await waitFor('document.querySelector(".workspace-host .page-state, .page-state")', 'page state');
+    const kinds = await evaluate('[...document.querySelectorAll(".page-state")].map((e) => e.className)');
+    assert.ok(kinds.every((k) => !/page-state--empty\b/.test(k)), kinds.join(' | '));
+    assert.ok(kinds.some((k) => /page-state--source-unavailable/.test(k)), kinds.join(' | '));
+    assert.doesNotMatch(await text(), /reports empty|No items/);
+    await shot('b03-unbound-workspace-source-unavailable');
+  }],
+  ['without a session no workspace presents an empty estate', async () => {
+    for (const route of ['/alert-console', '/network-health-overview', '/inventory', '/executive-cio-overview']) {
+      await open({ shims: '', route });
+      await waitFor('document.querySelector(".page-state, [data-presentation-state]")', `state for ${route}`);
+      const states = await evaluate('[...document.querySelectorAll(".page-state, [data-presentation-state]")].map((e) => e.className + " " + (e.dataset.presentationState || ""))');
+      assert.ok(states.every((k) => !/page-state--empty\b|\bempty$/.test(k)), `${route}: ${states.join(' | ')}`);
+      assert.doesNotMatch(await text(), /reports empty|Nothing in scope|No items/, route);
+    }
+  }],
+  ['health with no evidence is shown as no data, not empty or down', async () => {
+    await open({ ...FIXTURE, route: '/network-health-overview' });
+    await waitFor('document.querySelector("[data-presentation-state]")?.dataset.presentationState === "no-data"', 'no-data presentation');
+    const body = await text();
+    assert.match(body, /No data reported/);
+    assert.doesNotMatch(body, /Nothing in scope/);
+    await shot('b02-network-health-no-data');
+  }],
+  ['an expired session clears data and tells the user to sign in again', async () => {
+    await open({ ...BFF('expire', { expireAfter: '1' }), route: '/alert-console' });
+    await waitFor('document.body.innerText.includes("Your session has expired")', 'session expired notice');
+    await waitFor('[...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Sign in")', 'sign-in control');
+    assert.equal(await evaluate('document.querySelectorAll(".alert-console__row-link").length'), 0);
+  }],
+  ['sign-out posts with the CSRF token and leaves only after the server confirms', async () => {
+    await open({ ...BFF('ok'), route: '/' });
+    await waitFor('[...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Sign out")', 'sign-out control');
+    await clickText('button', 'Sign out');
+    await waitFor('location.search === "" && location.pathname === "/"', 'navigated home after confirmed sign-out');
+  }],
+  ['a failed sign-out keeps the session controls and explains the risk', async () => {
+    await open({ ...BFF('logoutfail'), route: '/' });
+    await waitFor('[...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Sign out")', 'sign-out control');
+    await clickText('button', 'Sign out');
+    await waitFor('document.body.innerText.includes("Sign-out could not be confirmed")', 'failure notice');
+    const log = await evaluate('globalThis.__bffLog.logout');
+    assert.deepEqual(log, [{ method: 'POST', csrf: 'browser-test-csrf' }]);
+    assert.ok(await evaluate('[...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Sign out")'));
+  }],
+  ['header uses the contrast-correct AmrudAi mark in each theme', async () => {
+    for (const [theme, src] of [['dark', '/brand/amrud_mark_on_dark.png'], ['light', '/brand/amrud_mark_on_light.png']]) {
+      await open({ ...FIXTURE, route: '/', theme });
+      await waitFor('document.querySelector(".brand-logo")?.complete', 'logo loaded');
+      const visible = await evaluate(`[...document.querySelectorAll('.brand-logo')].filter((i) => getComputedStyle(i).display !== 'none').map((i) => ({ src: i.getAttribute('src'), w: i.naturalWidth, h: i.naturalHeight, rw: i.getBoundingClientRect().width, rh: i.getBoundingClientRect().height }))`);
+      assert.equal(visible.length, 1, theme);
+      assert.equal(visible[0].src, src);
+      assert.ok(visible[0].w > 0, 'image decoded');
+      assert.ok(Math.abs(visible[0].rw / visible[0].rh - visible[0].w / visible[0].h) < 0.05, 'aspect ratio preserved');
+      await shot(`b03-header-${theme}`);
+    }
+  }],
+];
+
+const results = [];
+for (const [name, run] of tests) {
+  const started = Date.now();
+  try {
+    await run();
+    const errors = consoleErrors.filter((e) => !/Failed to load resource/.test(e));
+    if (errors.length) throw new Error(`console errors: ${errors.join(' || ')}`);
+    results.push({ name, ok: true, ms: Date.now() - started });
+    console.log(`ok - ${name}`);
+  } catch (error) {
+    results.push({ name, ok: false, ms: Date.now() - started, error: String(error?.message ?? error) });
+    console.log(`not ok - ${name}\n  # ${String(error?.message ?? error).split('\n')[0]}`);
+  }
+}
+ws.close();
+chrome.kill();
+server.close();
+await sleep(300);
+try { rmSync(profile, { recursive: true, force: true }); } catch { /* Chrome may still hold profile files */ }
+const failed = results.filter((r) => !r.ok).length;
+console.log(`# tests ${results.length}\n# pass ${results.length - failed}\n# fail ${failed}`);
+if (shotDir) writeFileSync(join(shotDir, 'browser-results.json'), JSON.stringify(results, null, 2));
+process.exit(failed ? 1 : 0);

@@ -1,3 +1,4 @@
+import { DATA_STATE_COPY, CUSTOMER_DATA_STATES, type CustomerDataState } from '../platform/data-state-semantics';
 import React, { useEffect, useMemo, useState } from 'react';
 import { PageState } from './PageState';
 import { AlertConsole } from './alert-console/AlertConsole';
@@ -22,7 +23,7 @@ import { loadHealthOverviewBinding } from '../platform/health-overview-live-clie
 import { resolveHealthOverviewHostDataState } from '../platform/health-overview';
 import { loadAlertConsoleBinding } from '../platform/alert-console-live-client';
 import type { AlertConsoleVm } from '../platform/alert-console-vm';
-import type { PageStateKind, ScreenDataState } from '../platform/screen-state';
+import { SCREEN_STATE_LABELS, type PageStateKind, type ScreenDataState } from '../platform/screen-state';
 import { workspaceAvailability } from '../platform/workspace-host-state';
 
 interface WorkspaceHostProps {
@@ -45,6 +46,13 @@ interface WorkspaceHostProps {
  * Generic host for Platform_09 §5 workspaces.
  * Capability availability is displayed separately from authoritative screen/data state.
  */
+const isCustomerDataState = (kind: string): kind is CustomerDataState =>
+  (CUSTOMER_DATA_STATES as readonly string[]).includes(kind);
+const dataStateTitle = (kind: string): string =>
+  (isCustomerDataState(kind) ? DATA_STATE_COPY[kind].title : SCREEN_STATE_LABELS[kind as PageStateKind] ?? 'Status');
+const dataStateMessage = (kind: string): string =>
+  (isCustomerDataState(kind) ? DATA_STATE_COPY[kind].message : 'This view is shown with its current status.');
+
 export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
   workspace,
   access,
@@ -331,14 +339,14 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             kind={dataState ? resolvedDataState : 'source-unavailable'}
             title={
               dataState
-                ? `${workspace.label}`
+                ? `${workspace.label}: ${dataStateTitle(resolvedDataState)}`
                 : workspace.id === 'ui-010'
                   ? 'Sign in to see your inventory'
                   : `${workspace.label} is not available in this release`
             }
             message={
               dataState
-                ? `This workspace reports ${resolvedDataState}.`
+                ? dataStateMessage(resolvedDataState)
                 : workspace.id === 'ui-010'
                   ? 'Monitored entities are read live for your tenant after you sign in. Nothing is shown in their place.'
                   : 'This workspace is planned but not yet connected. No operational data, health or metrics are shown in its place.'

@@ -160,6 +160,12 @@ export async function loadAlertConsoleBinding(
   }
 }
 
+const READINESS_MESSAGE = {
+  'session-expired': 'Your session has expired; sign in again to see alerts.',
+  'permission-restricted': 'Your role does not allow viewing alerts for this tenant.',
+  'source-unavailable': 'The alert service did not answer, so alerts cannot be shown. This is not an empty alert list.',
+} as const;
+
 async function readAlertConsole(
   session: MonitoringSession,
   filters: AlertListFilters,
@@ -185,9 +191,11 @@ async function readAlertConsole(
     tenantId,
   );
   if (readiness.status !== 'ready') {
-    const presentation = readiness.status === 'unauthorized' || readiness.status === 'forbidden'
-      ? 'error'
-      : 'source-unavailable';
+    const presentation = readiness.status === 'unauthorized'
+      ? 'session-expired'
+      : readiness.status === 'forbidden'
+        ? 'permission-restricted'
+        : 'source-unavailable';
     return {
       evidenceClass: session.evidenceClass,
       model: buildAlertConsoleVm({
@@ -195,7 +203,7 @@ async function readAlertConsole(
         bindingOnly: true,
         dataBound: false,
         presentationState: presentation,
-        evidenceLabel: `${classLabel} The alert service is not ready (${readiness.status}).`,
+        evidenceLabel: `${classLabel} ${READINESS_MESSAGE[presentation]}`,
         filters: { state: filters.state, severity: filters.severity },
       }),
     };
@@ -210,8 +218,12 @@ async function readAlertConsole(
         capabilityStatus: 'INTEGRATED',
         bindingOnly: true,
         dataBound: false,
-        presentationState: response.status === 401 || response.status === 403 ? 'error' : 'source-unavailable',
-        evidenceLabel: `${classLabel} The alert list request failed (HTTP ${response.status}).`,
+        presentationState: response.status === 401
+          ? 'session-expired'
+          : response.status === 403 ? 'permission-restricted' : 'source-unavailable',
+        evidenceLabel: `${classLabel} ${READINESS_MESSAGE[
+          response.status === 401 ? 'session-expired' : response.status === 403 ? 'permission-restricted' : 'source-unavailable'
+        ]}`,
         filters: { state: filters.state, severity: filters.severity },
       }),
     };

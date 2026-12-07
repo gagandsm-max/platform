@@ -118,9 +118,30 @@ test('effective brand defaults to AmrudAi with theme-appropriate governed logo',
   const dark = effectiveBrand('dark');
   const light = effectiveBrand('light');
   assert.equal(dark.name, 'AmrudAi');
-  assert.equal(dark.logoSrc, '/brand/amrud_whi.png');
-  assert.equal(light.logoSrc, '/brand/amrud_blk.png');
   assert.match(dark.logoAlt, /AmrudAi/);
+  // Lead decision 2026-12-07: choose by rendered contrast, not filename. amrud_blk.png renders white
+  // text on black (dark surfaces); amrud_whi.png renders dark text on white (light surfaces).
+  assert.equal(dark.lockupSrc, '/brand/amrud_blk.png');
+  assert.equal(light.lockupSrc, '/brand/amrud_whi.png');
+  assert.equal(dark.logoSrc, '/brand/amrud_mark_on_dark.png');
+  assert.equal(light.logoSrc, '/brand/amrud_mark_on_light.png');
+});
+
+function pngInfo(path) {
+  const bytes = readFileSync(path);
+  assert.equal(bytes.subarray(1, 4).toString('latin1'), 'PNG', path);
+  return { size: bytes.length, width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20), colorType: bytes[25] };
+}
+
+test('header logo assets exist, keep the mark aspect ratio, carry alpha and are optimized', () => {
+  for (const tone of ['dark', 'light']) {
+    const info = pngInfo(join(here, '..', 'public', effectiveBrand(tone).logoSrc));
+    assert.equal(info.colorType, 6, `${tone} header mark must be RGBA so it does not render as a tile`);
+    assert.ok(info.size < 60_000, `${tone} header mark is ${info.size} bytes`);
+    assert.ok(info.height >= 72, 'at least 2x the 36px display height');
+    const ratio = info.width / info.height;
+    assert.ok(ratio > 1.0 && ratio < 1.3, `mark aspect ratio ${ratio}`);
+  }
 });
 
 test('document titles carry the commercial brand, never the internal build name', () => {
@@ -709,4 +730,18 @@ test('metric label and option are derived from the returned metric, not the drop
   const out = metricOptionIndexFor('.1.3.6.1.2.1.31.1.1.1.10.7', 'COUNTER64');
   assert.equal(METRIC_SELECTOR_OPTIONS[out].metricId, '.1.3.6.1.2.1.31.1.1.1.10');
   assert.equal(metricOptionIndexFor('unknown.metric', 'NUMERIC'), -1);
+});
+
+test('home overview explains unavailable sources in customer language without HTTP codes', async () => {
+  for (const [status, pattern] of [[401, /session has expired/], [403, /role does not include access/], [503, /could not be reached/]]) {
+    const home = await loadHomeOverview({
+      evidenceClass: 'LIVE_AUTHORIZED_CORE',
+      transport: async (path) => (path === '/api/v1/me' ? me() : json({}, status)),
+    });
+    for (const source of [home.inventory, home.health]) {
+      assert.equal(source.state, 'unavailable');
+      assert.match(source.reason, pattern);
+      assert.doesNotMatch(source.reason, /HTTP|\b\d{3}\b/);
+    }
+  }
 });

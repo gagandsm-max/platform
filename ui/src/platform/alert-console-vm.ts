@@ -3,6 +3,7 @@
  * Missing/malformed quality metadata must never imply an available store or authoritative zero.
  */
 
+import { coverageLabel, freshnessLabel, qualityReasonLabel } from './customer-labels.js';
 import type { PageStateKind } from './screen-state.js';
 
 export type AlertConsoleUnsupported =
@@ -110,6 +111,21 @@ export function alertConsoleVisibleQualitySummary(vm: Pick<
     parts.push(`collection revision ${vm.collectionRevision}`);
   }
   return parts.length > 0 ? `${parts.join('; ')}.` : null;
+}
+
+/** Primary customer-language quality line; raw codes stay in {@link alertConsoleVisibleQualitySummary}. */
+export function alertConsoleCustomerQualitySummary(vm: Pick<
+  AlertConsoleVm,
+  'dataBound' | 'qualityReason' | 'freshness' | 'coverage'
+>): string | null {
+  if (!vm.dataBound) {
+    return null;
+  }
+  const parts = [`Alert evaluation: ${coverageLabel(vm.coverage)}.`, `Data: ${freshnessLabel(vm.freshness)}.`];
+  if (vm.qualityReason) {
+    parts.push(`${qualityReasonLabel(vm.qualityReason)}.`);
+  }
+  return parts.join(' ');
 }
 
 /**

@@ -17,13 +17,14 @@ export const HEALTH_OVERVIEW_PRESENTATION_STATES: readonly HealthOverviewPresent
   'normal',
   'source-unavailable',
   'unknown',
+  'no-data',
 ] as const;
 
 export const HEALTH_OVERVIEW_STATE_LABELS: Readonly<
   Record<HealthOverviewPresentationState, string>
 > = {
   loading: 'Loading',
-  empty: 'No monitoring data',
+  empty: 'Nothing in scope',
   partial: 'Partial evidence',
   stale: 'Stale data',
   'permission-restricted': 'Permission restricted',
@@ -34,6 +35,7 @@ export const HEALTH_OVERVIEW_STATE_LABELS: Readonly<
   normal: 'Data available',
   'source-unavailable': 'Source unavailable',
   unknown: 'Unknown',
+  'no-data': 'No data reported',
 };
 
 const baseEvidence = (
@@ -89,8 +91,8 @@ export const buildHealthOverviewStateCopy = (
     case 'empty':
       return {
         kind,
-        title: 'No monitoring data',
-        explanation: `No ${subject} rows are available in your authorized scope. This is not an outage.`,
+        title: 'Nothing in scope',
+        explanation: `The health source answered and no ${subject} rows exist in your authorized scope. This is an authoritative empty result, not an outage.`,
         nextAction: `Confirm that devices and hosts are onboarded and assigned to monitoring. ${recoveryNotInteractive}`,
         evidence,
         // No interactive Retry until Core handlers exist (#105).
@@ -188,6 +190,16 @@ export const buildHealthOverviewStateCopy = (
         title: 'Source unavailable',
         explanation: `Health evidence for ${subject} is not available from the server. No metrics, alerts or availability are shown in its place.`,
         nextAction: 'Sign in, or ask an administrator to confirm the health service is running for your tenant.',
+        evidence,
+        retryAvailable: false,
+        diagnosticAvailable: false,
+      };
+    case 'no-data':
+      return {
+        kind,
+        title: 'No data reported',
+        explanation: `The health source is connected but has no evidence for ${subject} yet. No data is not the same as down or healthy.`,
+        nextAction: `Confirm that devices and hosts are onboarded and that collection has started. ${recoveryNotInteractive}`,
         evidence,
         retryAvailable: false,
         diagnosticAvailable: false,

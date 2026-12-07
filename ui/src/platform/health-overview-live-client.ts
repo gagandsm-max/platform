@@ -13,7 +13,8 @@ import type {
 } from './health-overview/types.js';
 import { isDeviceDownFabrication } from './health-overview/types.js';
 import { healthGridPath, healthSummaryPath } from './health-overview-query-contract.js';
-import type { ScreenDataState } from './screen-state.js';
+import type { HealthBindingDataState } from './health-overview/types.js';
+import { classifyDataState } from './data-state-semantics.js';
 
 interface MeBody {
   authenticated?: unknown;
@@ -228,17 +229,23 @@ function rowsFromGrid(grid: GridBody): readonly HealthOverviewRowPlaceholder[] {
   return rows;
 }
 
-function dataStateFor(summary: SummaryBody, rowCount: number): ScreenDataState {
+function dataStateFor(summary: SummaryBody, rowCount: number): HealthBindingDataState {
   const coverage = typeof summary.dataQuality?.coverage === 'string'
     ? summary.dataQuality.coverage
     : 'NONE';
-  if (coverage === 'NONE' && rowCount === 0) {
-    return 'empty';
-  }
-  if (coverage === 'NONE') {
+  if (coverage === 'NONE' && rowCount > 0) {
     return 'partial';
   }
-  return 'normal';
+  const state = classifyDataState({
+    bound: true,
+    outcome: 'ok',
+    itemCount: rowCount,
+    coverage,
+    freshness: typeof summary.dataQuality?.freshness === 'string' ? summary.dataQuality.freshness : null,
+  });
+  return state === 'normal' || state === 'empty' || state === 'no-data' || state === 'stale' || state === 'partial'
+    ? state
+    : 'partial';
 }
 
 async function readGrid(session: MonitoringSession, path: string): Promise<GridBody | null> {

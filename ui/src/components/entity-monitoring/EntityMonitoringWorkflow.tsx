@@ -1,3 +1,4 @@
+import { codeLabel, freshnessLabel } from '../../platform/customer-labels';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   METRIC_SELECTOR_OPTIONS,
@@ -233,7 +234,7 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
                   {entity.displayName}
                 </button>
                 <code>{entity.entityId}</code>
-                <span data-lifecycle={entity.lifecycleState}>{entity.lifecycleState}</span>
+                <span data-lifecycle={entity.lifecycleState}>{codeLabel(entity.lifecycleState)}</span>
               </li>
             ))}
           </ul>
@@ -252,7 +253,7 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
             </div>
             <div>
               <dt>Lifecycle</dt>
-              <dd>{view.entityDetail.lifecycleState}</dd>
+              <dd>{codeLabel(view.entityDetail.lifecycleState)}</dd>
             </div>
             <div>
               <dt>Site</dt>
@@ -349,7 +350,8 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
       ) : null}
       {view.observation ? (
         <p data-freshness={view.dataFreshnessState} role="status">
-          Observation state {view.observationState}; freshness {view.freshness} ({view.dataFreshnessState}). Freshness is separate from device reachability and is never read as down.
+          Measurements: {codeLabel(view.observationState)}. Data: {freshnessLabel(view.freshness)}. How recent the data is says
+          nothing about whether the device is reachable, and is never read as down.
         </p>
       ) : null}
       {chartState && chartState.keys.length > 0 ? (

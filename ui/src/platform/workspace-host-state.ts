@@ -3,16 +3,15 @@
  * Integrating a backend capability does not imply Normal telemetry, freshness, or health.
  */
 
-import type { ScreenDataState } from './screen-state.js';
 import type { BackendCapabilityStatus } from './workspace-registry.js';
 
 /**
- * Foundation-only data-state selection when no live query/data-state provider is bound.
- * Never returns `normal` from capability status alone — including INTEGRATED.
+ * Data state when no live query/data-state provider is bound. An unbound provider is a
+ * source that is not connected, never an empty estate and never `normal` — including INTEGRATED.
  */
 export const foundationDataStateForCapability = (
   _capability: BackendCapabilityStatus,
-): Exclude<ScreenDataState, 'normal'> => 'empty';
+): 'source-unavailable' => 'source-unavailable';
 
 export const capabilityImpliesNormalDataState = (
   capability: BackendCapabilityStatus,

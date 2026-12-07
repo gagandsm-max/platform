@@ -1513,3 +1513,20 @@ kbd {
   margin-top: 0.4rem;
   color: var(--text-muted);
 }
+
+.technical-details {
+  margin-top: 0.4rem;
+  font-size: 0.82rem;
+  color: var(--text-muted, inherit);
+}
+
+.technical-details > summary {
+  cursor: pointer;
+  width: fit-content;
+}
+
+.technical-details > p {
+  margin: 0.35rem 0 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
+}

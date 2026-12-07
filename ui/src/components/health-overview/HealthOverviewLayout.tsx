@@ -1,3 +1,4 @@
+import { coverageLabel, freshnessLabel, qualityReasonLabel } from '../../platform/customer-labels';
 import React, { useMemo, useState } from 'react';
 import {
   ENTITY_EVIDENCE_STATUS_LABELS,
@@ -114,13 +115,22 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
         </p>
         {evidenceLabel ? <p data-evidence-label="true">{evidenceLabel}</p> : null}
         {qualityVisible ? (
-          <p data-testid="health-overview-evidence-quality">
-            Evidence quality reason: {qualityReason ?? 'UNSPECIFIED'}
-            ; coverage {coverage ?? 'UNSPECIFIED'}
-            ; freshness {freshness ?? 'UNSPECIFIED'}
-            ; semantic state {semanticState ?? 'UNSPECIFIED'}
-            . No Data and unavailable alert evidence are not Device Down.
-          </p>
+          <>
+            <p data-testid="health-overview-customer-quality">
+              Evidence coverage: {coverageLabel(coverage)}. Data: {freshnessLabel(freshness)}.
+              {qualityReason ? ` ${qualityReasonLabel(qualityReason)}.` : ''} No data and unavailable alert evidence
+              are never shown as a device being down.
+            </p>
+            <details className="technical-details">
+              <summary>Technical details</summary>
+              <p data-testid="health-overview-evidence-quality">
+                Evidence quality reason: {qualityReason ?? 'UNSPECIFIED'}
+                ; coverage {coverage ?? 'UNSPECIFIED'}
+                ; freshness {freshness ?? 'UNSPECIFIED'}
+                ; semantic state {semanticState ?? 'UNSPECIFIED'}
+              </p>
+            </details>
+          </>
         ) : null}
       </section>
 

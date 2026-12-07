@@ -12,7 +12,7 @@ import type {
   TelemetryFreshnessPresentation,
   CollectorHealthPresentation,
 } from './health-overview/types.js';
-import type { ScreenDataState } from './screen-state.js';
+import type { HealthBindingDataState } from './health-overview/types.js';
 
 const STATUSES = new Set<EntityEvidenceStatus>([
   'UNKNOWN',
@@ -29,15 +29,15 @@ const FRESHNESS = new Set<TelemetryFreshnessPresentation>([
 const COLLECTORS = new Set<CollectorHealthPresentation>([
   'unknown', 'healthy', 'degraded', 'unavailable', 'not-connected',
 ]);
-const DATA_STATES = new Set<ScreenDataState>([
+const DATA_STATES = new Set<HealthBindingDataState>([
   'loading', 'empty', 'partial', 'stale', 'permission-restricted',
-  'not-licensed', 'query-limited', 'error', 'monitoring-degraded', 'normal',
+  'not-licensed', 'query-limited', 'error', 'monitoring-degraded', 'normal', 'no-data',
 ]);
 
 export interface HealthOverviewBinding {
   evidenceClass: EvidenceClass;
   evidenceLabel: string;
-  dataState: ScreenDataState;
+  dataState: HealthBindingDataState;
   panels: readonly HealthOverviewPanelDescriptor[];
   rows: readonly HealthOverviewRowPlaceholder[];
   /** Authoritative OP-DAF-HLT data-quality reason when bound (e.g. ALERT_EVIDENCE_UNAVAILABLE). */
@@ -137,8 +137,8 @@ export function readHealthOverviewBinding(): HealthOverviewBinding | null {
   if (panels.some((panel) => panel === null) || rows.some((row) => row === null)) {
     return null;
   }
-  const dataState = DATA_STATES.has(holder.dataState as ScreenDataState)
-    ? holder.dataState as ScreenDataState
+  const dataState = DATA_STATES.has(holder.dataState as HealthBindingDataState)
+    ? holder.dataState as HealthBindingDataState
     : 'partial';
   const evidenceClass = holder.evidenceClass;
   return {

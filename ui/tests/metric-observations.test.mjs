@@ -456,7 +456,7 @@ test('semantic states, freshness and truncation remain distinct', () => {
   assert.equal(observationStateToPageKind('UNKNOWN'), 'unknown');
   assert.equal(observationStateToPageKind('STALE'), 'stale');
   assert.equal(observationStateToPageKind('MONITORING_DEGRADED'), 'monitoring-degraded');
-  assert.equal(observationStateToPageKind('NO_DATA'), 'empty');
+  assert.equal(observationStateToPageKind('NO_DATA'), 'no-data');
   assert.equal(observationStateToPageKind('SOURCE_UNAVAILABLE'), 'source-unavailable');
   const binding = completeBinding({
     metricId: 'system.cpu.utilization',

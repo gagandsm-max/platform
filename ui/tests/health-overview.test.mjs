@@ -225,14 +225,16 @@ test('unbound path without provider retains Source Unavailable', () => {
 });
 
 test('UI-009/UI-029 host chrome resolves unbound to source-unavailable, not foundation empty', () => {
-  assert.equal(foundationDataStateForCapability('PENDING_BACKEND'), 'empty');
+  // Lead decision 2026-12-07: the shared foundation state is also source-unavailable, never empty.
+  assert.equal(foundationDataStateForCapability('PENDING_BACKEND'), 'source-unavailable');
   assert.equal(resolveHealthOverviewHostDataState(undefined), 'source-unavailable');
   assert.equal(resolveHealthOverviewHostDataState('not-licensed'), 'not-licensed');
   assert.equal(resolveHealthOverviewHostDataState('normal'), 'normal');
-  assert.notEqual(
+  assert.equal(
     resolveHealthOverviewHostDataState(undefined),
     foundationDataStateForCapability('PENDING_BACKEND'),
   );
+  assert.notEqual(resolveHealthOverviewHostDataState(undefined), 'empty');
 });
 
 test('source-unavailable is polite status, not assertive alert', () => {

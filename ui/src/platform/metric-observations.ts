@@ -830,7 +830,7 @@ export function observationStateToPageKind(
   | 'unknown'
   | 'stale'
   | 'monitoring-degraded'
-  | 'empty'
+  | 'no-data'
   | 'source-unavailable' {
   switch (state) {
     case 'OK':
@@ -842,7 +842,7 @@ export function observationStateToPageKind(
     case 'MONITORING_DEGRADED':
       return 'monitoring-degraded';
     case 'NO_DATA':
-      return 'empty';
+      return 'no-data';
     case 'SOURCE_UNAVAILABLE':
       return 'source-unavailable';
     default: {

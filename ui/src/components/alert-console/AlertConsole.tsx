@@ -1,9 +1,11 @@
+import { codeLabel, freshnessLabel, qualityReasonLabel } from '../../platform/customer-labels';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { WorkspaceDefinition } from '../../platform/navigation';
 import type { AlertConsoleVm } from '../../platform/alert-console-vm';
 import {
   alertConsoleEmptyRowsMessage,
   alertConsoleVisibleQualitySummary,
+  alertConsoleCustomerQualitySummary,
   buildAlertConsoleVm,
 } from '../../platform/alert-console-vm';
 import { loadAlertDetail, type AlertDetailResult } from '../../platform/alert-console-live-client';
@@ -29,6 +31,7 @@ const STATE_TITLES: Partial<Record<PageStateKind, string>> = {
   error: 'Alerts could not be loaded',
   'source-unavailable': 'Alerts unavailable',
   'permission-restricted': 'Alerts restricted',
+  'session-expired': 'Session expired',
 };
 
 const humanize = (code: string): string =>
@@ -60,6 +63,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
 
   const pageKind = view.presentationState as PageStateKind;
   const visibleQuality = alertConsoleVisibleQualitySummary(view);
+  const customerQuality = alertConsoleCustomerQualitySummary(view);
   const [selectedAlertId, setSelectedAlertId] = useState<string | null>(null);
   const [detail, setDetail] = useState<AlertDetailResult | 'loading' | null>(null);
   const detailHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -132,14 +136,16 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
           {' '}Severity (impact) and confidence (strength of evidence) are shown separately.
           {' '}Incident correlation is {view.correlationAvailable ? 'available' : 'not available in this release'}.
         </p>
-        {visibleQuality ? (
-          <p
-            className="alert-console__evidence-quality"
-            role="status"
-            data-testid="alert-console-evidence-quality"
-          >
-            {visibleQuality}
+        {customerQuality ? (
+          <p className="alert-console__evidence-quality" role="status" data-testid="alert-console-customer-quality">
+            {customerQuality}
           </p>
+        ) : null}
+        {visibleQuality ? (
+          <details className="technical-details">
+            <summary>Technical details</summary>
+            <p data-testid="alert-console-evidence-quality">{visibleQuality}</p>
+          </details>
         ) : null}
       </header>
 
@@ -167,7 +173,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
           >
             {LIFECYCLE_OPTIONS.map((option) => (
               <option key={option || 'any'} value={option}>
-                {option === '' ? 'Any lifecycle' : option}
+                {option === '' ? 'Any lifecycle' : codeLabel(option)}
               </option>
             ))}
           </select>
@@ -182,7 +188,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
           >
             {SEVERITY_OPTIONS.map((option) => (
               <option key={option || 'any'} value={option}>
-                {option === '' ? 'Any severity' : option}
+                {option === '' ? 'Any severity' : codeLabel(option)}
               </option>
             ))}
           </select>
@@ -208,13 +214,13 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
             view.presentationState === 'empty'
               ? alertConsoleEmptyRowsMessage(view)
               : view.qualityReason
-                ? `${view.evidenceLabel} Reason: ${humanize(view.qualityReason)}.`
+                ? `${view.evidenceLabel} ${qualityReasonLabel(view.qualityReason)}.`
                 : view.evidenceLabel
           }
             evidence={[
               `Alert store: ${view.storeAvailable ? 'available' : 'not confirmed available'}`,
               `Rows that could not be read: ${view.discardedMalformedCount}`,
-              `Freshness: ${view.freshness ? humanize(view.freshness) : 'unknown'}`,
+              `Data: ${freshnessLabel(view.freshness)}`,
             ]}
         />
       ) : null}

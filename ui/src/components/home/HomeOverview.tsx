@@ -1,3 +1,4 @@
+import { coverageLabel, qualityReasonLabel } from '../../platform/customer-labels';
 import React, { useEffect, useState } from 'react';
 import { PageState } from '../PageState';
 import { loadHomeOverview, type HomeOverview as HomeOverviewModel } from '../../platform/home-overview-client';
@@ -85,7 +86,7 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({ session, onNavigateW
           {model.inventory.state === 'ready' ? (
             <p className="home-card__value">{model.inventory.total.toLocaleString()}</p>
           ) : (
-            <p className="home-card__unavailable" role="status">Unavailable — {model.inventory.reason}</p>
+            <p className="home-card__unavailable" role="status">Unavailable. {model.inventory.reason}</p>
           )}
           {inventory ? (
             <button type="button" className="home-card__link" onClick={() => onNavigatePrimary(inventory)}>
@@ -116,14 +117,14 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({ session, onNavigateW
               ) : null}
               {!model.alerts.evaluated ? (
                 <p className="home-card__note" data-alert-coverage={model.alerts.coverage ?? 'unknown'}>
-                  Alert evaluation coverage: {model.alerts.coverage ? humanize(model.alerts.coverage) : 'Unknown'}
-                  {model.alerts.reason ? ` (${humanize(model.alerts.reason)})` : ''}. Stored alerts are shown;
+                  Alert evaluation: {coverageLabel(model.alerts.coverage)}
+                  {model.alerts.reason ? ` (${qualityReasonLabel(model.alerts.reason)})` : ''}. Stored alerts are shown;
                   the absence of alerts is not a health signal.
                 </p>
               ) : null}
             </>
           ) : (
-            <p className="home-card__unavailable" role="status">Unavailable — {model.alerts.reason}</p>
+            <p className="home-card__unavailable" role="status">Unavailable. {model.alerts.reason}</p>
           )}
           {alerts ? (
             <button type="button" className="home-card__link" onClick={() => onNavigateWorkspace(alerts)}>
@@ -138,13 +139,13 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({ session, onNavigateW
             <>
               <p className="home-card__value home-card__value--text">{humanize(model.health.semanticState)}</p>
               <p className="home-card__note">
-                Evidence coverage: {humanize(model.health.coverage)}
-                {model.health.reason ? ` (${humanize(model.health.reason)})` : ''}.
+                Evidence coverage: {coverageLabel(model.health.coverage)}
+                {model.health.reason ? ` (${qualityReasonLabel(model.health.reason)})` : ''}.
                 {model.health.semanticState === 'NO_DATA' ? ' No data is not the same as down.' : ''}
               </p>
             </>
           ) : (
-            <p className="home-card__unavailable" role="status">Unavailable — {model.health.reason}</p>
+            <p className="home-card__unavailable" role="status">Unavailable. {model.health.reason}</p>
           )}
           <div className="home-card__links">
             {network ? (

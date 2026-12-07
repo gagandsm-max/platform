@@ -102,6 +102,7 @@ export const App: React.FC = () => {
   const [browserSession, setBrowserSession] = useState<BrowserSessionState>({ status: 'unavailable' });
   const [currentPrincipal, setCurrentPrincipal] = useState<CurrentPrincipalState>({ status: 'unavailable' });
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const injectedSession = useMemo(() => readMonitoringSession(), []);
   const browserTransport = useMemo(
     () => (
       browserSession.status === 'authenticated'
@@ -109,6 +110,7 @@ export const App: React.FC = () => {
         ? createBrowserMonitoringTransport(() => {
           setBrowserSession({ status: 'anonymous' });
           setCurrentPrincipal({ status: 'anonymous' });
+          setSessionNotice('Your session has expired. Sign in again to continue; nothing was changed.');
         })
         : null
     ),
@@ -272,7 +274,7 @@ export const App: React.FC = () => {
             workspace={routeResolution.workspace}
             access={FOUNDATION_ACCESS}
             onNavigate={(workspace) => navigateTo(workspace.path)}
-            monitoringSession={readMonitoringSession() ?? browserTransport}
+            monitoringSession={injectedSession ?? browserTransport}
           />
         ) : routeResolution.kind === 'primary' ? (
           <CategoryLanding
@@ -283,7 +285,7 @@ export const App: React.FC = () => {
             studioChildren={
               routeResolution.destination.id === 'studios' ? studioChildren : []
             }
-            monitoringSession={readMonitoringSession() ?? browserTransport}
+            monitoringSession={injectedSession ?? browserTransport}
           />
         ) : routeResolution.kind === 'permission-restricted' ? (
           <PageState
