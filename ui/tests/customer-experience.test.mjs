@@ -790,3 +790,20 @@ test('availability badge follows the evidence actually displayed and fails close
   assert.equal(workspaceAvailability({ liveSurface: true, capabilityPending: false, evidenceClass: fixture, displayedEvidenceClass: live }), 'fixture');
   assert.equal(workspaceAvailability({ liveSurface: false, capabilityPending: false, evidenceClass: live }), 'pending');
 });
+
+test('availability badge is neutral while the displayed evidence is still loading', () => {
+  assert.equal(workspaceAvailability({ liveSurface: true, capabilityPending: false, evidenceClass: 'LIVE_AUTHORIZED_CORE', displayLoading: true }), 'loading');
+  assert.equal(workspaceAvailability({ liveSurface: true, capabilityPending: false, evidenceClass: 'CONTROLLED_FIXTURE', displayLoading: true }), 'fixture');
+});
+
+test('home overview explains a concealed 404 as access or existence, not a retry', async () => {
+  const home = await loadHomeOverview({
+    evidenceClass: 'LIVE_AUTHORIZED_CORE',
+    transport: async (path) => (path === '/api/v1/me' ? me() : json({ code: 'RESOURCE_NOT_FOUND' }, 404)),
+  });
+  for (const source of [home.inventory, home.health]) {
+    assert.equal(source.state, 'unavailable');
+    assert.match(source.reason, /not available to your account/);
+    assert.doesNotMatch(source.reason, /Try again/);
+  }
+});

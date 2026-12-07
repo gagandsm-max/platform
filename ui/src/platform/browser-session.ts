@@ -151,9 +151,10 @@ export function createBrowserMonitoringTransport(
       }
       if (!isRead) {
         const csrf = readCsrfCookie();
-        if (csrf) {
-          headers['X-XSRF-TOKEN'] = csrf;
+        if (!csrf) {
+          throw new Error('CSRF token missing; sign in again before making changes');
         }
+        headers['X-XSRF-TOKEN'] = csrf;
       }
       const response = await fetch(`/browser${path}`, {
         method,

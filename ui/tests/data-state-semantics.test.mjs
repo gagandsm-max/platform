@@ -176,3 +176,15 @@ test('alert reads separate session expiry and permission restriction from generi
     }
   }
 });
+
+test('unknown or unevaluated coverage is never an authoritative empty result', () => {
+  for (const coverage of ['UNEVALUATED', 'SOMETHING_NEW']) {
+    assert.equal(classifyDataState({ bound: true, coverage, itemCount: 0 }), 'no-data', coverage);
+    assert.equal(classifyDataState({ bound: true, coverage, itemCount: 3 }), 'partial', coverage);
+  }
+  for (const coverage of ['FULL', 'COMPLETE']) {
+    assert.equal(classifyDataState({ bound: true, coverage, itemCount: 0 }), 'empty', coverage);
+    assert.equal(classifyDataState({ bound: true, coverage, itemCount: 3 }), 'normal', coverage);
+  }
+  assert.equal(classifyDataState({ bound: true, itemCount: 0 }), 'empty');
+});

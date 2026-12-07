@@ -183,6 +183,9 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     sourceUnavailable: isHealthOverview
       ? healthLoadState === 'failed' && !healthBinding
       : isAlertConsole && alertModel !== null && !(alertModel.dataBound && alertModel.storeAvailable),
+    displayLoading: isHealthOverview
+      ? healthLoadState === 'loading' && !healthBinding
+      : isAlertConsole && alertLoading && alertModel === null,
   });
 
   return (
@@ -213,6 +216,8 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
                   ? 'Sign-in required'
                   : availability === 'unavailable'
                     ? 'Source unavailable'
+                    : availability === 'loading'
+                      ? 'Loading'
                     : 'Not available in this release'}
           </span>
         </div>

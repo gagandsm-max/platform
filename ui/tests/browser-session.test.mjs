@@ -132,3 +132,22 @@ test('browser transport forwards mutation bodies with CSRF and refuses a body on
     globalThis.document = originalDocument;
   }
 });
+
+test('browser transport refuses a mutation when the CSRF token is missing', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalDocument = globalThis.document;
+  let called = 0;
+  globalThis.fetch = async () => {
+    called += 1;
+    return new Response('{}', { status: 200 });
+  };
+  globalThis.document = { cookie: 'other=1' };
+  try {
+    const session = createBrowserMonitoringTransport(() => undefined);
+    await assert.rejects(() => session.transport('/api/v1/tenants/t/discovery/requests', { method: 'POST', body: '{}' }), /CSRF/);
+    assert.equal(called, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.document = originalDocument;
+  }
+});

@@ -61,6 +61,9 @@ const OUTCOME_STATE: Readonly<Record<Exclude<ReadOutcome, 'ok'>, CustomerDataSta
   error: 'error',
 };
 
+/** Only these coverage values make a zero-item result an authoritative empty. */
+const COMPLETE_COVERAGE: ReadonlySet<string> = new Set(['FULL', 'COMPLETE']);
+
 export function classifyDataState(input: DataStateInput): CustomerDataState {
   if (input.loading) {
     return 'loading';
@@ -83,6 +86,9 @@ export function classifyDataState(input: DataStateInput): CustomerDataState {
   }
   if (input.coverage === 'NONE') {
     return 'no-data';
+  }
+  if (input.coverage != null && !COMPLETE_COVERAGE.has(input.coverage)) {
+    return input.itemCount === 0 ? 'no-data' : 'partial';
   }
   if (input.measured === 'zero') {
     return 'measured-zero';

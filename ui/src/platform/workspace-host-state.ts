@@ -66,7 +66,7 @@ export const nextWorkspaceTabIndex = (
   return boundedCurrent;
 };
 
-export type WorkspaceAvailability = 'live' | 'fixture' | 'sign-in' | 'pending' | 'unavailable';
+export type WorkspaceAvailability = 'live' | 'fixture' | 'sign-in' | 'pending' | 'unavailable' | 'loading';
 
 type AvailabilityEvidenceClass = 'CONTROLLED_FIXTURE' | 'LIVE_AUTHORIZED_CORE';
 
@@ -80,6 +80,7 @@ export const workspaceAvailability = (input: {
   readonly evidenceClass: AvailabilityEvidenceClass | null;
   readonly displayedEvidenceClass?: AvailabilityEvidenceClass | null;
   readonly sourceUnavailable?: boolean;
+  readonly displayLoading?: boolean;
 }): WorkspaceAvailability => {
   if (!input.liveSurface) {
     return 'pending';
@@ -90,5 +91,8 @@ export const workspaceAvailability = (input: {
   if (input.evidenceClass !== 'LIVE_AUTHORIZED_CORE' || input.displayedEvidenceClass === 'CONTROLLED_FIXTURE') {
     return 'fixture';
   }
-  return input.sourceUnavailable ? 'unavailable' : 'live';
+  if (input.sourceUnavailable) {
+    return 'unavailable';
+  }
+  return input.displayLoading ? 'loading' : 'live';
 };

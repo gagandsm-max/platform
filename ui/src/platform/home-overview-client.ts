@@ -92,6 +92,7 @@ async function readTenantScopes(session: MonitoringSession): Promise<readonly st
 function unavailableReason(source: string, status: number): string {
   if (status === 401) return 'Your session has expired. Sign in again to see this.';
   if (status === 403) return `Your role does not include access to ${source.toLowerCase()}.`;
+  if (status === 404) return `${source} is not available to your account, or could not be found.`;
   return `${source} could not be reached. Try again shortly.`;
 }
 
