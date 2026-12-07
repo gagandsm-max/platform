@@ -88,6 +88,21 @@ if [[ "${PREPARATION_ONLY}" != "1" ]]; then
   require_cmd docker
 fi
 
+# runtime_owner cleanup only accounts for resources labelled with the admitted project,
+# so supervised direct helpers carry that label from creation; legacy runs are unchanged.
+DOCKER_OWNER_LABELS=()
+if [[ -n "${PLATFORM_RUNTIME_CONTEXT+set}" ]]; then
+  RUNTIME_PROJECT="$(python3 -c '
+import json, os, re, sys
+context = json.loads(os.environ["PLATFORM_RUNTIME_CONTEXT"])
+project = context.get("project") if isinstance(context, dict) else None
+if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project) or project != os.environ.get("COMPOSE_PROJECT_NAME"):
+    sys.exit(1)
+print(project)
+' 2>/dev/null)" || { err "inherited runtime context is invalid or does not match COMPOSE_PROJECT_NAME"; exit 1; }
+  DOCKER_OWNER_LABELS=(--label "com.docker.compose.project=${RUNTIME_PROJECT}")
+fi
+
 
 injected_fail() {
   local point="$1"
@@ -227,7 +242,7 @@ openssl_cert_fp_norm() {
 run_keytool() {
   local workdir="$1"
   shift
-  docker run --rm \
+  docker run --rm "${DOCKER_OWNER_LABELS[@]}" \
     -u "$(id -u):$(id -g)" \
     -v "${workdir}:/certs" \
     -w /certs \
@@ -572,7 +587,7 @@ verify_readers_match_backup() {
         return 1
       }
     else
-      docker run --rm \
+      docker run --rm "${DOCKER_OWNER_LABELS[@]}" \
         -v "${bak}/${expected}:/a:ro" \
         -v "${READERS_DIR}/${expected}:/b:ro" \
         alpine:3.20 \
@@ -639,7 +654,7 @@ restore_readers_from_backup() {
     if [[ "${PREPARATION_ONLY}" == "1" ]]; then
       printf 'x' >> "${READERS_DIR}/core/ca.crt" || true
     else
-      docker run --rm -v "${READERS_DIR}:/r" alpine:3.20 \
+      docker run --rm "${DOCKER_OWNER_LABELS[@]}" -v "${READERS_DIR}:/r" alpine:3.20 \
         sh -c 'printf x >> /r/core/ca.crt' >/dev/null 2>&1 || true
     fi
   fi
@@ -648,7 +663,7 @@ restore_readers_from_backup() {
     if [[ "${PREPARATION_ONLY}" == "1" ]]; then
       rm -f "${READERS_DIR}/core/core-truststore.p12" || true
     else
-      docker run --rm -v "${READERS_DIR}:/r" alpine:3.20 \
+      docker run --rm "${DOCKER_OWNER_LABELS[@]}" -v "${READERS_DIR}:/r" alpine:3.20 \
         rm -f /r/core/core-truststore.p12 >/dev/null 2>&1 || true
     fi
   fi
@@ -724,7 +739,7 @@ cmp_reader_to_canonical() {
     cmp -s "${canonical}" "${reader}"
     return $?
   fi
-  docker run --rm     -v "${canonical}:/canonical:ro"     -v "${reader}:/reader:ro"     alpine:3.20     cmp -s /canonical /reader
+  docker run --rm "${DOCKER_OWNER_LABELS[@]}"     -v "${canonical}:/canonical:ro"     -v "${reader}:/reader:ro"     alpine:3.20     cmp -s /canonical /reader
 }
 
 docker_copy_tree() {
@@ -735,13 +750,13 @@ docker_copy_tree() {
     return 0
   fi
   if [[ "${as_host}" == "1" ]]; then
-    docker run --rm \
+    docker run --rm "${DOCKER_OWNER_LABELS[@]}" \
       -v "${src}:/src:ro" \
       -v "${dest}:/dest" \
       alpine:3.20 \
       sh -c "cp -a /src/. /dest/ && chown -R $(id -u):$(id -g) /dest" || return 1
   else
-    docker run --rm \
+    docker run --rm "${DOCKER_OWNER_LABELS[@]}" \
       -v "${src}:/src:ro" \
       -v "${dest}:/dest" \
       alpine:3.20 \
@@ -760,7 +775,7 @@ docker_publish_readers_from() {
     cp -a "${src}/." "${READERS_DIR}/" || return 1
     return 0
   fi
-  docker run --rm \
+  docker run --rm "${DOCKER_OWNER_LABELS[@]}" \
     -v "${src}:/stage:ro" \
     -v "${CERT_DIR}:/certs" \
     alpine:3.20 \
@@ -880,7 +895,7 @@ sync_reader_projections() {
       err "reader projection refresh failed; no prior usable projections existed"
     fi
     if [[ -n "${retired}" && -d "${retired}" ]]; then
-      docker run --rm -v "$(dirname "${retired}"):/parent" alpine:3.20 rm -rf "/parent/$(basename "${retired}")" >/dev/null 2>&1 || rm -rf "${retired}" || true
+      docker run --rm "${DOCKER_OWNER_LABELS[@]}" -v "$(dirname "${retired}"):/parent" alpine:3.20 rm -rf "/parent/$(basename "${retired}")" >/dev/null 2>&1 || rm -rf "${retired}" || true
     fi
     if (( readers_restore_ok == 1 )); then
       [[ -n "${bak}" ]] && rm -rf "${bak}"
@@ -891,7 +906,7 @@ sync_reader_projections() {
   fi
 
   if [[ -n "${retired}" && -d "${retired}" ]]; then
-    docker run --rm -v "$(dirname "${retired}"):/parent" alpine:3.20 rm -rf "/parent/$(basename "${retired}")" >/dev/null 2>&1 || rm -rf "${retired}" || true
+    docker run --rm "${DOCKER_OWNER_LABELS[@]}" -v "$(dirname "${retired}"):/parent" alpine:3.20 rm -rf "/parent/$(basename "${retired}")" >/dev/null 2>&1 || rm -rf "${retired}" || true
   fi
   [[ -n "${bak}" ]] && rm -rf "${bak}"
   [[ -n "${tmp}" ]] && rm -rf "${tmp}"
