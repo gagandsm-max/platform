@@ -4,9 +4,9 @@
 // WebSocket (Node >= 22). No extra dependencies. The CI UI job (node:20-alpine) does not run this suite.
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync, readdirSync } from 'node:fs';
 import { join, dirname, extname, normalize } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -491,6 +491,15 @@ const tests = [
     }
   }],
 ];
+
+// Feature suites: tests/browser/suites/*.mjs default-export (helpers) => [[name, run], ...].
+const suitesDir = join(here, 'suites');
+const helpers = { assert, open, waitFor, evaluate, text, clickText, fill, pressKey, shot, send, sleep, contrastOf, consoleErrors, FIXTURE, BFF, UUID };
+if (existsSync(suitesDir)) {
+  for (const file of readdirSync(suitesDir).filter((f) => f.endsWith('.mjs')).sort()) {
+    tests.push(...(await import(pathToFileURL(join(suitesDir, file)).href)).default(helpers));
+  }
+}
 
 const results = [];
 for (const [name, run] of tests) {

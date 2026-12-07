@@ -95,6 +95,11 @@
     if (mode === 'slow') await delay(900);
     if (mode === 'manypages' && p.endsWith('/onboarding/candidates')) await delay(500);
     if (mode === 'slowdecide' && p.endsWith(':decide')) await delay(1200);
+    // Feature fixture shims register extra routes: (globalThis.__fixtureExtraRoutes ||= []).push((url, init, ctx) => Response | null).
+    for (const route of globalThis.__fixtureExtraRoutes || []) {
+      const extra = await route(url, init, { T, E, json, calls, mode, delay, now: '2026-12-07T08:00:00Z' });
+      if (extra) return extra;
+    }
     const provisioned = provisioningRoute(url, init);
     if (provisioned) return provisioned;
     if (p === '/api/v1/me') return json({ authenticated: true, subjectId: '018f0e0a-0000-7000-8000-0000000000aa', tenantScopes: [T] });
