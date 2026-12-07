@@ -121,6 +121,21 @@ async function shot(name) {
   writeFileSync(join(shotDir, `${name}.png`), Buffer.from(r.result.data, 'base64'));
 }
 
+const fill = (selector, value) => evaluate(`(() => {
+  const el = document.querySelector(${JSON.stringify(selector)});
+  if (!el) throw new Error('no ' + ${JSON.stringify(selector)});
+  const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : el.tagName === 'SELECT' ? HTMLSelectElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(value)});
+  el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+  return true;
+})()`);
+const pressKey = async (key, keyCode) => {
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', key, code: key, windowsVirtualKeyCode: keyCode });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', key, code: key, windowsVirtualKeyCode: keyCode });
+};
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AWAITING_PREFLIGHT = 'Approved. Monitoring setup is waiting for pre-activation checks; this device is not yet actively monitored.';
+
 const FIXTURE = { shims: 'fixture-data,fixture-session' };
 const BFF = (bff, extra = {}) => ({ shims: 'fixture-data,bff-stub', bff, ...extra });
 
@@ -190,7 +205,7 @@ const tests = [
     await shot('b03-unbound-workspace-source-unavailable');
   }],
   ['without a session no workspace presents an empty estate', async () => {
-    for (const route of ['/alert-console', '/network-health-overview', '/inventory', '/executive-cio-overview']) {
+    for (const route of ['/alert-console', '/network-health-overview', '/inventory', '/executive-cio-overview', '/provisioning']) {
       await open({ shims: '', route });
       await waitFor('document.querySelector(".page-state, [data-presentation-state]")', `state for ${route}`);
       const states = await evaluate('[...document.querySelectorAll(".page-state, [data-presentation-state]")].map((e) => e.className + " " + (e.dataset.presentationState || ""))');
@@ -226,6 +241,124 @@ const tests = [
     const log = await evaluate('globalThis.__bffLog.logout');
     assert.deepEqual(log, [{ method: 'POST', csrf: 'browser-test-csrf' }]);
     assert.ok(await evaluate('[...document.querySelectorAll("button")].some((b) => b.textContent.trim() === "Sign out")'));
+  }],
+  ['provisioning review: approve requires a reason and reports awaiting preflight, never active', async () => {
+    await open({ ...FIXTURE, route: '/provisioning' });
+    await waitFor('document.querySelector(".provisioning__row-link")', 'candidate rows');
+    assert.match(await text(), /Controlled fixture — not live product telemetry/);
+    assert.equal(await evaluate('document.querySelector(".workspace-header .status-pill").innerText.trim()'), 'Partially available');
+    await clickText('.provisioning__row-link', 'edge-sw-9');
+    await waitFor('document.querySelector("input[name=provisioning-decision]")', 'decision choices');
+    assert.deepEqual(await evaluate('[...document.querySelectorAll("input[name=provisioning-decision]")].map((i) => i.value)'), ['APPROVE', 'UNMANAGED', 'REJECT', 'EXCLUDE']);
+    await evaluate('document.querySelector("input[name=provisioning-decision][value=APPROVE]").click()');
+    await clickText('button', 'Record decision');
+    await waitFor('document.getElementById("provisioning-decision-reason-error")', 'reason required error');
+    assert.equal(await evaluate('document.activeElement?.id'), 'provisioning-decision-reason');
+    assert.equal(await evaluate('globalThis.__fixtureCalls.provisioning.decide.length'), 0);
+    await shot('p01-review-reason-required');
+    await fill('#provisioning-decision-reason', 'Known access switch in lab rack 4');
+    await clickText('button', 'Record decision');
+    await waitFor('document.querySelector("[data-testid=provisioning-decision-result]")', 'decision result');
+    assert.equal(await evaluate('document.querySelector("[data-testid=provisioning-decision-result] p").innerText.trim()'), AWAITING_PREFLIGHT);
+    assert.equal(await evaluate('document.activeElement?.dataset?.testid'), 'provisioning-decision-result');
+    const [sent] = await evaluate('globalThis.__fixtureCalls.provisioning.decide');
+    assert.equal(sent.ifMatch, '"1"');
+    assert.match(sent.idempotencyKey, UUID);
+    assert.deepEqual(sent.body, { decision: 'APPROVE', expectedRevision: 1, reason: 'Known access switch in lab rack 4' });
+    await waitFor('document.querySelector(".provisioning__facts dd[data-lifecycle]")?.dataset.lifecycle === "PROVISIONING"', 'server state re-read');
+    const column = await evaluate('document.querySelector("section[aria-labelledby=provisioning-candidate-heading]").innerText');
+    assert.doesNotMatch(column, /\bActive\b/);
+    assert.match(column, /not yet actively monitored/);
+    await shot('p02-review-approved-awaiting-preflight');
+  }],
+  ['provisioning review: identity conflict blocks approval with an explanation', async () => {
+    await open({ ...FIXTURE, route: '/provisioning' });
+    await waitFor('document.querySelector(".provisioning__row-link")', 'candidate rows');
+    await clickText('.provisioning__row-link', 'branch-fw-2');
+    await waitFor('document.querySelector("input[name=provisioning-decision]")', 'decision choices');
+    assert.deepEqual(await evaluate('[...document.querySelectorAll("input[name=provisioning-decision]")].map((i) => i.value)'), ['UNMANAGED', 'REJECT', 'EXCLUDE']);
+    assert.match(await evaluate('document.querySelector("[data-testid=provisioning-decision-note]").innerText'), /identity conflict is reconciled/);
+  }],
+  ['provisioning review: a stale revision shows reload guidance and reload re-reads the candidate', async () => {
+    await open({ ...FIXTURE, route: '/provisioning', mode: 'stale' });
+    await waitFor('document.querySelector(".provisioning__row-link")', 'candidate rows');
+    await clickText('.provisioning__row-link', 'edge-sw-9');
+    await waitFor('document.querySelector("input[name=provisioning-decision]")', 'decision choices');
+    await evaluate('document.querySelector("input[name=provisioning-decision][value=REJECT]").click()');
+    await fill('#provisioning-decision-reason', 'Not ours');
+    await clickText('button', 'Record decision');
+    await waitFor('document.querySelector("[data-testid=provisioning-decision-failure]")', 'stale failure');
+    const notice = await evaluate('document.querySelector("[data-testid=provisioning-decision-failure]").innerText');
+    assert.match(notice, /This candidate changed since you opened it\. Reload to see the latest before deciding\./);
+    assert.doesNotMatch(notice.split('Technical details')[0], /STALE_VERSION|409/);
+    assert.equal(await evaluate('document.activeElement?.dataset?.testid'), 'provisioning-decision-failure');
+    await shot('p03-review-stale-reload');
+    const detailPath = '/api/v1/tenants/018f0e0a-0000-7000-8000-0000000000a1/onboarding/candidates/018f0e0a-0000-7000-8000-0000000000b1';
+    const before = await evaluate(`globalThis.__fixtureCalls.byPath[${JSON.stringify(detailPath)}]`);
+    await clickText('button', 'Reload candidate');
+    await waitFor(`globalThis.__fixtureCalls.byPath[${JSON.stringify(detailPath)}] > ${before}`, 'candidate re-read');
+    await waitFor('!document.querySelector("[data-testid=provisioning-decision-failure]")', 'failure cleared');
+  }],
+  ['provisioning discovery: deferred placement is accepted and waiting for a Sensor, not running', async () => {
+    await open({ ...FIXTURE, route: '/provisioning' });
+    await waitFor('document.querySelector("[role=tab]")', 'tabs');
+    await clickText('[role=tab]', 'Discovery');
+    await waitFor('document.body.innerText.includes("Lab sweep (fixture)")', 'discovery list');
+    await clickText('button', 'New discovery');
+    await waitFor('document.activeElement?.id === "provisioning-discovery-form-heading"', 'focus on form heading');
+    await waitFor('!document.body.innerText.includes("Loading credential profiles")', 'profiles loaded');
+    await fill('#provisioning-discovery-name', 'Branch 12 sweep');
+    await fill('#provisioning-discovery-targets', '192.0.2.0/29\n192.0.2.20');
+    await clickText('button', 'Start discovery');
+    await waitFor('document.querySelector("[data-testid=provisioning-discovery-outcome]")', 'submit outcome');
+    const outcome = await evaluate('document.querySelector("[data-testid=provisioning-discovery-outcome] p").innerText');
+    assert.match(outcome, /^Accepted, waiting for an eligible Sensor/);
+    assert.doesNotMatch(outcome, /running|completed/i);
+    assert.equal(await evaluate('document.activeElement?.dataset?.testid'), 'provisioning-discovery-outcome');
+    const [sent] = await evaluate('globalThis.__fixtureCalls.provisioning.discovery');
+    assert.match(sent.idempotencyKey, UUID);
+    assert.deepEqual(sent.body, { name: 'Branch 12 sweep', targets: ['192.0.2.0/29', '192.0.2.20'], requestedMethods: ['ICMP'] });
+    await waitFor('document.querySelector("[data-testid=provisioning-discovery-status]")?.innerText === "Accepted, waiting for an eligible Sensor"', 'request detail status');
+    assert.doesNotMatch(await evaluate('document.querySelector("tr[data-status=PENDING]").innerText'), /Running|Completed/);
+    await shot('p04-discovery-waiting-for-sensor');
+  }],
+  ['provisioning credential profile create sends secrets once and never shows them again', async () => {
+    await open({ ...FIXTURE, route: '/provisioning' });
+    await waitFor('document.querySelector("[role=tab]")', 'tabs');
+    await clickText('[role=tab]', 'Credential profiles');
+    await waitFor('document.body.innerText.includes("Core SNMPv3 (fixture)")', 'profile list');
+    await clickText('button', 'New credential profile');
+    await waitFor('document.activeElement?.id === "provisioning-credential-form-heading"', 'focus on form heading');
+    await fill('#provisioning-credential-name', 'Branch SNMPv3');
+    await fill('#provisioning-credential-sensors', 'fixture-sensor-1');
+    await fill('#provisioning-credential-username', 'branch-ops');
+    await fill('#provisioning-credential-auth-secret', 'fixture-auth-pass');
+    await fill('#provisioning-credential-privacy-secret', 'fixture-priv-pass');
+    await shot('p06-credential-create-form');
+    await clickText('button', 'Create profile');
+    await waitFor('document.querySelector("[data-testid=provisioning-credential-outcome]")', 'create outcome');
+    assert.match(await evaluate('document.querySelector("[data-testid=provisioning-credential-outcome] p").innerText'), /cannot be shown again/);
+    assert.equal(await evaluate('document.activeElement?.dataset?.testid'), 'provisioning-credential-outcome');
+    assert.equal(await evaluate('globalThis.__fixtureCalls.provisioning.lastCredentialSecretSent'), true);
+    assert.equal(await evaluate('[...document.querySelectorAll("input")].some((i) => /fixture-(auth|priv)-pass/.test(i.value))'), false);
+    assert.doesNotMatch(await evaluate('document.documentElement.outerHTML'), /fixture-(auth|priv)-pass/);
+    await waitFor('document.body.innerText.includes("Branch SNMPv3")', 'list refreshed');
+    await shot('p07-credential-created');
+  }],
+  ['provisioning recurring monitoring is source-unavailable, not empty, and tabs follow the keyboard', async () => {
+    await open({ ...FIXTURE, route: '/provisioning' });
+    await waitFor('document.querySelector("[role=tab][aria-selected=true]")', 'tabs');
+    await evaluate('document.getElementById("provisioning-tab-review").focus()');
+    await pressKey('ArrowLeft', 37);
+    await waitFor('document.activeElement?.id === "provisioning-tab-recurring"', 'keyboard moved to last tab');
+    assert.equal(await evaluate('document.getElementById("provisioning-tab-recurring").getAttribute("aria-selected")'), 'true');
+    await waitFor('document.querySelector("[data-testid=provisioning-recurring] .page-state--source-unavailable")', 'source-unavailable');
+    assert.equal(await evaluate('document.querySelectorAll("#provisioning-panel-recurring .page-state--empty").length'), 0);
+    const panel = await evaluate('document.getElementById("provisioning-panel-recurring").innerText');
+    assert.match(panel, /not available yet/);
+    assert.doesNotMatch(panel.split('Technical details')[0], /SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE/);
+    assert.equal(await evaluate('document.querySelectorAll("#provisioning-panel-recurring form, #provisioning-panel-recurring input").length'), 0);
+    await shot('p05-recurring-source-unavailable');
   }],
   ['header uses the contrast-correct AmrudAi mark in each theme', async () => {
     for (const [theme, src] of [['dark', '/brand/amrud_mark_on_dark.png'], ['light', '/brand/amrud_mark_on_light.png']]) {

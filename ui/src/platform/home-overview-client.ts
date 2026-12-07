@@ -73,7 +73,7 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
-async function readTenantScopes(session: MonitoringSession): Promise<readonly string[]> {
+export async function readTenantScopes(session: MonitoringSession): Promise<readonly string[]> {
   try {
     const response = await session.transport('/api/v1/me', { method: 'GET' });
     if (!response.ok) {

@@ -2,6 +2,7 @@ import React from 'react';
 import { PageState } from './PageState';
 import { EntityMonitoringWorkflow } from './entity-monitoring/EntityMonitoringWorkflow';
 import { HomeOverview } from './home/HomeOverview';
+import { ProvisioningWorkflow } from './provisioning/ProvisioningWorkflow';
 import {
   AccessContext,
   PrimaryNavDestination,
@@ -28,7 +29,7 @@ interface CategoryLandingProps {
  * Generic landing for Platform_09 §2.1 primary/application navigation destinations.
  * Not one of the §5 workspaces unless Mother Reference explicitly equates them.
  * Inventory mounts the existing EntityMonitoringWorkflow and Home mounts the live
- * HomeOverview when an authenticated session is present.
+ * HomeOverview when an authenticated session is present; Provisioning mounts ProvisioningWorkflow.
  */
 export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   destination,
@@ -43,8 +44,11 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   const inventorySession = destination.id === 'inventory' ? monitoringSession : null;
   const bindInventory = inventorySession != null;
   const homeSession = destination.id === 'home' ? monitoringSession : null;
-  const needsSignIn = (destination.id === 'home' || destination.id === 'inventory') && monitoringSession == null;
-  const capabilityPending = destination.backendCapability === 'PENDING_BACKEND' && homeSession == null && !needsSignIn;
+  const provisioningSession = destination.id === 'provisioning' ? monitoringSession : null;
+  const sessionBound = destination.id === 'home' || destination.id === 'inventory' || destination.id === 'provisioning';
+  const needsSignIn = sessionBound && monitoringSession == null;
+  const capabilityPending = destination.backendCapability === 'PENDING_BACKEND'
+    && homeSession == null && provisioningSession == null && !needsSignIn;
 
   return (
     <div
@@ -63,10 +67,16 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
         </div>
         <div className="workspace-header__badges">
           <span
-            className={capabilityPending || needsSignIn ? 'status-pill status-pill--pending' : 'status-pill status-pill--ready'}
+            className={capabilityPending || needsSignIn || provisioningSession ? 'status-pill status-pill--pending' : 'status-pill status-pill--ready'}
             data-capability={destination.backendCapability}
           >
-            {needsSignIn ? 'Sign-in required' : capabilityPending ? 'Not available in this release' : 'Available'}
+            {needsSignIn
+              ? 'Sign-in required'
+              : capabilityPending
+                ? 'Not available in this release'
+                : provisioningSession
+                  ? 'Partially available'
+                  : 'Available'}
           </span>
         </div>
       </header>
@@ -124,18 +134,24 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
             onNavigateWorkspace={onNavigateWorkspace}
             onNavigatePrimary={onNavigatePrimary}
           />
+        ) : provisioningSession ? (
+          <ProvisioningWorkflow session={provisioningSession} />
         ) : (
           <PageState
             kind="source-unavailable"
             title={
-              destination.id === 'inventory' || destination.id === 'home'
-                ? 'Sign in to see your estate'
-                : `${destination.label} is not available in this release`
+              destination.id === 'provisioning'
+                ? 'Sign in to review and discover devices'
+                : destination.id === 'inventory' || destination.id === 'home'
+                  ? 'Sign in to see your estate'
+                  : `${destination.label} is not available in this release`
             }
             message={
-              destination.id === 'inventory' || destination.id === 'home'
-                ? 'Monitored entities, alerts and health are read live for your tenant after you sign in. Nothing is shown in their place.'
-                : `${destination.label} is planned but not yet connected. No data is shown in its place.`
+              destination.id === 'provisioning'
+                ? 'Onboarding candidates, discovery requests and credential profiles are read live for your tenant after you sign in. Nothing is shown in their place.'
+                : destination.id === 'inventory' || destination.id === 'home'
+                  ? 'Monitored entities, alerts and health are read live for your tenant after you sign in. Nothing is shown in their place.'
+                  : `${destination.label} is planned but not yet connected. No data is shown in its place.`
             }
             evidence={related.length > 0 ? ['Workspaces listed above open where they are available.'] : undefined}
           />
