@@ -2,6 +2,7 @@ import { DATA_STATE_COPY, CUSTOMER_DATA_STATES, type CustomerDataState } from '.
 import React, { useEffect, useMemo, useState } from 'react';
 import { PageState } from './PageState';
 import { AlertConsole } from './alert-console/AlertConsole';
+import { AlertPolicyWorkflow, type PolicySurfaceAvailability } from './alert-policy/AlertPolicyWorkflow';
 import { EntityMonitoringWorkflow } from './entity-monitoring/EntityMonitoringWorkflow';
 import { InfrastructureHealthOverview } from './health-overview/InfrastructureHealthOverview';
 import { NetworkHealthOverview } from './health-overview/NetworkHealthOverview';
@@ -86,6 +87,9 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
   const capabilityPending = workspace.backendCapability === 'PENDING_BACKEND';
   const isHealthOverview = workspace.id === 'ui-009' || workspace.id === 'ui-029';
   const isAlertConsole = workspace.id === 'ui-055';
+  // Platform_09 UI-059: Alert Policy authoring lives on the Policies tab of False Alert Qualification.
+  const isPolicyTab = workspace.id === 'ui-059' && activeTabLabel === 'Policies';
+  const [policyAvailability, setPolicyAvailability] = useState<PolicySurfaceAvailability>('loading');
   const [liveHealthBinding, setLiveHealthBinding] = useState<HealthOverviewBinding | null>(null);
   const [healthLoadState, setHealthLoadState] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
   const [alertModel, setAlertModel] = useState<AlertConsoleVm | null>(null);
@@ -176,16 +180,20 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
         : (alertModel?.presentationState ?? (dataState ?? foundationDataStateForCapability(workspace.backendCapability))))
       : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
   const availability = workspaceAvailability({
-    liveSurface: isHealthOverview || isAlertConsole || workspace.id === 'ui-010',
+    liveSurface: isHealthOverview || isAlertConsole || workspace.id === 'ui-010' || isPolicyTab,
     capabilityPending,
     evidenceClass: monitoringSession?.evidenceClass ?? null,
     displayedEvidenceClass: isHealthOverview ? (healthBinding?.evidenceClass ?? null) : undefined,
     sourceUnavailable: isHealthOverview
       ? healthLoadState === 'failed' && !healthBinding
-      : isAlertConsole && alertModel !== null && !(alertModel.dataBound && alertModel.storeAvailable),
+      : isPolicyTab
+        ? policyAvailability === 'unavailable'
+        : isAlertConsole && alertModel !== null && !(alertModel.dataBound && alertModel.storeAvailable),
     displayLoading: isHealthOverview
       ? (healthLoadState === 'idle' || healthLoadState === 'loading') && !healthBinding
-      : isAlertConsole && alertLoading && alertModel === null,
+      : isPolicyTab
+        ? policyAvailability === 'loading'
+        : isAlertConsole && alertLoading && alertModel === null,
   });
 
   return (
@@ -345,6 +353,8 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             onApplyFilters={(next) => setAlertFilters(next)}
             session={monitoringSession}
           />
+        ) : isPolicyTab ? (
+          <AlertPolicyWorkflow session={monitoringSession} onAvailability={setPolicyAvailability} />
         ) : (
           <PageState
             kind={dataState ? resolvedDataState : 'source-unavailable'}
