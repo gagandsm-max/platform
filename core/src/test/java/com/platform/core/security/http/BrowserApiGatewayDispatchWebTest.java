@@ -82,6 +82,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * GW-TEST-001: actual BrowserApiGatewayFilter dispatch through Spring Security,
  * HandlerExceptionResolver, ApiExceptionHandler and CorrelationIdFilter.
  */
+@Import(CredentialProfileController.class)
 @SpringBootTest(classes = BrowserApiGatewayDispatchWebTest.TestApplication.class)
 @AutoConfigureMockMvc
 @TestPropertySource(properties = {
@@ -282,7 +283,6 @@ class BrowserApiGatewayDispatchWebTest {
             CorrelationIdFilter.class,
             TenantController.class,
             MeController.class,
-            CredentialProfileController.class,
             SecurityBeans.class
     })
     static class TestApplication {
