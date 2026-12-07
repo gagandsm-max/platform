@@ -46,3 +46,10 @@ END;
 $$;
 CREATE TRIGGER trg_sensor_poll_lease_transition BEFORE INSERT OR UPDATE ON platform.sensor_poll_execution_lease
  FOR EACH ROW EXECUTE FUNCTION platform.enforce_sensor_poll_lease_transition();
+-- Recurring lease-bound credential USE has a distinct audit action. Preserve all
+-- admitted V026 actions; do not rewrite the frozen credential migration.
+ALTER TABLE platform.credential_profile_audit
+ DROP CONSTRAINT credential_profile_audit_action_check;
+ALTER TABLE platform.credential_profile_audit
+ ADD CONSTRAINT credential_profile_audit_action_check
+ CHECK(action IN ('CREATE','ROTATE','REVOKE','RESOLVE_DISCOVERY','RESOLVE_RECURRING'));
