@@ -1,0 +1,130 @@
+/**
+ * Chart geometry for metric observation series. Plots measured values only:
+ * missing samples are skipped (never interpolated to zero) and Counter64 series are
+ * converted to per-second rates with exact BigInt deltas; a decreasing counter is a
+ * reset/wrap and starts a new path segment instead of producing a negative rate.
+ */
+
+import { isExactCounter64Decimal, type MetricObservationItem, type MetricValueKind } from './metric-observations.js';
+
+export interface ChartPoint {
+  readonly x: number;
+  readonly y: number;
+  readonly value: number;
+  readonly timestamp: string;
+  /** True when the line must not connect this point to the previous one. */
+  readonly gapBefore: boolean;
+}
+
+export type MetricChart =
+  | { readonly kind: 'insufficient'; readonly plottable: number }
+  | {
+      readonly kind: 'series';
+      readonly points: readonly ChartPoint[];
+      readonly path: string;
+      readonly min: number;
+      readonly max: number;
+      readonly skipped: number;
+      readonly resets: number;
+      readonly unitSuffix: '' | '/s';
+      readonly firstTimestamp: string;
+      readonly lastTimestamp: string;
+    };
+
+interface Sample {
+  readonly t: number;
+  readonly timestamp: string;
+  readonly value: number;
+  readonly gapBefore: boolean;
+}
+
+function numericSamples(items: readonly MetricObservationItem[]): { samples: Sample[]; skipped: number } {
+  const samples: Sample[] = [];
+  let skipped = 0;
+  for (const item of items) {
+    const t = Date.parse(item.timestamp);
+    if (typeof item.value !== 'number' || !Number.isFinite(item.value) || Number.isNaN(t)) {
+      skipped += 1;
+      continue;
+    }
+    samples.push({ t, timestamp: item.timestamp, value: item.value, gapBefore: false });
+  }
+  return { samples, skipped };
+}
+
+function counterRateSamples(
+  items: readonly MetricObservationItem[],
+): { samples: Sample[]; skipped: number; resets: number } {
+  const samples: Sample[] = [];
+  let skipped = 0;
+  let resets = 0;
+  let previous: { t: number; value: bigint } | null = null;
+  let gapPending = false;
+  for (const item of items) {
+    const t = Date.parse(item.timestamp);
+    if (item.counterValue == null || !isExactCounter64Decimal(item.counterValue) || Number.isNaN(t)) {
+      skipped += 1;
+      continue;
+    }
+    const value = BigInt(item.counterValue);
+    if (previous) {
+      const seconds = (t - previous.t) / 1000;
+      if (value < previous.value) {
+        resets += 1;
+        gapPending = true;
+      } else if (seconds > 0) {
+        samples.push({
+          t,
+          timestamp: item.timestamp,
+          value: Number(value - previous.value) / seconds,
+          gapBefore: gapPending,
+        });
+        gapPending = false;
+      }
+    }
+    previous = { t, value };
+  }
+  return { samples, skipped, resets };
+}
+
+export function buildMetricChart(
+  items: readonly MetricObservationItem[],
+  valueKind: MetricValueKind,
+  size: { readonly width: number; readonly height: number },
+): MetricChart {
+  const ordered = [...items].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+  const counter = valueKind === 'COUNTER64';
+  const { samples, skipped, resets } = counter
+    ? counterRateSamples(ordered)
+    : { ...numericSamples(ordered), resets: 0 };
+  if (samples.length < 2) {
+    return { kind: 'insufficient', plottable: samples.length };
+  }
+  const t0 = samples[0].t;
+  const t1 = samples[samples.length - 1].t;
+  const values = samples.map((sample) => sample.value);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const points = samples.map((sample) => ({
+    x: t1 === t0 ? 0 : ((sample.t - t0) / (t1 - t0)) * size.width,
+    y: max === min ? size.height / 2 : size.height - ((sample.value - min) / (max - min)) * size.height,
+    value: sample.value,
+    timestamp: sample.timestamp,
+    gapBefore: sample.gapBefore,
+  }));
+  const path = points
+    .map((point, index) => `${index === 0 || point.gapBefore ? 'M' : 'L'}${point.x.toFixed(1)},${point.y.toFixed(1)}`)
+    .join(' ');
+  return {
+    kind: 'series',
+    points,
+    path,
+    min,
+    max,
+    skipped,
+    resets,
+    unitSuffix: counter ? '/s' : '',
+    firstTimestamp: samples[0].timestamp,
+    lastTimestamp: samples[samples.length - 1].timestamp,
+  };
+}

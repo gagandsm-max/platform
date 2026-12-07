@@ -1,0 +1,148 @@
+/**
+ * Home overview composed only from existing authorized Core reads: entity inventory total,
+ * current alerts and the health summary. Each source resolves independently; an unavailable
+ * source is reported as unavailable and is never rendered as zero.
+ */
+
+import { loadAlertConsoleBinding } from './alert-console-live-client.js';
+import {
+  buildEntityListPath,
+  parseEntityPage,
+  type EvidenceClass,
+  type MonitoringSession,
+} from './entity-monitoring.js';
+import { healthSummaryPath } from './health-overview-query-contract.js';
+import { isDeviceDownFabrication } from './health-overview/types.js';
+
+export const HOME_ALERT_SAMPLE_LIMIT = 200;
+
+export type HomeSourceUnavailable = { readonly state: 'unavailable'; readonly reason: string };
+
+export interface HomeOverview {
+  readonly evidenceClass: EvidenceClass;
+  readonly tenantId: string | null;
+  readonly tenantCount: number;
+  readonly inventory: { readonly state: 'ready'; readonly total: number } | HomeSourceUnavailable;
+  readonly alerts:
+    | {
+        readonly state: 'ready';
+        readonly count: number;
+        readonly more: boolean;
+        readonly bySeverity: Readonly<Record<string, number>>;
+      }
+    | HomeSourceUnavailable;
+  readonly health:
+    | {
+        readonly state: 'ready';
+        readonly semanticState: string;
+        readonly coverage: string;
+        readonly reason: string | null;
+        readonly freshness: string | null;
+      }
+    | HomeSourceUnavailable;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : null;
+}
+
+async function readJson(response: Response): Promise<unknown> {
+  if (!(response.headers.get('content-type') ?? '').includes('application/json')) {
+    return null;
+  }
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+}
+
+async function readTenantScopes(session: MonitoringSession): Promise<readonly string[]> {
+  try {
+    const response = await session.transport('/api/v1/me', { method: 'GET' });
+    if (!response.ok) {
+      return [];
+    }
+    const body = asRecord(await readJson(response));
+    if (!body || body.authenticated !== true || !Array.isArray(body.tenantScopes)) {
+      return [];
+    }
+    return body.tenantScopes.filter((scope): scope is string => typeof scope === 'string' && scope.length > 0);
+  } catch {
+    return [];
+  }
+}
+
+async function readInventory(session: MonitoringSession, tenantId: string): Promise<HomeOverview['inventory']> {
+  try {
+    const response = await session.transport(buildEntityListPath(tenantId, 1, 1), { method: 'GET' });
+    if (!response.ok) {
+      return { state: 'unavailable', reason: `Inventory request failed (HTTP ${response.status}).` };
+    }
+    const page = parseEntityPage(await readJson(response), tenantId, 1, 1);
+    return { state: 'ready', total: page.total };
+  } catch {
+    return { state: 'unavailable', reason: 'Inventory could not be read.' };
+  }
+}
+
+async function readAlerts(session: MonitoringSession): Promise<HomeOverview['alerts']> {
+  const { model } = await loadAlertConsoleBinding(
+    session,
+    { limit: HOME_ALERT_SAMPLE_LIMIT },
+    { resolveEntityNames: false },
+  );
+  if (!model.dataBound || !model.storeAvailable) {
+    return { state: 'unavailable', reason: model.evidenceLabel };
+  }
+  const bySeverity: Record<string, number> = {};
+  for (const row of model.rows) {
+    bySeverity[row.severity] = (bySeverity[row.severity] ?? 0) + 1;
+  }
+  return {
+    state: 'ready',
+    count: model.rows.length,
+    more: model.hasMore || model.discardedMalformedCount > 0,
+    bySeverity,
+  };
+}
+
+async function readHealth(session: MonitoringSession, tenantId: string): Promise<HomeOverview['health']> {
+  try {
+    const response = await session.transport(healthSummaryPath(tenantId), { method: 'GET' });
+    if (!response.ok) {
+      return { state: 'unavailable', reason: `Health summary request failed (HTTP ${response.status}).` };
+    }
+    const body = asRecord(await readJson(response));
+    const quality = asRecord(body?.dataQuality);
+    if (!body || typeof body.semanticState !== 'string' || isDeviceDownFabrication(body.semanticState)) {
+      return { state: 'unavailable', reason: 'Health summary response was not usable.' };
+    }
+    return {
+      state: 'ready',
+      semanticState: body.semanticState,
+      coverage: typeof quality?.coverage === 'string' ? quality.coverage : 'NONE',
+      reason: typeof quality?.reason === 'string' ? quality.reason : null,
+      freshness: typeof quality?.freshness === 'string' ? quality.freshness : null,
+    };
+  } catch {
+    return { state: 'unavailable', reason: 'Health summary could not be read.' };
+  }
+}
+
+export async function loadHomeOverview(session: MonitoringSession): Promise<HomeOverview> {
+  const scopes = await readTenantScopes(session);
+  const tenantId = scopes[0] ?? null;
+  if (!tenantId) {
+    const none: HomeSourceUnavailable = { state: 'unavailable', reason: 'Your account has no authorized tenant.' };
+    return { evidenceClass: session.evidenceClass, tenantId: null, tenantCount: 0, inventory: none, alerts: none, health: none };
+  }
+  const [inventory, alerts, health] = await Promise.all([
+    readInventory(session, tenantId),
+    readAlerts(session),
+    readHealth(session, tenantId),
+  ]);
+  return { evidenceClass: session.evidenceClass, tenantId, tenantCount: scopes.length, inventory, alerts, health };
+}

@@ -85,7 +85,7 @@ export const DEFAULT_METRIC_DRAFT: MetricQueryDraft = {
 
 export function evidenceLabel(evidenceClass: EvidenceClass): string {
   if (evidenceClass === 'LIVE_AUTHORIZED_CORE') {
-    return 'Live authorized Core integration';
+    return 'Live data from the server, authorized for your tenant';
   }
   return 'Controlled fixture — not live product telemetry';
 }

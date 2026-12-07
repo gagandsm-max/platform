@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AGENT_METRIC_SELECTORS, SNMP_COUNTER64_OBJECT_ARCS } from '../../platform/metric-observations';
+import { METRIC_SELECTOR_OPTIONS, metricIdForOption } from '../../platform/metric-observations';
 import { MonitoringSession } from '../../platform/entity-monitoring';
+import { buildMetricChart } from '../../platform/metric-chart';
 import {
   EntityMonitoringController,
   EntityMonitoringView,
@@ -10,7 +11,6 @@ interface EntityMonitoringWorkflowProps {
   session: MonitoringSession;
 }
 
-const COUNTER_OPTION = `${SNMP_COUNTER64_OBJECT_ARCS[0]}.1`;
 const LIFECYCLE_OPTIONS = ['', 'DISCOVERED', 'ACTIVE', 'QUIESCED', 'RETIRED'] as const;
 
 export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> = ({ session }) => {
@@ -18,6 +18,9 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
   const [view, setView] = useState<EntityMonitoringView>(() => controller.getView());
   const [searchDraft, setSearchDraft] = useState('');
   const [lifecycleDraft, setLifecycleDraft] = useState('');
+  const [optionIndex, setOptionIndex] = useState(0);
+  const [instanceDraft, setInstanceDraft] = useState('1');
+  const [instanceError, setInstanceError] = useState<string | null>(null);
 
   useEffect(() => {
     const unsubscribe = controller.subscribe(setView);
@@ -36,16 +39,31 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
     setLifecycleDraft(view.entityFilters.lifecycleState ?? '');
   }, [view.entityFilters.q, view.entityFilters.lifecycleState]);
 
-  const onMetricChange = (value: string) => {
-    if (value === COUNTER_OPTION) {
-      controller.setDraft({ metricId: COUNTER_OPTION, valueKind: 'COUNTER64' });
-      return;
+  const applyMetric = (index: number, instance: string) => {
+    const option = METRIC_SELECTOR_OPTIONS[index];
+    setOptionIndex(index);
+    setInstanceDraft(instance);
+    try {
+      controller.setDraft({ metricId: metricIdForOption(option, instance), valueKind: option.valueKind });
+      setInstanceError(null);
+    } catch {
+      setInstanceError('Interface index must be a positive whole number.');
     }
-    controller.setDraft({
-      metricId: AGENT_METRIC_SELECTORS.CPU_UTILIZATION.metricId,
-      valueKind: 'NUMERIC',
-    });
   };
+
+  const applyRange = (minutes: number) => {
+    const to = new Date();
+    const from = new Date(to.getTime() - minutes * 60_000);
+    controller.setDraft({ from: from.toISOString(), to: to.toISOString() });
+  };
+
+  const selectedOption = METRIC_SELECTOR_OPTIONS[optionIndex];
+  const chart = useMemo(
+    () => (view.observation
+      ? buildMetricChart(view.observation.observations, view.observation.valueKind, { width: 640, height: 160 })
+      : null),
+    [view.observation],
+  );
 
   const applyFilters = (event: React.FormEvent) => {
     event.preventDefault();
@@ -64,15 +82,16 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
       data-evidence={view.evidenceClass ?? 'none'}
       data-live={view.liveIntegration}
       data-freshness={view.dataFreshnessState}
+      data-last-request={view.lastRequestPath ?? undefined}
     >
       <header className="entity-monitoring__header">
-        <h2 id="entity-monitoring-heading">Network device inventory and observations</h2>
+        <h2 id="entity-monitoring-heading">Inventory and telemetry</h2>
         <p>{view.evidenceLabel}</p>
       </header>
 
-      <ul className="entity-monitoring__unsupported" aria-label="Unavailable capabilities">
+      <ul className="entity-monitoring__unsupported" aria-label="Not provided by this view">
         {view.unsupported.map((item) => (
-          <li key={item} data-capability="unavailable">{item}: unavailable</li>
+          <li key={item} data-capability="unavailable">{item}: not provided by this view</li>
         ))}
       </ul>
 
@@ -231,13 +250,34 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
             Metric
             <select
               id="entity-metric-selector"
-              value={view.draft.valueKind === 'COUNTER64' ? COUNTER_OPTION : AGENT_METRIC_SELECTORS.CPU_UTILIZATION.metricId}
-              onChange={(event) => onMetricChange(event.target.value)}
+              value={optionIndex}
+              onChange={(event) => applyMetric(Number(event.target.value), instanceDraft)}
             >
-              <option value={AGENT_METRIC_SELECTORS.CPU_UTILIZATION.metricId}>CPU utilization (%)</option>
-              <option value={COUNTER_OPTION}>ifHCInOctets instance 1 (Counter64)</option>
+              {METRIC_SELECTOR_OPTIONS.map((option, index) => (
+                <option key={option.metricId} value={index}>{option.label}</option>
+              ))}
             </select>
           </label>
+          {selectedOption.requiresInstance ? (
+            <label htmlFor="entity-metric-instance">
+              Interface index
+              <input
+                id="entity-metric-instance"
+                type="text"
+                inputMode="numeric"
+                value={instanceDraft}
+                aria-invalid={instanceError ? true : undefined}
+                aria-describedby={instanceError ? 'entity-metric-instance-error' : undefined}
+                onChange={(event) => applyMetric(optionIndex, event.target.value)}
+              />
+              {instanceError ? <span id="entity-metric-instance-error" role="alert">{instanceError}</span> : null}
+            </label>
+          ) : null}
+          <div role="group" aria-label="Quick time range" className="entity-monitoring__ranges">
+            <button type="button" onClick={() => applyRange(15)}>Last 15 min</button>
+            <button type="button" onClick={() => applyRange(60)}>Last hour</button>
+            <button type="button" onClick={() => applyRange(24 * 60)}>Last 24 h</button>
+          </div>
           <label htmlFor="entity-metric-from">
             From
             <input
@@ -267,14 +307,13 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
               onChange={(event) => controller.setDraft({ limit: Number(event.target.value) })}
             />
           </label>
-          <button type="submit">Run observation query</button>
+          <button type="submit" disabled={instanceError != null}>Show telemetry</button>
           <button type="button" onClick={() => controller.retry()} disabled={!view.retryAvailable}>
             Retry
           </button>
         </fieldset>
       </form>
 
-      {view.lastRequestPath ? <p>Last request <code>{view.lastRequestPath}</code></p> : null}
       {view.truncated ? (
         <p data-truncated="true" data-state="partial" role="status">
           Results truncated. Returned rows are limited; the limit remains visible ({view.observation?.returned ?? view.observationRows.length} of limit {view.draft.limit}). Truncation is partial evidence, not device down.
@@ -282,8 +321,28 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
       ) : null}
       {view.observation ? (
         <p data-freshness={view.dataFreshnessState} role="status">
-          Observation state {view.observationState}; freshness {view.freshness} ({view.dataFreshnessState}). Freshness is separate from device reachability and must not be read as DOWN.
+          Observation state {view.observationState}; freshness {view.freshness} ({view.dataFreshnessState}). Freshness is separate from device reachability and is never read as down.
         </p>
+      ) : null}
+      {chart ? (
+        chart.kind === 'series' ? (
+          <figure className="metric-chart" data-chart-points={chart.points.length}>
+            <svg viewBox="0 0 640 160" preserveAspectRatio="none" role="img" aria-label={`${selectedOption.label} over the selected range`}>
+              <path d={chart.path} fill="none" stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke" />
+            </svg>
+            <figcaption>
+              {selectedOption.label}{chart.unitSuffix ? ' per second' : ''}: min {chart.min.toLocaleString()}, max {chart.max.toLocaleString()}
+              {' '}from <time dateTime={chart.firstTimestamp}>{new Date(chart.firstTimestamp).toLocaleString()}</time>
+              {' '}to <time dateTime={chart.lastTimestamp}>{new Date(chart.lastTimestamp).toLocaleString()}</time>.
+              {chart.skipped > 0 ? ` ${chart.skipped} sample(s) had no value and are not plotted.` : ''}
+              {chart.resets > 0 ? ` ${chart.resets} counter reset(s) shown as gaps.` : ''}
+            </figcaption>
+          </figure>
+        ) : (
+          <p role="status" data-chart="insufficient">
+            Not enough measured samples to draw a chart ({chart.plottable} plottable).
+          </p>
+        )
       ) : null}
       {view.observationRows.length > 0 ? (
         <table>

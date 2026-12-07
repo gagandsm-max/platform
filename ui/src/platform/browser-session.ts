@@ -104,14 +104,33 @@ export function beginBrowserLogin(): void {
   window.location.assign(LOGIN_PATH);
 }
 
-export async function endBrowserSession(): Promise<void> {
+export type EndSessionResult = { readonly status: 'signed-out' } | { readonly status: 'failed' };
+
+export interface EndSessionDeps {
+  readonly fetchImpl?: typeof fetch;
+  readonly navigate?: (url: string) => void;
+}
+
+/** Navigates away only after the server confirms logout; otherwise the session may still be live. */
+export async function endBrowserSession(deps: EndSessionDeps = {}): Promise<EndSessionResult> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const navigate = deps.navigate ?? ((url: string) => window.location.assign(url));
   const headers: Record<string, string> = {};
   const csrf = readCsrfCookie();
   if (csrf) {
     headers['X-XSRF-TOKEN'] = csrf;
   }
-  await fetch(LOGOUT_PATH, { method: 'POST', credentials: 'include', headers });
-  window.location.assign('/');
+  let response: Response;
+  try {
+    response = await fetchImpl(LOGOUT_PATH, { method: 'POST', credentials: 'include', headers });
+  } catch {
+    return { status: 'failed' };
+  }
+  if (!response.ok && !response.redirected) {
+    return { status: 'failed' };
+  }
+  navigate('/');
+  return { status: 'signed-out' };
 }
 
 export function createBrowserMonitoringTransport(

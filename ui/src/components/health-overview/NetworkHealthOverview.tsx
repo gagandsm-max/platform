@@ -25,6 +25,7 @@ interface NetworkHealthOverviewProps {
   readonly coverage?: string;
   readonly freshness?: string;
   readonly semanticState?: string;
+  readonly evidenceClass?: 'CONTROLLED_FIXTURE' | 'LIVE_AUTHORIZED_CORE';
 }
 
 export const NetworkHealthOverview: React.FC<NetworkHealthOverviewProps> = ({
@@ -40,6 +41,7 @@ export const NetworkHealthOverview: React.FC<NetworkHealthOverviewProps> = ({
   coverage,
   freshness,
   semanticState,
+  evidenceClass,
 }) => {
   const model = useMemo(() => {
     const binding = resolveHealthOverviewProviderBinding({
@@ -54,11 +56,13 @@ export const NetworkHealthOverview: React.FC<NetworkHealthOverviewProps> = ({
       presentationState: binding.presentationState,
       panels,
       rows,
+      evidenceClass,
     });
   }, [
     activeTab,
     dataBound,
     dataState,
+    evidenceClass,
     panels,
     presentationState,
     rows,

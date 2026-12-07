@@ -152,7 +152,7 @@ function panelsFromSummary(summary: SummaryBody, domainLabel: string): readonly 
       title: `${domainLabel} scope state`,
       purpose: 'Authoritative semantic state for the authorized health scope.',
       valueLabel: semantic,
-      evidenceNote: `data_quality.coverage=${coverage}; reason=${reason}. No Data is not Device Down.`,
+      evidenceNote: `Evidence coverage ${coverage} (${reason}). No data is not the same as device down.`,
     },
     {
       id: 'counts',
@@ -163,7 +163,7 @@ function panelsFromSummary(summary: SummaryBody, domainLabel: string): readonly 
         && Object.keys(summary.countsByState as object).length > 0
         ? `${Object.keys(summary.countsByState as object).length} state bucket(s)`
         : 'No measured counts',
-      evidenceNote: 'Empty counts mean unevidenced — not a healthy zero estate.',
+      evidenceNote: 'No counts means no qualifying evidence yet — not a healthy zero.',
     },
     {
       id: 'top-risks',
@@ -172,12 +172,12 @@ function panelsFromSummary(summary: SummaryBody, domainLabel: string): readonly 
       valueLabel: Array.isArray(summary.topRisks) && summary.topRisks.length > 0
         ? `${summary.topRisks.length} risk(s)`
         : 'None reported',
-      evidenceNote: 'Risks are never invented client-side.',
+      evidenceNote: 'Only server-evaluated risks are listed.',
     },
     {
       id: 'collector',
       title: 'Evidence coverage',
-      purpose: 'Collector/quality coverage separate from target DOWN.',
+      purpose: 'Collector and telemetry coverage, reported separately from device state.',
       valueLabel: coverage,
       evidenceNote: reason,
     },
@@ -203,10 +203,10 @@ function rowsFromGrid(grid: GridBody): readonly HealthOverviewRowPlaceholder[] {
       id: item.id,
       primaryLabel: item.name,
       secondaryLabel: item.id,
-      siteLabel: 'Authorized scope',
+      siteLabel: 'Not reported',
       status,
       statusExplanation: status === 'NO_MONITORING_DATA'
-        ? 'No monitoring qualification evidence for this entity (No Data ≠ Device Down).'
+        ? 'No monitoring evidence for this entity yet (no data is not device down).'
         : `Semantic state ${String(item.semanticState)}`,
       freshness,
       collector,
@@ -214,7 +214,7 @@ function rowsFromGrid(grid: GridBody): readonly HealthOverviewRowPlaceholder[] {
       cells: {
         entity: item.name,
         identifier: item.id,
-        site: 'Authorized scope',
+        site: 'Not reported',
         vendorModel: '—',
         status,
         availability: 'Unevidenced',
@@ -241,6 +241,19 @@ function dataStateFor(summary: SummaryBody, rowCount: number): ScreenDataState {
   return 'normal';
 }
 
+async function readGrid(session: MonitoringSession, path: string): Promise<GridBody | null> {
+  try {
+    const response = await session.transport(path, { method: 'GET' });
+    if (!response.ok) {
+      return null;
+    }
+    const body = asRecord(await readJson(response));
+    return body && Array.isArray(body.items) ? body as GridBody : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function loadHealthOverviewBinding(
   session: MonitoringSession,
   domain: 'network' | 'infra',
@@ -265,23 +278,24 @@ export async function loadHealthOverviewBinding(
     return null;
   }
 
-  const gridResponse = await session.transport(healthGridPath(tenantId, domain, 50), { method: 'GET' });
-  const grid = gridResponse.ok ? await readJson(gridResponse) as GridBody | null : { items: [] };
-  const rows = rowsFromGrid(grid ?? { items: [] });
+  const grid = await readGrid(session, healthGridPath(tenantId, domain, 50));
+  const rows = grid ? rowsFromGrid(grid) : [];
   const evidenceClass: EvidenceClass = session.evidenceClass;
   const coverage = typeof summary.dataQuality?.coverage === 'string'
     ? summary.dataQuality.coverage
     : 'NONE';
-  const qualityReason = typeof summary.dataQuality?.reason === 'string'
+  const summaryReason = typeof summary.dataQuality?.reason === 'string'
     ? summary.dataQuality.reason
     : 'ALERT_EVIDENCE_UNAVAILABLE';
+  // A failed grid read must never be presented as an empty (or healthy) estate.
+  const qualityReason = grid ? summaryReason : 'HEALTH_GRID_UNAVAILABLE';
   const freshness = typeof summary.dataQuality?.freshness === 'string'
     ? summary.dataQuality.freshness
     : 'MISSING';
   return {
     evidenceClass,
     evidenceLabel: evidenceLabel(evidenceClass),
-    dataState: dataStateFor(summary, rows.length),
+    dataState: grid ? dataStateFor(summary, rows.length) : 'error',
     panels: panelsFromSummary(summary, domain === 'network' ? 'Network' : 'Infrastructure'),
     rows,
     qualityReason,

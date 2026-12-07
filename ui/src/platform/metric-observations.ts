@@ -40,6 +40,12 @@ export type FreshnessClass = (typeof FRESHNESS_CLASSES)[number];
 export const AGENT_METRIC_SELECTORS = {
   CPU_UTILIZATION: { metricId: 'system.cpu.utilization', valueKind: 'NUMERIC' as const },
   MEMORY_UTILIZATION: { metricId: 'system.memory.utilization', valueKind: 'NUMERIC' as const },
+  FILESYSTEM_UTILIZATION: { metricId: 'system.filesystem.utilization', valueKind: 'NUMERIC' as const },
+  THERMAL_ZONE_TEMP_C: { metricId: 'system.thermal.zone.temp_c', valueKind: 'NUMERIC' as const },
+  NETWORK_RX_BYTES: { metricId: 'system.network.rx.bytes', valueKind: 'COUNTER64' as const },
+  NETWORK_TX_BYTES: { metricId: 'system.network.tx.bytes', valueKind: 'COUNTER64' as const },
+  DISK_READ_BYTES: { metricId: 'system.disk.read.bytes', valueKind: 'COUNTER64' as const },
+  DISK_WRITE_BYTES: { metricId: 'system.disk.write.bytes', valueKind: 'COUNTER64' as const },
 } as const;
 
 export const SNMP_COUNTER64_OBJECT_ARCS = [
@@ -792,12 +798,9 @@ export function assertResponseMatchesRequest(
 
 export function isAllowlistedMetricSelector(metricId: string, valueKind: MetricValueKind): boolean {
   const trimmed = metricId.trim();
-  if (
-    (trimmed === AGENT_METRIC_SELECTORS.CPU_UTILIZATION.metricId
-      && valueKind === 'NUMERIC')
-    || (trimmed === AGENT_METRIC_SELECTORS.MEMORY_UTILIZATION.metricId
-      && valueKind === 'NUMERIC')
-  ) {
+  if (Object.values(AGENT_METRIC_SELECTORS).some(
+    (selector) => selector.metricId === trimmed && selector.valueKind === valueKind,
+  )) {
     return true;
   }
   const families =
@@ -856,4 +859,40 @@ export function escapeForText(value: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+export interface MetricSelectorOption {
+  readonly label: string;
+  /** Agent metric id, or the SNMP object arc when {@link requiresInstance} is true. */
+  readonly metricId: string;
+  readonly valueKind: MetricValueKind;
+  readonly requiresInstance: boolean;
+}
+
+/** Customer-selectable metrics: exactly the Core AllowedMetricSelector set. */
+export const METRIC_SELECTOR_OPTIONS: readonly MetricSelectorOption[] = [
+  { label: 'CPU utilization (%)', ...AGENT_METRIC_SELECTORS.CPU_UTILIZATION, requiresInstance: false },
+  { label: 'Memory utilization (%)', ...AGENT_METRIC_SELECTORS.MEMORY_UTILIZATION, requiresInstance: false },
+  { label: 'Filesystem utilization (%)', ...AGENT_METRIC_SELECTORS.FILESYSTEM_UTILIZATION, requiresInstance: false },
+  { label: 'Thermal zone temperature (°C)', ...AGENT_METRIC_SELECTORS.THERMAL_ZONE_TEMP_C, requiresInstance: false },
+  { label: 'Network received (bytes)', ...AGENT_METRIC_SELECTORS.NETWORK_RX_BYTES, requiresInstance: false },
+  { label: 'Network transmitted (bytes)', ...AGENT_METRIC_SELECTORS.NETWORK_TX_BYTES, requiresInstance: false },
+  { label: 'Disk read (bytes)', ...AGENT_METRIC_SELECTORS.DISK_READ_BYTES, requiresInstance: false },
+  { label: 'Disk written (bytes)', ...AGENT_METRIC_SELECTORS.DISK_WRITE_BYTES, requiresInstance: false },
+  { label: 'Interface operational status (SNMP ifOperStatus)', metricId: SNMP_NUMERIC_OBJECT_ARCS[0], valueKind: 'NUMERIC', requiresInstance: true },
+  { label: 'Interface inbound octets (SNMP ifHCInOctets)', metricId: SNMP_COUNTER64_OBJECT_ARCS[0], valueKind: 'COUNTER64', requiresInstance: true },
+  { label: 'Interface outbound octets (SNMP ifHCOutOctets)', metricId: SNMP_COUNTER64_OBJECT_ARCS[1], valueKind: 'COUNTER64', requiresInstance: true },
+];
+
+/** Builds the query metric id; SNMP options require a positive decimal interface index. */
+export function metricIdForOption(option: MetricSelectorOption, instance: string): string {
+  if (!option.requiresInstance) {
+    return option.metricId;
+  }
+  const trimmed = instance.trim();
+  const metricId = `${option.metricId}.${trimmed}`;
+  if (!isAllowlistedMetricSelector(metricId, option.valueKind)) {
+    throw new MetricObservationClientError('VALIDATION', 'Interface index must be a positive whole number');
+  }
+  return metricId;
 }

@@ -134,6 +134,8 @@ export interface HealthOverviewBuildInput {
    * Ignored on the unbound path so production never invents KPI numbers.
    */
   readonly panels?: readonly HealthOverviewPanelDescriptor[];
+  /** Live Core reads are described differently from controlled fixtures. */
+  readonly evidenceClass?: 'CONTROLLED_FIXTURE' | 'LIVE_AUTHORIZED_CORE';
 }
 
 /** Maps a Platform_09 screen data state into health-overview presentation when bound. */

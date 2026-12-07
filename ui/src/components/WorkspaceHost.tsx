@@ -35,7 +35,7 @@ interface WorkspaceHostProps {
   dataState?: ScreenDataState;
   /**
    * Injected authenticated transport. Never derived from FOUNDATION_ACCESS.
-   * When absent, UI-010 keeps the foundation placeholder and issues no inventory calls.
+   * When absent, UI-010 keeps the sign-in placeholder and issues no inventory calls.
    */
   monitoringSession?: MonitoringSession | null;
 }
@@ -80,6 +80,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
   const [liveHealthBinding, setLiveHealthBinding] = useState<HealthOverviewBinding | null>(null);
   const [healthLoadState, setHealthLoadState] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
   const [alertModel, setAlertModel] = useState<AlertConsoleVm | null>(null);
+  const [alertLoading, setAlertLoading] = useState(false);
   const [alertFilters, setAlertFilters] = useState<{ state: string; severity: string }>({
     state: '',
     severity: '',
@@ -118,10 +119,12 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     let cancelled = false;
     if (!isAlertConsole || !monitoringSession) {
       setAlertModel(null);
+      setAlertLoading(false);
       return () => {
         cancelled = true;
       };
     }
+    setAlertLoading(true);
     loadAlertConsoleBinding(monitoringSession, {
       state: alertFilters.state || undefined,
       severity: alertFilters.severity || undefined,
@@ -129,6 +132,14 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     }).then((result) => {
       if (!cancelled) {
         setAlertModel(result.model);
+      }
+    }).catch(() => {
+      if (!cancelled) {
+        setAlertModel(null);
+      }
+    }).finally(() => {
+      if (!cancelled) {
+        setAlertLoading(false);
       }
     });
     return () => {
@@ -151,35 +162,36 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
   const resolvedDataState: PageStateKind = isHealthOverview
     ? resolveHealthOverviewHostDataState(overviewDataState)
     : isAlertConsole
-      ? (alertModel?.presentationState ?? (dataState ?? foundationDataStateForCapability(workspace.backendCapability)))
+      ? (alertLoading
+        ? 'loading'
+        : (alertModel?.presentationState ?? (dataState ?? foundationDataStateForCapability(workspace.backendCapability))))
       : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
+  const liveSurface = isHealthOverview || isAlertConsole || workspace.id === 'ui-010';
+  const availability = liveSurface
+    ? (monitoringSession ? 'live' : 'sign-in')
+    : (capabilityPending ? 'pending' : 'live');
 
   return (
     <div className="workspace-host" data-workspace-id={workspace.id} data-ui-code={workspace.uiCode}>
       <header className="workspace-header">
         <div>
           <p className="eyebrow">
-            <span>{workspace.uiCode}</span>
-            <span aria-hidden="true"> · </span>
             <span>{workspace.domain}</span>
           </p>
           <h1 id="workspace-title">{workspace.label}</h1>
           <p className="workspace-description">{workspace.description}</p>
           <p className="workspace-roles">
-            <span className="sr-only">Primary roles: </span>
-            Presentation roles: {workspace.primaryRoles}. Server-side authorization remains authoritative.
+            Intended for: {workspace.primaryRoles}.
           </p>
         </div>
         <div className="workspace-header__badges">
-          <span className="status-pill status-pill--foundation">{workspace.uiCode}</span>
           <span
-            className={capabilityPending ? 'status-pill status-pill--pending' : 'status-pill status-pill--ready'}
+            className={availability === 'live' ? 'status-pill status-pill--ready' : 'status-pill status-pill--pending'}
             data-capability={workspace.backendCapability}
+            data-data-state={resolvedDataState}
+            data-availability={availability}
           >
-            {capabilityPending ? 'Capability pending' : 'Capability integrated'}
-          </span>
-          <span className="status-pill" data-data-state={resolvedDataState}>
-            Data state: {resolvedDataState}
+            {availability === 'live' ? 'Live' : availability === 'sign-in' ? 'Sign-in required' : 'Not available in this release'}
           </span>
         </div>
       </header>
@@ -241,9 +253,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
       {workspace.supportsTimeContext || workspace.filters.length > 0 ? (
         <section className="workspace-filters" aria-label="Workspace filters and time context">
           <p className="workspace-filters__note">
-            Filter and time-context controls are declared by the workspace contract. Live query execution
-            remains server-side and is not fabricated in this foundation. Chips below are declaration-only
-            labels, not interactive query controls.
+            Planned filters for this workspace. They are not interactive in this release.
           </p>
           <ul className="workspace-filter-chips" data-filter-kind="declaration-only">
             {(workspace.supportsTimeContext ? ['Time range', 'Timezone', 'Auto-refresh'] : [])
@@ -304,44 +314,46 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             workspace={workspace}
             model={alertModel}
             onApplyFilters={(next) => setAlertFilters(next)}
+            session={monitoringSession}
           />
         ) : (
           <PageState
-            kind={resolvedDataState}
+            kind={dataState ? resolvedDataState : 'source-unavailable'}
             title={
               dataState
                 ? `${workspace.label}`
-                : 'No live data-state provider bound'
+                : workspace.id === 'ui-010'
+                  ? 'Sign in to see your inventory'
+                  : `${workspace.label} is not available in this release`
             }
             message={
               dataState
-                ? `Authoritative data state for this workspace is ${resolvedDataState}.`
-                : `Capability status (${workspace.backendCapability}) is independent of screen/data state. This foundation does not fabricate Normal operational health from capability integration alone.${activeTabLabel ? ` Active view metadata: ${activeTabLabel}.` : ''}`
+                ? `This workspace reports ${resolvedDataState}.`
+                : workspace.id === 'ui-010'
+                  ? 'Monitored entities are read live for your tenant after you sign in. Nothing is shown in their place.'
+                  : 'This workspace is planned but not yet connected. No operational data, health or metrics are shown in its place.'
             }
-            evidence={[
-              `Capability availability: ${workspace.backendCapability}`,
-              `Resolved data state: ${resolvedDataState}`,
+            evidence={
               workspace.valueClaimSensitive
-                ? 'Value/MTTR claims are prohibited until the Platform Value evidence engine is integrated.'
-                : 'Operational panels will bind to versioned Core APIs when a data-state provider is available.',
-            ]}
+                ? ['Value and MTTR figures are shown only once their methodology, cohort and data quality can be disclosed.']
+                : undefined
+            }
           />
         )}
       </section>
 
       {workspace.oivRelevant ? (
         <section className="notice notice--info" aria-label="Operational intelligence disclosure">
-          <strong>Operational intelligence:</strong> this workspace may participate in OIV/MTTR evidence
-          flows. Unsupported causal claims, fabricated MTTR reduction percentages and fabricated financial
-          savings are prohibited. Insufficient evidence must remain representable as inconclusive.
+          <strong>Evidence first:</strong> conclusions in this workspace are shown with their supporting
+          evidence and confidence. When evidence is insufficient the result is shown as inconclusive rather
+          than guessed.
         </section>
       ) : null}
 
       {workspace.valueClaimSensitive ? (
         <section className="notice notice--warning" aria-label="Platform value disclosure">
-          <strong>Platform Value / MTTR:</strong> methodology, cohort, sample-size and assumption disclosure
-          remain mandatory before any improvement figure may be shown. No static savings or MTTR percentage
-          is embedded in this UI foundation.
+          <strong>Value and MTTR:</strong> improvement figures are shown only with their methodology, cohort,
+          sample size and assumptions. No fixed savings or MTTR percentage is displayed.
         </section>
       ) : null}
     </div>

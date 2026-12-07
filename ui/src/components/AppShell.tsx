@@ -9,6 +9,7 @@ import {
   searchableWorkspaces,
   visiblePrimaryNav,
 } from '../platform/navigation';
+import { effectiveBrand } from '../platform/brand';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type DensityMode = 'compact' | 'comfortable' | 'large';
@@ -26,6 +27,8 @@ interface AppShellProps {
   browserSession?: 'unavailable' | 'anonymous' | 'authenticated';
   onBrowserLogin?: () => void;
   onBrowserLogout?: () => void;
+  /** Session-level notice, e.g. a failed sign-out. */
+  notice?: string | null;
   children: React.ReactNode;
 }
 
@@ -57,6 +60,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   browserSession = 'unavailable',
   onBrowserLogin,
   onBrowserLogout,
+  notice = null,
   children,
 }) => {
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -143,7 +147,9 @@ export const AppShell: React.FC<AppShellProps> = ({
         destination.relatedWorkspaceIds.includes(activeWorkspace.id),
       )
       : undefined);
-  const title = activeWorkspace?.label ?? activePrimary?.label ?? 'Platform';
+  const darkBrand = effectiveBrand('dark');
+  const lightBrand = effectiveBrand('light');
+  const title = activeWorkspace?.label ?? activePrimary?.label ?? darkBrand.name;
 
   return (
     <div className="app-shell">
@@ -152,9 +158,10 @@ export const AppShell: React.FC<AppShellProps> = ({
       </a>
 
       <header className="topbar">
-        <div className="brand-block" aria-label="Platform">
-          <span className="brand-mark" aria-hidden="true">P</span>
-          <span className="brand-name">Platform</span>
+        <div className="brand-block" aria-label={darkBrand.name}>
+          <img className="brand-logo brand-logo--dark-header" src={darkBrand.logoSrc} alt="" aria-hidden="true" />
+          <img className="brand-logo brand-logo--light-header" src={lightBrand.logoSrc} alt="" aria-hidden="true" />
+          <span className="brand-name">{darkBrand.name}</span>
         </div>
 
         <button
@@ -195,18 +202,18 @@ export const AppShell: React.FC<AppShellProps> = ({
           <button
             type="button"
             className="icon-button"
-            aria-label="Notifications not yet connected"
+            aria-label="Notifications (not available in this release)"
             disabled
-            title="Notifications contract is not wired yet"
+            title="Notifications are not available in this release"
           >
             Notifications
           </button>
           <button
             type="button"
             className="icon-button"
-            aria-label="Contextual help not yet connected"
+            aria-label="Help (not available in this release)"
             disabled
-            title="Governed contextual help content is not wired yet"
+            title="Contextual help is not available in this release"
           >
             Help
           </button>
@@ -218,15 +225,15 @@ export const AppShell: React.FC<AppShellProps> = ({
                 ? 'Sign out'
                 : browserSession === 'anonymous'
                   ? 'Sign in'
-                  : 'Account menu not yet connected'
+                  : 'Account (session service unavailable)'
             }
             disabled={browserSession === 'unavailable'}
             title={
               browserSession === 'authenticated'
-                ? 'End the Platform browser session'
+                ? `End your ${darkBrand.name} session`
                 : browserSession === 'anonymous'
                   ? 'Sign in through the identity provider'
-                  : 'Identity session is not available'
+                  : 'The sign-in service is not reachable'
             }
             onClick={
               browserSession === 'authenticated'
@@ -286,7 +293,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       <main className="main-content" id="main-content" tabIndex={-1}>
         <div className="page-toolbar">
           <nav className="breadcrumbs" aria-label="Breadcrumb">
-            <span>Platform</span>
+            <span>{darkBrand.name}</span>
             <span aria-hidden="true">/</span>
             {activeWorkspace ? (
               <>
@@ -304,30 +311,33 @@ export const AppShell: React.FC<AppShellProps> = ({
           </nav>
           <div className="context-controls" role="toolbar" aria-label="Global page context controls">
             {access.multiTenant ? (
-              <button type="button" className="context-button" disabled title="Authorized tenant context is not wired yet">
+              <button type="button" className="context-button" disabled title="Tenant switching is not available in this release">
                 Tenant
               </button>
             ) : null}
-            <button type="button" className="context-button" disabled title="Time context requires real query integration">
+            <button type="button" className="context-button" disabled title="Not available in this release">
               Time range
             </button>
-            <button type="button" className="context-button" disabled title="Timezone requires real session/query integration">
+            <button type="button" className="context-button" disabled title="Not available in this release">
               Timezone
             </button>
-            <button type="button" className="context-button" disabled title="Comparison requires a bounded query contract">
+            <button type="button" className="context-button" disabled title="Not available in this release">
               Compare
             </button>
-            <button type="button" className="context-button" disabled title="Refresh requires real query lifecycle integration">
+            <button type="button" className="context-button" disabled title="Not available in this release">
               Auto-refresh
             </button>
-            <button type="button" className="context-button" disabled title="Favorites and recents require persisted user state">
+            <button type="button" className="context-button" disabled title="Not available in this release">
               Favorites / Recent
             </button>
-            <button type="button" className="context-button" disabled title="Quick actions require authoritative server authorization">
+            <button type="button" className="context-button" disabled title="Not available in this release">
               Quick actions
             </button>
           </div>
         </div>
+        {notice ? (
+          <p className="notice notice--warning" role="alert">{notice}</p>
+        ) : null}
         {children}
       </main>
 
@@ -373,7 +383,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                       <span className="nav-link__icon" aria-hidden="true">{destination.shortLabel}</span>
                       <span>
                         <strong>{destination.label}</strong>
-                        <small>Primary · {destination.path}</small>
+                        <small>{destination.description}</small>
                       </span>
                     </button>
                   ))}
@@ -390,9 +400,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                       <span className="nav-link__icon" aria-hidden="true">{workspace.shortLabel}</span>
                       <span>
                         <strong>{workspace.label}</strong>
-                        <small>
-                          {workspace.uiCode} · {workspace.domain}
-                        </small>
+                        <small>{workspace.domain}</small>
                       </span>
                     </button>
                   ))}

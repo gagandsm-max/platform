@@ -271,9 +271,10 @@ test('dataBound without explicit state remains unknown, never Normal', () => {
   assert.notEqual(infra.presentationState, 'normal');
 });
 
-test('operator copy discloses FOUNDATION_ACCESS is not authorization', () => {
+test('operator copy discloses that on-screen filtering is not authorization', () => {
   const copy = buildHealthOverviewStateCopy('Network', 'source-unavailable');
-  assert.ok(copy.evidence.some((item) => /FOUNDATION_ACCESS is not authorization/i.test(item)));
+  assert.ok(copy.evidence.some((item) => /access is enforced by the server/i.test(item)));
+  assert.ok(copy.evidence.some((item) => /on-screen filtering is not access control/i.test(item)));
   assert.equal(isDeviceDownFabrication('HOST_DOWN'), true);
 });
 
