@@ -92,6 +92,7 @@
     calls.total += 1;
     calls.byPath[p] = (calls.byPath[p] || 0) + 1;
     if (mode === 'slow') await delay(900);
+    if (mode === 'slowdecide' && p.endsWith(':decide')) await delay(1200);
     const provisioned = provisioningRoute(url, init);
     if (provisioned) return provisioned;
     if (p === '/api/v1/me') return json({ authenticated: true, subjectId: '018f0e0a-0000-7000-8000-0000000000aa', tenantScopes: [T] });

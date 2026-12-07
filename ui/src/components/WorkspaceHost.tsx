@@ -184,7 +184,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
       ? healthLoadState === 'failed' && !healthBinding
       : isAlertConsole && alertModel !== null && !(alertModel.dataBound && alertModel.storeAvailable),
     displayLoading: isHealthOverview
-      ? healthLoadState === 'loading' && !healthBinding
+      ? (healthLoadState === 'idle' || healthLoadState === 'loading') && !healthBinding
       : isAlertConsole && alertLoading && alertModel === null,
   });
 

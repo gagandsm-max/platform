@@ -1,7 +1,7 @@
 import React, { forwardRef } from 'react';
 import { PageState } from '../PageState';
 import type { CoreFailure } from '../../platform/core-api-http';
-import type { CustomerDataState } from '../../platform/data-state-semantics';
+import { DATA_STATE_COPY, type CustomerDataState } from '../../platform/data-state-semantics';
 import { readFailureCopy, technicalSummary, type CustomerFailure, type ReadScope } from '../../platform/provisioning-vm';
 
 export const TechnicalDetails: React.FC<{ summary: string | null }> = ({ summary }) =>
@@ -33,8 +33,11 @@ export const ReadStatus: React.FC<ReadStatusProps> = ({
   if (state === 'loading') {
     return <PageState kind="loading" title={loadingTitle} message="Reading the latest data for your tenant." />;
   }
-  if (state === 'empty' || !failure) {
+  if (state === 'empty') {
     return <PageState kind="empty" title={emptyTitle} message={emptyMessage} />;
+  }
+  if (!failure) {
+    return <PageState kind={state} title={DATA_STATE_COPY[state].title} message={DATA_STATE_COPY[state].message} />;
   }
   const customer = copy ?? readFailureCopy(failure, scope);
   return (

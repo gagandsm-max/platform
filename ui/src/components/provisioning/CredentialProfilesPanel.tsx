@@ -222,7 +222,7 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
 
       {mode ? (
         <section className="provisioning__panel" aria-labelledby="provisioning-credential-form-heading"
-          onKeyDown={(event) => { if (event.key === 'Escape') closeForm(); }}>
+          onKeyDown={(event) => { if (event.key === 'Escape' && !(event.target instanceof HTMLSelectElement)) closeForm(); }}>
           <h3 id="provisioning-credential-form-heading" ref={formHeadingRef} tabIndex={-1}>
             {mode.kind === 'create' ? 'New credential profile' : `Rotate “${mode.profile.displayName}”`}
           </h3>

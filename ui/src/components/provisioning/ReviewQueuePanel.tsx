@@ -91,6 +91,9 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
     if (focusOutcome > 0) outcomeRef.current?.focus();
   }, [focusOutcome]);
 
+  const selectedIdRef = useRef<string | null>(null);
+  selectedIdRef.current = selectedId;
+
   const select = (candidateId: string) => {
     setSelectedId(candidateId);
     setDraft(EMPTY_DRAFT);
@@ -139,8 +142,13 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
     setSubmitting(true);
     setFailure(null);
     setResult(null);
-    const outcome = await decideCandidate(session, tenantId, candidate.candidateId, input, idempotency.current.key);
+    const submittedId = candidate.candidateId;
+    const outcome = await decideCandidate(session, tenantId, submittedId, input, idempotency.current.key);
     setSubmitting(false);
+    if (selectedIdRef.current !== submittedId) {
+      setListKey((key) => key + 1);
+      return;
+    }
     if (outcome.kind === 'decided') {
       idempotency.current = null;
       setResult(outcome.result);

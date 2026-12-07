@@ -74,7 +74,9 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
               ? 'Sign-in required'
               : capabilityPending
                 ? 'Not available in this release'
-                : provisioningSession
+                : provisioningSession?.evidenceClass === 'CONTROLLED_FIXTURE'
+                  ? 'Fixture — not live'
+                  : provisioningSession
                   ? 'Partially available'
                   : 'Available'}
           </span>

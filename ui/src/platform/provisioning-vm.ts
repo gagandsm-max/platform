@@ -232,7 +232,7 @@ export function decisionFailure(failure: CoreFailure, decision: string): Custome
       return {
         state: 'source-unavailable',
         title: 'Server not reachable',
-        message: 'The server could not be reached, so the decision may not have been recorded. Try again; repeating the same decision is safe.',
+        message: 'The server could not be reached, so the decision may not have been recorded. Try again without changing the decision; an unchanged retry is recognised and not applied twice.',
         action: 'retry',
       };
     case 'conflict':
@@ -448,7 +448,7 @@ export function discoveryFailure(failure: CoreFailure): CustomerFailure {
       return {
         state: 'source-unavailable',
         title: 'Server not reachable',
-        message: 'The server could not be reached, so the request may not have been recorded. Try again; repeating the same request is safe.',
+        message: 'The server could not be reached, so the request may not have been recorded. Try again without changing the form; an unchanged retry is recognised and not applied twice.',
         action: 'retry',
       };
     case 'validation':

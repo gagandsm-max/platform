@@ -246,7 +246,7 @@ const tests = [
     await open({ ...FIXTURE, route: '/provisioning' });
     await waitFor('document.querySelector(".provisioning__row-link")', 'candidate rows');
     assert.match(await text(), /Controlled fixture — not live product telemetry/);
-    assert.equal(await evaluate('document.querySelector(".workspace-header .status-pill").innerText.trim()'), 'Partially available');
+    assert.equal(await evaluate('document.querySelector(".workspace-header .status-pill").innerText.trim()'), 'Fixture — not live');
     await clickText('.provisioning__row-link', 'edge-sw-9');
     await waitFor('document.querySelector("input[name=provisioning-decision]")', 'decision choices');
     assert.deepEqual(await evaluate('[...document.querySelectorAll("input[name=provisioning-decision]")].map((i) => i.value)'), ['APPROVE', 'UNMANAGED', 'REJECT', 'EXCLUDE']);
@@ -270,6 +270,21 @@ const tests = [
     assert.doesNotMatch(column, /\bActive\b/);
     assert.match(column, /not yet actively monitored/);
     await shot('p02-review-approved-awaiting-preflight');
+  }],
+  ['provisioning review: a decision outcome never attaches to a different selected candidate', async () => {
+    await open({ ...FIXTURE, route: '/provisioning', mode: 'slowdecide' });
+    await waitFor('document.querySelector(".provisioning__row-link")', 'candidate rows');
+    await clickText('.provisioning__row-link', 'edge-sw-9');
+    await waitFor('document.querySelector("input[name=provisioning-decision]")', 'decision choices');
+    await evaluate('document.querySelector("input[name=provisioning-decision][value=APPROVE]").click()');
+    await fill('#provisioning-decision-reason', 'Known access switch in lab rack 4');
+    await clickText('button', 'Record decision');
+    await clickText('.provisioning__row-link', 'branch-fw-2');
+    await waitFor('document.querySelector("#provisioning-candidate-heading")?.innerText.includes("branch-fw-2")', 'second candidate selected');
+    await sleep(1600);
+    assert.equal(await evaluate('globalThis.__fixtureCalls.provisioning.decide.length'), 1);
+    assert.match(await evaluate('document.querySelector("#provisioning-candidate-heading").innerText'), /branch-fw-2/);
+    assert.equal(await evaluate('document.querySelector("[data-testid=provisioning-decision-result]")'), null);
   }],
   ['provisioning review: identity conflict blocks approval with an explanation', async () => {
     await open({ ...FIXTURE, route: '/provisioning' });
