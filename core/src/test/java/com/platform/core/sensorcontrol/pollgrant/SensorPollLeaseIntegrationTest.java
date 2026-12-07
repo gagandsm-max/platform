@@ -8,11 +8,17 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 /** Controlled actual PostgreSQL gate; compiled only during source-only campaign. */
 @Tag("postgres")
-class SensorPollLeaseIntegrationTest extends SensorPollGrantBindingIntegrationTest {
+class SensorPollLeaseIntegrationTest {
+ SensorPollGrantBindingIntegrationTest fixture;
+ com.platform.core.support.PostgresTestSupport pg;
+ UUID tenant,entity,grant,incarnation;String sensor,otherSensor;
+ @AfterEach void stop(){if(fixture!=null)fixture.stop();}
  SensorPollLeaseRepository leases;Instant due;
  @BeforeEach void leaseSchema()throws Exception{
+  fixture=new SensorPollGrantBindingIntegrationTest();fixture.start();pg=fixture.pg;
+  tenant=fixture.tenant;entity=fixture.entity;grant=fixture.grant;incarnation=fixture.incarnation;sensor=fixture.sensor;otherSensor=fixture.otherSensor;
   if(pg.jdbc().queryForObject("SELECT to_regclass('platform.sensor_poll_execution_lease')",String.class)==null){try(var c=pg.dataSource().getConnection()){try(var script=new ClassPathResource("db/migrations/V031__sensor_poll_execution_leases.sql").getInputStream();var statement=c.createStatement()){statement.execute(new String(script.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));}}}
-  insert(incarnation);leases=new SensorPollLeaseRepository(pg.namedJdbc(),new SensorPollGrantRepository(pg.namedJdbc()));due=pg.jdbc().queryForObject("SELECT clock_timestamp()",Timestamp.class).toInstant();
+  fixture.insert(incarnation);leases=new SensorPollLeaseRepository(pg.namedJdbc(),new SensorPollGrantRepository(pg.namedJdbc()));due=pg.jdbc().queryForObject("SELECT clock_timestamp()",Timestamp.class).toInstant();
  }
  SensorPollLease row(){return new SensorPollLease(UUID.randomUUID(),tenant,sensor,entity,"icmp-availability","ICMP",grant,UUID.randomUUID(),UUID.randomUUID(),1,due,due.plusSeconds(5),"HELD");}
  @Test void persistedLeaseSurvivesRepositoryRestartAndIsScoped(){var row=row();pg.tx().executeWithoutResult(s->{leases.lockTenant(tenant);leases.insert(row);});var restarted=new SensorPollLeaseRepository(pg.namedJdbc(),new SensorPollGrantRepository(pg.namedJdbc()));pg.tx().executeWithoutResult(s->{restarted.lockTenant(tenant);assertEquals(row,restarted.find(tenant,sensor,row.leaseId()).orElseThrow());assertTrue(restarted.find(tenant,otherSensor,row.leaseId()).isEmpty());});}
