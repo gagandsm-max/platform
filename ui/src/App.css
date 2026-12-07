@@ -1873,6 +1873,7 @@ kbd {
 
 .feature-availability__title { margin: 0; font-size: 1rem; }
 .feature-availability__detail { margin: 0; color: var(--text-muted); }
+<<<<<<< HEAD
 .feature-availability__code { margin: 0; font-size: 0.8rem; color: var(--text-muted); overflow-wrap: anywhere; }
 
 /* Incidents, RCA, topology and service impact (UI-005/056/057/058) */
@@ -2151,4 +2152,26 @@ kbd {
 
 .incident-rca__dialog p {
   margin: 0;
+=======
+.feature-availability__code { margin: 0; font-size: 0.8rem; color: var(--text-muted); }
+
+/* Operational reporting (shares the provisioning workflow styles) */
+.reporting .provisioning__choice {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.reporting .provisioning__facts h4,
+.reporting .provisioning__panel h4 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.category-landing__workspace-list .workspace-secondary-nav__link {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+>>>>>>> e1df70ca ([reporting] PDF/CSV operational reporting UI against ReportingController (ag-oi/02bc1bd5))
 }
