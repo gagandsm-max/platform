@@ -17,7 +17,7 @@ import {
   EMPTY_CREDENTIAL_DRAFT,
   clearCredentialSecrets,
   credentialFailure,
-  credentialFormIssues,
+  credentialFieldIssues,
   credentialInputFromDraft,
   readDataState,
   technicalSummary,
@@ -56,7 +56,7 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
   );
   const [mode, setMode] = useState<FormMode | null>(null);
   const [draft, setDraft] = useState<CredentialFormDraft>(EMPTY_CREDENTIAL_DRAFT);
-  const [issues, setIssues] = useState<string[]>([]);
+  const [fieldIssues, setFieldIssues] = useState<Readonly<Record<string, string>>>({});
   const [revoking, setRevoking] = useState<CredentialProfileRecord | null>(null);
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
@@ -64,7 +64,8 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
   const formHeadingRef = useRef<HTMLHeadingElement>(null);
   const confirmHeadingRef = useRef<HTMLHeadingElement>(null);
   const outcomeRef = useRef<HTMLDivElement>(null);
-  const issuesRef = useRef<HTMLDivElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const listHeadingRef = useRef<HTMLHeadingElement>(null);
   const [focusOutcome, setFocusOutcome] = useState(0);
 
   useEffect(() => {
@@ -93,7 +94,7 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
     returnFocus.current = trigger;
     setRevoking(null);
     setOutcome(null);
-    setIssues([]);
+    setFieldIssues({});
     setDraft(next.kind === 'rotate'
       ? { ...EMPTY_CREDENTIAL_DRAFT, displayName: next.profile.displayName, sensorIdsText: next.profile.allowedSensorIds.join('\n') }
       : EMPTY_CREDENTIAL_DRAFT);
@@ -103,13 +104,13 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
   const closeForm = () => {
     setMode(null);
     setDraft(EMPTY_CREDENTIAL_DRAFT);
-    setIssues([]);
+    setFieldIssues({});
     returnFocus.current?.focus();
   };
 
   const update = (patch: Partial<CredentialFormDraft>) => {
     setDraft((current) => ({ ...current, ...patch }));
-    setIssues([]);
+    setFieldIssues({});
   };
 
   const finish = (next: Outcome, keepFormOpen: boolean) => {
@@ -119,13 +120,25 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
     setFocusOutcome((count) => count + 1);
   };
 
+  const fieldA11y = (field: string, required: boolean, hintId?: string) => {
+    const describedBy = [hintId, fieldIssues[field] ? `provisioning-credential-${field}-error` : null].filter(Boolean).join(' ');
+    return {
+      'aria-required': required ? true : undefined,
+      'aria-invalid': fieldIssues[field] ? true : undefined,
+      'aria-describedby': describedBy || undefined,
+    } as const;
+  };
+  const fieldError = (field: string) => (fieldIssues[field]
+    ? <span id={`provisioning-credential-${field}-error`} className="provisioning__field-error">{fieldIssues[field]}</span>
+    : null);
+
   const submitForm = async (event: React.FormEvent) => {
     event.preventDefault();
     if (!mode || busy) return;
-    const found = credentialFormIssues(draft);
-    if (found.length > 0) {
-      setIssues(found);
-      setTimeout(() => issuesRef.current?.focus(), 0);
+    const found = credentialFieldIssues(draft);
+    if (Object.keys(found).length > 0) {
+      setFieldIssues(found);
+      setTimeout(() => formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(), 0);
       return;
     }
     const input = credentialInputFromDraft(draft);
@@ -197,13 +210,18 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
           message={outcome.message}
           technical={outcome.technical}
           actionLabel={outcome.reload ? 'Reload profiles' : undefined}
-          onAction={outcome.reload ? () => { setOutcome(null); setMode(null); setListKey((key) => key + 1); } : undefined}
+          onAction={outcome.reload ? () => {
+            setOutcome(null);
+            setMode(null);
+            setListKey((key) => key + 1);
+            listHeadingRef.current?.focus();
+          } : undefined}
           testId="provisioning-credential-outcome"
         />
       ) : null}
 
       {revoking ? (
-        <section className="provisioning__panel provisioning__panel--warning" role="alertdialog" aria-modal="false"
+        <section className="provisioning__panel provisioning__panel--warning" role="region"
           aria-labelledby="provisioning-revoke-heading" aria-describedby="provisioning-revoke-message"
           onKeyDown={(event) => { if (event.key === 'Escape') cancelRevoke(); }}>
           <h3 id="provisioning-revoke-heading" ref={confirmHeadingRef} tabIndex={-1}>Revoke “{revoking.displayName}”?</h3>
@@ -229,95 +247,110 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
           {mode.kind === 'rotate' ? (
             <p className="provisioning__hint">Rotation replaces all secret values. Enter the complete new credentials.</p>
           ) : null}
-          {issues.length > 0 ? (
-            <div ref={issuesRef} className="provisioning__outcome provisioning__outcome--error" role="alert" tabIndex={-1}>
+          {Object.keys(fieldIssues).length > 0 ? (
+            <div className="provisioning__outcome provisioning__outcome--error">
               <strong>Check these details</strong>
-              <ul>{issues.map((issue) => <li key={issue}>{issue}</li>)}</ul>
+              <ul>{Object.entries(fieldIssues).map(([field, issue]) => <li key={field}>{issue}</li>)}</ul>
             </div>
           ) : null}
-          <form className="provisioning__form" onSubmit={submitForm} noValidate autoComplete="off">
-            <label htmlFor="provisioning-credential-name">
-              Name
-              <input id="provisioning-credential-name" type="text" value={draft.displayName} maxLength={255}
+          <form ref={formRef} className="provisioning__form" onSubmit={submitForm} noValidate autoComplete="off">
+            <div className="provisioning__field">
+              <label htmlFor="provisioning-credential-name">Name (required)</label>
+              <input id="provisioning-credential-name" type="text" value={draft.displayName} maxLength={255} {...fieldA11y('name', true)}
                 onChange={(event) => update({ displayName: event.target.value })} />
-            </label>
-            <label htmlFor="provisioning-credential-sensors">
-              Allowed Sensor IDs
+              {fieldError('name')}
+            </div>
+            <div className="provisioning__field">
+              <label htmlFor="provisioning-credential-sensors">Allowed Sensor IDs (required)</label>
               <textarea id="provisioning-credential-sensors" rows={2} value={draft.sensorIdsText}
-                aria-describedby="provisioning-credential-sensors-hint" onChange={(event) => update({ sensorIdsText: event.target.value })} />
+                {...fieldA11y('sensors', true, 'provisioning-credential-sensors-hint')} onChange={(event) => update({ sensorIdsText: event.target.value })} />
               <span id="provisioning-credential-sensors-hint" className="provisioning__hint">
                 One Sensor ID per line or separated by commas. A Sensor picker is not available yet because the server does not offer a
                 Sensor list to the browser.
               </span>
-            </label>
-            <label htmlFor="provisioning-credential-version">
-              SNMP version
-              <select id="provisioning-credential-version" value={draft.version}
+              {fieldError('sensors')}
+            </div>
+            <div className="provisioning__field">
+              <label htmlFor="provisioning-credential-version">SNMP version</label>
+              <select id="provisioning-credential-version" value={draft.version} {...fieldA11y('version', false)}
                 onChange={(event) => update({ ...clearCredentialSecrets(draft), version: event.target.value, legacyAcknowledged: false })}>
                 {SNMP_VERSIONS.map((version) => <option key={version} value={version}>{`v${version}`}</option>)}
               </select>
-            </label>
+              {fieldError('version')}
+            </div>
             {!v3 ? (
-              <label htmlFor="provisioning-credential-community">
-                Community string
+              <div className="provisioning__field">
+                <label htmlFor="provisioning-credential-community">Community string (required)</label>
                 <input id="provisioning-credential-community" type="password" autoComplete="new-password" value={draft.community}
-                  onChange={(event) => update({ community: event.target.value })} />
-              </label>
+                  {...fieldA11y('community', true)} onChange={(event) => update({ community: event.target.value })} />
+                {fieldError('community')}
+              </div>
             ) : (
               <>
-                <label htmlFor="provisioning-credential-username">
-                  Username
+                <div className="provisioning__field">
+                  <label htmlFor="provisioning-credential-username">Username (required)</label>
                   <input id="provisioning-credential-username" type="text" autoComplete="off" value={draft.username} maxLength={64}
-                    onChange={(event) => update({ username: event.target.value })} />
-                </label>
-                <label htmlFor="provisioning-credential-level">
-                  Security level
-                  <select id="provisioning-credential-level" value={draft.securityLevel}
+                    {...fieldA11y('username', true)} onChange={(event) => update({ username: event.target.value })} />
+                  {fieldError('username')}
+                </div>
+                <div className="provisioning__field">
+                  <label htmlFor="provisioning-credential-level">Security level</label>
+                  <select id="provisioning-credential-level" value={draft.securityLevel} {...fieldA11y('level', false)}
                     onChange={(event) => update({ ...clearCredentialSecrets(draft), securityLevel: event.target.value })}>
                     {SNMP_SECURITY_LEVELS.map((level) => <option key={level} value={level}>{SECURITY_LEVEL_LABELS[level]}</option>)}
                   </select>
-                </label>
+                  {fieldError('level')}
+                </div>
                 {auth ? (
                   <div className="provisioning__inline-fields">
-                    <label htmlFor="provisioning-credential-auth-protocol">
-                      Authentication protocol
-                      <select id="provisioning-credential-auth-protocol" value={draft.authProtocol} onChange={(event) => update({ authProtocol: event.target.value })}>
+                    <div className="provisioning__field">
+                      <label htmlFor="provisioning-credential-auth-protocol">Authentication protocol</label>
+                      <select id="provisioning-credential-auth-protocol" value={draft.authProtocol} {...fieldA11y('auth-protocol', false)} onChange={(event) => update({ authProtocol: event.target.value })}>
                         {SNMP_AUTH_PROTOCOLS.map((protocol) => <option key={protocol} value={protocol}>{protocol}</option>)}
                       </select>
-                    </label>
-                    <label htmlFor="provisioning-credential-auth-secret">
-                      Authentication passphrase
+                      {fieldError('auth-protocol')}
+                    </div>
+                    <div className="provisioning__field">
+                      <label htmlFor="provisioning-credential-auth-secret">Authentication passphrase (required)</label>
                       <input id="provisioning-credential-auth-secret" type="password" autoComplete="new-password" value={draft.authSecret}
-                        onChange={(event) => update({ authSecret: event.target.value })} />
-                    </label>
+                        {...fieldA11y('auth-secret', true)} onChange={(event) => update({ authSecret: event.target.value })} />
+                      {fieldError('auth-secret')}
+                    </div>
                   </div>
                 ) : null}
                 {privacy ? (
                   <div className="provisioning__inline-fields">
-                    <label htmlFor="provisioning-credential-privacy-protocol">
-                      Privacy protocol
-                      <select id="provisioning-credential-privacy-protocol" value={draft.privacyProtocol} onChange={(event) => update({ privacyProtocol: event.target.value })}>
+                    <div className="provisioning__field">
+                      <label htmlFor="provisioning-credential-privacy-protocol">Privacy protocol</label>
+                      <select id="provisioning-credential-privacy-protocol" value={draft.privacyProtocol} {...fieldA11y('privacy-protocol', false)} onChange={(event) => update({ privacyProtocol: event.target.value })}>
                         {SNMP_PRIVACY_PROTOCOLS.map((protocol) => <option key={protocol} value={protocol}>{protocol}</option>)}
                       </select>
-                    </label>
-                    <label htmlFor="provisioning-credential-privacy-secret">
-                      Privacy passphrase
+                      {fieldError('privacy-protocol')}
+                    </div>
+                    <div className="provisioning__field">
+                      <label htmlFor="provisioning-credential-privacy-secret">Privacy passphrase (required)</label>
                       <input id="provisioning-credential-privacy-secret" type="password" autoComplete="new-password" value={draft.privacySecret}
-                        onChange={(event) => update({ privacySecret: event.target.value })} />
-                    </label>
+                        {...fieldA11y('privacy-secret', true)} onChange={(event) => update({ privacySecret: event.target.value })} />
+                      {fieldError('privacy-secret')}
+                    </div>
                   </div>
                 ) : null}
-                <label htmlFor="provisioning-credential-context">
-                  Context name (optional)
-                  <input id="provisioning-credential-context" type="text" value={draft.contextName} onChange={(event) => update({ contextName: event.target.value })} />
-                </label>
+                <div className="provisioning__field">
+                  <label htmlFor="provisioning-credential-context">Context name (optional)</label>
+                  <input id="provisioning-credential-context" type="text" value={draft.contextName} {...fieldA11y('context', false)} onChange={(event) => update({ contextName: event.target.value })} />
+                  {fieldError('context')}
+                </div>
               </>
             )}
             {legacy ? (
-              <label className="provisioning__choice">
-                <input type="checkbox" checked={draft.legacyAcknowledged} onChange={(event) => update({ legacyAcknowledged: event.target.checked })} />
-                I understand this version, security level or algorithm is a legacy option with weaker protection.
-              </label>
+              <div className="provisioning__field">
+                <label className="provisioning__choice" htmlFor="provisioning-credential-legacy">
+                  <input id="provisioning-credential-legacy" type="checkbox" checked={draft.legacyAcknowledged} {...fieldA11y('legacy', true)}
+                    onChange={(event) => update({ legacyAcknowledged: event.target.checked })} />
+                  I understand this version, security level or algorithm is a legacy option with weaker protection.
+                </label>
+                {fieldError('legacy')}
+              </div>
             ) : null}
             <div className="provisioning__actions">
               <button type="submit" className="button button--primary" disabled={busy}>
@@ -330,7 +363,7 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
       ) : null}
 
       <section aria-labelledby="provisioning-credential-list-heading">
-        <h2 id="provisioning-credential-list-heading">Credential profiles</h2>
+        <h2 id="provisioning-credential-list-heading" ref={listHeadingRef} tabIndex={-1}>Credential profiles</h2>
         <ReadStatus
           state={state}
           failure={list.failure}
@@ -342,7 +375,7 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
           copy={list.failure ? credentialFailure(list.failure, 'read') : undefined}
         />
         {state === 'normal' && list.profiles ? (
-          <table className="provisioning__table">
+          <div className="provisioning__table-scroll" role="region" aria-label="Credential profiles table" tabIndex={0}><table className="provisioning__table">
             <caption className="sr-only">Credential profiles</caption>
             <thead>
               <tr><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Status</th><th scope="col">Allowed Sensors</th><th scope="col">Actions</th></tr>
@@ -374,7 +407,7 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
         ) : null}
         {list.profiles ? (
           <div className="provisioning__pager" role="group" aria-label="Credential profile pages">

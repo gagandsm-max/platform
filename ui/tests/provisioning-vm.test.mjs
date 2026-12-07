@@ -15,6 +15,7 @@ import {
   clearCredentialSecrets,
   credentialFailure,
   credentialFormIssues,
+  credentialFieldIssues,
   credentialInputFromDraft,
   decisionFailure,
   decisionFormIssues,
@@ -252,4 +253,19 @@ test('recurring monitoring is presented as not available, citing sensor selectio
   assert.match(RECURRING_UNAVAILABLE.message, /Sensor/);
   assert.match(RECURRING_UNAVAILABLE.message, /blocked/);
   assert.equal(RECURRING_UNAVAILABLE.technicalCode, 'SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE');
+});
+
+test('credential issues attach to the field they describe, never to a secret value', () => {
+  const fields = credentialFieldIssues({ ...EMPTY_CREDENTIAL_DRAFT, version: '3', securityLevel: 'AUTH_PRIV', authSecret: 'short', privacySecret: 'privpass1' });
+  assert.ok(fields.name, 'name issue');
+  assert.ok(fields.sensors, 'sensor issue');
+  assert.ok(fields.username, 'username issue');
+  assert.ok(fields['auth-secret'], 'auth passphrase issue');
+  for (const message of Object.values(fields)) {
+    assert.doesNotMatch(message, /short|privpass1/);
+    assert.doesNotMatch(message, /material\.|displayName|allowedSensorIds/);
+  }
+  const legacy = credentialFieldIssues({ ...EMPTY_CREDENTIAL_DRAFT, displayName: 'lab', sensorIdsText: 's1', version: '2c', community: 'community1' });
+  assert.ok(legacy.legacy, 'legacy acknowledgement issue');
+  assert.deepEqual(Object.keys(credentialFieldIssues({ ...EMPTY_CREDENTIAL_DRAFT, displayName: 'lab', sensorIdsText: 's1', version: '3', username: 'ops', authSecret: 'authpass1', privacySecret: 'privpass1' })), []);
 });

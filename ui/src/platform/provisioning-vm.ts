@@ -547,6 +547,32 @@ function customerCredentialIssue(issue: string): string {
   return `${text.charAt(0).toUpperCase()}${text.slice(1)}.`;
 }
 
+const CREDENTIAL_ISSUE_FIELDS: readonly (readonly [string, string])[] = [
+  ['legacyAcknowledged', 'legacy'],
+  ['material.community', 'community'],
+  ['material.username', 'username'],
+  ['material.securityLevel', 'level'],
+  ['material.authProtocol', 'auth-protocol'],
+  ['material.authSecret', 'auth-secret'],
+  ['material.privacyProtocol', 'privacy-protocol'],
+  ['material.privacySecret', 'privacy-secret'],
+  ['material.contextName', 'context'],
+  ['material.version', 'version'],
+  ['allowedSensorIds', 'sensors'],
+  ['displayName', 'name'],
+];
+
+/** Customer issue text keyed by form field id suffix (provisioning-credential-<field>); first issue per field. */
+export function credentialFieldIssues(draft: CredentialFormDraft): Readonly<Record<string, string>> {
+  const fields: Record<string, string> = {};
+  for (const issue of validateCredentialWrite(credentialInputFromDraft(draft))) {
+    const match = CREDENTIAL_ISSUE_FIELDS.find(([token]) => issue.includes(token));
+    const field = match ? match[1] : 'form';
+    if (!(field in fields)) fields[field] = customerCredentialIssue(issue);
+  }
+  return fields;
+}
+
 export function credentialFormIssues(draft: CredentialFormDraft): string[] {
   return validateCredentialWrite(credentialInputFromDraft(draft)).map(customerCredentialIssue);
 }

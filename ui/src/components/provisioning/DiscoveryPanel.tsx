@@ -210,8 +210,8 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
         <section id="provisioning-discovery-form" className="provisioning__panel" aria-labelledby="provisioning-discovery-form-heading">
           <h3 id="provisioning-discovery-form-heading" ref={formHeadingRef} tabIndex={-1}>New discovery</h3>
           <form className="provisioning__form" onSubmit={submit} noValidate>
-            <label htmlFor="provisioning-discovery-name">
-              Name
+            <div className="provisioning__field">
+              <label htmlFor="provisioning-discovery-name">Name</label>
               <input
                 id="provisioning-discovery-name"
                 type="text"
@@ -223,9 +223,9 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                 onChange={(event) => update({ name: event.target.value })}
               />
               {fieldError('name')}
-            </label>
-            <label htmlFor="provisioning-discovery-targets">
-              Targets
+            </div>
+            <div className="provisioning__field">
+              <label htmlFor="provisioning-discovery-targets">Targets</label>
               <textarea
                 id="provisioning-discovery-targets"
                 rows={4}
@@ -239,11 +239,12 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                 Up to {DISCOVERY_INPUT_BOUNDS.maxTargets} IP addresses, hostnames or IPv4 CIDR ranges, one per line or separated by commas.
               </span>
               {fieldError('targets')}
-            </label>
+            </div>
             <fieldset aria-describedby={describedBy('methods')}>
               <legend>Methods</legend>
               <label className="provisioning__choice">
-                <input id="provisioning-discovery-methods" type="checkbox" checked={draft.icmp} onChange={(event) => update({ icmp: event.target.checked })} />
+                <input id="provisioning-discovery-methods" type="checkbox" checked={draft.icmp}
+                  aria-invalid={issues.methods ? true : undefined} aria-describedby={describedBy('methods')} onChange={(event) => update({ icmp: event.target.checked })} />
                 ICMP (reachability)
               </label>
               <label className="provisioning__choice">
@@ -260,8 +261,8 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
               {fieldError('methods')}
             </fieldset>
             {draft.snmp && snmp.enabled ? (
-              <label htmlFor="provisioning-discovery-credentialProfile">
-                Credential profile
+              <div className="provisioning__field">
+                <label htmlFor="provisioning-discovery-credentialProfile">Credential profile</label>
                 <select
                   id="provisioning-discovery-credentialProfile"
                   value={draft.credentialProfileId}
@@ -276,11 +277,11 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                   ))}
                 </select>
                 {fieldError('credentialProfile')}
-              </label>
+              </div>
             ) : null}
             <div className="provisioning__inline-fields">
-              <label htmlFor="provisioning-discovery-timeoutMs">
-                Timeout per attempt (ms, optional)
+              <div className="provisioning__field">
+                <label htmlFor="provisioning-discovery-timeoutMs">Timeout per attempt (ms, optional)</label>
                 <input
                   id="provisioning-discovery-timeoutMs"
                   type="number"
@@ -294,9 +295,9 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                   onChange={(event) => update({ timeoutMs: event.target.value })}
                 />
                 {fieldError('timeoutMs')}
-              </label>
-              <label htmlFor="provisioning-discovery-maxRetries">
-                Retries (optional)
+              </div>
+              <div className="provisioning__field">
+                <label htmlFor="provisioning-discovery-maxRetries">Retries (optional)</label>
                 <input
                   id="provisioning-discovery-maxRetries"
                   type="number"
@@ -310,7 +311,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                   onChange={(event) => update({ maxRetries: event.target.value })}
                 />
                 {fieldError('maxRetries')}
-              </label>
+              </div>
             </div>
             <details className="provisioning__advanced" open={Boolean(issues.siteId || issues.sensorPoolId)}>
               <summary>Advanced: site ID / sensor pool ID (optional)</summary>
@@ -318,18 +319,18 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                 Site and Sensor pool pickers are not available yet because the server does not offer these lists to the browser.
                 Leave both blank to let the server choose an eligible Sensor.
               </p>
-              <label htmlFor="provisioning-discovery-siteId">
-                Site ID
+              <div className="provisioning__field">
+                <label htmlFor="provisioning-discovery-siteId">Site ID</label>
                 <input id="provisioning-discovery-siteId" type="text" value={draft.siteId} aria-invalid={issues.siteId ? true : undefined}
                   aria-describedby={describedBy('siteId')} onChange={(event) => update({ siteId: event.target.value })} />
                 {fieldError('siteId')}
-              </label>
-              <label htmlFor="provisioning-discovery-sensorPoolId">
-                Sensor pool ID
+              </div>
+              <div className="provisioning__field">
+                <label htmlFor="provisioning-discovery-sensorPoolId">Sensor pool ID</label>
                 <input id="provisioning-discovery-sensorPoolId" type="text" value={draft.sensorPoolId} aria-invalid={issues.sensorPoolId ? true : undefined}
                   aria-describedby={describedBy('sensorPoolId')} onChange={(event) => update({ sensorPoolId: event.target.value })} />
                 {fieldError('sensorPoolId')}
-              </label>
+              </div>
             </details>
             <div className="provisioning__actions">
               <button type="submit" className="button button--primary" disabled={submitting}>
@@ -354,7 +355,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
             onRetry={() => setListKey((key) => key + 1)}
           />
           {listState === 'normal' && list.page ? (
-            <table className="provisioning__table">
+            <div className="provisioning__table-scroll" role="region" aria-label="Discovery requests table" tabIndex={0}><table className="provisioning__table">
               <caption className="sr-only">Discovery requests</caption>
               <thead>
                 <tr><th scope="col">Name</th><th scope="col">Status</th><th scope="col">Methods</th><th scope="col">Created</th></tr>
@@ -365,7 +366,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                   return (
                     <tr key={request.requestId} data-request-id={request.requestId} data-status={request.status}>
                       <td>
-                        <button type="button" className="provisioning__row-link" aria-pressed={selectedId === request.requestId}
+                        <button type="button" className="provisioning__row-link" aria-current={selectedId === request.requestId ? true : undefined}
                           onClick={() => { setSelectedId(request.requestId); setDetailKey((key) => key + 1); }}>
                           {request.name}
                         </button>
@@ -377,12 +378,12 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                   );
                 })}
               </tbody>
-            </table>
+            </table></div>
           ) : null}
           {list.page ? (
             <div className="provisioning__pager" role="group" aria-label="Discovery request pages">
               <button type="button" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>Previous</button>
-              <span aria-live="polite">Page {list.page.page} · {list.page.total} in total</span>
+              <span>Page {list.page.page} · {list.page.total} in total</span>
               <button type="button" disabled={!list.page.hasMore} onClick={() => setPage((p) => p + 1)}>Next</button>
             </div>
           ) : null}
@@ -412,7 +413,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                 emptyTitle="No devices found yet" emptyMessage="The server reports no discovered devices for this request so far."
                 onRetry={() => setDetailKey((key) => key + 1)} />
               {candidateState === 'normal' && candidates.page ? (
-                <table className="provisioning__table">
+                <div className="provisioning__table-scroll" role="region" aria-label="Found devices table" tabIndex={0}><table className="provisioning__table">
                   <caption className="sr-only">Devices found by this discovery</caption>
                   <thead><tr><th scope="col">Address</th><th scope="col">Name</th><th scope="col">Confidence</th><th scope="col">Review</th></tr></thead>
                   <tbody>
@@ -425,7 +426,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                       </tr>
                     ))}
                   </tbody>
-                </table>
+                </table></div>
               ) : null}
               {candidates.page?.hasMore ? <p className="provisioning__hint">Showing the first {DETAIL_LIMIT} of {candidates.page.total}.</p> : null}
 
@@ -434,7 +435,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                 emptyTitle="No evidence recorded yet" emptyMessage="The server reports no probe evidence for this request so far."
                 onRetry={() => setDetailKey((key) => key + 1)} />
               {evidenceState === 'normal' && evidence.page ? (
-                <table className="provisioning__table">
+                <div className="provisioning__table-scroll" role="region" aria-label="Evidence table" tabIndex={0}><table className="provisioning__table">
                   <caption className="sr-only">Probe evidence for this discovery</caption>
                   <thead><tr><th scope="col">Protocol</th><th scope="col">Result</th><th scope="col">Reachability</th><th scope="col">Observed</th></tr></thead>
                   <tbody>
@@ -447,7 +448,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                       </tr>
                     ))}
                   </tbody>
-                </table>
+                </table></div>
               ) : null}
               {evidence.page?.hasMore ? <p className="provisioning__hint">Showing the first {DETAIL_LIMIT} of {evidence.page.total}.</p> : null}
             </>

@@ -202,7 +202,7 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
         />
         {listState === 'normal' && list.page ? (
           <>
-            <table className="provisioning__table">
+            <div className="provisioning__table-scroll" role="region" aria-label="Onboarding candidates table" tabIndex={0}><table className="provisioning__table">
               <caption className="sr-only">Onboarding candidates</caption>
               <thead>
                 <tr>
@@ -219,7 +219,7 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
                       <button
                         type="button"
                         className="provisioning__row-link"
-                        aria-pressed={selectedId === item.candidateId}
+                        aria-current={selectedId === item.candidateId ? true : undefined}
                         onClick={() => select(item.candidateId)}
                       >
                         {candidateName(item)}
@@ -231,13 +231,13 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
           </>
         ) : null}
         {list.page ? (
           <div className="provisioning__pager" role="group" aria-label="Candidate pages">
             <button type="button" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>Previous</button>
-            <span aria-live="polite">Page {list.page.page} · {list.page.total} in total</span>
+            <span>Page {list.page.page} · {list.page.total} in total</span>
             <button type="button" disabled={!list.page.hasMore} onClick={() => setPage((p) => p + 1)}>Next</button>
           </div>
         ) : null}
@@ -325,8 +325,8 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
                   {issues.decision ? <p id="provisioning-decision-error" className="provisioning__field-error">{issues.decision}</p> : null}
                 </fieldset>
                 {draft.decision === 'APPROVE' ? (
-                  <label htmlFor="provisioning-decision-display-name">
-                    Display name (optional)
+                  <div className="provisioning__field">
+                    <label htmlFor="provisioning-decision-display-name">Display name (optional)</label>
                     <input
                       id="provisioning-decision-display-name"
                       type="text"
@@ -338,10 +338,10 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
                       onChange={(event) => updateDraft({ displayName: event.target.value })}
                     />
                     {issues.displayName ? <span id="provisioning-decision-display-name-error" className="provisioning__field-error">{issues.displayName}</span> : null}
-                  </label>
+                  </div>
                 ) : null}
-                <label htmlFor="provisioning-decision-reason">
-                  Reason (required, recorded in the audit history)
+                <div className="provisioning__field">
+                  <label htmlFor="provisioning-decision-reason">Reason (required, recorded in the audit history)</label>
                   <textarea
                     id="provisioning-decision-reason"
                     ref={reasonRef}
@@ -357,7 +357,7 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
                     {draft.reason.length} of {DECISION_REASON_MAX} characters
                   </span>
                   {issues.reason ? <span id="provisioning-decision-reason-error" className="provisioning__field-error">{issues.reason}</span> : null}
-                </label>
+                </div>
                 <div className="provisioning__actions">
                   <button id="provisioning-decision-submit" type="submit" className="button button--primary" disabled={submitting}>
                     {submitting ? 'Recording decision…' : 'Record decision'}

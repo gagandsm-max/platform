@@ -64,13 +64,15 @@ interface OutcomeNoticeProps {
   testId?: string;
 }
 
-/** Focusable outcome of a mutation; callers move focus here when the request completes. */
+/**
+ * Focusable outcome of a mutation; callers move focus here when the request completes.
+ * No live-region role: the focus move announces it, and a role would announce it twice.
+ */
 export const OutcomeNotice = forwardRef<HTMLDivElement, OutcomeNoticeProps>(
   ({ tone, title, message, actionLabel, onAction, technical = null, testId }, ref) => (
     <div
       ref={ref}
       className={`provisioning__outcome provisioning__outcome--${tone}`}
-      role={tone === 'error' ? 'alert' : 'status'}
       tabIndex={-1}
       data-testid={testId}
     >

@@ -8,8 +8,9 @@
   --surface-strong: #eef2f7;
   --border: #dbe3ee;
   --border-strong: #c5d0df;
+  --control-border: #7b8798;
   --text: #172033;
-  --text-muted: #64748b;
+  --text-muted: #5b6678;
   --text-soft: #8492a6;
   --accent: #1d4ed8;
   --accent-soft: #e8efff;
@@ -59,6 +60,7 @@
   --surface-strong: #1e293b;
   --border: #293548;
   --border-strong: #3b4a61;
+  --control-border: #6b7a92;
   --text: #f8fafc;
   --text-muted: #a8b4c7;
   --text-soft: #7f8ca2;
@@ -84,7 +86,6 @@
 html,
 body,
 #root {
-  min-width: 320px;
   min-height: 100%;
   margin: 0;
 }
@@ -110,7 +111,7 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 a:focus-visible {
-  outline: 3px solid color-mix(in srgb, var(--focus) 45%, transparent);
+  outline: 3px solid var(--focus);
   outline-offset: 2px;
 }
 
@@ -871,13 +872,13 @@ kbd {
 }
 
 .status-pill--pending {
-  background: color-mix(in srgb, #b45309 18%, transparent);
-  color: #92400e;
+  background: var(--warning-soft);
+  color: var(--warning);
 }
 
 .status-pill--ready {
-  background: color-mix(in srgb, #047857 18%, transparent);
-  color: #065f46;
+  background: var(--success-soft);
+  color: var(--success);
 }
 
 .workspace-secondary-nav {
@@ -939,6 +940,9 @@ kbd {
 .workspace-tab[aria-selected='true'] {
   border-color: var(--accent, #2563eb);
   background: color-mix(in srgb, var(--accent, #2563eb) 12%, transparent);
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 0.3em;
 }
 
 .workspace-filters {
@@ -1429,7 +1433,7 @@ kbd {
   font: inherit;
   color: var(--text);
   background: var(--surface-subtle);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   padding: 0.3rem 0.65rem;
 }
@@ -1557,7 +1561,7 @@ kbd {
 
 .provisioning__split {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
   gap: 1rem;
   align-items: start;
 }
@@ -1595,6 +1599,17 @@ kbd {
   gap: 0.5rem 0.75rem;
 }
 
+.provisioning__table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.provisioning__tabpanel input,
+.provisioning__tabpanel select,
+.provisioning__tabpanel textarea {
+  max-width: 100%;
+}
+
 .provisioning__tabpanel button:not(.button),
 .provisioning__tabpanel input,
 .provisioning__tabpanel select,
@@ -1602,7 +1617,7 @@ kbd {
   font: inherit;
   color: var(--text);
   background: var(--surface-subtle);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--control-border);
   border-radius: 6px;
   padding: 0.3rem 0.65rem;
 }
@@ -1665,7 +1680,8 @@ kbd {
   gap: 0.75rem;
 }
 
-.provisioning__form label {
+.provisioning__form label,
+.provisioning__field {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
