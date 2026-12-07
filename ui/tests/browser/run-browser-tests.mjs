@@ -1,6 +1,7 @@
 // Browser behaviour tests against the production build (dist/) in headless Chrome over CDP.
 // Usage: node tests/browser/run-browser-tests.mjs [screenshotDir]
-// Requires `vite build` output in ui/dist and google-chrome on PATH. No extra dependencies.
+// Requires `vite build` output in ui/dist, google-chrome on PATH and a Node runtime with a global
+// WebSocket (Node >= 22). No extra dependencies. The CI UI job (node:20-alpine) does not run this suite.
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
@@ -13,6 +14,10 @@ const dist = join(here, '..', '..', 'dist');
 const fixtures = join(here, 'fixtures');
 const shotDir = process.argv[2] ?? null;
 if (shotDir) mkdirSync(shotDir, { recursive: true });
+if (typeof WebSocket !== 'function') {
+  console.error(`global WebSocket unavailable in Node ${process.version}: run with Node >= 22`);
+  process.exit(2);
+}
 if (!existsSync(join(dist, 'index.html'))) {
   console.error('dist/index.html missing: run the production build first');
   process.exit(2);
