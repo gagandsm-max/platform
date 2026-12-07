@@ -135,6 +135,8 @@ async function resolveTenantId(session: MonitoringSession): Promise<string | nul
 export type AlertConsoleLoadOptions = {
   /** Look up entity display names for listed alerts (default true). */
   readonly resolveEntityNames?: boolean;
+  /** Tenant already resolved by the caller from the same principal read. */
+  readonly tenantId?: string;
 };
 
 export async function loadAlertConsoleBinding(
@@ -164,7 +166,7 @@ async function readAlertConsole(
   options: AlertConsoleLoadOptions,
 ): Promise<AlertConsoleBindingResult> {
   const classLabel = `${evidenceLabel(session.evidenceClass)}.`;
-  const tenantId = await resolveTenantId(session);
+  const tenantId = options.tenantId ?? await resolveTenantId(session);
   if (!tenantId) {
     return {
       evidenceClass: session.evidenceClass,
@@ -347,7 +349,7 @@ export type AlertDetail = AlertConsoleRow & {
 
 export type AlertDetailResult =
   | { readonly state: 'ready'; readonly alert: AlertDetail }
-  | { readonly state: 'not-found' | 'forbidden' | 'unavailable' };
+  | { readonly state: 'not-found' | 'unauthenticated' | 'forbidden' | 'unavailable' };
 
 export async function loadAlertDetail(
   session: MonitoringSession,
@@ -359,7 +361,10 @@ export async function loadAlertDetail(
     if (response.status === 404) {
       return { state: 'not-found' };
     }
-    if (response.status === 401 || response.status === 403) {
+    if (response.status === 401) {
+      return { state: 'unauthenticated' };
+    }
+    if (response.status === 403) {
       return { state: 'forbidden' };
     }
     if (!response.ok) {

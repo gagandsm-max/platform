@@ -23,19 +23,37 @@ const primaryById = (id: string) => PRIMARY_NAV_DESTINATIONS.find((destination) 
 export const HomeOverview: React.FC<HomeOverviewProps> = ({ session, onNavigateWorkspace, onNavigatePrimary }) => {
   const [model, setModel] = useState<HomeOverviewModel | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     setModel(null);
+    setFailed(false);
     loadHomeOverview(session).then((next) => {
       if (!cancelled) {
         setModel(next);
+      }
+    }).catch(() => {
+      if (!cancelled) {
+        setFailed(true);
       }
     });
     return () => {
       cancelled = true;
     };
   }, [session, reloadKey]);
+
+  if (failed) {
+    return (
+      <PageState
+        kind="error"
+        title="Estate overview could not be loaded"
+        message="An unexpected error occurred while reading inventory, alerts and health."
+        actionLabel="Try again"
+        onAction={() => setReloadKey((key) => key + 1)}
+      />
+    );
+  }
 
   if (!model) {
     return (
@@ -63,7 +81,7 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({ session, onNavigateW
       <p className="home-overview__evidence" data-evidence-label="true">{evidenceLabel(model.evidenceClass)}</p>
       <div className="home-overview__cards">
         <section className="home-card" aria-labelledby="home-inventory-title" data-source-state={model.inventory.state}>
-          <h2 id="home-inventory-title">Monitored entities</h2>
+          <h2 id="home-inventory-title">Active monitored entities</h2>
           {model.inventory.state === 'ready' ? (
             <p className="home-card__value">{model.inventory.total.toLocaleString()}</p>
           ) : (
@@ -77,7 +95,7 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({ session, onNavigateW
         </section>
 
         <section className="home-card" aria-labelledby="home-alerts-title" data-source-state={model.alerts.state}>
-          <h2 id="home-alerts-title">Active alerts</h2>
+          <h2 id="home-alerts-title">Open alerts</h2>
           {model.alerts.state === 'ready' ? (
             <>
               <p className="home-card__value">
@@ -92,9 +110,16 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({ session, onNavigateW
                     </li>
                   ))}
                 </ul>
-              ) : (
-                <p className="home-card__note">No active alerts. The alert store is available.</p>
-              )}
+              ) : model.alerts.evaluated ? (
+                <p className="home-card__note">No open alerts.</p>
+              ) : null}
+              {!model.alerts.evaluated ? (
+                <p className="home-card__note" data-alert-coverage={model.alerts.coverage ?? 'unknown'}>
+                  Alert evaluation coverage: {model.alerts.coverage ? humanize(model.alerts.coverage) : 'Unknown'}
+                  {model.alerts.reason ? ` (${humanize(model.alerts.reason)})` : ''}. Stored alerts are shown;
+                  the absence of alerts is not a health signal.
+                </p>
+              ) : null}
             </>
           ) : (
             <p className="home-card__unavailable" role="status">Unavailable — {model.alerts.reason}</p>

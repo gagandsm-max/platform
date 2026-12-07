@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { WorkspaceDefinition } from '../../platform/navigation';
 import type { AlertConsoleVm } from '../../platform/alert-console-vm';
 import {
@@ -62,7 +62,18 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
   const visibleQuality = alertConsoleVisibleQualitySummary(view);
   const [selectedAlertId, setSelectedAlertId] = useState<string | null>(null);
   const [detail, setDetail] = useState<AlertDetailResult | 'loading' | null>(null);
+  const detailHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const tenantId = view.tenantId;
+
+  useEffect(() => {
+    setSelectedAlertId(null);
+  }, [model]);
+
+  useEffect(() => {
+    if (selectedAlertId) {
+      detailHeadingRef.current?.focus();
+    }
+  }, [selectedAlertId]);
 
   useEffect(() => {
     let cancelled = false;
@@ -224,7 +235,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
                 <tr
                   key={row.alertId}
                   data-source-kind={row.sourceKind}
-                  aria-selected={row.alertId === selectedAlertId}
+                  data-selected={row.alertId === selectedAlertId ? 'true' : undefined}
                 >
                   <td>
                     <button
@@ -255,7 +266,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
       {selectedAlertId ? (
         <section className="alert-console__detail" aria-labelledby="alert-detail-heading" data-detail-state={detail === 'loading' ? 'loading' : detail?.state ?? 'none'}>
           <header className="alert-console__detail-header">
-            <h3 id="alert-detail-heading">{selectedRow?.alertKey ?? 'Alert detail'}</h3>
+            <h3 id="alert-detail-heading" ref={detailHeadingRef} tabIndex={-1}>{selectedRow?.alertKey ?? 'Alert detail'}</h3>
             <button type="button" onClick={() => setSelectedAlertId(null)}>Close</button>
           </header>
           {detail === 'loading' || detail === null ? (
@@ -284,8 +295,10 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
           ) : (
             <p role="alert">
               {detail.state === 'not-found'
-                ? 'This alert no longer exists or has been closed.'
-                : detail.state === 'forbidden'
+                ? 'This alert no longer exists.'
+                : detail.state === 'unauthenticated'
+                  ? 'Your session has expired. Sign in again to view this alert.'
+                  : detail.state === 'forbidden'
                   ? 'Your account does not have access to this alert.'
                   : 'Alert detail could not be loaded. Try again.'}
             </p>

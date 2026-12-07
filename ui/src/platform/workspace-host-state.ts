@@ -66,3 +66,20 @@ export const nextWorkspaceTabIndex = (
   }
   return boundedCurrent;
 };
+
+export type WorkspaceAvailability = 'live' | 'fixture' | 'sign-in' | 'pending';
+
+/** Header availability badge: "live" only for an authenticated live Core session. */
+export const workspaceAvailability = (input: {
+  readonly liveSurface: boolean;
+  readonly capabilityPending: boolean;
+  readonly evidenceClass: 'CONTROLLED_FIXTURE' | 'LIVE_AUTHORIZED_CORE' | null;
+}): WorkspaceAvailability => {
+  if (!input.liveSurface) {
+    return input.capabilityPending ? 'pending' : 'live';
+  }
+  if (input.evidenceClass === null) {
+    return 'sign-in';
+  }
+  return input.evidenceClass === 'LIVE_AUTHORIZED_CORE' ? 'live' : 'fixture';
+};

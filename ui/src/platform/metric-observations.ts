@@ -896,3 +896,21 @@ export function metricIdForOption(option: MetricSelectorOption, instance: string
   }
   return metricId;
 }
+
+/** Index of the selector option that produced {@code metricId}, or -1. */
+export function metricOptionIndexFor(metricId: string, valueKind: MetricValueKind): number {
+  return METRIC_SELECTOR_OPTIONS.findIndex((option) =>
+    option.valueKind === valueKind
+    && (option.requiresInstance ? metricId.startsWith(`${option.metricId}.`) : option.metricId === metricId));
+}
+
+export function metricDisplayLabel(metricId: string, valueKind: MetricValueKind): string {
+  const index = metricOptionIndexFor(metricId, valueKind);
+  if (index < 0) {
+    return metricId;
+  }
+  const option = METRIC_SELECTOR_OPTIONS[index];
+  return option.requiresInstance
+    ? `${option.label}, interface ${metricId.slice(option.metricId.length + 1)}`
+    : option.label;
+}

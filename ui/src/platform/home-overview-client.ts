@@ -16,6 +16,9 @@ import { isDeviceDownFabrication } from './health-overview/types.js';
 
 export const HOME_ALERT_SAMPLE_LIMIT = 200;
 
+/** Lifecycle states that are no longer open; everything else counts as an open alert. */
+const CLOSED_LIFECYCLE_STATES = new Set(['RESOLVED', 'CLOSED']);
+
 export type HomeSourceUnavailable = { readonly state: 'unavailable'; readonly reason: string };
 
 export interface HomeOverview {
@@ -26,9 +29,14 @@ export interface HomeOverview {
   readonly alerts:
     | {
         readonly state: 'ready';
+        /** Open (not resolved/closed) alerts in the returned page. */
         readonly count: number;
         readonly more: boolean;
         readonly bySeverity: Readonly<Record<string, number>>;
+        readonly coverage: string | null;
+        readonly reason: string | null;
+        /** False when Core reports the alert store as unevaluated storage, not evaluation coverage. */
+        readonly evaluated: boolean;
       }
     | HomeSourceUnavailable;
   readonly health:
@@ -77,7 +85,10 @@ async function readTenantScopes(session: MonitoringSession): Promise<readonly st
 
 async function readInventory(session: MonitoringSession, tenantId: string): Promise<HomeOverview['inventory']> {
   try {
-    const response = await session.transport(buildEntityListPath(tenantId, 1, 1), { method: 'GET' });
+    const response = await session.transport(
+      buildEntityListPath(tenantId, 1, 1, { lifecycleState: 'ACTIVE' }),
+      { method: 'GET' },
+    );
     if (!response.ok) {
       return { state: 'unavailable', reason: `Inventory request failed (HTTP ${response.status}).` };
     }
@@ -88,24 +99,29 @@ async function readInventory(session: MonitoringSession, tenantId: string): Prom
   }
 }
 
-async function readAlerts(session: MonitoringSession): Promise<HomeOverview['alerts']> {
+async function readAlerts(session: MonitoringSession, tenantId: string): Promise<HomeOverview['alerts']> {
   const { model } = await loadAlertConsoleBinding(
     session,
     { limit: HOME_ALERT_SAMPLE_LIMIT },
-    { resolveEntityNames: false },
+    { resolveEntityNames: false, tenantId },
   );
   if (!model.dataBound || !model.storeAvailable) {
     return { state: 'unavailable', reason: model.evidenceLabel };
   }
+  const open = model.rows.filter((row) => !CLOSED_LIFECYCLE_STATES.has(row.lifecycleState));
   const bySeverity: Record<string, number> = {};
-  for (const row of model.rows) {
+  for (const row of open) {
     bySeverity[row.severity] = (bySeverity[row.severity] ?? 0) + 1;
   }
+  const coverage = model.coverage;
   return {
     state: 'ready',
-    count: model.rows.length,
+    count: open.length,
     more: model.hasMore || model.discardedMalformedCount > 0,
     bySeverity,
+    coverage,
+    reason: model.qualityReason,
+    evaluated: coverage !== null && coverage !== 'UNEVALUATED' && coverage !== 'NONE',
   };
 }
 
@@ -141,7 +157,7 @@ export async function loadHomeOverview(session: MonitoringSession): Promise<Home
   }
   const [inventory, alerts, health] = await Promise.all([
     readInventory(session, tenantId),
-    readAlerts(session),
+    readAlerts(session, tenantId),
     readHealth(session, tenantId),
   ]);
   return { evidenceClass: session.evidenceClass, tenantId, tenantCount: scopes.length, inventory, alerts, health };

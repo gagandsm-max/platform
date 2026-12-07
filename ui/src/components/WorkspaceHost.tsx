@@ -23,6 +23,7 @@ import { resolveHealthOverviewHostDataState } from '../platform/health-overview'
 import { loadAlertConsoleBinding } from '../platform/alert-console-live-client';
 import type { AlertConsoleVm } from '../platform/alert-console-vm';
 import type { PageStateKind, ScreenDataState } from '../platform/screen-state';
+import { workspaceAvailability } from '../platform/workspace-host-state';
 
 interface WorkspaceHostProps {
   workspace: WorkspaceDefinition;
@@ -166,10 +167,11 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
         ? 'loading'
         : (alertModel?.presentationState ?? (dataState ?? foundationDataStateForCapability(workspace.backendCapability))))
       : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
-  const liveSurface = isHealthOverview || isAlertConsole || workspace.id === 'ui-010';
-  const availability = liveSurface
-    ? (monitoringSession ? 'live' : 'sign-in')
-    : (capabilityPending ? 'pending' : 'live');
+  const availability = workspaceAvailability({
+    liveSurface: isHealthOverview || isAlertConsole || workspace.id === 'ui-010',
+    capabilityPending,
+    evidenceClass: monitoringSession?.evidenceClass ?? null,
+  });
 
   return (
     <div className="workspace-host" data-workspace-id={workspace.id} data-ui-code={workspace.uiCode}>
@@ -191,7 +193,13 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             data-data-state={resolvedDataState}
             data-availability={availability}
           >
-            {availability === 'live' ? 'Live' : availability === 'sign-in' ? 'Sign-in required' : 'Not available in this release'}
+            {availability === 'live'
+              ? 'Live'
+              : availability === 'fixture'
+                ? 'Fixture — not live'
+                : availability === 'sign-in'
+                  ? 'Sign-in required'
+                  : 'Not available in this release'}
           </span>
         </div>
       </header>
@@ -290,6 +298,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             coverage={healthBinding?.coverage}
             freshness={healthBinding?.freshness}
             semanticState={healthBinding?.semanticState}
+            evidenceClass={healthBinding?.evidenceClass}
           />
         ) : workspace.id === 'ui-029' ? (
           <InfrastructureHealthOverview
@@ -304,6 +313,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             coverage={healthBinding?.coverage}
             freshness={healthBinding?.freshness}
             semanticState={healthBinding?.semanticState}
+            evidenceClass={healthBinding?.evidenceClass}
           />
         ) : workspace.id === 'ui-010'
           && monitoringSession

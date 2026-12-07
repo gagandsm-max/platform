@@ -16,8 +16,15 @@ export interface ChartPoint {
   readonly gapBefore: boolean;
 }
 
+export interface ChartSeriesOption {
+  /** Stable key from the sorted observation labels, e.g. "device=eth0". */
+  readonly key: string;
+  readonly sampleCount: number;
+}
+
 export type MetricChart =
   | { readonly kind: 'insufficient'; readonly plottable: number }
+  | { readonly kind: 'multi-series'; readonly series: readonly ChartSeriesOption[] }
   | {
       readonly kind: 'series';
       readonly points: readonly ChartPoint[];
@@ -38,16 +45,29 @@ interface Sample {
   readonly gapBefore: boolean;
 }
 
+export function seriesKeyOf(item: MetricObservationItem): string {
+  if (!item.labels) {
+    return '';
+  }
+  return Object.keys(item.labels)
+    .sort()
+    .map((name) => `${name}=${item.labels?.[name]}`)
+    .join(',');
+}
+
 function numericSamples(items: readonly MetricObservationItem[]): { samples: Sample[]; skipped: number } {
   const samples: Sample[] = [];
   let skipped = 0;
+  let gapPending = false;
   for (const item of items) {
     const t = Date.parse(item.timestamp);
     if (typeof item.value !== 'number' || !Number.isFinite(item.value) || Number.isNaN(t)) {
       skipped += 1;
+      gapPending = samples.length > 0;
       continue;
     }
-    samples.push({ t, timestamp: item.timestamp, value: item.value, gapBefore: false });
+    samples.push({ t, timestamp: item.timestamp, value: item.value, gapBefore: gapPending });
+    gapPending = false;
   }
   return { samples, skipped };
 }
@@ -64,6 +84,7 @@ function counterRateSamples(
     const t = Date.parse(item.timestamp);
     if (item.counterValue == null || !isExactCounter64Decimal(item.counterValue) || Number.isNaN(t)) {
       skipped += 1;
+      gapPending = previous != null;
       continue;
     }
     const value = BigInt(item.counterValue);
@@ -87,12 +108,31 @@ function counterRateSamples(
   return { samples, skipped, resets };
 }
 
+/**
+ * Agent dimensional metrics (interface/device/mount/zone) share one metric id and differ
+ * only by labels; series are never mixed. With several series a {@code seriesKey} is required.
+ */
 export function buildMetricChart(
   items: readonly MetricObservationItem[],
   valueKind: MetricValueKind,
   size: { readonly width: number; readonly height: number },
+  seriesKey?: string,
 ): MetricChart {
-  const ordered = [...items].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const key = seriesKeyOf(item);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  if (counts.size > 1 && (seriesKey === undefined || !counts.has(seriesKey))) {
+    return {
+      kind: 'multi-series',
+      series: [...counts.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, sampleCount]) => ({ key, sampleCount })),
+    };
+  }
+  const selected = counts.size > 1 ? items.filter((item) => seriesKeyOf(item) === seriesKey) : items;
+  const ordered = [...selected].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
   const counter = valueKind === 'COUNTER64';
   const { samples, skipped, resets } = counter
     ? counterRateSamples(ordered)

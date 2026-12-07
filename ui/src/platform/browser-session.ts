@@ -126,7 +126,7 @@ export async function endBrowserSession(deps: EndSessionDeps = {}): Promise<EndS
   } catch {
     return { status: 'failed' };
   }
-  if (!response.ok && !response.redirected) {
+  if (!response.ok) {
     return { status: 'failed' };
   }
   navigate('/');

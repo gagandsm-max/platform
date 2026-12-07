@@ -31,9 +31,12 @@ import { endBrowserSession } from '../.test-dist/platform/browser-session.js';
 import {
   METRIC_SELECTOR_OPTIONS,
   metricIdForOption,
+  metricOptionIndexFor,
+  metricDisplayLabel,
   isAllowlistedMetricSelector,
 } from '../.test-dist/platform/metric-observations.js';
 import { buildMetricChart } from '../.test-dist/platform/metric-chart.js';
+import { workspaceAvailability } from '../.test-dist/platform/workspace-host-state.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const TENANT = '018f0e0a-0000-7000-8000-0000000000a1';
@@ -553,9 +556,127 @@ test('counter chart derives per-second rate exactly and marks resets as gaps', (
   assert.equal(chart.unitSuffix, '/s');
   assert.deepEqual(chart.points.map((p) => p.value), [50, 100]);
   assert.equal(chart.resets, 1);
+  assert.equal(chart.points[0].gapBefore, false);
+  assert.equal(chart.points[1].gapBefore, true);
+  assert.equal((chart.path.match(/M/g) ?? []).length, 2);
 });
 
 test('chart with fewer than two plottable points is explicit, not a flat line', () => {
   assert.equal(buildMetricChart([obs('2026-12-07T08:00:00Z', 5)], 'NUMERIC', { width: 10, height: 10 }).kind, 'insufficient');
   assert.equal(buildMetricChart([], 'COUNTER64', { width: 10, height: 10 }).kind, 'insufficient');
+});
+
+// ------------------------------------------------- review follow-ups (CUR-UI-1 R1)
+
+function lobs(timestamp, labels, value, counterValue = null) {
+  return { ...obs(timestamp, value, counterValue), labels };
+}
+
+test('dimensional series sharing one metric key are never mixed into one line', () => {
+  const items = [
+    lobs('2026-12-07T08:00:00Z', { device: 'eth0' }, null, '1000'),
+    lobs('2026-12-07T08:00:00Z', { device: 'lo' }, null, '50'),
+    lobs('2026-12-07T08:00:10Z', { device: 'eth0' }, null, '2000'),
+    lobs('2026-12-07T08:00:10Z', { device: 'lo' }, null, '60'),
+    lobs('2026-12-07T08:00:20Z', { device: 'eth0' }, null, '4000'),
+    lobs('2026-12-07T08:00:20Z', { device: 'lo' }, null, '70'),
+  ];
+  const unselected = buildMetricChart(items, 'COUNTER64', { width: 100, height: 50 });
+  assert.equal(unselected.kind, 'multi-series');
+  assert.deepEqual(unselected.series.map((s) => s.key), ['device=eth0', 'device=lo']);
+  const eth0 = buildMetricChart(items, 'COUNTER64', { width: 100, height: 50 }, 'device=eth0');
+  assert.equal(eth0.kind, 'series');
+  assert.deepEqual(eth0.points.map((p) => p.value), [100, 200]);
+  assert.equal(eth0.resets, 0);
+  const lo = buildMetricChart(items, 'COUNTER64', { width: 100, height: 50 }, 'device=lo');
+  assert.deepEqual(lo.points.map((p) => p.value), [1, 1]);
+});
+
+test('a skipped sample breaks the line instead of bridging it', () => {
+  const chart = buildMetricChart([
+    obs('2026-12-07T08:00:00Z', 1),
+    obs('2026-12-07T08:01:00Z', 2),
+    obs('2026-12-07T08:02:00Z', null),
+    obs('2026-12-07T08:03:00Z', 4),
+  ], 'NUMERIC', { width: 100, height: 50 });
+  assert.deepEqual(chart.points.map((p) => p.gapBefore), [false, false, true]);
+});
+
+test('interface index beyond the Core bound is rejected', () => {
+  const snmp = METRIC_SELECTOR_OPTIONS.find((o) => o.requiresInstance);
+  assert.throws(() => metricIdForOption(snmp, '2147483648'));
+  assert.equal(metricIdForOption(snmp, '2147483647').endsWith('.2147483647'), true);
+});
+
+function coreRealisticSession({ alertItems, entityTotal = 5, onPath = () => {} }) {
+  return {
+    evidenceClass: 'LIVE_AUTHORIZED_CORE',
+    transport: async (path) => {
+      onPath(path);
+      if (path === '/api/v1/me') return me();
+      if (path.includes('/entities?')) return json({ items: [], page: 1, limit: 1, total: entityTotal, hasMore: entityTotal > 0 });
+      if (path.includes('/alerts?')) {
+        return json(alertPage(alertItems, {
+          coverage: 'UNEVALUATED',
+          reason: alertItems.length === 0 ? 'EMPTY_STORAGE_NO_EVALUATION' : 'STORAGE_ONLY_NO_EVALUATION',
+          freshness: 'UNEVALUATED',
+        }));
+      }
+      return json({}, 404);
+    },
+  };
+}
+
+test('home counts only open alerts and exposes unevaluated coverage', async () => {
+  const home = await loadHomeOverview(coreRealisticSession({
+    alertItems: [
+      alertItem({ lifecycleState: 'NEW' }),
+      alertItem({ alertId: '018f0e0a-0000-7000-8000-0000000000c2', alertKey: 'k2', lifecycleState: 'RESOLVED' }),
+      alertItem({ alertId: '018f0e0a-0000-7000-8000-0000000000c3', alertKey: 'k3', lifecycleState: 'CLOSED', severity: 'CRITICAL' }),
+    ],
+  }));
+  assert.equal(home.alerts.state, 'ready');
+  assert.equal(home.alerts.count, 1);
+  assert.deepEqual(home.alerts.bySeverity, { MAJOR: 1 });
+  assert.equal(home.alerts.coverage, 'UNEVALUATED');
+  assert.equal(home.alerts.reason, 'STORAGE_ONLY_NO_EVALUATION');
+  assert.equal(home.alerts.evaluated, false);
+});
+
+test('home with empty unevaluated alert storage is not reported as evaluated zero', async () => {
+  const home = await loadHomeOverview(coreRealisticSession({ alertItems: [] }));
+  assert.equal(home.alerts.count, 0);
+  assert.equal(home.alerts.evaluated, false);
+  assert.equal(home.alerts.reason, 'EMPTY_STORAGE_NO_EVALUATION');
+});
+
+test('home inventory counts active entities and all reads use one resolved tenant', async () => {
+  const paths = [];
+  const home = await loadHomeOverview(coreRealisticSession({ alertItems: [], onPath: (p) => paths.push(p) }));
+  const inventoryPath = paths.find((p) => p.includes('/entities?'));
+  assert.match(inventoryPath, /lifecycleState=ACTIVE/);
+  assert.deepEqual(home.inventory, { state: 'ready', total: 5 });
+  assert.equal(paths.filter((p) => p === '/api/v1/me').length, 1);
+  assert.ok(paths.filter((p) => p.includes('/tenants/')).every((p) => p.includes(`/tenants/${TENANT}/`)));
+});
+
+test('alert detail distinguishes an expired session from missing access', async () => {
+  const detail = await loadAlertDetail({ evidenceClass: 'LIVE_AUTHORIZED_CORE', transport: async () => json({ code: 'AUTH_REQUIRED' }, 401) }, TENANT, ALERT);
+  assert.equal(detail.state, 'unauthenticated');
+});
+
+test('workspace availability badge never says live for fixture or absent sessions', () => {
+  assert.equal(workspaceAvailability({ liveSurface: true, capabilityPending: false, evidenceClass: 'LIVE_AUTHORIZED_CORE' }), 'live');
+  assert.equal(workspaceAvailability({ liveSurface: true, capabilityPending: false, evidenceClass: 'CONTROLLED_FIXTURE' }), 'fixture');
+  assert.equal(workspaceAvailability({ liveSurface: true, capabilityPending: false, evidenceClass: null }), 'sign-in');
+  assert.equal(workspaceAvailability({ liveSurface: false, capabilityPending: true, evidenceClass: 'LIVE_AUTHORIZED_CORE' }), 'pending');
+});
+
+test('metric label and option are derived from the returned metric, not the dropdown', () => {
+  assert.equal(metricDisplayLabel('system.cpu.utilization', 'NUMERIC'), 'CPU utilization (%)');
+  assert.equal(metricDisplayLabel('.1.3.6.1.2.1.31.1.1.1.10.7', 'COUNTER64'), 'Interface outbound octets (SNMP ifHCOutOctets), interface 7');
+  assert.equal(metricDisplayLabel('system.cpu.utilization', 'COUNTER64'), 'system.cpu.utilization');
+  const out = metricOptionIndexFor('.1.3.6.1.2.1.31.1.1.1.10.7', 'COUNTER64');
+  assert.equal(METRIC_SELECTOR_OPTIONS[out].metricId, '.1.3.6.1.2.1.31.1.1.1.10');
+  assert.equal(metricOptionIndexFor('unknown.metric', 'NUMERIC'), -1);
 });

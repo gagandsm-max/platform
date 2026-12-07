@@ -1,7 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { METRIC_SELECTOR_OPTIONS, metricIdForOption } from '../../platform/metric-observations';
+import {
+  METRIC_SELECTOR_OPTIONS,
+  metricDisplayLabel,
+  metricIdForOption,
+  metricOptionIndexFor,
+} from '../../platform/metric-observations';
 import { MonitoringSession } from '../../platform/entity-monitoring';
-import { buildMetricChart } from '../../platform/metric-chart';
+import { buildMetricChart, seriesKeyOf } from '../../platform/metric-chart';
 import {
   EntityMonitoringController,
   EntityMonitoringView,
@@ -21,6 +26,7 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
   const [optionIndex, setOptionIndex] = useState(0);
   const [instanceDraft, setInstanceDraft] = useState('1');
   const [instanceError, setInstanceError] = useState<string | null>(null);
+  const [seriesKey, setSeriesKey] = useState<string | null>(null);
 
   useEffect(() => {
     const unsubscribe = controller.subscribe(setView);
@@ -57,13 +63,35 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
     controller.setDraft({ from: from.toISOString(), to: to.toISOString() });
   };
 
-  const selectedOption = METRIC_SELECTOR_OPTIONS[optionIndex];
-  const chart = useMemo(
-    () => (view.observation
-      ? buildMetricChart(view.observation.observations, view.observation.valueKind, { width: 640, height: 160 })
-      : null),
-    [view.observation],
-  );
+  const draftIndex = metricOptionIndexFor(view.draft.metricId, view.draft.valueKind);
+  const effectiveIndex = instanceError || draftIndex < 0 ? optionIndex : draftIndex;
+  const selectedOption = METRIC_SELECTOR_OPTIONS[effectiveIndex];
+
+  useEffect(() => {
+    setSeriesKey(null);
+  }, [view.observation]);
+
+  const chartSize = { width: 640, height: 160 };
+  const chartState = useMemo(() => {
+    if (!view.observation) {
+      return null;
+    }
+    const { observations, valueKind, metricId } = view.observation;
+    const keys = [...new Set(observations.map(seriesKeyOf))].sort();
+    const activeSeries = keys.length > 1
+      ? (seriesKey !== null && keys.includes(seriesKey) ? seriesKey : keys[0])
+      : null;
+    const chart = buildMetricChart(observations, valueKind, chartSize, activeSeries ?? undefined);
+    return {
+      label: metricDisplayLabel(metricId, valueKind),
+      keys: keys.length > 1 ? keys : [],
+      activeSeries,
+      chart: chart.kind === 'multi-series' ? null : chart,
+    };
+    // chartSize is a constant literal
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view.observation, seriesKey]);
+  const chart = chartState?.chart ?? null;
 
   const applyFilters = (event: React.FormEvent) => {
     event.preventDefault();
@@ -250,7 +278,7 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
             Metric
             <select
               id="entity-metric-selector"
-              value={optionIndex}
+              value={effectiveIndex}
               onChange={(event) => applyMetric(Number(event.target.value), instanceDraft)}
             >
               {METRIC_SELECTOR_OPTIONS.map((option, index) => (
@@ -324,14 +352,28 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
           Observation state {view.observationState}; freshness {view.freshness} ({view.dataFreshnessState}). Freshness is separate from device reachability and is never read as down.
         </p>
       ) : null}
-      {chart ? (
+      {chartState && chartState.keys.length > 0 ? (
+        <label htmlFor="entity-metric-series">
+          Series ({chartState.keys.length} reported; one is charted at a time)
+          <select
+            id="entity-metric-series"
+            value={chartState.activeSeries ?? ''}
+            onChange={(event) => setSeriesKey(event.target.value)}
+          >
+            {chartState.keys.map((key) => (
+              <option key={key} value={key}>{key.replace(/=/g, ' ').replace(/,/g, ', ') || 'Unlabelled'}</option>
+            ))}
+          </select>
+        </label>
+      ) : null}
+      {chartState && chart ? (
         chart.kind === 'series' ? (
           <figure className="metric-chart" data-chart-points={chart.points.length}>
-            <svg viewBox="0 0 640 160" preserveAspectRatio="none" role="img" aria-label={`${selectedOption.label} over the selected range`}>
+            <svg viewBox="0 0 640 160" preserveAspectRatio="none" role="img" aria-label={`${chartState.label} over the selected range`}>
               <path d={chart.path} fill="none" stroke="currentColor" strokeWidth="2" vectorEffect="non-scaling-stroke" />
             </svg>
             <figcaption>
-              {selectedOption.label}{chart.unitSuffix ? ' per second' : ''}: min {chart.min.toLocaleString()}, max {chart.max.toLocaleString()}
+              {chartState.label}{chart.unitSuffix ? ' per second' : ''}: min {chart.min.toLocaleString()}, max {chart.max.toLocaleString()}
               {' '}from <time dateTime={chart.firstTimestamp}>{new Date(chart.firstTimestamp).toLocaleString()}</time>
               {' '}to <time dateTime={chart.lastTimestamp}>{new Date(chart.lastTimestamp).toLocaleString()}</time>.
               {chart.skipped > 0 ? ` ${chart.skipped} sample(s) had no value and are not plotted.` : ''}
