@@ -35,7 +35,7 @@ import {
   metricDisplayLabel,
   isAllowlistedMetricSelector,
 } from '../.test-dist/platform/metric-observations.js';
-import { buildMetricChart } from '../.test-dist/platform/metric-chart.js';
+import { buildMetricChart, seriesKeyOf } from '../.test-dist/platform/metric-chart.js';
 import { workspaceAvailability } from '../.test-dist/platform/workspace-host-state.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -744,4 +744,49 @@ test('home overview explains unavailable sources in customer language without HT
       assert.doesNotMatch(source.reason, /HTTP|\b\d{3}\b/);
     }
   }
+});
+
+// ------------------------------------------------- review follow-ups (AUD review of ac2a2aa3)
+
+test('a collection outage with no stored rows breaks the line instead of bridging it', () => {
+  const chart = buildMetricChart([
+    obs('2026-12-07T08:00:00Z', 1),
+    obs('2026-12-07T08:01:00Z', 2),
+    obs('2026-12-07T08:02:00Z', 3),
+    obs('2026-12-07T08:30:00Z', 4),
+    obs('2026-12-07T08:31:00Z', 5),
+  ], 'NUMERIC', { width: 100, height: 50 });
+  assert.equal(chart.kind, 'series');
+  assert.deepEqual(chart.points.map((p) => p.gapBefore), [false, false, false, true, false]);
+  assert.equal((chart.path.match(/M/g) ?? []).length, 2);
+});
+
+test('a counter rate is never averaged across a collection outage', () => {
+  const chart = buildMetricChart([
+    obs('2026-12-07T08:00:00Z', null, '0'),
+    obs('2026-12-07T08:00:10Z', null, '100'),
+    obs('2026-12-07T08:00:20Z', null, '200'),
+    obs('2026-12-07T08:10:00Z', null, '90000'),
+    obs('2026-12-07T08:10:10Z', null, '90100'),
+  ], 'COUNTER64', { width: 100, height: 50 });
+  assert.equal(chart.kind, 'series');
+  assert.deepEqual(chart.points.map((p) => p.value), [10, 10, 10]);
+  assert.deepEqual(chart.points.map((p) => p.gapBefore), [false, false, true]);
+});
+
+test('series keys cannot collide when label values contain separators', () => {
+  const a = seriesKeyOf(lobs('2026-12-07T08:00:00Z', { a: 'x,b=y' }, 1));
+  const b = seriesKeyOf(lobs('2026-12-07T08:00:00Z', { a: 'x', b: 'y' }, 1));
+  assert.notEqual(a, b);
+  assert.equal(seriesKeyOf(lobs('2026-12-07T08:00:00Z', { device: 'eth0' }, 1)), 'device=eth0');
+});
+
+test('availability badge follows the evidence actually displayed and fails closed', () => {
+  const live = 'LIVE_AUTHORIZED_CORE';
+  const fixture = 'CONTROLLED_FIXTURE';
+  assert.equal(workspaceAvailability({ liveSurface: true, capabilityPending: false, evidenceClass: live, displayedEvidenceClass: fixture }), 'fixture');
+  assert.equal(workspaceAvailability({ liveSurface: true, capabilityPending: false, evidenceClass: live, displayedEvidenceClass: live }), 'live');
+  assert.equal(workspaceAvailability({ liveSurface: true, capabilityPending: false, evidenceClass: live, sourceUnavailable: true }), 'unavailable');
+  assert.equal(workspaceAvailability({ liveSurface: true, capabilityPending: false, evidenceClass: fixture, displayedEvidenceClass: live }), 'fixture');
+  assert.equal(workspaceAvailability({ liveSurface: false, capabilityPending: false, evidenceClass: live }), 'pending');
 });

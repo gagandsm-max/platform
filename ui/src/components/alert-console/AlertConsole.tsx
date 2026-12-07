@@ -104,6 +104,10 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
       if (!cancelled) {
         setDetail(result);
       }
+    }).catch(() => {
+      if (!cancelled) {
+        setDetail({ state: 'unavailable' });
+      }
     });
     return () => {
       cancelled = true;

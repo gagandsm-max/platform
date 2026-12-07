@@ -3,6 +3,9 @@
  * missing samples are skipped (never interpolated to zero) and Counter64 series are
  * converted to per-second rates with exact BigInt deltas; a decreasing counter is a
  * reset/wrap and starts a new path segment instead of producing a negative rate.
+ * Core returns stored rows only, so a collection outage leaves no rows at all: an interval
+ * longer than OUTAGE_INTERVAL_FACTOR x the median sample interval also starts a new segment
+ * and is never averaged into a counter rate.
  */
 
 import { isExactCounter64Decimal, type MetricObservationItem, type MetricValueKind } from './metric-observations.js';
@@ -38,6 +41,24 @@ export type MetricChart =
       readonly lastTimestamp: string;
     };
 
+const OUTAGE_INTERVAL_FACTOR = 2;
+
+/** Interval above which consecutive rows are treated as a collection outage; null when undeterminable. */
+function outageThresholdMs(items: readonly MetricObservationItem[]): number | null {
+  const times = items.map((item) => Date.parse(item.timestamp)).filter((t) => !Number.isNaN(t));
+  const intervals: number[] = [];
+  for (let i = 1; i < times.length; i += 1) {
+    if (times[i] > times[i - 1]) intervals.push(times[i] - times[i - 1]);
+  }
+  if (intervals.length < 2) {
+    return null;
+  }
+  intervals.sort((a, b) => a - b);
+  const mid = Math.floor(intervals.length / 2);
+  const median = intervals.length % 2 === 1 ? intervals[mid] : (intervals[mid - 1] + intervals[mid]) / 2;
+  return median * OUTAGE_INTERVAL_FACTOR;
+}
+
 interface Sample {
   readonly t: number;
   readonly timestamp: string;
@@ -51,22 +72,30 @@ export function seriesKeyOf(item: MetricObservationItem): string {
   }
   return Object.keys(item.labels)
     .sort()
-    .map((name) => `${name}=${item.labels?.[name]}`)
+    .map((name) => `${escapeKeyPart(name)}=${escapeKeyPart(String(item.labels?.[name]))}`)
     .join(',');
+}
+
+function escapeKeyPart(part: string): string {
+  return part.replace(/[\\=,]/g, (ch) => `\\${ch}`);
 }
 
 function numericSamples(items: readonly MetricObservationItem[]): { samples: Sample[]; skipped: number } {
   const samples: Sample[] = [];
+  const outageMs = outageThresholdMs(items);
   let skipped = 0;
   let gapPending = false;
+  let lastT: number | null = null;
   for (const item of items) {
     const t = Date.parse(item.timestamp);
+    const outage = outageMs !== null && lastT !== null && !Number.isNaN(t) && t - lastT > outageMs;
+    if (!Number.isNaN(t)) lastT = t;
     if (typeof item.value !== 'number' || !Number.isFinite(item.value) || Number.isNaN(t)) {
       skipped += 1;
       gapPending = samples.length > 0;
       continue;
     }
-    samples.push({ t, timestamp: item.timestamp, value: item.value, gapBefore: gapPending });
+    samples.push({ t, timestamp: item.timestamp, value: item.value, gapBefore: gapPending || (outage && samples.length > 0) });
     gapPending = false;
   }
   return { samples, skipped };
@@ -78,10 +107,15 @@ function counterRateSamples(
   const samples: Sample[] = [];
   let skipped = 0;
   let resets = 0;
+  const outageMs = outageThresholdMs(items);
   let previous: { t: number; value: bigint } | null = null;
   let gapPending = false;
   for (const item of items) {
     const t = Date.parse(item.timestamp);
+    if (previous && outageMs !== null && !Number.isNaN(t) && t - previous.t > outageMs) {
+      gapPending = true;
+      previous = null;
+    }
     if (item.counterValue == null || !isExactCounter64Decimal(item.counterValue) || Number.isNaN(t)) {
       skipped += 1;
       gapPending = gapPending || previous != null;

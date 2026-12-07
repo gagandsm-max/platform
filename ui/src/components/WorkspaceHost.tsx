@@ -179,6 +179,10 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     liveSurface: isHealthOverview || isAlertConsole || workspace.id === 'ui-010',
     capabilityPending,
     evidenceClass: monitoringSession?.evidenceClass ?? null,
+    displayedEvidenceClass: isHealthOverview ? (healthBinding?.evidenceClass ?? null) : undefined,
+    sourceUnavailable: isHealthOverview
+      ? healthLoadState === 'failed' && !healthBinding
+      : isAlertConsole && alertModel !== null && !(alertModel.dataBound && alertModel.storeAvailable),
   });
 
   return (
@@ -207,7 +211,9 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
                 ? 'Fixture — not live'
                 : availability === 'sign-in'
                   ? 'Sign-in required'
-                  : 'Not available in this release'}
+                  : availability === 'unavailable'
+                    ? 'Source unavailable'
+                    : 'Not available in this release'}
           </span>
         </div>
       </header>

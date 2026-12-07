@@ -66,19 +66,29 @@ export const nextWorkspaceTabIndex = (
   return boundedCurrent;
 };
 
-export type WorkspaceAvailability = 'live' | 'fixture' | 'sign-in' | 'pending';
+export type WorkspaceAvailability = 'live' | 'fixture' | 'sign-in' | 'pending' | 'unavailable';
 
-/** Header availability badge: "live" only for an authenticated live Core session. */
+type AvailabilityEvidenceClass = 'CONTROLLED_FIXTURE' | 'LIVE_AUTHORIZED_CORE';
+
+/**
+ * Header availability badge: "live" only when the session is a live Core session and the
+ * content actually displayed (when known) is live evidence. Non-live surfaces fail closed.
+ */
 export const workspaceAvailability = (input: {
   readonly liveSurface: boolean;
   readonly capabilityPending: boolean;
-  readonly evidenceClass: 'CONTROLLED_FIXTURE' | 'LIVE_AUTHORIZED_CORE' | null;
+  readonly evidenceClass: AvailabilityEvidenceClass | null;
+  readonly displayedEvidenceClass?: AvailabilityEvidenceClass | null;
+  readonly sourceUnavailable?: boolean;
 }): WorkspaceAvailability => {
   if (!input.liveSurface) {
-    return input.capabilityPending ? 'pending' : 'live';
+    return 'pending';
   }
   if (input.evidenceClass === null) {
     return 'sign-in';
   }
-  return input.evidenceClass === 'LIVE_AUTHORIZED_CORE' ? 'live' : 'fixture';
+  if (input.evidenceClass !== 'LIVE_AUTHORIZED_CORE' || input.displayedEvidenceClass === 'CONTROLLED_FIXTURE') {
+    return 'fixture';
+  }
+  return input.sourceUnavailable ? 'unavailable' : 'live';
 };

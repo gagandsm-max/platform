@@ -158,7 +158,7 @@ export const AppShell: React.FC<AppShellProps> = ({
       </a>
 
       <header className="topbar">
-        <div className="brand-block" aria-label={darkBrand.name}>
+        <div className="brand-block">
           <img className="brand-logo brand-logo--dark-header" src={darkBrand.logoSrc} alt="" aria-hidden="true" />
           <img className="brand-logo brand-logo--light-header" src={lightBrand.logoSrc} alt="" aria-hidden="true" />
           <span className="brand-name">{darkBrand.name}</span>
