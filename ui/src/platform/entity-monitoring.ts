@@ -28,7 +28,7 @@ export const UNSUPPORTED_MONITORING_CAPABILITIES = [
 export interface MonitoringSession {
   transport: (
     path: string,
-    init: { method?: string; signal?: AbortSignal; headers?: Record<string, string> },
+    init: { method?: string; signal?: AbortSignal; headers?: Record<string, string>; body?: string },
   ) => Promise<Response>;
   evidenceClass: EvidenceClass;
 }

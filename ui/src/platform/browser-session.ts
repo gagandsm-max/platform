@@ -145,7 +145,11 @@ export function createBrowserMonitoringTransport(
       }
       const headers: Record<string, string> = { ...(init.headers ?? {}) };
       const method = (init.method ?? 'GET').toUpperCase();
-      if (method !== 'GET' && method !== 'HEAD') {
+      const isRead = method === 'GET' || method === 'HEAD';
+      if (isRead && init.body !== undefined) {
+        throw new Error('Read requests must not carry a body');
+      }
+      if (!isRead) {
         const csrf = readCsrfCookie();
         if (csrf) {
           headers['X-XSRF-TOKEN'] = csrf;
@@ -154,6 +158,7 @@ export function createBrowserMonitoringTransport(
       const response = await fetch(`/browser${path}`, {
         method,
         headers,
+        ...(init.body !== undefined ? { body: init.body } : {}),
         signal: init.signal,
         credentials: 'include',
       });
