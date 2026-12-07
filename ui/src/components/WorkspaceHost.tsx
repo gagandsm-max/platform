@@ -298,7 +298,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             coverage={healthBinding?.coverage}
             freshness={healthBinding?.freshness}
             semanticState={healthBinding?.semanticState}
-            evidenceClass={healthBinding?.evidenceClass}
+            evidenceClass={healthBinding?.evidenceClass ?? monitoringSession?.evidenceClass}
           />
         ) : workspace.id === 'ui-029' ? (
           <InfrastructureHealthOverview
@@ -313,7 +313,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             coverage={healthBinding?.coverage}
             freshness={healthBinding?.freshness}
             semanticState={healthBinding?.semanticState}
-            evidenceClass={healthBinding?.evidenceClass}
+            evidenceClass={healthBinding?.evidenceClass ?? monitoringSession?.evidenceClass}
           />
         ) : workspace.id === 'ui-010'
           && monitoringSession

@@ -63,6 +63,18 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
   const [selectedAlertId, setSelectedAlertId] = useState<string | null>(null);
   const [detail, setDetail] = useState<AlertDetailResult | 'loading' | null>(null);
   const detailHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const tableRef = useRef<HTMLTableElement | null>(null);
+  const closeDetail = () => {
+    const returnTo = selectedAlertId;
+    setSelectedAlertId(null);
+    if (returnTo) {
+      requestAnimationFrame(() => {
+        tableRef.current
+          ?.querySelector<HTMLButtonElement>(`button[data-alert-id="${CSS.escape(returnTo)}"]`)
+          ?.focus();
+      });
+    }
+  };
   const tenantId = view.tenantId;
 
   useEffect(() => {
@@ -208,7 +220,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
       ) : null}
 
       <div className="alert-console__table-wrap" role="region" aria-label="Alert results">
-        <table>
+        <table ref={tableRef}>
           <caption className="sr-only">Current alerts for your tenant</caption>
           <thead>
             <tr>
@@ -241,6 +253,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
                     <button
                       type="button"
                       className="alert-console__row-link"
+                      data-alert-id={row.alertId}
                       onClick={() => setSelectedAlertId(row.alertId === selectedAlertId ? null : row.alertId)}
                       disabled={!session || !tenantId}
                       aria-expanded={row.alertId === selectedAlertId}
@@ -267,7 +280,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
         <section className="alert-console__detail" aria-labelledby="alert-detail-heading" data-detail-state={detail === 'loading' ? 'loading' : detail?.state ?? 'none'}>
           <header className="alert-console__detail-header">
             <h3 id="alert-detail-heading" ref={detailHeadingRef} tabIndex={-1}>{selectedRow?.alertKey ?? 'Alert detail'}</h3>
-            <button type="button" onClick={() => setSelectedAlertId(null)}>Close</button>
+            <button type="button" onClick={closeDetail}>Close</button>
           </header>
           {detail === 'loading' || detail === null ? (
             <p role="status">Loading alert detail…</p>

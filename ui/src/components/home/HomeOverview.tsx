@@ -101,6 +101,7 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({ session, onNavigateW
               <p className="home-card__value">
                 {model.alerts.count}
                 {model.alerts.more ? '+' : ''}
+                {!model.alerts.evaluated ? <span className="home-card__qualifier"> stored</span> : null}
               </p>
               {severities.length > 0 ? (
                 <ul className="home-card__breakdown" aria-label="Alerts by severity">

@@ -84,7 +84,8 @@ function counterRateSamples(
     const t = Date.parse(item.timestamp);
     if (item.counterValue == null || !isExactCounter64Decimal(item.counterValue) || Number.isNaN(t)) {
       skipped += 1;
-      gapPending = previous != null;
+      gapPending = gapPending || previous != null;
+      previous = null;
       continue;
     }
     const value = BigInt(item.counterValue);

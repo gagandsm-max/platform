@@ -602,6 +602,21 @@ test('a skipped sample breaks the line instead of bridging it', () => {
   assert.deepEqual(chart.points.map((p) => p.gapBefore), [false, false, true]);
 });
 
+test('a skipped counter sample restarts the rate baseline instead of averaging across the gap', () => {
+  const chart = buildMetricChart([
+    obs('2026-12-07T08:00:00Z', null, '0'),
+    obs('2026-12-07T08:01:00Z', null, '600'),
+    obs('2026-12-07T08:02:00Z', null, 'not-a-counter'),
+    obs('2026-12-07T08:03:00Z', null, '60600'),
+    obs('2026-12-07T08:04:00Z', null, '61200'),
+  ], 'COUNTER64', { width: 100, height: 50 });
+  assert.equal(chart.kind, 'series');
+  assert.equal(chart.skipped, 1);
+  assert.deepEqual(chart.points.map((p) => p.value), [10, 10]);
+  assert.deepEqual(chart.points.map((p) => p.timestamp), ['2026-12-07T08:01:00Z', '2026-12-07T08:04:00Z']);
+  assert.equal(chart.points[1].gapBefore, true);
+});
+
 test('interface index beyond the Core bound is rejected', () => {
   const snmp = METRIC_SELECTOR_OPTIONS.find((o) => o.requiresInstance);
   assert.throws(() => metricIdForOption(snmp, '2147483648'));
@@ -648,6 +663,21 @@ test('home with empty unevaluated alert storage is not reported as evaluated zer
   assert.equal(home.alerts.count, 0);
   assert.equal(home.alerts.evaluated, false);
   assert.equal(home.alerts.reason, 'EMPTY_STORAGE_NO_EVALUATION');
+});
+
+test('home alert evaluation fails closed for coverage values Core does not define', async () => {
+  for (const coverage of ['PARTIAL', 'FULL', 'COMPLETE', 'UNKNOWN', null]) {
+    const home = await loadHomeOverview({
+      evidenceClass: 'LIVE_AUTHORIZED_CORE',
+      transport: async (path) => {
+        if (path === '/api/v1/me') return me();
+        if (path.includes('/entities?')) return json({ items: [], page: 1, limit: 1, total: 0, hasMore: false });
+        if (path.includes('/alerts?')) return json(alertPage([], { coverage, reason: null, freshness: 'FRESH' }));
+        return json({}, 404);
+      },
+    });
+    assert.equal(home.alerts.evaluated, false, `coverage ${coverage}`);
+  }
 });
 
 test('home inventory counts active entities and all reads use one resolved tenant', async () => {

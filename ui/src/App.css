@@ -1372,6 +1372,12 @@ kbd {
   font-size: 1.35rem;
 }
 
+.home-card__qualifier {
+  font-size: 0.95rem;
+  font-weight: 500;
+  color: var(--text-muted, inherit);
+}
+
 .home-card__unavailable,
 .home-card__note {
   margin: 0;

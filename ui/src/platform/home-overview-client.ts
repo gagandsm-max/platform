@@ -19,6 +19,12 @@ export const HOME_ALERT_SAMPLE_LIMIT = 200;
 /** Lifecycle states that are no longer open; everything else counts as an open alert. */
 const CLOSED_LIFECYCLE_STATES = new Set(['RESOLVED', 'CLOSED']);
 
+/**
+ * Alert coverage values that mean the alert store was actually evaluated. Core currently reports only
+ * NONE or UNEVALUATED, so no value qualifies yet; unknown values fail closed.
+ */
+const EVALUATED_ALERT_COVERAGE: ReadonlySet<string> = new Set<string>();
+
 export type HomeSourceUnavailable = { readonly state: 'unavailable'; readonly reason: string };
 
 export interface HomeOverview {
@@ -121,7 +127,7 @@ async function readAlerts(session: MonitoringSession, tenantId: string): Promise
     bySeverity,
     coverage,
     reason: model.qualityReason,
-    evaluated: coverage !== null && coverage !== 'UNEVALUATED' && coverage !== 'NONE',
+    evaluated: coverage !== null && EVALUATED_ALERT_COVERAGE.has(coverage),
   };
 }
 
