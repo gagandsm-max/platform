@@ -8,6 +8,8 @@ import com.platform.core.security.audit.AuditOutcome;
 import com.platform.core.security.http.PlatformSecurityContext;
 import com.platform.core.security.http.SecurityAuditEmitter;
 import com.platform.core.sensorcontrol.SensorControlRepository;
+import com.platform.core.sensorcontrol.SensorCapability;
+import com.platform.core.sensorcontrol.SensorRole;
 import com.platform.core.sensorcontrol.SensorLifecycleStatus;
 import com.platform.core.sensorcontrol.SensorPrincipal;
 import org.springframework.stereotype.Service;
@@ -173,7 +175,8 @@ public class SensorRecurringAssignmentService {
     }
 
     /**
-     * Sensor pull. Strips assignments that lost entity scope and bumps desired generation
+     * Sensor pull. Strips incompatible execution classes and assignments that lost
+     * protocol-role or entity scope, and bumps desired generation
      * so revoked allowlists cannot continue to authorize new desired state.
      */
     @Transactional("transactionManager")
@@ -201,7 +204,8 @@ public class SensorRecurringAssignmentService {
         List<RecurringAssignment> authorized = new ArrayList<>(rows.size());
         List<String> revokedAssignmentIds = new ArrayList<>();
         for (RecurringAssignment row : rows) {
-            if (isEntityAuthorized(scope, row.entityId()) && hasCanonicalTarget(row)) {
+            if ("NETWORK_POLL".equals(row.executionClass()) && roleAllowsProtocol(scope.role(), row.protocol())
+                    && isEntityAuthorized(scope, row.entityId()) && hasCanonicalTarget(row)) {
                 authorized.add(row);
             } else {
                 revokedAssignmentIds.add(row.assignmentId());
@@ -350,11 +354,17 @@ public class SensorRecurringAssignmentService {
                     "schedulingClass", input.schedulingClass(), RecurringScheduleBounds.SCHEDULING_CLASSES);
             String executionClass = RecurringScheduleBounds.requireClass(
                     "executionClass", input.executionClass(), RecurringScheduleBounds.EXECUTION_CLASSES);
+            if (!"NETWORK_POLL".equals(executionClass)) {
+                throw new DomainException("VALIDATION_FAILED", "SNMP and ICMP require NETWORK_POLL execution class");
+            }
             RecurringScheduleBounds.requireCadence(input.cadenceMs());
             RecurringScheduleBounds.requireFreshness(input.freshnessMs());
             RecurringScheduleBounds.requirePhaseVersion(input.phaseVersion());
             RecurringScheduleBounds.requireExecutionTimeout(input.executionTimeoutMs());
             RecurringScheduleBounds.requireProtocol(input.protocol());
+            if (!roleAllowsProtocol(scope.role(), input.protocol())) {
+                throw new DomainException("ERR_RECURRING_PROTOCOL_NOT_ALLOWED", "Sensor role does not support the assigned protocol");
+            }
             String credentialProfileRef;
             String protocolParamsJson;
             String target;
@@ -419,6 +429,15 @@ public class SensorRecurringAssignmentService {
                 .filter(target::equals).isPresent();
     }
 
+    private static boolean roleAllowsProtocol(SensorRole role, String protocol) {
+        SensorCapability capability = switch (protocol) {
+            case "SNMP" -> SensorCapability.SNMP;
+            case "ICMP" -> SensorCapability.ICMP;
+            default -> null;
+        };
+        return SensorCapability.roleAllows(role, capability);
+    }
+
     private EntityAuthorityScope requireEntityAuthorityScope(UUID tenantId, String sensorId) {
         SensorPrincipal principal = sensorControlRepository.findPrincipalByTenantAndId(tenantId, sensorId)
                 .orElseThrow(() -> new DomainException(ERR_SENSOR_NOT_FOUND, "Sensor not found"));
@@ -431,7 +450,7 @@ public class SensorRecurringAssignmentService {
         Set<UUID> allowed = principal.allowAllTenantEntities()
                 ? Set.of()
                 : Set.copyOf(sensorControlRepository.listAllowedEntityIds(tenantId, sensorId));
-        return new EntityAuthorityScope(tenantId, principal.allowAllTenantEntities(), allowed);
+        return new EntityAuthorityScope(tenantId, principal.allowAllTenantEntities(), allowed, principal.role());
     }
 
     private UUID requireAuthorizedEntity(EntityAuthorityScope scope, String rawEntityId) {
@@ -563,11 +582,13 @@ public class SensorRecurringAssignmentService {
     private record EntityAuthorityScope(
             UUID tenantId,
             boolean allowAllTenantEntities,
-            Set<UUID> allowedEntityIds
+            Set<UUID> allowedEntityIds,
+            SensorRole role
     ) {
         EntityAuthorityScope {
             Objects.requireNonNull(tenantId, "tenantId");
             Objects.requireNonNull(allowedEntityIds, "allowedEntityIds");
+            Objects.requireNonNull(role, "role");
         }
     }
 }

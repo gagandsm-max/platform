@@ -368,6 +368,89 @@ class SensorRecurringAssignmentServiceTest {
         verify(repository, never()).insertAssignment(any());
     }
 
+    @Test
+    void mutationRejectsNonNetworkPollExecutionClassesForBothProtocols() {
+        stubActiveMutationLocks(0L); stubRestrictedSensorAllowlist(Set.of(ENTITY_A));
+        when(sensorControlRepository.entityExists(TENANT, ENTITY_A)).thenReturn(true);
+        for (String execution : List.of("STREAMING", "INFRA", "DISCOVERY", "NCM", "SYNTHETIC")) {
+            for (var input : List.of(validInput(ENTITY_A), validIcmpInput())) {
+                var invalid = new SensorRecurringAssignmentService.AssignmentInput(input.assignmentId(),
+                        input.entityId(), input.monitorDefinitionId(), input.schedulingClass(), execution,
+                        input.cadenceMs(), input.freshnessMs(), input.phaseVersion(), input.executionTimeoutMs(),
+                        input.credentialProfileRef(), input.protocol(), input.snmp(), input.protocolParamsJson(), input.icmp());
+                DomainException ex = assertThrows(DomainException.class,
+                        () -> service.replaceAssignments(TENANT, SENSOR, 0L, List.of(invalid)), input.protocol()+"/"+execution);
+                assertEquals("VALIDATION_FAILED", ex.getCode());
+            }
+        }
+        verify(repository, never()).deleteAllAssignments(any(), any());
+    }
+
+    @Test
+    void mutationRejectsSensorRolesWithoutProtocolCapability() {
+        stubActiveMutationLocks(0L); stubRestrictedSensorAllowlist(Set.of(ENTITY_A));
+        when(sensorControlRepository.entityExists(TENANT, ENTITY_A)).thenReturn(true);
+        for (SensorRole role : List.of(SensorRole.INFRASTRUCTURE, SensorRole.STREAMING_EVENT, SensorRole.SYNTHETIC, SensorRole.CLOUD_API)) {
+            stubSensorRole(role);
+            for (var input : List.of(validInput(ENTITY_A), validIcmpInput())) {
+                DomainException ex = assertThrows(DomainException.class,
+                        () -> service.replaceAssignments(TENANT, SENSOR, 0L, List.of(input)), role+"/"+input.protocol());
+                assertEquals("ERR_RECURRING_PROTOCOL_NOT_ALLOWED", ex.getCode());
+            }
+        }
+        verify(repository, never()).deleteAllAssignments(any(), any());
+    }
+
+    @Test
+    void pullRemovesAssignmentsAfterProtocolRoleRevocation() {
+        stubActiveMutationLocks(2L); stubRestrictedSensorAllowlist(Set.of(ENTITY_A)); stubSensorRole(SensorRole.CLOUD_API);
+        when(sensorControlRepository.entityExists(TENANT, ENTITY_A)).thenReturn(true);
+        var snmp = sampleAssignment("snmp-revoked", ENTITY_A);
+        var icmp = new RecurringAssignment(TENANT, SENSOR, "icmp-revoked", ENTITY_A.toString(), "icmp-availability",
+                "LIVENESS", "NETWORK_POLL", 60000, 90000, 1, 3000, "", "ICMP",
+                RecurringScheduleBounds.canonicalizeIcmpJson(new IcmpParams("127.0.0.1",4,2,1000)), "actor", Instant.now());
+        when(repository.listAssignments(TENANT, SENSOR)).thenReturn(List.of(snmp,icmp));
+        var desired = service.getDesiredState(TENANT,SENSOR);
+        assertTrue(desired.definitions().isEmpty()); assertEquals(3L, desired.generation());
+        verify(repository).deleteAssignment(TENANT,SENSOR,"snmp-revoked");
+        verify(repository).deleteAssignment(TENANT,SENSOR,"icmp-revoked");
+    }
+
+    @Test
+    void pullRemovesIncompatibleExecutionClass() {
+        stubActiveMutationLocks(2L); stubRestrictedSensorAllowlist(Set.of(ENTITY_A));
+        when(sensorControlRepository.entityExists(TENANT, ENTITY_A)).thenReturn(true);
+        var original = sampleAssignment("invalid-class", ENTITY_A);
+        var invalid = new RecurringAssignment(original.tenantId(),original.sensorId(),original.assignmentId(),
+                original.entityId(),original.monitorDefinitionId(),original.schedulingClass(),"STREAMING",
+                original.cadenceMs(),original.freshnessMs(),original.phaseVersion(),original.executionTimeoutMs(),
+                original.credentialProfileRef(),original.protocol(),original.protocolParamsJson(),original.assignedBy(),original.assignedAt());
+        when(repository.listAssignments(TENANT,SENSOR)).thenReturn(List.of(invalid));
+        var desired = service.getDesiredState(TENANT,SENSOR);
+        assertTrue(desired.definitions().isEmpty()); assertEquals(3L,desired.generation());
+        verify(repository).deleteAssignment(TENANT,SENSOR,"invalid-class");
+    }
+
+    @Test
+    void combinedRoleAcceptsBothNetworkPollProtocols() {
+        stubActiveMutationLocks(0L); stubRestrictedSensorAllowlist(Set.of(ENTITY_A)); stubSensorRole(SensorRole.COMBINED);
+        when(sensorControlRepository.entityExists(TENANT,ENTITY_A)).thenReturn(true);
+        service.replaceAssignments(TENANT,SENSOR,0L,List.of(validInput(ENTITY_A), validIcmpInput()));
+        verify(repository, org.mockito.Mockito.times(2)).insertAssignment(any());
+    }
+
+    private void stubSensorRole(SensorRole role) {
+        Instant now = Instant.now();
+        when(sensorControlRepository.findPrincipalByTenantAndId(TENANT,SENSOR)).thenReturn(Optional.of(
+                new SensorPrincipal(SENSOR,TENANT,null,role,SensorLifecycleStatus.ACTIVE,false,now,now)));
+    }
+
+    private static SensorRecurringAssignmentService.AssignmentInput validIcmpInput() {
+        return new SensorRecurringAssignmentService.AssignmentInput("icmp-1", ENTITY_A.toString(), "icmp-availability",
+                "LIVENESS", "NETWORK_POLL", 60000, 90000, 1, 3000, "", "ICMP", null, null,
+                new IcmpParams("127.0.0.1",4,2,1000));
+    }
+
     private void stubActiveMutationLocks(long desiredGeneration) {
         when(repository.lockTenantForUpdate(TENANT)).thenReturn(true);
         when(repository.findSensorStatus(TENANT, SENSOR)).thenReturn(Optional.of("ACTIVE"));
