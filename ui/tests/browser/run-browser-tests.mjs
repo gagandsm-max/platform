@@ -440,6 +440,12 @@ const tests = [
     await waitFor(`${status}.textContent === "Page 2 shown"`, 'page 2 announcement', 4000);
     assert.deepEqual((await evaluate('window.__pageAnnouncements')).filter(Boolean), ['Page 2 shown']);
     await evaluate('window.__pageAnnouncements.length = 0');
+    const listPath = '`/api/v1/tenants/${globalThis.__fixtureTenant}/onboarding/candidates`';
+    const reads = await evaluate(`globalThis.__fixtureCalls.byPath[${listPath}]`);
+    await clickText('.provisioning__tabpanel button', 'Refresh');
+    await waitFor(`globalThis.__fixtureCalls.byPath[${listPath}] > ${reads}`, 'candidate list re-read');
+    await sleep(900);
+    assert.deepEqual(await evaluate('window.__pageAnnouncements'), [], 'refresh must not re-announce the page');
     await fill('#provisioning-queue-state', '');
     await waitFor('document.querySelector("[aria-label=\\"Candidate pages\\"]")?.textContent.includes("Page 1")', 'filter reload', 4000);
     assert.deepEqual((await evaluate('window.__pageAnnouncements')).filter(Boolean), []);
