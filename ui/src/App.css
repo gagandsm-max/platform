@@ -1752,3 +1752,38 @@ kbd {
 .provisioning__outcome > button {
   align-self: flex-start;
 }
+
+.feature-availability {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid var(--border-strong);
+  border-left-width: 4px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  color: var(--text);
+}
+
+.feature-availability--live { border-left-color: var(--success); }
+.feature-availability--unconfigured { border-left-color: var(--accent); }
+.feature-availability--pending { border-left-color: var(--warning); }
+.feature-availability--blocked { border-left-color: var(--danger); }
+.feature-availability--unavailable { border-left-color: var(--text-muted); }
+
+.feature-availability__badge {
+  justify-self: start;
+  padding: 0.1rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.feature-availability__badge--live { background: var(--success-soft); color: var(--success); }
+.feature-availability__badge--unconfigured { background: var(--accent-soft); color: var(--accent-strong); }
+.feature-availability__badge--pending { background: var(--warning-soft); color: var(--warning); }
+.feature-availability__badge--blocked { background: var(--danger-soft); color: var(--danger); }
+.feature-availability__badge--unavailable { background: var(--surface-strong); color: var(--text); }
+
+.feature-availability__title { margin: 0; font-size: 1rem; }
+.feature-availability__detail { margin: 0; color: var(--text-muted); }
+.feature-availability__code { margin: 0; font-size: 0.8rem; color: var(--text-muted); }
