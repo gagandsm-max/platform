@@ -6,33 +6,72 @@ import com.platform.core.api.dto.HealthQueryDtos.HealthGridItemDto;
 import com.platform.core.api.dto.HealthQueryDtos.HealthGridPage;
 import com.platform.core.api.dto.HealthQueryDtos.HealthSummaryDto;
 import com.platform.core.domain.DomainException;
+import com.platform.core.domain.alert.AlertCurrent;
 import com.platform.core.domain.inventory.Entity;
 import com.platform.core.domain.inventory.EntityService;
 import com.platform.core.domain.tenant.TenantService;
+import com.platform.core.persistence.AlertCurrentRepository;
+import com.platform.core.persistence.MembershipRepository;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
 
+import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
 /**
- * DAF-HLT query service. Without an alert_current/qualification store, scope and entity
- * rows remain {@code NO_DATA} — never collapsed to DOWN. Inventory identity may be listed;
- * alert/incident counters stay null when unevidenced.
+ * DAF-HLT operational health query service (Platform_17 §15.7, Platform_22 §5).
+ * Evaluates collector health and telemetry quality BEFORE target state, preserves semantic
+ * distinction across DOWN/DEGRADED/MONITORING_DEGRADED/STALE/UNKNOWN/NO_DATA/EXPECTED_STATE,
+ * and never invents UP/DOWN when sources are empty or unreachable.
  */
 @Service
 public class HealthQueryService {
 
+    public static final String SEMANTIC_UP = "UP";
+    public static final String SEMANTIC_DOWN = "DOWN";
+    public static final String SEMANTIC_DEGRADED = "DEGRADED";
+    public static final String SEMANTIC_UNKNOWN = "UNKNOWN";
     public static final String SEMANTIC_NO_DATA = "NO_DATA";
-    public static final String COLLECTOR_UNKNOWN = "UNKNOWN";
-    public static final String FRESHNESS_MISSING = "MISSING";
-    public static final String COVERAGE_NONE = "NONE";
-    public static final String REASON_ALERT_EVIDENCE_UNAVAILABLE = "ALERT_EVIDENCE_UNAVAILABLE";
+    public static final String SEMANTIC_STALE = "STALE";
+    public static final String SEMANTIC_MONITORING_DEGRADED = "MONITORING_DEGRADED";
+    public static final String SEMANTIC_REDUNDANCY_LOST = "REDUNDANCY_LOST";
+    public static final String SEMANTIC_SLA_DEGRADED = "SLA_DEGRADED";
+    public static final String SEMANTIC_EXPECTED_STATE = "EXPECTED_STATE";
 
+    public static final String COLLECTOR_UNKNOWN = CollectorHealthAssessment.UNKNOWN;
+    public static final String FRESHNESS_FRESH = "FRESH";
+    public static final String FRESHNESS_STALE = "STALE";
+    public static final String FRESHNESS_MISSING = "MISSING";
+    public static final String FRESHNESS_HISTORICAL = "HISTORICAL";
+    public static final String FRESHNESS_MIXED = "MIXED";
+
+    public static final String COVERAGE_FULL = "FULL";
+    public static final String COVERAGE_PARTIAL = "PARTIAL";
+    public static final String COVERAGE_NONE = "NONE";
+
+    public static final String REASON_ALERT_EVIDENCE_UNAVAILABLE = "ALERT_EVIDENCE_UNAVAILABLE";
+    public static final String REASON_TELEMETRY_EVALUATED = "TELEMETRY_EVALUATED";
+    public static final String REASON_PARTIAL_TELEMETRY_COVERAGE = "PARTIAL_TELEMETRY_COVERAGE";
+    public static final String REASON_TELEMETRY_SOURCE_UNAVAILABLE = "TELEMETRY_SOURCE_UNAVAILABLE";
+    public static final String REASON_HISTORICAL_WINDOW_EVALUATED = "HISTORICAL_WINDOW_EVALUATED";
+    public static final String REASON_EMPTY_SCOPE = "EMPTY_SCOPE";
+
+    private static final int MAX_TOP_RISKS = 10;
+    private static final Duration TELEMETRY_LOOKBACK = Duration.ofHours(24);
     private static final Set<String> NETWORK_TYPES = Set.of(
             "network_device", "network", "router", "switch", "firewall", "load_balancer", "wireless_controller");
     private static final Set<String> INFRA_TYPES = Set.of(
@@ -40,10 +79,50 @@ public class HealthQueryService {
 
     private final TenantService tenants;
     private final EntityService entities;
+    private final AlertCurrentRepository alerts;
+    private final TelemetryHealthEvidencePort telemetryPort;
+    private final CollectorHealthPort collectorHealthPort;
+    private final MembershipRepository memberships;
+    private final Clock clock;
+    private final Duration freshnessThreshold;
 
+    /** Legacy compatibility constructor when telemetry/alert stores are not injected. */
     public HealthQueryService(TenantService tenants, EntityService entities) {
-        this.tenants = tenants;
-        this.entities = entities;
+        this(tenants, entities, null, null, null, null, Clock.systemUTC(), 300L);
+    }
+
+    @Autowired
+    public HealthQueryService(
+            TenantService tenants,
+            EntityService entities,
+            AlertCurrentRepository alerts,
+            TelemetryHealthEvidencePort telemetryPort,
+            CollectorHealthPort collectorHealthPort,
+            MembershipRepository memberships,
+            @Value("${platform.telemetry.read.freshness-threshold-seconds:300}") long freshnessSeconds
+    ) {
+        this(tenants, entities, alerts, telemetryPort, collectorHealthPort, memberships,
+                Clock.systemUTC(), freshnessSeconds);
+    }
+
+    HealthQueryService(
+            TenantService tenants,
+            EntityService entities,
+            AlertCurrentRepository alerts,
+            TelemetryHealthEvidencePort telemetryPort,
+            CollectorHealthPort collectorHealthPort,
+            MembershipRepository memberships,
+            Clock clock,
+            long freshnessSeconds
+    ) {
+        this.tenants = Objects.requireNonNull(tenants, "tenants");
+        this.entities = Objects.requireNonNull(entities, "entities");
+        this.alerts = alerts;
+        this.telemetryPort = telemetryPort;
+        this.collectorHealthPort = collectorHealthPort;
+        this.memberships = memberships;
+        this.clock = clock == null ? Clock.systemUTC() : clock;
+        this.freshnessThreshold = Duration.ofSeconds(Math.max(1L, freshnessSeconds));
     }
 
     public HealthSummaryDto summary(
@@ -55,16 +134,54 @@ public class HealthQueryService {
             Instant asOf
     ) {
         tenants.requireExists(tenantId);
-        Instant evaluatedAt = Instant.now();
+        Instant evaluatedAt = Instant.now(clock);
         Instant effectiveAsOf = validateAsOf(asOf, evaluatedAt);
         String scopeId = resolveScopeId(tenantId, siteId, groupId, serviceId, regionId);
-        HealthDataQuality quality = quality(evaluatedAt, effectiveAsOf);
-        // No alert qualification store yet: empty counts (not invented zeros per UP/DOWN).
+
+        if (isLegacyUnwired()) {
+            return new HealthSummaryDto(
+                    scopeId,
+                    SEMANTIC_NO_DATA,
+                    Map.of(),
+                    List.of(),
+                    legacyUnavailableQuality(evaluatedAt, effectiveAsOf)
+            );
+        }
+
+        PageResult<Entity> pageResult = entities.list(tenantId, 1, PageResult.MAX_LIMIT);
+        List<Entity> scoped = filterByScope(tenantId, pageResult.items(), siteId, groupId, null);
+        EvaluationOutcome outcome = evaluateEntities(tenantId, scoped, evaluatedAt, effectiveAsOf);
+
+        if (scoped.isEmpty()) {
+            return new HealthSummaryDto(
+                    scopeId,
+                    SEMANTIC_NO_DATA,
+                    Map.of(),
+                    List.of(),
+                    new HealthDataQuality(
+                            COVERAGE_NONE,
+                            REASON_EMPTY_SCOPE,
+                            evaluatedAt.toString(),
+                            effectiveAsOf == null ? null : effectiveAsOf.toString(),
+                            FRESHNESS_MISSING
+                    )
+            );
+        }
+
+        Map<String, Long> countsByState = new LinkedHashMap<>();
+        for (EvaluatedEntity eval : outcome.entities()) {
+            countsByState.merge(eval.gridItem().semanticState(), 1L, Long::sum);
+        }
+
+        String worstState = worstScopeSemanticState(outcome.entities());
+        List<Map<String, Object>> topRisks = buildTopRisks(outcome.entities());
+        HealthDataQuality quality = summarizeQuality(outcome, evaluatedAt, effectiveAsOf);
+
         return new HealthSummaryDto(
                 scopeId,
-                SEMANTIC_NO_DATA,
-                Map.of(),
-                List.of(),
+                worstState,
+                countsByState,
+                topRisks,
                 quality
         );
     }
@@ -81,7 +198,7 @@ public class HealthQueryService {
             Instant asOf
     ) {
         tenants.requireExists(tenantId);
-        Instant evaluatedAt = Instant.now();
+        Instant evaluatedAt = Instant.now(clock);
         Instant effectiveAsOf = validateAsOf(asOf, evaluatedAt);
         resolveScopeId(tenantId, siteId, groupId, serviceId, regionId);
 
@@ -99,39 +216,359 @@ public class HealthQueryService {
             throw new DomainException("VALIDATION_FAILED", "domain must be network or infra when provided");
         }
 
-        List<HealthGridItemDto> items = new ArrayList<>();
-        for (Entity entity : pageResult.items()) {
-            if (!matchesDomain(entity.entityType(), normalizedDomain)) {
-                continue;
-            }
-            if (siteId != null && !siteId.isBlank()) {
-                UUID site = parseUuid(siteId, "site_id");
-                if (entity.siteId() == null || !site.equals(entity.siteId())) {
-                    continue;
-                }
-            }
-            items.add(new HealthGridItemDto(
-                    entity.entityId().toString(),
-                    entity.displayName(),
-                    SEMANTIC_NO_DATA,
-                    null,
-                    null,
-                    COLLECTOR_UNKNOWN,
-                    FRESHNESS_MISSING
-            ));
+        List<Entity> scoped = filterByScope(tenantId, pageResult.items(), siteId, groupId, normalizedDomain);
+        if (isLegacyUnwired()) {
+            List<HealthGridItemDto> legacyItems = scoped.stream()
+                    .map(entity -> new HealthGridItemDto(
+                            entity.entityId().toString(),
+                            entity.displayName(),
+                            SEMANTIC_NO_DATA,
+                            null,
+                            null,
+                            COLLECTOR_UNKNOWN,
+                            FRESHNESS_MISSING
+                    ))
+                    .toList();
+            String nextCursor = pageResult.hasMore() ? encodeCursor(page + 1) : null;
+            return new HealthGridPage(
+                    legacyItems,
+                    nextCursor,
+                    pageLimit,
+                    pageResult.hasMore(),
+                    legacyUnavailableQuality(evaluatedAt, effectiveAsOf)
+            );
         }
 
+        EvaluationOutcome outcome = evaluateEntities(tenantId, scoped, evaluatedAt, effectiveAsOf);
+        List<HealthGridItemDto> items = outcome.entities().stream()
+                .map(EvaluatedEntity::gridItem)
+                .toList();
         String nextCursor = pageResult.hasMore() ? encodeCursor(page + 1) : null;
         return new HealthGridPage(
-                List.copyOf(items),
+                items,
                 nextCursor,
                 pageLimit,
                 pageResult.hasMore(),
-                quality(evaluatedAt, effectiveAsOf)
+                summarizeQuality(outcome, evaluatedAt, effectiveAsOf)
         );
     }
 
-    private static HealthDataQuality quality(Instant evaluatedAt, Instant asOf) {
+    private boolean isLegacyUnwired() {
+        return alerts == null || telemetryPort == null || collectorHealthPort == null;
+    }
+
+    private EvaluationOutcome evaluateEntities(
+            UUID tenantId,
+            List<Entity> entityList,
+            Instant evaluatedAt,
+            Instant asOf
+    ) {
+        if (entityList.isEmpty()) {
+            return new EvaluationOutcome(List.of(), true, true);
+        }
+
+        List<UUID> entityIds = entityList.stream().map(Entity::entityId).toList();
+        Instant windowEnd = asOf != null ? asOf : evaluatedAt;
+        Instant windowStart = windowEnd.minus(TELEMETRY_LOOKBACK);
+        boolean historicalWindow = isHistoricalWindow(asOf, evaluatedAt);
+
+        // 1. Collector health is evaluated BEFORE operational failure.
+        Map<UUID, CollectorHealthAssessment> collectorMap = collectorHealthPort.assessEntities(tenantId, entityIds, windowEnd);
+
+        // 2. Load active non-CLOSED alerts from alert_current.
+        boolean alertStoreAvailable = true;
+        Map<UUID, List<AlertCurrent>> alertsByEntity = new HashMap<>();
+        try {
+            List<AlertCurrent> tenantAlerts = alerts.listFiltered(
+                    tenantId, null, null, null, null, null, null, null, PageResult.MAX_LIMIT, 0);
+            for (AlertCurrent alert : tenantAlerts) {
+                if (!"CLOSED".equalsIgnoreCase(alert.lifecycleState())) {
+                    alertsByEntity.computeIfAbsent(alert.entityId(), k -> new ArrayList<>()).add(alert);
+                }
+            }
+        } catch (DataAccessException ex) {
+            alertStoreAvailable = false;
+        }
+
+        // 3. Query bounded ClickHouse snapshots via canonical FINAL views.
+        TelemetryEvidenceBatch batch = telemetryPort.readLatestForEntities(tenantId, entityIds, windowStart, windowEnd);
+        boolean telemetryStoreAvailable = batch != null && batch.storeAvailable();
+        Map<UUID, EntityTelemetrySnapshot> snapshots = telemetryStoreAvailable ? batch.snapshotsByEntity() : Map.of();
+
+        List<EvaluatedEntity> results = new ArrayList<>(entityList.size());
+        for (Entity entity : entityList) {
+            UUID eid = entity.entityId();
+            CollectorHealthAssessment collector = collectorMap.getOrDefault(
+                    eid, CollectorHealthAssessment.unknown("NO_COLLECTOR_RECORD"));
+            EntityTelemetrySnapshot snapshot = snapshots.get(eid);
+            List<AlertCurrent> openAlerts = alertsByEntity.getOrDefault(eid, List.of());
+
+            EvaluatedEntity evaluated = evaluateSingle(
+                    entity, collector, snapshot, openAlerts, alertStoreAvailable, telemetryStoreAvailable, windowEnd, historicalWindow);
+            results.add(evaluated);
+        }
+
+        return new EvaluationOutcome(results, telemetryStoreAvailable, alertStoreAvailable);
+    }
+
+    private EvaluatedEntity evaluateSingle(
+            Entity entity,
+            CollectorHealthAssessment collector,
+            EntityTelemetrySnapshot snapshot,
+            List<AlertCurrent> openAlerts,
+            boolean alertStoreAvailable,
+            boolean telemetryStoreAvailable,
+            Instant windowEnd,
+            boolean historicalWindow
+    ) {
+        String collectorStatus = collector == null ? COLLECTOR_UNKNOWN : collector.status();
+        Integer openAlertCount = alertStoreAvailable ? openAlerts.size() : null;
+        Integer openIncidentCount = alertStoreAvailable ? countDistinctIncidents(openAlerts) : null;
+
+        String freshness;
+        if (!telemetryStoreAvailable || snapshot == null || snapshot.sampleCount() == 0 || snapshot.latestTimestamp() == null) {
+            freshness = FRESHNESS_MISSING;
+        } else if (historicalWindow) {
+            freshness = FRESHNESS_HISTORICAL;
+        } else {
+            Duration age = Duration.between(snapshot.latestTimestamp(), windowEnd);
+            freshness = age.compareTo(freshnessThreshold) > 0 ? FRESHNESS_STALE : FRESHNESS_FRESH;
+        }
+
+        // Active alert semantic state takes precedence when persisted alerts exist,
+        // without collapsing degraded/stale states to generic DOWN.
+        String semanticState;
+        String topSeverity = null;
+        if (!openAlerts.isEmpty()) {
+            AlertCurrent dominant = openAlerts.stream()
+                    .max(Comparator.comparingInt((AlertCurrent a) -> semanticRank(a.semanticState()))
+                            .thenComparingInt(a -> severityRank(a.severity())))
+                    .orElse(openAlerts.get(0));
+            semanticState = dominant.semanticState();
+            topSeverity = dominant.severity();
+        } else if (!telemetryStoreAvailable) {
+            semanticState = SEMANTIC_NO_DATA;
+        } else if (snapshot == null || snapshot.sampleCount() == 0) {
+            if (CollectorHealthAssessment.OFFLINE.equals(collectorStatus)
+                    || CollectorHealthAssessment.DEGRADED.equals(collectorStatus)) {
+                semanticState = SEMANTIC_MONITORING_DEGRADED;
+            } else {
+                semanticState = SEMANTIC_NO_DATA;
+            }
+        } else if (snapshot.worstQuality() == 2
+                || CollectorHealthAssessment.OFFLINE.equals(collectorStatus)
+                || CollectorHealthAssessment.DEGRADED.equals(collectorStatus)) {
+            semanticState = SEMANTIC_MONITORING_DEGRADED;
+        } else if (snapshot.worstQuality() == 0) {
+            semanticState = SEMANTIC_UNKNOWN;
+        } else if (FRESHNESS_STALE.equals(freshness)) {
+            semanticState = SEMANTIC_STALE;
+        } else {
+            semanticState = SEMANTIC_UP;
+        }
+
+        HealthGridItemDto item = new HealthGridItemDto(
+                entity.entityId().toString(),
+                entity.displayName(),
+                semanticState,
+                openAlertCount,
+                openIncidentCount,
+                collectorStatus,
+                freshness
+        );
+        return new EvaluatedEntity(item, topSeverity, collector == null ? null : collector.reason());
+    }
+
+    private List<Entity> filterByScope(
+            UUID tenantId,
+            List<Entity> candidates,
+            String siteId,
+            String groupId,
+            String normalizedDomain
+    ) {
+        UUID siteFilter = notBlank(siteId) ? parseUuid(siteId, "site_id") : null;
+        Set<UUID> groupMembers = null;
+        if (notBlank(groupId)) {
+            UUID groupUuid = parseUuid(groupId, "group_id");
+            if (memberships != null) {
+                groupMembers = new HashSet<>(memberships.listEntityIdsInGroup(tenantId, groupUuid));
+            }
+        }
+        List<Entity> filtered = new ArrayList<>();
+        for (Entity entity : candidates) {
+            if (!matchesDomain(entity.entityType(), normalizedDomain)) {
+                continue;
+            }
+            if (siteFilter != null && (entity.siteId() == null || !siteFilter.equals(entity.siteId()))) {
+                continue;
+            }
+            if (groupMembers != null && !groupMembers.contains(entity.entityId())) {
+                continue;
+            }
+            filtered.add(entity);
+        }
+        return filtered;
+    }
+
+    private static HealthDataQuality summarizeQuality(
+            EvaluationOutcome outcome,
+            Instant evaluatedAt,
+            Instant effectiveAsOf
+    ) {
+        List<EvaluatedEntity> evaluated = outcome.entities();
+        boolean historical = effectiveAsOf != null
+                && effectiveAsOf.isBefore(evaluatedAt.minusSeconds(1));
+
+        if (!outcome.telemetryStoreAvailable()) {
+            String coverage = evaluated.stream().anyMatch(e -> e.gridItem().openAlerts() != null && e.gridItem().openAlerts() > 0)
+                    ? COVERAGE_PARTIAL
+                    : COVERAGE_NONE;
+            return new HealthDataQuality(
+                    coverage,
+                    REASON_TELEMETRY_SOURCE_UNAVAILABLE,
+                    evaluatedAt.toString(),
+                    effectiveAsOf == null ? null : effectiveAsOf.toString(),
+                    FRESHNESS_MISSING
+            );
+        }
+
+        long total = evaluated.size();
+        long upOrAlerted = 0L;
+        long missingOrUnknownOrStale = 0L;
+        Set<String> freshnessValues = new HashSet<>();
+        for (EvaluatedEntity entry : evaluated) {
+            HealthGridItemDto item = entry.gridItem();
+            freshnessValues.add(item.freshness());
+            String state = item.semanticState();
+            if (SEMANTIC_NO_DATA.equals(state) || SEMANTIC_UNKNOWN.equals(state)
+                    || SEMANTIC_STALE.equals(state) || SEMANTIC_MONITORING_DEGRADED.equals(state)) {
+                missingOrUnknownOrStale++;
+            } else {
+                upOrAlerted++;
+            }
+        }
+
+        String coverage;
+        String reason;
+        if (total == 0) {
+            coverage = COVERAGE_NONE;
+            reason = REASON_EMPTY_SCOPE;
+        } else if (missingOrUnknownOrStale == 0 && upOrAlerted == total) {
+            coverage = COVERAGE_FULL;
+            reason = historical ? REASON_HISTORICAL_WINDOW_EVALUATED : REASON_TELEMETRY_EVALUATED;
+        } else if (upOrAlerted > 0 || evaluated.stream().anyMatch(e -> !SEMANTIC_NO_DATA.equals(e.gridItem().semanticState()))) {
+            coverage = COVERAGE_PARTIAL;
+            reason = historical ? REASON_HISTORICAL_WINDOW_EVALUATED : REASON_PARTIAL_TELEMETRY_COVERAGE;
+        } else {
+            coverage = COVERAGE_NONE;
+            reason = REASON_PARTIAL_TELEMETRY_COVERAGE;
+        }
+
+        String overallFreshness;
+        if (freshnessValues.isEmpty()) {
+            overallFreshness = FRESHNESS_MISSING;
+        } else if (freshnessValues.size() == 1) {
+            overallFreshness = freshnessValues.iterator().next();
+        } else {
+            overallFreshness = FRESHNESS_MIXED;
+        }
+
+        return new HealthDataQuality(
+                coverage,
+                reason,
+                evaluatedAt.toString(),
+                effectiveAsOf == null ? null : effectiveAsOf.toString(),
+                overallFreshness
+        );
+    }
+
+    private static List<Map<String, Object>> buildTopRisks(List<EvaluatedEntity> evaluated) {
+        return evaluated.stream()
+                .filter(e -> !SEMANTIC_UP.equals(e.gridItem().semanticState())
+                        && !SEMANTIC_NO_DATA.equals(e.gridItem().semanticState()))
+                .sorted(Comparator
+                        .comparingInt((EvaluatedEntity e) -> semanticRank(e.gridItem().semanticState())).reversed()
+                        .thenComparing(Comparator.comparingInt((EvaluatedEntity e) ->
+                                e.gridItem().openIncidents() == null ? 0 : e.gridItem().openIncidents()).reversed())
+                        .thenComparing(Comparator.comparingInt((EvaluatedEntity e) ->
+                                e.gridItem().openAlerts() == null ? 0 : e.gridItem().openAlerts()).reversed())
+                        .thenComparing(e -> e.gridItem().name()))
+                .limit(MAX_TOP_RISKS)
+                .map(e -> {
+                    HealthGridItemDto item = e.gridItem();
+                    Map<String, Object> risk = new LinkedHashMap<>();
+                    risk.put("entityId", item.id());
+                    risk.put("name", item.name());
+                    risk.put("semanticState", item.semanticState());
+                    if (e.topSeverity() != null) {
+                        risk.put("severity", e.topSeverity());
+                    }
+                    risk.put("openAlerts", item.openAlerts());
+                    risk.put("openIncidents", item.openIncidents());
+                    risk.put("collectorHealth", item.collectorHealth());
+                    risk.put("freshness", item.freshness());
+                    if (e.collectorReason() != null) {
+                        risk.put("collectorReason", e.collectorReason());
+                    }
+                    return risk;
+                })
+                .toList();
+    }
+
+    private static String worstScopeSemanticState(List<EvaluatedEntity> entities) {
+        return entities.stream()
+                .map(e -> e.gridItem().semanticState())
+                .max(Comparator.comparingInt(HealthQueryService::semanticRank))
+                .orElse(SEMANTIC_NO_DATA);
+    }
+
+    private static int semanticRank(String state) {
+        if (state == null) {
+            return 0;
+        }
+        return switch (state) {
+            case SEMANTIC_DOWN -> 90;
+            case SEMANTIC_SLA_DEGRADED -> 80;
+            case SEMANTIC_DEGRADED -> 70;
+            case SEMANTIC_REDUNDANCY_LOST -> 60;
+            case SEMANTIC_MONITORING_DEGRADED -> 50;
+            case SEMANTIC_STALE -> 40;
+            case SEMANTIC_UNKNOWN -> 30;
+            case SEMANTIC_EXPECTED_STATE -> 20;
+            case SEMANTIC_UP -> 10;
+            default -> 0; // NO_DATA
+        };
+    }
+
+    private static int severityRank(String severity) {
+        if (severity == null) {
+            return 0;
+        }
+        return switch (severity.toUpperCase(Locale.ROOT)) {
+            case "CRITICAL" -> 5;
+            case "MAJOR" -> 4;
+            case "MINOR" -> 3;
+            case "WARNING" -> 2;
+            case "INFO" -> 1;
+            default -> 0;
+        };
+    }
+
+    private static int countDistinctIncidents(List<AlertCurrent> openAlerts) {
+        Set<UUID> incidents = new HashSet<>();
+        for (AlertCurrent alert : openAlerts) {
+            if (alert.incidentId() != null) {
+                incidents.add(alert.incidentId());
+            }
+        }
+        return incidents.size();
+    }
+
+    private boolean isHistoricalWindow(Instant asOf, Instant evaluatedAt) {
+        return asOf != null && asOf.isBefore(evaluatedAt.minus(freshnessThreshold));
+    }
+
+    private static HealthDataQuality legacyUnavailableQuality(Instant evaluatedAt, Instant asOf) {
         return new HealthDataQuality(
                 COVERAGE_NONE,
                 REASON_ALERT_EVIDENCE_UNAVAILABLE,
@@ -223,5 +660,19 @@ public class HealthQueryService {
 
     private static boolean notBlank(String value) {
         return value != null && !value.isBlank();
+    }
+
+    private record EvaluatedEntity(
+            HealthGridItemDto gridItem,
+            String topSeverity,
+            String collectorReason
+    ) {
+    }
+
+    private record EvaluationOutcome(
+            List<EvaluatedEntity> entities,
+            boolean telemetryStoreAvailable,
+            boolean alertStoreAvailable
+    ) {
     }
 }

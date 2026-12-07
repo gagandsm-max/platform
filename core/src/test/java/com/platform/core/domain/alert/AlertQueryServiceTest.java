@@ -5,6 +5,8 @@ import com.platform.core.api.dto.AlertQueryDtos.AlertListPage;
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.persistence.AlertCurrentRepository;
+import com.platform.core.persistence.AlertPolicyRepository;
+import com.platform.core.persistence.IncidentRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -132,5 +134,28 @@ class AlertQueryServiceTest {
         assertFalse(page.dataQuality().correlationAvailable());
         assertTrue(page.collectionRevision().startsWith("c1-v1-u"));
         assertEquals(AlertQueryService.SOURCE_KIND_ALERT_CURRENT, page.items().get(0).sourceKind());
+    }
+
+    @Test
+    void evaluatedPoliciesAndIncidentStoreReportCurrentEvaluationCoverage() {
+        AlertPolicyRepository policyRepo = org.mockito.Mockito.mock(AlertPolicyRepository.class);
+        IncidentRepository incidentRepo = org.mockito.Mockito.mock(IncidentRepository.class);
+        AlertQueryService wired = new AlertQueryService(tenants, alerts, policyRepo, incidentRepo);
+        Instant now = Instant.now();
+
+        when(alerts.countFiltered(eq(TENANT), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), isNull()))
+                .thenReturn(0L);
+        when(alerts.listFiltered(eq(TENANT), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), anyInt(), anyLong()))
+                .thenReturn(List.of());
+        when(alerts.collectionRevision(TENANT)).thenReturn("c0-v0-u0");
+        when(policyRepo.countEvaluatedStates(TENANT)).thenReturn(5L);
+        when(policyRepo.latestEvalUpdatedAt(TENANT)).thenReturn(Optional.of(now.minusSeconds(30)));
+
+        AlertListPage page = wired.list(TENANT, null, null, null, null, null, null, null, null, 50);
+        assertTrue(page.dataQuality().storeAvailable());
+        assertEquals("FULL", page.dataQuality().coverage());
+        assertEquals("FRESH", page.dataQuality().freshness());
+        assertEquals("POLICY_EVALUATION_CURRENT", page.dataQuality().reason());
+        assertTrue(page.dataQuality().correlationAvailable());
     }
 }

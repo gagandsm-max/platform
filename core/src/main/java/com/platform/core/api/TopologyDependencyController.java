@@ -1,0 +1,122 @@
+package com.platform.core.api;
+
+import com.platform.core.domain.DomainException;
+import com.platform.core.domain.incident.EntityDependencyEdge;
+import com.platform.core.domain.incident.ServiceDefinition;
+import com.platform.core.domain.incident.ServiceImpactService;
+import com.platform.core.domain.incident.ServiceMember;
+import com.platform.core.domain.tenant.TenantService;
+import com.platform.core.id.UuidV7;
+import com.platform.core.persistence.TopologyDependencyRepository;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+/**
+ * Operational topology dependency edges (OP-DAF-TOP-*) and service-impact evaluation endpoints.
+ */
+@RestController
+@RequestMapping("/api/v1/tenants/{tenantId}")
+public class TopologyDependencyController {
+
+    private final TenantService tenants;
+    private final TopologyDependencyRepository repo;
+    private final ServiceImpactService impactService;
+
+    public TopologyDependencyController(
+            TenantService tenants,
+            TopologyDependencyRepository repo,
+            ServiceImpactService impactService
+    ) {
+        this.tenants = tenants;
+        this.repo = repo;
+        this.impactService = impactService;
+    }
+
+    @GetMapping("/query/topology:graph")
+    public Map<String, Object> graph(
+            @PathVariable UUID tenantId,
+            @RequestParam(required = false) UUID entity_id,
+            @RequestParam(required = false) String as_of
+    ) {
+        tenants.requireExists(tenantId);
+        Instant checkAt = as_of == null || as_of.isBlank() ? Instant.now() : Instant.parse(as_of.trim());
+        List<EntityDependencyEdge> edges = repo.listActiveEdges(tenantId).stream()
+                .filter(e -> entity_id == null
+                        || entity_id.equals(e.srcEntityId())
+                        || entity_id.equals(e.dstEntityId()))
+                .filter(e -> e.isFreshAt(checkAt))
+                .toList();
+        return Map.of("edges", edges, "asOf", checkAt.toString());
+    }
+
+    @PostMapping("/topology/edges")
+    public EntityDependencyEdge upsertEdge(
+            @PathVariable UUID tenantId,
+            @RequestBody EdgeUpsertReq req
+    ) {
+        tenants.requireExists(tenantId);
+        if (req.srcEntityId() == null || req.dstEntityId() == null || req.srcEntityId().equals(req.dstEntityId())) {
+            throw new DomainException("VALIDATION_FAILED", "Distinct srcEntityId and dstEntityId are required");
+        }
+        Instant now = Instant.now();
+        EntityDependencyEdge edge = new EntityDependencyEdge(
+                UuidV7.generate(), tenantId, req.srcEntityId(), req.dstEntityId(),
+                req.relationship(), req.provenance(), req.confidence(), now,
+                req.freshnessTtlSeconds() == null ? 3600 : req.freshnessTtlSeconds(),
+                true, 1L, now, now);
+        repo.upsertEdge(edge);
+        return edge;
+    }
+
+    @PostMapping("/services")
+    public ServiceDefinition createService(@PathVariable UUID tenantId, @RequestBody ServiceCreateReq req) {
+        tenants.requireExists(tenantId);
+        Instant now = Instant.now();
+        ServiceDefinition def = new ServiceDefinition(
+                UuidV7.generate(), tenantId, req.name(),
+                req.criticality() == null ? "HIGH" : req.criticality(),
+                req.minHealthyMembers() == null ? 1 : req.minHealthyMembers(),
+                1L, now, now);
+        repo.insertService(def);
+        if (req.members() != null) {
+            for (ServiceMemberReq m : req.members()) {
+                repo.addServiceMember(new ServiceMember(
+                        def.serviceId(), tenantId, m.entityId(),
+                        m.role() == null ? "PRIMARY" : m.role(),
+                        m.weight() == null ? 1 : m.weight(), now));
+            }
+        }
+        return def;
+    }
+
+    @GetMapping("/services/{serviceId}/impact")
+    public List<Map<String, Object>> serviceImpact(@PathVariable UUID tenantId, @PathVariable UUID serviceId) {
+        tenants.requireExists(tenantId);
+        List<ServiceMember> members = repo.listServiceMembers(tenantId, serviceId);
+        Set<UUID> ids = members.stream().map(ServiceMember::entityId).collect(java.util.stream.Collectors.toSet());
+        return impactService.assessImpactedServices(tenantId, ids);
+    }
+
+    public record EdgeUpsertReq(
+            UUID srcEntityId, UUID dstEntityId, String relationship, String provenance,
+            String confidence, Integer freshnessTtlSeconds
+    ) {
+    }
+
+    public record ServiceMemberReq(UUID entityId, String role, Integer weight) {
+    }
+
+    public record ServiceCreateReq(String name, String criticality, Integer minHealthyMembers, List<ServiceMemberReq> members) {
+    }
+}

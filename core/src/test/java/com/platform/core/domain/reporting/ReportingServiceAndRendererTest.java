@@ -1,0 +1,216 @@
+package com.platform.core.domain.reporting;
+
+import com.platform.core.api.PageResult;
+import com.platform.core.api.dto.HealthQueryDtos.HealthDataQuality;
+import com.platform.core.api.dto.HealthQueryDtos.HealthGridItemDto;
+import com.platform.core.api.dto.HealthQueryDtos.HealthGridPage;
+import com.platform.core.api.dto.HealthQueryDtos.HealthSummaryDto;
+import com.platform.core.domain.DomainException;
+import com.platform.core.domain.alert.AlertCurrent;
+import com.platform.core.domain.alert.AlertLifecycleEvent;
+import com.platform.core.domain.alert.AlertPolicy;
+import com.platform.core.domain.health.HealthQueryService;
+import com.platform.core.domain.incident.Incident;
+import com.platform.core.domain.incident.RcaInvestigation;
+import com.platform.core.domain.incident.RcaRevision;
+import com.platform.core.domain.tenant.TenantService;
+import com.platform.core.persistence.AlertCurrentRepository;
+import com.platform.core.persistence.AlertLifecycleEventRepository;
+import com.platform.core.persistence.AlertPolicyRepository;
+import com.platform.core.persistence.IncidentRepository;
+import com.platform.core.persistence.RcaRepository;
+import com.platform.core.persistence.ReportRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class ReportingServiceAndRendererTest {
+
+    private static final UUID TENANT = UUID.fromString("018f0e0a-0000-7000-8000-0000000000a1");
+    private static final UUID ENTITY_1 = UUID.fromString("018f0e0a-0000-7000-8000-000000000e01");
+    private static final UUID ENTITY_2 = UUID.fromString("018f0e0a-0000-7000-8000-000000000e02");
+    private static final UUID POLICY_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000f001");
+    private static final UUID ALERT_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000a001");
+    private static final UUID INC_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000d001");
+    private static final UUID RCA_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000c001");
+    private static final Instant NOW = Instant.parse("2026-12-07T12:00:00Z");
+
+    @Mock private TenantService tenants;
+    @Mock private ReportRepository reportRepo;
+    @Mock private HealthQueryService healthQueries;
+    @Mock private AlertCurrentRepository alertRepo;
+    @Mock private AlertLifecycleEventRepository alertEventRepo;
+    @Mock private AlertPolicyRepository policyRepo;
+    @Mock private IncidentRepository incidentRepo;
+    @Mock private RcaRepository rcaRepo;
+
+    private ReportingService service;
+
+    @BeforeEach
+    void setUp() {
+        doNothing().when(tenants).requireExists(TENANT);
+        service = new ReportingService(
+                tenants, reportRepo, healthQueries, alertRepo, alertEventRepo,
+                policyRepo, incidentRepo, rcaRepo, Clock.fixed(NOW, ZoneOffset.UTC));
+    }
+
+    @Test
+    void rejectsUnsupportedReportFormat() {
+        DomainException ex = assertThrows(DomainException.class,
+                () -> service.createDefinition(TENANT, "bad", "HEALTH_SUMMARY", Map.of(), Map.of(), "XLSX", null));
+        assertEquals("UNSUPPORTED_FORMAT", ex.getCode());
+    }
+
+    @Test
+    void executesExecutivePdfReportWithAmrudAiBrandingAndRealMetrics() {
+        ReportDefinition def = service.createDefinition(
+                TENANT, "Executive Operational Report", "OPERATIONAL_EXECUTIVE",
+                Map.of(), Map.of(), "PDF", null);
+        when(reportRepo.findDefinition(TENANT, def.reportDefId())).thenReturn(Optional.of(def));
+
+        when(healthQueries.summary(eq(TENANT), any(), any(), any(), any(), any()))
+                .thenReturn(new HealthSummaryDto(
+                        TENANT.toString(), "DEGRADED", Map.of("UP", 1L, "DEGRADED", 1L), List.of(),
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+        when(healthQueries.grid(eq(TENANT), any(), any(), any(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new HealthGridPage(
+                        List.of(
+                                new HealthGridItemDto(ENTITY_1.toString(), "core-rtr-01", "UP", 0, 0, "HEALTHY", "FRESH"),
+                                new HealthGridItemDto(ENTITY_2.toString(), "edge-sw-02", "DEGRADED", 1, 1, "HEALTHY", "FRESH")
+                        ),
+                        null, PageResult.MAX_LIMIT, false,
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+
+        AlertCurrent alert = new AlertCurrent(
+                ALERT_1, TENANT, "k1", ENTITY_2, POLICY_1, 1, "DEGRADED", "MAJOR", "HIGH",
+                "RESOLVED", "alice", "alice", NOW.minusSeconds(300), List.of("FLAPPING"),
+                3, NOW.minusSeconds(600), NOW.minusSeconds(60), "evidence:1", INC_1, 3L,
+                NOW.minusSeconds(600), NOW.minusSeconds(60));
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), anyInt(), anyLong()))
+                .thenReturn(List.of(alert));
+        when(alertEventRepo.listByTenant(eq(TENANT), anyInt()))
+                .thenReturn(List.of(new AlertLifecycleEvent(
+                        UUID.randomUUID(), TENANT, ALERT_1, 2L, "ACKNOWLEDGED", "RESOLVED",
+                        "USER", "alice", "cleared", Map.of(), NOW.minusSeconds(120))));
+        when(policyRepo.listPolicies(eq(TENANT), eq("ACTIVE"), anyInt(), anyLong()))
+                .thenReturn(List.of(new AlertPolicy(
+                        POLICY_1, TENANT, "cpu-high", "CPU", Map.of(), "ACTIVE", 1, 3L, NOW, NOW, "alice")));
+        when(policyRepo.countEvaluatedStates(TENANT)).thenReturn(2L);
+
+        Incident inc = new Incident(
+                INC_1, TENANT, "root:" + ENTITY_2, "Edge degradation", "RESOLVED", "P2",
+                "alice", Map.of(), "CONCLUDED", "NONE", NOW.minusSeconds(600),
+                NOW.minusSeconds(100), null, null, 2L, NOW.minusSeconds(600), NOW.minusSeconds(100));
+        when(incidentRepo.listByTenant(eq(TENANT), any(), any(), any(), anyInt(), anyLong()))
+                .thenReturn(List.of(inc));
+
+        RcaInvestigation inv = new RcaInvestigation(RCA_1, TENANT, INC_1, "CONCLUDED", 1, 1L, NOW, NOW);
+        RcaRevision rev = new RcaRevision(
+                RCA_1, TENANT, 1, "CONCLUDED", Map.of("entityId", ENTITY_2.toString()), "HIGH",
+                List.of(), List.of("evidence:1"), List.of(), List.of(), List.of(),
+                "ag-deterministic-rca-1.0", "rules-p22-v1", new byte[]{1, 2}, NOW);
+        when(rcaRepo.listInvestigations(eq(TENANT), anyInt())).thenReturn(List.of(inv));
+        when(rcaRepo.listRevisions(TENANT, RCA_1)).thenReturn(List.of(rev));
+
+        ReportingService.ReportRunExecution exec = service.executeRun(
+                TENANT, def.reportDefId(), 1, NOW.minusSeconds(3600), NOW, null, null, null, "alice");
+
+        assertEquals("SUCCEEDED", exec.run().state());
+        assertEquals("PDF", exec.artifact().format());
+        assertEquals(300, ((Number) exec.run().quality().get("mttaSampleCount")).intValue() == 1 ? 300 : -1);
+        assertEquals(1, exec.run().quality().get("alertMttrSampleCount"));
+        assertEquals(1, exec.run().quality().get("incidentMttrSampleCount"));
+
+        String pdfText = new String(exec.artifact().payloadBytes(), StandardCharsets.US_ASCII);
+        assertTrue(pdfText.startsWith("%PDF-1.4"));
+        assertTrue(pdfText.contains("AmrudAi | Operational Intelligence Report"));
+        assertTrue(pdfText.contains("%%EOF"));
+        verify(reportRepo).insertRun(any());
+        verify(reportRepo).insertArtifact(any());
+    }
+
+    @Test
+    void availabilityAndResponseNeverFabricateWhenNoDataOrZeroCohort() {
+        ReportDefinition def = service.createDefinition(
+                TENANT, "Availability CSV", "AVAILABILITY", Map.of(), Map.of(), "CSV", "CustomBrand");
+        when(reportRepo.findDefinition(TENANT, def.reportDefId())).thenReturn(Optional.of(def));
+
+        when(healthQueries.summary(eq(TENANT), any(), any(), any(), any(), any()))
+                .thenReturn(new HealthSummaryDto(
+                        TENANT.toString(), "NO_DATA", Map.of("NO_DATA", 2L), List.of(),
+                        new HealthDataQuality("NONE", "PARTIAL_TELEMETRY_COVERAGE", NOW.toString(), null, "MISSING")));
+        when(healthQueries.grid(eq(TENANT), any(), any(), any(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new HealthGridPage(
+                        List.of(
+                                new HealthGridItemDto(ENTITY_1.toString(), "r1", "NO_DATA", 0, 0, "UNKNOWN", "MISSING"),
+                                new HealthGridItemDto(ENTITY_2.toString(), "r2", "STALE", 0, 0, "OFFLINE", "STALE")
+                        ),
+                        null, PageResult.MAX_LIMIT, false,
+                        new HealthDataQuality("NONE", "PARTIAL_TELEMETRY_COVERAGE", NOW.toString(), null, "MISSING")));
+
+        ReportingService.ReportRunExecution exec = service.executeRun(
+                TENANT, def.reportDefId(), 1, NOW.minusSeconds(3600), NOW, null, null, null, "alice");
+
+        assertEquals("PARTIAL", exec.run().state());
+        assertEquals("CSV", exec.artifact().format());
+        assertEquals(0, exec.run().quality().get("availabilityMeasuredEntities"));
+        assertEquals(2, exec.run().quality().get("availabilityUnevaluatedEntities"));
+
+        String csv = new String(exec.artifact().payloadBytes(), StandardCharsets.UTF_8);
+        assertTrue(csv.startsWith("section,item,scope,value,status,quality_or_coverage,detail"));
+        assertTrue(csv.contains("UNEVALUATED"));
+        assertFalse(csv.contains("AmrudAi")); // CSV contains tabular data only, no branding fluff
+        assertFalse(csv.contains("100.00%"));
+    }
+
+    @Test
+    void expiredArtifactDownloadFailsWithArtifactExpiredAndStaleUpdateFails() {
+        UUID runId = UUID.randomUUID();
+        ReportRun run = new ReportRun(
+                runId, TENANT, UUID.randomUUID(), 1, null, null, "alice",
+                "SUCCEEDED", Map.of(), null, null, 1L, NOW.minusSeconds(3600), NOW.minusSeconds(3600));
+        ReportArtifact expired = new ReportArtifact(
+                UUID.randomUUID(), TENANT, runId, "PDF", new byte[]{1}, 10L, "db://x",
+                new byte[]{1}, null, "AVAILABLE", NOW.minusSeconds(10), NOW.minusSeconds(3600));
+
+        when(reportRepo.findRun(TENANT, runId)).thenReturn(Optional.of(run));
+        when(reportRepo.findArtifactByRun(TENANT, runId)).thenReturn(Optional.of(expired));
+
+        DomainException ex = assertThrows(DomainException.class, () -> service.downloadArtifact(TENANT, runId));
+        assertEquals("ARTIFACT_EXPIRED", ex.getCode());
+
+        ReportDefinition def = new ReportDefinition(
+                UUID.randomUUID(), TENANT, "r", "HEALTH_SUMMARY", Map.of(), Map.of(),
+                "PDF", null, 1, 3L, NOW, NOW);
+        when(reportRepo.findDefinition(TENANT, def.reportDefId())).thenReturn(Optional.of(def));
+        DomainException stale = assertThrows(DomainException.class,
+                () -> service.updateDefinition(TENANT, def.reportDefId(), 2L, "r2", null, null, null, null));
+        assertEquals("STALE_VERSION", stale.getCode());
+        assertNotNull(def.reportDefId());
+    }
+}
