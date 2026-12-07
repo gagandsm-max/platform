@@ -24,6 +24,9 @@ public final class BrowserApiPaths {
     private static final java.util.regex.Pattern RECURRING = java.util.regex.Pattern.compile(
             "^/api/v1/tenants/" + UUID + "/sensors/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/recurring-assignments$");
 
+    private static final java.util.regex.Pattern CREDENTIAL = java.util.regex.Pattern.compile(
+            "^/api/v1/tenants/" + UUID + "/credential-profiles(?:/" + UUID + ")?$");
+
     private BrowserApiPaths() {
     }
 
@@ -68,7 +71,8 @@ public final class BrowserApiPaths {
                 || ALERTS.matcher(path).matches()
                 || DISCOVERY.matcher(path).matches()
                 || ONBOARDING.matcher(path).matches()
-                || RECURRING.matcher(path).matches();
+                || RECURRING.matcher(path).matches()
+                || CREDENTIAL.matcher(path).matches();
     }
 
     // Browser mutations still pass the browser session's CSRF filter and the
@@ -77,7 +81,9 @@ public final class BrowserApiPaths {
         if (path == null || query != null && !query.isEmpty()) return false;
         String root = "^/api/v1/tenants/" + UUID;
         return "POST".equals(method) && (path.matches(root + "/discovery/requests$")
-                || path.matches(root + "/onboarding/candidates/" + UUID + ":decide$"))
+                || path.matches(root + "/onboarding/candidates/" + UUID + ":decide$")
+                || path.matches(root + "/credential-profiles$")
+                || path.matches(root + "/credential-profiles/" + UUID + ":(?:rotate|revoke)$"))
                 || "PUT".equals(method) && RECURRING.matcher(path).matches();
     }
 

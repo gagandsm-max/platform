@@ -89,6 +89,12 @@ public class AuthorizationRouteMapper {
         boolean isPost = HttpMethod.POST.matches(method);
         boolean isPut = HttpMethod.PUT.matches(method);
 
+        String profileUuid="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+        if(remainder.matches("/credential-profiles(?:/"+profileUuid+")?"))
+            return isGet ? PlatformPermissions.CREDENTIAL_USE : isPost && remainder.equals("/credential-profiles") ? PlatformPermissions.CREDENTIAL_EDIT : null;
+        if(remainder.matches("/credential-profiles/"+profileUuid+":(?:rotate|revoke)"))
+            return isPost ? PlatformPermissions.CREDENTIAL_EDIT : null;
+
         if (JOURNEY_DISCOVERY_READ.matcher(remainder).matches() && isGet
                 || JOURNEY_DISCOVERY_CREATE.matcher(remainder).matches() && isPost
                 || JOURNEY_DISCOVERY_CANCEL.matcher(remainder).matches() && isPost) {
@@ -249,6 +255,10 @@ public class AuthorizationRouteMapper {
     private static UUID extractResourceId(String remainder, ResourceType resourceType, UUID tenantId) {
         if (resourceType == ResourceType.TENANT) {
             return tenantId;
+        }
+        if(resourceType==ResourceType.CREDENTIAL) {
+            var match=Pattern.compile("^/credential-profiles/([0-9a-fA-F-]{36})(?::(?:rotate|revoke))?$").matcher(remainder);
+            return match.matches() ? UUID.fromString(match.group(1)) : null;
         }
         // ENTITY_IDENTIFIER decisions must use the identifier UUID, never the parent entity UUID.
         if (resourceType == ResourceType.ENTITY_IDENTIFIER) {

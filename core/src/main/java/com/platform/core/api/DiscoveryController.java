@@ -32,18 +32,26 @@ public class DiscoveryController {
 
     private final DiscoveryService discoveryService;
     private final com.platform.core.sensorcontrol.DiscoveryPlacementService placement;
+    private final com.platform.core.domain.credential.CredentialProfileService credentials;
 
 
     public DiscoveryController(DiscoveryService discoveryService) {
         this.discoveryService = discoveryService;
         this.placement = null;
+        this.credentials = null;
     }
 
-    @org.springframework.beans.factory.annotation.Autowired
     public DiscoveryController(DiscoveryService discoveryService,
             com.platform.core.sensorcontrol.DiscoveryPlacementService placement) {
         this.discoveryService = discoveryService;
         this.placement = placement;
+        this.credentials = null;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public DiscoveryController(DiscoveryService service,com.platform.core.sensorcontrol.DiscoveryPlacementService placement,
+            com.platform.core.domain.credential.CredentialProfileService credentials) {
+        this.discoveryService=service;this.placement=placement;this.credentials=credentials;
     }
 
     @PostMapping("/requests")
@@ -103,6 +111,12 @@ public class DiscoveryController {
             }
         }
 
+        if(credentials!=null && (methods==null || methods.isEmpty() || methods.contains(DiscoveryMethod.SNMP))) {
+            if(request.credentialProfileRef()==null || request.credentialProfileRef().isBlank())
+                throw new DomainException("VALIDATION_FAILED","SNMP discovery requires an authorized credential profile");
+        }
+        if(credentials!=null && request.credentialProfileRef()!=null && !request.credentialProfileRef().isBlank())
+            credentials.authorizeReferenceForUse(com.platform.core.security.http.PlatformSecurityContext.requirePrincipal(),tenantId,request.credentialProfileRef());
         DiscoveryRequest created = discoveryService.createDiscovery(
                 tenantId,
                 request.name(),

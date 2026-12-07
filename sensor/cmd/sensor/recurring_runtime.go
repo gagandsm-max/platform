@@ -15,9 +15,10 @@ type recurringRuntime struct {
 	done   chan struct{}
 }
 
-// startRecurringRuntime reuses the one production scheduler and its registered
-// protocol executors. An absent governed SNMP secret resolver refuses SNMP work;
-// ICMP needs no reusable credentials and uses the durable observation route.
+// startRecurringRuntime reconciles desired state without admitting recurring work.
+// Desired-state binding is not poll-grant execution admission: the existing
+// grant delivery/one-owner policy must authorize execution before the gate or
+// emitter can be enabled. Other registered protocol paths remain available.
 func startRecurringRuntime(ctx context.Context, cfg config.RuntimeConfig, interval time.Duration, bootstrap *snmpBootstrap, client recurring.CoreClient, logger *slog.Logger) (*recurringRuntime, error) {
 	if bootstrap == nil || bootstrap.Runtime == nil || bootstrap.RecurringGate == nil || (bootstrap.ICMP == nil && bootstrap.SNMP == nil) {
 		return nil, nil
@@ -27,29 +28,18 @@ func startRecurringRuntime(ctx context.Context, cfg config.RuntimeConfig, interv
 	if err != nil {
 		return nil, err
 	}
-	emitter, err := recurring.NewEmitter(syncer, engine, bootstrap.Scheduler, nil, recurring.EmitterConfig{})
-	if err != nil {
-		return nil, err
+	if logger == nil {
+		logger = slog.Default()
 	}
-	bootstrap.RecurringGate.Configure(syncer, engine)
+	logger.Warn("Recurring execution blocked; desired-state synchronization remains active",
+		"admission_status", "BLOCKED", "error_code", "SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE")
+	// Leave RecurringGate unconfigured and do not create an emitter. In
+	// particular, durable desired state and a metadata-only bound grant cannot
+	// promote themselves into execution authority after restart/Core outage.
 	ctx, cancel := context.WithCancel(ctx)
 	runtime := &recurringRuntime{syncer: syncer, cancel: cancel, done: make(chan struct{})}
 	syncer.Start(ctx)
-	go func() {
-		defer close(runtime.done)
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case now := <-ticker.C:
-				if err := emitter.Tick(ctx, now.UTC()); err != nil {
-					logger.Debug("Recurring emission refused", "error_code", "SENSOR_RECURRING_ADMISSION_REFUSED")
-				}
-			}
-		}
-	}()
+	close(runtime.done) // No emission goroutine was admitted; Syncer owns its join.
 	return runtime, nil
 }
 func (r *recurringRuntime) Shutdown(ctx context.Context) error {

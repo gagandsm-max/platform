@@ -23,3 +23,5 @@ V022__entity_agent_binding_history.sql|Immutable Agent-to-entity binding interva
 V023__alert_current_read_foundation.sql|MIG-PLAN-004 bounded alert_current read foundation for OP-ALERT-LIST/GET; deferred policy/incident FKs
 V024__governed_discovery_onboarding.sql|Governed discovery candidate review decisions and durable exclusion
 V025__sensor_recurring_schedule_assignment.sql|Core-authoritative recurring Sensor assignments and applied generation
+V026__credential_profiles.sql|Tenant-scoped AEAD credential profiles, immutable encrypted secrets and usage audit
+V027__poll_grant_execution_binding.sql|Immutable grant to current Sensor incarnation and recurring assignment binding; no legacy backfill or execution admission

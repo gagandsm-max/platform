@@ -6,6 +6,9 @@ import com.nimbusds.jose.crypto.RSASSASigner;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import com.platform.core.api.MeController;
+import com.platform.core.api.CredentialProfileController;
+import com.platform.core.domain.credential.CredentialProfile;
+import com.platform.core.domain.credential.CredentialProfileService;
 import com.platform.core.api.TenantController;
 import com.platform.core.api.error.ApiExceptionHandler;
 import com.platform.core.domain.DomainException;
@@ -66,6 +69,9 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.authentication;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -107,6 +113,9 @@ class BrowserApiGatewayDispatchWebTest {
 
     @MockBean
     private TenantService tenantService;
+
+    @MockBean
+    private CredentialProfileService credentialService;
 
     @BeforeEach
     void authorizeBrowser() throws Exception {
@@ -168,6 +177,44 @@ class BrowserApiGatewayDispatchWebTest {
                 .andReturn();
         assertNotNull(result.getResponse().getContentAsString());
         assertTrue(result.getResponse().isCommitted() || result.getResponse().getStatus() == 200);
+    }
+
+    private static final String CREDENTIAL_BODY = """
+            {"displayName":"Router credential","allowedSensorIds":["sensor-1"],
+             "material":{"version":"2c","community":"synthetic-reusable-secret","legacyAcknowledged":true}}
+            """;
+
+    @Test
+    void credentialBrowserWriteUsesCsrfAndReturnsOnlyMetadata() throws Exception {
+        UUID id=UUID.randomUUID();
+        when(credentialService.create(any(),any(),any())).thenReturn(new CredentialProfile(id,TENANT_A,"SNMP","Router credential","ACTIVE",1,
+                Set.of("sensor-1"),java.util.Map.of("version","2c"),"reviewer",Instant.now()));
+        MvcResult result=mockMvc.perform(post("/browser/api/v1/tenants/"+TENANT_A+"/credential-profiles")
+                .sessionAttr(BrowserAccessTokenAuthenticator.OAUTH_PRINCIPAL_NAME,"user-a")
+                .with(authentication(preAuthentication())).with(csrf())
+                .contentType("application/json").content(CREDENTIAL_BODY))
+                .andExpect(status().isCreated()).andExpect(header().string("Cache-Control","no-store"))
+                .andExpect(jsonPath("$.profileId").value(id.toString())).andReturn();
+        assertFalse(result.getResponse().getContentAsString().contains("synthetic-reusable-secret"));
+        assertFalse(result.getResponse().getContentAsString().contains("ciphertext"));
+    }
+
+    @Test
+    void credentialBrowserWriteWithoutCsrfIsRejectedBeforeService() throws Exception {
+        mockMvc.perform(post("/browser/api/v1/tenants/"+TENANT_A+"/credential-profiles")
+                .sessionAttr(BrowserAccessTokenAuthenticator.OAUTH_PRINCIPAL_NAME,"user-a")
+                .with(authentication(preAuthentication())).contentType("application/json").content(CREDENTIAL_BODY))
+                .andExpect(status().isForbidden());
+        verifyNoInteractions(credentialService);
+    }
+
+    @Test
+    void credentialBrowserWriteCannotCrossTenantEvenWithCsrf() throws Exception {
+        mockMvc.perform(post("/browser/api/v1/tenants/"+TENANT_B+"/credential-profiles")
+                .sessionAttr(BrowserAccessTokenAuthenticator.OAUTH_PRINCIPAL_NAME,"user-a")
+                .with(authentication(preAuthentication())).with(csrf()).contentType("application/json").content(CREDENTIAL_BODY))
+                .andExpect(status().isNotFound());
+        verifyNoInteractions(credentialService);
     }
 
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder browserGet(String path) {
@@ -235,6 +282,7 @@ class BrowserApiGatewayDispatchWebTest {
             CorrelationIdFilter.class,
             TenantController.class,
             MeController.class,
+            CredentialProfileController.class,
             SecurityBeans.class
     })
     static class TestApplication {
@@ -310,7 +358,8 @@ class BrowserApiGatewayDispatchWebTest {
                             Set.of(new PermissionGrant(
                                     TENANT_A,
                                     PlatformPermissions.TENANT_READ,
-                                    ResourceScope.tenantWide(ResourceType.TENANT))));
+                                    ResourceScope.tenantWide(ResourceType.TENANT)),
+                                new PermissionGrant(TENANT_A,PlatformPermissions.CREDENTIAL_EDIT,ResourceScope.tenantWide(ResourceType.CREDENTIAL))));
                 }
                 return new PermissionGrantDirectory.PrincipalAuthorization(Set.of(), Set.of());
             };

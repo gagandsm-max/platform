@@ -206,6 +206,7 @@ func main() {
 	}
 
 	discoveryExecutor := discovery.NewExecutor(rt.SensorID, discovery.DefaultMaxConcurrent, logger)
+	discoveryExecutor.SetCredentialResolver(discovery.NewCoreCredentialResolver(client))
 	discoveryService := discovery.NewService(rt.SensorID, client, discoveryExecutor, cfg.PollInterval, logger)
 	discoveryService.Start(ctx)
 	recurringRuntime, err := startRecurringRuntime(ctx, rt, cfg.PollInterval, bootstrap, client, logger)

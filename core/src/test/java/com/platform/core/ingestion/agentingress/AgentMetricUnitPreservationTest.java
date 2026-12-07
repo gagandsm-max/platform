@@ -113,6 +113,23 @@ class AgentMetricUnitPreservationTest {
         assertNull(hist.unit());
     }
 
+    @Test void windowsCanonicalFilesystemAndNicDimensionsSurviveIngress() {
+        for (String suffix : List.of("total","available","used","utilization")) {
+            var obs=mapper.createObjectNode().put("metricKey","system.filesystem."+suffix);
+            obs.putObject("labels").put("mount","C:/").put("device","Volume{synthetic-guid}");
+            assertEquals(Map.of("mount","C:/", "device","Volume{synthetic-guid}"),AgentIngestionValidator.extractApprovedLabels(obs,0));
+        }
+        for(String suffix:List.of("rx.bytes","tx.bytes","rx.errors","tx.errors","rx.dropped","tx.dropped")) {
+            var obs=mapper.createObjectNode().put("metricKey","system.network."+suffix);
+            obs.putObject("labels").put("interface","Ethernet").put("device","{synthetic-interface-guid}");
+            assertEquals(Map.of("interface","Ethernet","device","{synthetic-interface-guid}"),AgentIngestionValidator.extractApprovedLabels(obs,0));
+        }
+        for(String historical:List.of("volume_id","interface_id")) {
+            var obs=mapper.createObjectNode().put("metricKey","system.network.rx.bytes");obs.putObject("labels").put(historical,"synthetic");
+            org.junit.jupiter.api.Assertions.assertThrows(com.platform.core.ingestion.IngestionException.class,()->AgentIngestionValidator.extractApprovedLabels(obs,0));
+        }
+    }
+
     private static CanonicalObservation observation(String metricId, double value, String unit) {
         return new CanonicalObservation(
                 "018f0e0a-0000-7000-8000-0000000000a1",
