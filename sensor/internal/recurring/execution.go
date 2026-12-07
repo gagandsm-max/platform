@@ -15,6 +15,9 @@ import (
 // then delegates to the existing runtime registry and durable protocol executor.
 // It owns no workers, process custody, runtime locks or network transports.
 type ExecutionGate struct {
+	leaseAuthority interface {
+		AuthorizeExecution(context.Context, scheduler.Job) (context.Context, func(), error)
+	}
 	base     scheduler.Executor
 	mu       sync.RWMutex
 	provider AppliedStateProvider
@@ -28,6 +31,9 @@ func (g *ExecutionGate) Configure(provider AppliedStateProvider, engine *DueEngi
 	g.provider = provider
 	g.engine = engine
 }
+func (g *ExecutionGate) ConfigureLeaseAuthority(authority interface {
+	AuthorizeExecution(context.Context, scheduler.Job) (context.Context, func(), error)
+}) { g.mu.Lock(); defer g.mu.Unlock(); g.leaseAuthority = authority }
 func (g *ExecutionGate) Execute(ctx context.Context, job scheduler.Job) (scheduler.ExecutionResult, error) {
 	if g == nil || g.base == nil {
 		return scheduler.ExecutionResult{}, scheduler.Permanent(errors.New("SENSOR_RECURRING_EXECUTOR_UNAVAILABLE"))
@@ -36,7 +42,7 @@ func (g *ExecutionGate) Execute(ctx context.Context, job scheduler.Job) (schedul
 		return g.base.Execute(ctx, job)
 	}
 	g.mu.RLock()
-	provider, engine := g.provider, g.engine
+	provider, engine, leaseAuthority := g.provider, g.engine, g.leaseAuthority
 	g.mu.RUnlock()
 	if provider == nil || engine == nil {
 		return scheduler.ExecutionResult{}, scheduler.Permanent(errors.New("SENSOR_RECURRING_AUTHORITY_UNAVAILABLE"))
@@ -70,6 +76,14 @@ func (g *ExecutionGate) Execute(ctx context.Context, job scheduler.Job) (schedul
 	}
 	if !valid || !found {
 		return scheduler.ExecutionResult{}, scheduler.Permanent(errors.New("SENSOR_RECURRING_ASSIGNMENT_STALE"))
+	}
+	if leaseAuthority != nil {
+		child, finish, err := leaseAuthority.AuthorizeExecution(ctx, job)
+		if err != nil {
+			return scheduler.ExecutionResult{}, scheduler.Permanent(err)
+		}
+		defer finish()
+		ctx = child
 	}
 	result, err := g.base.Execute(ctx, job)
 	engine.MarkFinishedGeneration(strings.TrimPrefix(string(job.AssignmentKey), "recurring:"), job.AssignmentVersion, time.Now().UTC(), err == nil)

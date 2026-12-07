@@ -32,6 +32,7 @@ type AppliedStateProvider interface {
 
 // Emitter evaluates due work and submits ordinary scheduler jobs.
 type Emitter struct {
+	admission ExecutionAdmission
 	provider  AppliedStateProvider
 	engine    *DueEngine
 	submitter JobSubmitter
@@ -43,8 +44,9 @@ type Emitter struct {
 
 // EmitterConfig configures the recurring emitter.
 type EmitterConfig struct {
-	LeaseTTL time.Duration
-	Metrics  *Metrics
+	Admission ExecutionAdmission
+	LeaseTTL  time.Duration
+	Metrics   *Metrics
 }
 
 // NewEmitter constructs an emitter. leaseTTL defaults to 30s when unset.
@@ -59,6 +61,7 @@ func NewEmitter(provider AppliedStateProvider, engine *DueEngine, submitter JobS
 		cfg.Metrics = &Metrics{}
 	}
 	return &Emitter{
+		admission: cfg.Admission,
 		provider:  provider,
 		engine:    engine,
 		submitter: submitter,
@@ -97,7 +100,15 @@ func (e *Emitter) Tick(ctx context.Context, now time.Time) error {
 		if work.FreshnessDebt {
 			e.metrics.AddOverdueFreshnessDebt(1)
 		}
-		job, err := e.buildJob(work, applied.Generation, now)
+		var job scheduler.Job
+		var err error
+		if e.admission != nil {
+			job, err = e.admission.Admit(ctx, work, applied, func(resolver CredentialResolver) (scheduler.Job, error) {
+				return e.buildJobWithResolver(work, applied.Generation, now, resolver)
+			})
+		} else {
+			job, err = e.buildJob(work, applied.Generation, now)
+		}
 		if err != nil {
 			refused = append(refused, errors.New("SENSOR_RECURRING_PLAN_OR_CREDENTIAL_REFUSED"))
 			continue
@@ -107,8 +118,14 @@ func (e *Emitter) Tick(ctx context.Context, now time.Time) error {
 		if until.Before(now.Add(e.leaseTTL)) {
 			until = now.Add(e.leaseTTL)
 		}
+		if e.admission != nil {
+			until = job.LeaseExpiresAt
+		}
 		err = e.engine.Admit(work.Definition.AssignmentID, uint64(applied.Generation), work.CurrentDue, now, until, func() error { _, err := e.submitter.Submit(job); return err })
 		if err != nil {
+			if e.admission != nil {
+				e.admission.Refuse(ctx, job)
+			}
 			if scheduler.IsCode(err, scheduler.CodeQueueFull) || scheduler.IsCode(err, scheduler.CodeTrackingCapacity) {
 				e.metrics.AddQueueAdmissionRejected(1)
 			}
@@ -120,6 +137,9 @@ func (e *Emitter) Tick(ctx context.Context, now time.Time) error {
 }
 
 func (e *Emitter) buildJob(work DueWork, generation int64, now time.Time) (scheduler.Job, error) {
+	return e.buildJobWithResolver(work, generation, now, e.resolver)
+}
+func (e *Emitter) buildJobWithResolver(work DueWork, generation int64, now time.Time, resolver CredentialResolver) (scheduler.Job, error) {
 	def := work.Definition
 	if def.Protocol == ProtocolICMP && def.ICMP != nil {
 		if err := ValidateDefinition(def); err != nil {
@@ -134,10 +154,10 @@ func (e *Emitter) buildJob(work DueWork, generation int64, now time.Time) (sched
 	if def.Protocol != ProtocolSNMP || def.SNMP == nil {
 		return scheduler.Job{}, fmt.Errorf("%s: only SNMP definitions are supported in Slice A", ErrCodeInvalidDesired)
 	}
-	if e.resolver == nil {
+	if resolver == nil {
 		return scheduler.Job{}, errors.New("SENSOR_RECURRING_CREDENTIAL_RESOLVER_UNAVAILABLE")
 	}
-	creds, err := e.resolver.Resolve(def.TenantID, def.CredentialProfileRef)
+	creds, err := resolver.Resolve(def.TenantID, def.CredentialProfileRef)
 	if err != nil {
 		return scheduler.Job{}, err
 	}
