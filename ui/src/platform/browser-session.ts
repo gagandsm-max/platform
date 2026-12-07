@@ -104,14 +104,33 @@ export function beginBrowserLogin(): void {
   window.location.assign(LOGIN_PATH);
 }
 
-export async function endBrowserSession(): Promise<void> {
+export type EndSessionResult = { readonly status: 'signed-out' } | { readonly status: 'failed' };
+
+export interface EndSessionDeps {
+  readonly fetchImpl?: typeof fetch;
+  readonly navigate?: (url: string) => void;
+}
+
+/** Navigates away only after the server confirms logout; otherwise the session may still be live. */
+export async function endBrowserSession(deps: EndSessionDeps = {}): Promise<EndSessionResult> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  const navigate = deps.navigate ?? ((url: string) => window.location.assign(url));
   const headers: Record<string, string> = {};
   const csrf = readCsrfCookie();
   if (csrf) {
     headers['X-XSRF-TOKEN'] = csrf;
   }
-  await fetch(LOGOUT_PATH, { method: 'POST', credentials: 'include', headers });
-  window.location.assign('/');
+  let response: Response;
+  try {
+    response = await fetchImpl(LOGOUT_PATH, { method: 'POST', credentials: 'include', headers });
+  } catch {
+    return { status: 'failed' };
+  }
+  if (!response.ok) {
+    return { status: 'failed' };
+  }
+  navigate('/');
+  return { status: 'signed-out' };
 }
 
 export function createBrowserMonitoringTransport(
@@ -126,15 +145,21 @@ export function createBrowserMonitoringTransport(
       }
       const headers: Record<string, string> = { ...(init.headers ?? {}) };
       const method = (init.method ?? 'GET').toUpperCase();
-      if (method !== 'GET' && method !== 'HEAD') {
+      const isRead = method === 'GET' || method === 'HEAD';
+      if (isRead && init.body !== undefined) {
+        throw new Error('Read requests must not carry a body');
+      }
+      if (!isRead) {
         const csrf = readCsrfCookie();
-        if (csrf) {
-          headers['X-XSRF-TOKEN'] = csrf;
+        if (!csrf) {
+          throw new Error('CSRF token missing; sign in again before making changes');
         }
+        headers['X-XSRF-TOKEN'] = csrf;
       }
       const response = await fetch(`/browser${path}`, {
         method,
         headers,
+        ...(init.body !== undefined ? { body: init.body } : {}),
         signal: init.signal,
         credentials: 'include',
       });

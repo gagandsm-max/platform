@@ -3,6 +3,7 @@
  * Missing/malformed quality metadata must never imply an available store or authoritative zero.
  */
 
+import { coverageLabel, freshnessLabel, qualityReasonLabel } from './customer-labels.js';
 import type { PageStateKind } from './screen-state.js';
 
 export type AlertConsoleUnsupported =
@@ -33,6 +34,8 @@ export type AlertConsoleRow = {
   readonly incidentId: string | null;
   readonly sourceKind: string;
   readonly version: number;
+  /** Display name from the authorized entity read; null when unresolved. */
+  readonly entityName?: string | null;
 };
 
 export type AlertConsoleVm = {
@@ -52,6 +55,9 @@ export type AlertConsoleVm = {
   readonly rows: readonly AlertConsoleRow[];
   readonly discardedMalformedCount: number;
   readonly authoritativeEmpty: boolean;
+  readonly tenantId: string | null;
+  /** True when the server reported more rows than this page holds. */
+  readonly hasMore: boolean;
   readonly unsupported: readonly AlertConsoleUnsupported[];
   readonly filters: {
     readonly state: string;
@@ -73,6 +79,8 @@ export type AlertConsoleVmInput = {
   readonly collectionRevision?: string | null;
   readonly rows?: readonly AlertConsoleRow[];
   readonly discardedMalformedCount?: number;
+  readonly tenantId?: string | null;
+  readonly hasMore?: boolean;
   readonly filters?: { readonly state?: string; readonly severity?: string };
   readonly evidenceLabel?: string;
   readonly presentationState?: PageStateKind;
@@ -105,6 +113,21 @@ export function alertConsoleVisibleQualitySummary(vm: Pick<
   return parts.length > 0 ? `${parts.join('; ')}.` : null;
 }
 
+/** Primary customer-language quality line; raw codes stay in {@link alertConsoleVisibleQualitySummary}. */
+export function alertConsoleCustomerQualitySummary(vm: Pick<
+  AlertConsoleVm,
+  'dataBound' | 'qualityReason' | 'freshness' | 'coverage'
+>): string | null {
+  if (!vm.dataBound) {
+    return null;
+  }
+  const parts = [`Alert evaluation: ${coverageLabel(vm.coverage)}.`, `Data: ${freshnessLabel(vm.freshness)}.`];
+  if (vm.qualityReason) {
+    parts.push(`${qualityReasonLabel(vm.qualityReason)}.`);
+  }
+  return parts.join(' ');
+}
+
 /**
  * Empty-row copy must never claim authoritative empty when the store is unavailable.
  */
@@ -116,7 +139,7 @@ export function alertConsoleEmptyRowsMessage(vm: Pick<
     return 'No alert rows. Store unavailable — this is not an authoritative empty result.';
   }
   if (vm.authoritativeEmpty) {
-    return 'No alert rows. Authoritative empty result from available alert_current (no matching rows).';
+    return 'No alerts match the current filters. The alert store is available, so this is an authoritative empty result.';
   }
   return 'No alert rows. Empty is not authoritative while store availability or row integrity is unresolved.';
 }
@@ -169,6 +192,8 @@ export function buildAlertConsoleVm(input: AlertConsoleVmInput = {}): AlertConso
     rows,
     discardedMalformedCount,
     authoritativeEmpty,
+    tenantId: input.tenantId ?? null,
+    hasMore: dataBound && input.hasMore === true,
     unsupported: ALERT_CONSOLE_UNSUPPORTED,
     filters: {
       state: input.filters?.state ?? '',
@@ -177,8 +202,8 @@ export function buildAlertConsoleVm(input: AlertConsoleVmInput = {}): AlertConso
     evidenceLabel: input.evidenceLabel
       ?? (dataBound
         ? (storeAvailable
-          ? 'Bound alert list read against alert_current.'
-          : 'Bound response did not prove an available alert store.')
-        : 'Alert Console binding-only; live qualification pending.'),
+          ? 'Alerts read from the alert store for your tenant.'
+          : 'The response did not confirm that the alert store is available.')
+        : 'Alerts are not connected for this session.'),
   };
 }

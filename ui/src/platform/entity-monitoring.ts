@@ -28,7 +28,7 @@ export const UNSUPPORTED_MONITORING_CAPABILITIES = [
 export interface MonitoringSession {
   transport: (
     path: string,
-    init: { method?: string; signal?: AbortSignal; headers?: Record<string, string> },
+    init: { method?: string; signal?: AbortSignal; headers?: Record<string, string>; body?: string },
   ) => Promise<Response>;
   evidenceClass: EvidenceClass;
 }
@@ -85,7 +85,7 @@ export const DEFAULT_METRIC_DRAFT: MetricQueryDraft = {
 
 export function evidenceLabel(evidenceClass: EvidenceClass): string {
   if (evidenceClass === 'LIVE_AUTHORIZED_CORE') {
-    return 'Live authorized Core integration';
+    return 'Live data from the server, authorized for your tenant';
   }
   return 'Controlled fixture — not live product telemetry';
 }

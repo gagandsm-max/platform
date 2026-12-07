@@ -71,6 +71,7 @@ export const ALL_PRESENTATION_STATES = Object.freeze([
   'normal',
   'source-unavailable',
   'unknown',
+  'no-data',
 ]);
 
 /** Explicit bound-provider panel values — fixture only; not live estate KPIs. */

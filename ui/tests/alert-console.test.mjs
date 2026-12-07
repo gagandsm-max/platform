@@ -325,5 +325,5 @@ test('CUR17 empty-row copy never treats unavailable store as authoritative empty
     rows: [],
   });
   assert.equal(availableEmpty.authoritativeEmpty, true);
-  assert.match(alertConsoleEmptyRowsMessage(availableEmpty), /Authoritative empty result from available alert_current/i);
+  assert.match(alertConsoleEmptyRowsMessage(availableEmpty), /alert store is available, so this is an authoritative empty result/i);
 });

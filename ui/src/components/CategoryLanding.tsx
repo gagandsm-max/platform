@@ -1,6 +1,8 @@
 import React from 'react';
 import { PageState } from './PageState';
 import { EntityMonitoringWorkflow } from './entity-monitoring/EntityMonitoringWorkflow';
+import { HomeOverview } from './home/HomeOverview';
+import { ProvisioningWorkflow } from './provisioning/ProvisioningWorkflow';
 import {
   AccessContext,
   PrimaryNavDestination,
@@ -26,7 +28,8 @@ interface CategoryLandingProps {
 /**
  * Generic landing for Platform_09 §2.1 primary/application navigation destinations.
  * Not one of the §5 workspaces unless Mother Reference explicitly equates them.
- * Inventory mounts the existing EntityMonitoringWorkflow when a session is present.
+ * Inventory mounts the existing EntityMonitoringWorkflow and Home mounts the live
+ * HomeOverview when an authenticated session is present; Provisioning mounts ProvisioningWorkflow.
  */
 export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   destination,
@@ -40,6 +43,12 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   const dataState = foundationDataStateForCapability(destination.backendCapability);
   const inventorySession = destination.id === 'inventory' ? monitoringSession : null;
   const bindInventory = inventorySession != null;
+  const homeSession = destination.id === 'home' ? monitoringSession : null;
+  const provisioningSession = destination.id === 'provisioning' ? monitoringSession : null;
+  const sessionBound = destination.id === 'home' || destination.id === 'inventory' || destination.id === 'provisioning';
+  const needsSignIn = sessionBound && monitoringSession == null;
+  const capabilityPending = destination.backendCapability === 'PENDING_BACKEND'
+    && homeSession == null && provisioningSession == null && !needsSignIn;
 
   return (
     <div
@@ -51,26 +60,25 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
       <header className="workspace-header">
         <div>
           <p className="eyebrow">
-            Primary navigation
-            {destination.kind === 'compatibility' ? ' · compatibility route' : ''}
-            {destination.kind === 'studio' ? ' · studio' : ''}
+            {destination.kind === 'studio' ? 'Studio' : `${destination.group.charAt(0).toUpperCase()}${destination.group.slice(1)}`}
           </p>
           <h1>{destination.label}</h1>
           <p className="workspace-description">{destination.description}</p>
         </div>
         <div className="workspace-header__badges">
-          <span className="status-pill status-pill--foundation">§2.1</span>
           <span
-            className={
-              destination.backendCapability === 'PENDING_BACKEND'
-                ? 'status-pill status-pill--pending'
-                : 'status-pill status-pill--ready'
-            }
+            className={capabilityPending || needsSignIn || provisioningSession ? 'status-pill status-pill--pending' : 'status-pill status-pill--ready'}
             data-capability={destination.backendCapability}
           >
-            {destination.backendCapability === 'PENDING_BACKEND'
-              ? 'Capability pending'
-              : 'Capability integrated'}
+            {needsSignIn
+              ? 'Sign-in required'
+              : capabilityPending
+                ? 'Not available in this release'
+                : provisioningSession?.evidenceClass === 'CONTROLLED_FIXTURE'
+                  ? 'Fixture — not live'
+                  : provisioningSession
+                  ? 'Partially available'
+                  : 'Available'}
           </span>
         </div>
       </header>
@@ -95,7 +103,7 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
 
       {related.length > 0 ? (
         <section aria-label="Related registered workspaces">
-          <h2 className="category-landing__section-title">Registered workspaces</h2>
+          <h2 className="category-landing__section-title">Workspaces</h2>
           <ul className="category-landing__workspace-list">
             {related.map((workspace) => (
               <li key={workspace.id}>
@@ -105,8 +113,9 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
                   onClick={() => onNavigateWorkspace(workspace)}
                 >
                   <strong>{workspace.label}</strong>
-                  <span aria-hidden="true"> · </span>
-                  <span>{workspace.uiCode}</span>
+                  {workspace.backendCapability === 'PENDING_BACKEND' ? (
+                    <span className="workspace-availability"> · not available in this release</span>
+                  ) : null}
                 </button>
               </li>
             ))}
@@ -121,23 +130,32 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
       >
         {bindInventory && inventorySession ? (
           <EntityMonitoringWorkflow session={inventorySession} />
+        ) : homeSession ? (
+          <HomeOverview
+            session={homeSession}
+            onNavigateWorkspace={onNavigateWorkspace}
+            onNavigatePrimary={onNavigatePrimary}
+          />
+        ) : provisioningSession ? (
+          <ProvisioningWorkflow session={provisioningSession} />
         ) : (
           <PageState
-            kind={dataState}
-            title="Category capability not fabricating operational data"
-            message={
-              destination.id === 'inventory'
-                ? 'Inventory entity reads require an authenticated browser session. This page does not fabricate monitored entities.'
-                : `${destination.label} is a primary/application navigation destination. Backend panels for this category are not fabricated in the UI foundation. Use related workspace routes or the command palette to open registered §5 workspaces.`
+            kind="source-unavailable"
+            title={
+              destination.id === 'provisioning'
+                ? 'Sign in to review and discover devices'
+                : destination.id === 'inventory' || destination.id === 'home'
+                  ? 'Sign in to see your estate'
+                  : `${destination.label} is not available in this release`
             }
-            evidence={[
-              `Primary destination id: ${destination.id}`,
-              `Capability availability: ${destination.backendCapability}`,
-              `Resolved foundation data state: ${dataState}`,
-              destination.id === 'inventory'
-                ? 'Authenticated session absent — entity list not requested.'
-                : 'Use related registered §5 workspaces when available.',
-            ]}
+            message={
+              destination.id === 'provisioning'
+                ? 'Onboarding candidates, discovery requests and credential profiles are read live for your tenant after you sign in. Nothing is shown in their place.'
+                : destination.id === 'inventory' || destination.id === 'home'
+                  ? 'Monitored entities, alerts and health are read live for your tenant after you sign in. Nothing is shown in their place.'
+                  : `${destination.label} is planned but not yet connected. No data is shown in its place.`
+            }
+            evidence={related.length > 0 ? ['Workspaces listed above open where they are available.'] : undefined}
           />
         )}
       </section>

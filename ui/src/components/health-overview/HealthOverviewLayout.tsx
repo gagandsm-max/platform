@@ -1,3 +1,4 @@
+import { coverageLabel, freshnessLabel, qualityReasonLabel } from '../../platform/customer-labels';
 import React, { useMemo, useState } from 'react';
 import {
   ENTITY_EVIDENCE_STATUS_LABELS,
@@ -108,21 +109,28 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
       >
         <span className="health-overview__state-label">{stateLabel}</span>
         <p className="health-overview__state-summary">
-          Active view: <strong>{model.activeTab}</strong>
+          View: <strong>{model.activeTab}</strong>
           <span aria-hidden="true"> · </span>
-          Capability: {model.capabilityStatus === 'PENDING_BACKEND' ? 'pending' : 'integrated'}
-          <span aria-hidden="true"> · </span>
-          Live data binding: {model.dataBound ? 'bound' : 'not bound'}
+          {model.dataBound ? 'Data source connected' : 'Data source not connected'}
         </p>
         {evidenceLabel ? <p data-evidence-label="true">{evidenceLabel}</p> : null}
         {qualityVisible ? (
-          <p data-testid="health-overview-evidence-quality">
-            Evidence quality reason: {qualityReason ?? 'UNSPECIFIED'}
-            ; coverage {coverage ?? 'UNSPECIFIED'}
-            ; freshness {freshness ?? 'UNSPECIFIED'}
-            ; semantic state {semanticState ?? 'UNSPECIFIED'}
-            . No Data and unavailable alert evidence are not Device Down.
-          </p>
+          <>
+            <p data-testid="health-overview-customer-quality">
+              Evidence coverage: {coverageLabel(coverage)}. Data: {freshnessLabel(freshness)}.
+              {qualityReason ? ` ${qualityReasonLabel(qualityReason)}.` : ''} No data and unavailable alert evidence
+              are never shown as a device being down.
+            </p>
+            <details className="technical-details">
+              <summary>Technical details</summary>
+              <p data-testid="health-overview-evidence-quality">
+                Evidence quality reason: {qualityReason ?? 'UNSPECIFIED'}
+                ; coverage {coverage ?? 'UNSPECIFIED'}
+                ; freshness {freshness ?? 'UNSPECIFIED'}
+                ; semantic state {semanticState ?? 'UNSPECIFIED'}
+              </p>
+            </details>
+          </>
         ) : null}
       </section>
 
@@ -169,8 +177,7 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
         <div className="health-overview__table-header">
           <h3>{model.domain === 'Network' ? 'Network entities' : 'Infrastructure hosts'}</h3>
           <p>
-            Column contract prepared for future server-side pagination and filtering.
-            Large estates must not be loaded entirely into the browser.
+            Up to 50 entities are loaded at a time so large estates stay responsive.
           </p>
           {clientFilterEnabled ? (
             <label className="health-overview__client-filter">
@@ -225,8 +232,7 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
                 <tr>
                   <td colSpan={model.columns.length}>
                     <div className="health-overview__empty-rows" role="status">
-                      No entity rows are bound. Table structure is ready for authorized Core
-                      results; this is not a healthy-zero estate.
+                      No entities are reported for this scope. This is not a healthy-zero estate.
                     </div>
                   </td>
                 </tr>
@@ -238,13 +244,14 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
 
       <section
         className="health-overview__safeguards notice notice--info"
-        aria-label="Monitoring evidence safeguards"
+        aria-label="How to read this view"
+        data-safeguard-count={model.safeguardingNotes.length}
       >
-        <strong>Evidence safeguards</strong>
+        <strong>How to read this view</strong>
         <ul>
-          {model.safeguardingNotes.map((note) => (
-            <li key={note}>{note}</li>
-          ))}
+          <li>Missing monitoring evidence or an unavailable collector is never shown as device or host down.</li>
+          <li>Severity (impact) and confidence (strength of evidence) are shown separately.</li>
+          <li>Evidence labelled as a controlled fixture is not live customer telemetry.</li>
         </ul>
       </section>
     </div>

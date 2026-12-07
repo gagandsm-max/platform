@@ -1,11 +1,18 @@
 /**
- * Binds UI-055 to OP-ALERT-LIST. Never fabricates alert rows or incident correlation.
+ * Binds UI-055 to OP-ALERT-LIST / OP-ALERT-GET. Never fabricates alert rows or incident correlation.
  * Missing/malformed quality metadata never implies storeAvailable or authoritative zero.
+ * Loaders resolve to explicit states and never reject on transport failure.
  */
 
 import type { MonitoringSession } from './entity-monitoring.js';
-import { evidenceLabel, type EvidenceClass } from './entity-monitoring.js';
 import {
+  buildEntityDetailPath,
+  evidenceLabel,
+  parseEntityRecord,
+  type EvidenceClass,
+} from './entity-monitoring.js';
+import {
+  alertDetailPath,
   alertListPath,
   probeAlertQueryReadiness,
   type AlertListFilters,
@@ -33,6 +40,8 @@ interface AlertItemBody {
 
 interface AlertListBody {
   items?: unknown;
+  nextCursor?: unknown;
+  truncated?: unknown;
   collectionRevision?: unknown;
   dataQuality?: {
     coverage?: unknown;
@@ -123,12 +132,47 @@ async function resolveTenantId(session: MonitoringSession): Promise<string | nul
   return typeof first === 'string' ? first : null;
 }
 
+export type AlertConsoleLoadOptions = {
+  /** Look up entity display names for listed alerts (default true). */
+  readonly resolveEntityNames?: boolean;
+  /** Tenant already resolved by the caller from the same principal read. */
+  readonly tenantId?: string;
+};
+
 export async function loadAlertConsoleBinding(
   session: MonitoringSession,
   filters: AlertListFilters = {},
+  options: AlertConsoleLoadOptions = {},
 ): Promise<AlertConsoleBindingResult> {
-  const classLabel = evidenceLabel(session.evidenceClass);
-  const tenantId = await resolveTenantId(session);
+  try {
+    return await readAlertConsole(session, filters, options);
+  } catch {
+    return {
+      evidenceClass: session.evidenceClass,
+      model: buildAlertConsoleVm({
+        capabilityStatus: 'INTEGRATED',
+        dataBound: false,
+        presentationState: 'source-unavailable',
+        evidenceLabel: `${evidenceLabel(session.evidenceClass)}. The alert service could not be reached.`,
+        filters: { state: filters.state, severity: filters.severity },
+      }),
+    };
+  }
+}
+
+const READINESS_MESSAGE = {
+  'session-expired': 'Your session has expired; sign in again to see alerts.',
+  'permission-restricted': 'Your role does not allow viewing alerts for this tenant.',
+  'source-unavailable': 'The alert service did not answer, so alerts cannot be shown. This is not an empty alert list.',
+} as const;
+
+async function readAlertConsole(
+  session: MonitoringSession,
+  filters: AlertListFilters,
+  options: AlertConsoleLoadOptions,
+): Promise<AlertConsoleBindingResult> {
+  const classLabel = `${evidenceLabel(session.evidenceClass)}.`;
+  const tenantId = options.tenantId ?? await resolveTenantId(session);
   if (!tenantId) {
     return {
       evidenceClass: session.evidenceClass,
@@ -137,7 +181,7 @@ export async function loadAlertConsoleBinding(
         bindingOnly: true,
         dataBound: false,
         presentationState: 'error',
-        evidenceLabel: `${classLabel} No authorized tenant scope for alert list.`,
+        evidenceLabel: `${classLabel} Your account has no authorized tenant for alerts.`,
         filters: { state: filters.state, severity: filters.severity },
       }),
     };
@@ -147,9 +191,11 @@ export async function loadAlertConsoleBinding(
     tenantId,
   );
   if (readiness.status !== 'ready') {
-    const presentation = readiness.status === 'unauthorized' || readiness.status === 'forbidden'
-      ? 'error'
-      : 'source-unavailable';
+    const presentation = readiness.status === 'unauthorized'
+      ? 'session-expired'
+      : readiness.status === 'forbidden'
+        ? 'permission-restricted'
+        : 'source-unavailable';
     return {
       evidenceClass: session.evidenceClass,
       model: buildAlertConsoleVm({
@@ -157,7 +203,7 @@ export async function loadAlertConsoleBinding(
         bindingOnly: true,
         dataBound: false,
         presentationState: presentation,
-        evidenceLabel: `${classLabel} Alert list readiness=${readiness.status}.`,
+        evidenceLabel: `${classLabel} ${READINESS_MESSAGE[presentation]}`,
         filters: { state: filters.state, severity: filters.severity },
       }),
     };
@@ -172,8 +218,12 @@ export async function loadAlertConsoleBinding(
         capabilityStatus: 'INTEGRATED',
         bindingOnly: true,
         dataBound: false,
-        presentationState: response.status === 401 || response.status === 403 ? 'error' : 'source-unavailable',
-        evidenceLabel: `${classLabel} Alert list HTTP ${response.status}.`,
+        presentationState: response.status === 401
+          ? 'session-expired'
+          : response.status === 403 ? 'permission-restricted' : 'source-unavailable',
+        evidenceLabel: `${classLabel} ${READINESS_MESSAGE[
+          response.status === 401 ? 'session-expired' : response.status === 403 ? 'permission-restricted' : 'source-unavailable'
+        ]}`,
         filters: { state: filters.state, severity: filters.severity },
       }),
     };
@@ -190,7 +240,7 @@ export async function loadAlertConsoleBinding(
         storeAvailable: false,
         presentationState: 'source-unavailable',
         qualityReason: 'MALFORMED_RESPONSE',
-        evidenceLabel: `${classLabel} Alert list body missing items[]; store not proven.`,
+        evidenceLabel: `${classLabel} The alert list response was malformed; alert store availability is not confirmed.`,
         filters: { state: filters.state, severity: filters.severity },
       }),
     };
@@ -208,7 +258,7 @@ export async function loadAlertConsoleBinding(
         presentationState: 'source-unavailable',
         qualityReason: 'MALFORMED_QUALITY',
         discardedMalformedCount: 0,
-        evidenceLabel: `${classLabel} dataQuality.storeAvailable missing; refusing authoritative empty.`,
+        evidenceLabel: `${classLabel} The response did not state alert store availability, so an empty list is not treated as authoritative.`,
         filters: { state: filters.state, severity: filters.severity },
       }),
     };
@@ -236,6 +286,13 @@ export async function loadAlertConsoleBinding(
     ? body.collectionRevision
     : null;
 
+  const entityNames = options.resolveEntityNames === false
+    ? new Map<string, string>()
+    : await resolveEntityNames(session, tenantId, rows);
+  const namedRows = rows.map((row) => ({ ...row, entityName: entityNames.get(row.entityId) ?? null }));
+  const hasMore = body.truncated === true
+    || (typeof body.nextCursor === 'string' && body.nextCursor.length > 0);
+
   return {
     evidenceClass: session.evidenceClass,
     model: buildAlertConsoleVm({
@@ -249,10 +306,101 @@ export async function loadAlertConsoleBinding(
       freshness: typeof qualityRecord.freshness === 'string' ? qualityRecord.freshness : null,
       coverage,
       collectionRevision,
-      rows,
+      rows: namedRows,
       discardedMalformedCount,
+      tenantId,
+      hasMore,
       filters: { state: filters.state, severity: filters.severity },
-      evidenceLabel: `${classLabel} OP-ALERT-LIST bound (binding-only until live qualification); store=${storeAvailable}; discardedMalformed=${discardedMalformedCount}.`,
+      evidenceLabel: storeAvailable
+        ? `${classLabel} Alerts read from the alert store for your tenant.`
+        : `${classLabel} The alert store reported itself unavailable.`,
     }),
   };
+}
+
+const ENTITY_NAME_LOOKUP_LIMIT = 50;
+const ENTITY_NAME_CONCURRENCY = 4;
+
+/** Best-effort display names; any failure or cross-tenant record leaves the id unresolved. */
+async function resolveEntityNames(
+  session: MonitoringSession,
+  tenantId: string,
+  rows: readonly AlertConsoleRow[],
+): Promise<Map<string, string>> {
+  const ids = [...new Set(rows.map((row) => row.entityId))].slice(0, ENTITY_NAME_LOOKUP_LIMIT);
+  const names = new Map<string, string>();
+  let next = 0;
+  const worker = async () => {
+    while (next < ids.length) {
+      const entityId = ids[next];
+      next += 1;
+      try {
+        const response = await session.transport(buildEntityDetailPath(tenantId, entityId), { method: 'GET' });
+        if (!response.ok) {
+          continue;
+        }
+        const record = parseEntityRecord(await readJson(response), tenantId);
+        if (record.entityId === entityId) {
+          names.set(entityId, record.displayName);
+        }
+      } catch {
+        // Unresolved names fall back to the entity id.
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(ENTITY_NAME_CONCURRENCY, ids.length) }, worker));
+  return names;
+}
+
+export type AlertDetail = AlertConsoleRow & {
+  readonly policyId: string | null;
+  readonly assigneeRef: string | null;
+  readonly overlayFlags: readonly string[];
+  readonly evidenceRef: string | null;
+};
+
+export type AlertDetailResult =
+  | { readonly state: 'ready'; readonly alert: AlertDetail }
+  | { readonly state: 'not-found' | 'unauthenticated' | 'forbidden' | 'unavailable' };
+
+export async function loadAlertDetail(
+  session: MonitoringSession,
+  tenantId: string,
+  alertId: string,
+): Promise<AlertDetailResult> {
+  try {
+    const response = await session.transport(alertDetailPath(tenantId, alertId), { method: 'GET' });
+    if (response.status === 404) {
+      return { state: 'not-found' };
+    }
+    if (response.status === 401) {
+      return { state: 'unauthenticated' };
+    }
+    if (response.status === 403) {
+      return { state: 'forbidden' };
+    }
+    if (!response.ok) {
+      return { state: 'unavailable' };
+    }
+    const raw = asRecord(await readJson(response));
+    const row = mapRow(raw);
+    if (!raw || !row || row.alertId !== alertId) {
+      return { state: 'unavailable' };
+    }
+    const overlayFlags = Array.isArray(raw.overlayFlags)
+      ? raw.overlayFlags.filter((flag): flag is string => typeof flag === 'string')
+      : [];
+    return {
+      state: 'ready',
+      alert: {
+        ...row,
+        policyId: typeof raw.policyId === 'string' ? raw.policyId : null,
+        assigneeRef: typeof raw.assigneeRef === 'string' ? raw.assigneeRef : null,
+        overlayFlags,
+        evidenceRef: typeof raw.evidenceRef === 'string' ? raw.evidenceRef : null,
+      },
+    };
+  } catch {
+    return { state: 'unavailable' };
+  }
 }

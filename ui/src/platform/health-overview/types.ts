@@ -23,7 +23,12 @@ export type HealthOverviewPresentationState =
   /** Bound provider query completed normally — not DEVICE_UP / HOST_UP / healthy metrics. */
   | 'normal'
   | 'source-unavailable'
-  | 'unknown';
+  | 'unknown'
+  /** Connected source with no reported evidence (coverage NONE); distinct from an authoritative empty scope. */
+  | 'no-data';
+
+/** Bound health data state: governed screen states plus server NO_DATA evidence. */
+export type HealthBindingDataState = ScreenDataState | 'no-data';
 
 /**
  * Semantic entity presentation status.
@@ -134,13 +139,17 @@ export interface HealthOverviewBuildInput {
    * Ignored on the unbound path so production never invents KPI numbers.
    */
   readonly panels?: readonly HealthOverviewPanelDescriptor[];
+  /** Live Core reads are described differently from controlled fixtures. */
+  readonly evidenceClass?: 'CONTROLLED_FIXTURE' | 'LIVE_AUTHORIZED_CORE';
 }
 
 /** Maps a Platform_09 screen data state into health-overview presentation when bound. */
 export const screenDataStateToHealthPresentation = (
-  state: ScreenDataState,
+  state: HealthBindingDataState,
 ): HealthOverviewPresentationState => {
   switch (state) {
+    case 'no-data':
+      return 'no-data';
     case 'loading':
       return 'loading';
     case 'empty':
@@ -171,7 +180,7 @@ export const screenDataStateToHealthPresentation = (
 
 export interface HealthOverviewProviderBindingInput {
   readonly dataBound?: boolean;
-  readonly dataState?: ScreenDataState;
+  readonly dataState?: HealthBindingDataState;
   readonly presentationState?: HealthOverviewPresentationState;
 }
 
@@ -205,8 +214,8 @@ export const resolveHealthOverviewProviderBinding = (
  * Does not change foundationDataStateForCapability for other workspaces.
  */
 export const resolveHealthOverviewHostDataState = (
-  dataState?: ScreenDataState,
-): ScreenDataState | 'source-unavailable' => {
+  dataState?: HealthBindingDataState,
+): HealthBindingDataState | 'source-unavailable' => {
   if (dataState !== undefined) {
     return dataState;
   }

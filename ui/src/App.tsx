@@ -23,6 +23,7 @@ import {
   loadBrowserSession,
   loadCurrentPrincipal,
 } from './platform/browser-session';
+import { documentTitle } from './platform/brand';
 import './App.css';
 
 /**
@@ -100,6 +101,8 @@ export const App: React.FC = () => {
   const [density, setDensity] = useState<DensityMode>(readDensityPreference);
   const [browserSession, setBrowserSession] = useState<BrowserSessionState>({ status: 'unavailable' });
   const [currentPrincipal, setCurrentPrincipal] = useState<CurrentPrincipalState>({ status: 'unavailable' });
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const injectedSession = useMemo(() => readMonitoringSession(), []);
   const browserTransport = useMemo(
     () => (
       browserSession.status === 'authenticated'
@@ -107,6 +110,7 @@ export const App: React.FC = () => {
         ? createBrowserMonitoringTransport(() => {
           setBrowserSession({ status: 'anonymous' });
           setCurrentPrincipal({ status: 'anonymous' });
+          setSessionNotice('Your session has expired. Sign in again to continue; nothing was changed.');
         })
         : null
     ),
@@ -193,13 +197,13 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (routeResolution.kind === 'workspace') {
-      document.title = `${routeResolution.workspace.label} | Platform`;
+      document.title = documentTitle(routeResolution.workspace.label);
     } else if (routeResolution.kind === 'primary') {
-      document.title = `${routeResolution.destination.label} | Platform`;
+      document.title = documentTitle(routeResolution.destination.label);
     } else if (routeResolution.kind === 'permission-restricted') {
-      document.title = 'Permission restricted | Platform';
+      document.title = documentTitle('Permission restricted');
     } else {
-      document.title = 'Workspace not found | Platform';
+      document.title = documentTitle('Page not found');
     }
   }, [routeResolution]);
 
@@ -235,7 +239,7 @@ export const App: React.FC = () => {
         <PageState
           kind="permission-restricted"
           title="No accessible destinations"
-          message="The current UI presentation context does not include any navigation permissions. This is presentation-only filtering; Core authorization remains authoritative."
+          message="Your account does not have access to any area of the product. Ask an administrator to grant the required role."
         />
       </ErrorBoundary>
     );
@@ -256,15 +260,21 @@ export const App: React.FC = () => {
         browserSession={browserSession.status}
         onBrowserLogin={beginBrowserLogin}
         onBrowserLogout={() => {
-          void endBrowserSession();
+          setSessionNotice(null);
+          void endBrowserSession().then((result) => {
+            if (result.status === 'failed') {
+              setSessionNotice('Sign-out could not be confirmed by the server. Your session may still be active; try again.');
+            }
+          });
         }}
+        notice={sessionNotice}
       >
         {routeResolution.kind === 'workspace' ? (
           <WorkspacePage
             workspace={routeResolution.workspace}
             access={FOUNDATION_ACCESS}
             onNavigate={(workspace) => navigateTo(workspace.path)}
-            monitoringSession={readMonitoringSession() ?? browserTransport}
+            monitoringSession={injectedSession ?? browserTransport}
           />
         ) : routeResolution.kind === 'primary' ? (
           <CategoryLanding
@@ -275,21 +285,21 @@ export const App: React.FC = () => {
             studioChildren={
               routeResolution.destination.id === 'studios' ? studioChildren : []
             }
-            monitoringSession={readMonitoringSession() ?? browserTransport}
+            monitoringSession={injectedSession ?? browserTransport}
           />
         ) : routeResolution.kind === 'permission-restricted' ? (
           <PageState
             kind="permission-restricted"
             title="Permission restricted"
-            message={`The ${'label' in routeResolution.target ? routeResolution.target.label : 'destination'} route is hidden by the current UI presentation context. UI filtering is not security enforcement; server-side tenant and resource authorization remains authoritative.`}
+            message={`Your account does not have access to ${'label' in routeResolution.target ? routeResolution.target.label : 'this page'}. Access is enforced by the server for your tenant and role.`}
             actionLabel={fallbackPrimary ? `Go to ${fallbackPrimary.label}` : undefined}
             onAction={fallbackAction}
           />
         ) : (
           <PageState
             kind="not-found"
-            title="Workspace not found"
-            message="The requested Platform route is not registered in primary navigation or the authoritative Platform_09 workspace registry."
+            title="Page not found"
+            message="This address does not match any page in the product."
             actionLabel={fallbackPrimary ? `Go to ${fallbackPrimary.label}` : undefined}
             onAction={fallbackAction}
           />

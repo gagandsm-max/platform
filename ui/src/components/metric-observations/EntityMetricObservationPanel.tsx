@@ -147,7 +147,7 @@ export const EntityMetricObservationPanel: React.FC<EntityMetricObservationPanel
               ]
               : []),
             ...(displayView.qualityNote ? [`Quality note: ${displayView.qualityNote}`] : []),
-            'FOUNDATION_ACCESS is presentation-only and never authorizes metric reads.',
+            'Navigation visibility never authorizes metric reads; the server enforces access.',
             'NO_DATA / STALE / MONITORING_DEGRADED / UNKNOWN / SOURCE_UNAVAILABLE must not be collapsed to DEVICE_DOWN.',
           ]}
           correlationId={displayView.correlationId ?? undefined}

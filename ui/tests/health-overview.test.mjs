@@ -225,14 +225,16 @@ test('unbound path without provider retains Source Unavailable', () => {
 });
 
 test('UI-009/UI-029 host chrome resolves unbound to source-unavailable, not foundation empty', () => {
-  assert.equal(foundationDataStateForCapability('PENDING_BACKEND'), 'empty');
+  // Lead decision 2026-12-07: the shared foundation state is also source-unavailable, never empty.
+  assert.equal(foundationDataStateForCapability('PENDING_BACKEND'), 'source-unavailable');
   assert.equal(resolveHealthOverviewHostDataState(undefined), 'source-unavailable');
   assert.equal(resolveHealthOverviewHostDataState('not-licensed'), 'not-licensed');
   assert.equal(resolveHealthOverviewHostDataState('normal'), 'normal');
-  assert.notEqual(
+  assert.equal(
     resolveHealthOverviewHostDataState(undefined),
     foundationDataStateForCapability('PENDING_BACKEND'),
   );
+  assert.notEqual(resolveHealthOverviewHostDataState(undefined), 'empty');
 });
 
 test('source-unavailable is polite status, not assertive alert', () => {
@@ -271,9 +273,10 @@ test('dataBound without explicit state remains unknown, never Normal', () => {
   assert.notEqual(infra.presentationState, 'normal');
 });
 
-test('operator copy discloses FOUNDATION_ACCESS is not authorization', () => {
+test('operator copy discloses that on-screen filtering is not authorization', () => {
   const copy = buildHealthOverviewStateCopy('Network', 'source-unavailable');
-  assert.ok(copy.evidence.some((item) => /FOUNDATION_ACCESS is not authorization/i.test(item)));
+  assert.ok(copy.evidence.some((item) => /access is enforced by the server/i.test(item)));
+  assert.ok(copy.evidence.some((item) => /on-screen filtering is not access control/i.test(item)));
   assert.equal(isDeviceDownFabrication('HOST_DOWN'), true);
 });
 
