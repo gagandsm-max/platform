@@ -113,6 +113,14 @@ public class SensorBoundPollGrantService {
                 "Exclusive poll execution admission is unavailable");
     }
 
+    private SensorPollExecutionService execution;
+    void configureExecution(SensorPollExecutionService service) {this.execution=Objects.requireNonNull(service);}
+    @Transactional("transactionManager")
+    public BoundGrant requireExecutionAuthorizedBoundGrant(ResolvedSensorAuthority authority,UUID grantId,UUID leaseId,UUID ownerId,UUID token) {
+        if(execution==null) throw new SensorControlException("ERR_POLL_EXECUTION_ADMISSION_UNAVAILABLE","Poll execution admission unavailable");
+        return execution.authorize(authority,grantId,leaseId,new SensorPollExecutionService.Proof(ownerId,token)).bound();
+    }
+
     private static SensorControlException denied() {
         return new SensorControlException("ERR_BOUND_POLL_GRANT_UNAVAILABLE","Bound poll grant is unavailable");
     }

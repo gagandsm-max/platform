@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"platform/sensor/internal/coreclient"
+	"platform/sensor/internal/recurring"
 	sensorruntime "platform/sensor/internal/runtime"
 	"platform/sensor/internal/scheduler"
 )
@@ -62,3 +63,6 @@ func TestProductionRecurringWithoutExecutionAdmissionRemainsBlocked(t *testing.T
 		t.Fatal("recurring refusal disabled unrelated protocol registration")
 	}
 }
+
+// The actual existing production transport implements the strict lease surface.
+var _ recurring.LeaseClient = (*coreclient.Client)(nil)
