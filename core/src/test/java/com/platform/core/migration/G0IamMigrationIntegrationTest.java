@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("postgres")
 class G0IamMigrationIntegrationTest {
 
-    static final int FULL_CATALOGUE_MIGRATION_COUNT = 27;
+    static final int FULL_CATALOGUE_MIGRATION_COUNT = 30;
 
     private static final String[] COMBINED_PLATFORM_TABLES = {
             "tenant", "site", "entity_group", "tag", "entity", "entity_identifier",
@@ -104,6 +104,9 @@ class G0IamMigrationIntegrationTest {
         assertEquals("V025", history.get(24).get("version"));
         assertEquals("V026", history.get(25).get("version"));
         assertEquals("V027", history.get(26).get("version"));
+        assertEquals("V028", history.get(27).get("version"));
+        assertEquals("V029", history.get(28).get("version"));
+        assertEquals("V030", history.get(29).get("version"));
 
         assertEquals(43, countNamedPlatformTables(jdbc, COMBINED_PLATFORM_TABLES));
         assertEquals(6, countNamedPlatformTables(jdbc, IAM_TABLES));

@@ -56,6 +56,9 @@ public class AuthorizationRouteMapper {
 
         UUID tenantId = UUID.fromString(tenantScoped.group(1));
         String remainder = tenantScoped.group(2) == null ? "" : tenantScoped.group(2);
+        if (OperationalApiPaths.family(remainder) && !OperationalApiPaths.matches(method, normalized)) {
+            return Optional.of(AuthorizationDecision.deny(AuthorizationDecision.DenyReason.PERMISSION_DENIED));
+        }
         Permission permission = mapTenantScopedPermission(method, remainder);
         if (permission == null) {
             return Optional.of(AuthorizationDecision.deny(AuthorizationDecision.DenyReason.PERMISSION_DENIED));
@@ -104,6 +107,7 @@ public class AuthorizationRouteMapper {
                 || JOURNEY_ONBOARDING_DECIDE.matcher(remainder).matches() && isPost) {
             return PlatformPermissions.ONBOARDING_REVIEW;
         }
+        if (remainder.equals("/sensors")) return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ : null;
         if (JOURNEY_RECURRING.matcher(remainder).matches()) {
             return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ
                     : isPut ? PlatformPermissions.MONITORING_SCHEDULE_ASSIGN : null;
@@ -341,7 +345,7 @@ public class AuthorizationRouteMapper {
     private static final Pattern JOURNEY_DISCOVERY_CREATE = Pattern.compile("^/discovery(?:/requests)?$");
     private static final Pattern JOURNEY_DISCOVERY_CANCEL = Pattern.compile("^/discovery/" + JOURNEY_UUID + "/cancel$");
     private static final Pattern JOURNEY_ONBOARDING_READ = Pattern.compile("^/onboarding/candidates(?:/" + JOURNEY_UUID + ")?$");
-    private static final Pattern JOURNEY_ONBOARDING_DECIDE = Pattern.compile("^/onboarding/candidates/" + JOURNEY_UUID + ":decide$");
+    private static final Pattern JOURNEY_ONBOARDING_DECIDE = Pattern.compile("^/onboarding/candidates/" + JOURNEY_UUID + ":(?:decide|activate)$");
     private static final Pattern JOURNEY_RECURRING = Pattern.compile("^/sensors/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/recurring-assignments$");
 
     private static final Pattern ALERT_NAMED = Pattern.compile(

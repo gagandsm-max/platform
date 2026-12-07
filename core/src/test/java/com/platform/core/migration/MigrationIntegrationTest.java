@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("postgres")
 class MigrationIntegrationTest {
 
-    static final int FULL_CATALOGUE_MIGRATION_COUNT = 27;
+    static final int FULL_CATALOGUE_MIGRATION_COUNT = 30;
 
     private PostgresTestSupport pg;
 
@@ -105,6 +105,9 @@ class MigrationIntegrationTest {
         assertEquals("V025", history.get(24).get("version"));
         assertEquals("V026", history.get(25).get("version"));
         assertEquals("V027", history.get(26).get("version"));
+        assertEquals("V028", history.get(27).get("version"));
+        assertEquals("V029", history.get(28).get("version"));
+        assertEquals("V030", history.get(29).get("version"));
         String checksum = String.valueOf(history.get(0).get("checksum"));
         assertTrue(checksum.matches("[a-f0-9]{64}"));
 
@@ -1711,7 +1714,7 @@ class MigrationIntegrationTest {
 @Tag("source-only")
 class MigrationCatalogueSourceContractTest {
     private static final List<String> REVIEWED_VERSIONS = List.of(
-            "V001", "V002", "V003", "V004", "V005", "V006", "V007", "V008", "V009", "V010", "V011", "V012", "V013", "V014", "V015", "V016", "V017", "V018", "V019", "V020", "V021", "V022", "V023", "V024", "V025", "V026", "V027");
+            "V001", "V002", "V003", "V004", "V005", "V006", "V007", "V008", "V009", "V010", "V011", "V012", "V013", "V014", "V015", "V016", "V017", "V018", "V019", "V020", "V021", "V022", "V023", "V024", "V025", "V026", "V027", "V028", "V029", "V030");
 
     @Test
     void maintainedFullCatalogueCountsMatchReviewedVersionIdentities() {

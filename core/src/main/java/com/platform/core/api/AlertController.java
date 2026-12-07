@@ -37,7 +37,7 @@ import java.util.UUID;
  * Platform_17 §15.4 OP-ALERT-* read & lifecycle workflow endpoints under tenant API base.
  */
 @RestController
-@RequestMapping("/api/v1/tenants/{tenantId}/alerts")
+@RequestMapping("/api/v1/tenants/{tenantId}")
 public class AlertController {
 
     private final AlertQueryService alerts;
@@ -53,7 +53,7 @@ public class AlertController {
         this.lifecycle = lifecycle;
     }
 
-    @GetMapping
+    @GetMapping("/alerts")
     public ResponseEntity<AlertListPage> list(
             @PathVariable UUID tenantId,
             @RequestParam(required = false) String state,
@@ -75,7 +75,7 @@ public class AlertController {
                 .body(page);
     }
 
-    @GetMapping("/{alertId}")
+    @GetMapping("/alerts/{alertId}")
     public ResponseEntity<AlertCurrentDto> get(@PathVariable UUID tenantId, @PathVariable UUID alertId) {
         AlertCurrentDto dto = alerts.get(tenantId, alertId);
         return ResponseEntity.ok()
@@ -83,7 +83,7 @@ public class AlertController {
                 .body(dto);
     }
 
-    @GetMapping("/{alertId}/events")
+    @GetMapping("/alerts/{alertId}/events")
     public List<AlertLifecycleEventDto> events(@PathVariable UUID tenantId, @PathVariable UUID alertId) {
         requireLifecycle();
         return lifecycle.listEvents(tenantId, alertId).stream()
@@ -93,7 +93,7 @@ public class AlertController {
                 .toList();
     }
 
-    @PostMapping("/{alertId}:acknowledge")
+    @PostMapping("/alerts/{alertId}:acknowledge")
     public ResponseEntity<AlertCurrentDto> acknowledge(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -109,7 +109,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping("/{alertId}:assign")
+    @PostMapping("/alerts/{alertId}:assign")
     public ResponseEntity<AlertCurrentDto> assign(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -125,7 +125,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping("/{alertId}:note")
+    @PostMapping("/alerts/{alertId}:note")
     public ResponseEntity<AlertCurrentDto> note(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -140,7 +140,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping("/{alertId}:resolve")
+    @PostMapping("/alerts/{alertId}:resolve")
     public ResponseEntity<AlertCurrentDto> resolve(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -155,7 +155,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping("/{alertId}:close")
+    @PostMapping("/alerts/{alertId}:close")
     public ResponseEntity<AlertCurrentDto> close(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -170,7 +170,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping("/{alertId}:mute")
+    @PostMapping("/alerts/{alertId}:mute")
     public ResponseEntity<AlertCurrentDto> mute(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -191,7 +191,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @DeleteMapping("/{alertId}/mute")
+    @DeleteMapping("/alerts/{alertId}/mute")
     public ResponseEntity<AlertCurrentDto> unmute(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -203,13 +203,14 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping(":bulk-action")
+    @PostMapping("/alerts:bulk-action")
     public ResponseEntity<List<BulkItemResult>> bulkAction(
             @PathVariable UUID tenantId,
             @RequestBody AlertBulkActionRequest req,
             Authentication auth
     ) {
         requireLifecycle();
+        AlertBulkAuthorization.require(com.platform.core.security.http.PlatformSecurityContext.requirePrincipal(), tenantId, req.action());
         List<BulkActionTarget> targets = req.items() == null ? List.of() : req.items().stream()
                 .map(i -> new BulkActionTarget(i.alertId(), i.expectedVersion()))
                 .toList();

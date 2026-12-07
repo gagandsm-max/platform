@@ -82,7 +82,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * GW-TEST-001: actual BrowserApiGatewayFilter dispatch through Spring Security,
  * HandlerExceptionResolver, ApiExceptionHandler and CorrelationIdFilter.
  */
-@Import(CredentialProfileController.class)
+@Import({CredentialProfileController.class, com.platform.core.api.AlertController.class,com.platform.core.api.SensorInventoryController.class})
 @SpringBootTest(classes = BrowserApiGatewayDispatchWebTest.TestApplication.class)
 @AutoConfigureMockMvc
 @TestPropertySource(properties = {
@@ -117,6 +117,25 @@ class BrowserApiGatewayDispatchWebTest {
 
     @MockBean
     private CredentialProfileService credentialService;
+
+    @MockBean private com.platform.core.domain.alert.AlertQueryService alertQueryService;
+    @MockBean private com.platform.core.domain.alert.AlertLifecycleService alertLifecycleService;
+    @MockBean private com.platform.core.sensorcontrol.SensorControlRepository sensorRepository;
+
+    @Test void operationalMutationRequiresCsrfAndPayloadActionPermission() throws Exception {
+        String path="/browser/api/v1/tenants/"+TENANT_A+"/alerts:bulk-action";
+        String body="{\"action\":\"CLOSE\",\"items\":[]}";
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path).sessionAttr(BrowserAccessTokenAuthenticator.OAUTH_PRINCIPAL_NAME,"user-a").with(authentication(preAuthentication())).contentType("application/json").content(body)).andExpect(status().isForbidden());
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path).sessionAttr(BrowserAccessTokenAuthenticator.OAUTH_PRINCIPAL_NAME,"user-a").with(authentication(preAuthentication())).with(csrf()).contentType("application/json").content(body)).andExpect(status().isForbidden());
+        org.mockito.Mockito.verifyNoInteractions(alertLifecycleService);
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(path).sessionAttr(BrowserAccessTokenAuthenticator.OAUTH_PRINCIPAL_NAME,"user-a").with(authentication(preAuthentication())).with(csrf()).contentType("application/json").content("{\"action\":\"ACKNOWLEDGE\",\"items\":[]}")).andExpect(status().isAccepted());
+        org.mockito.Mockito.verify(alertLifecycleService).bulkAction(org.mockito.ArgumentMatchers.eq(TENANT_A),org.mockito.ArgumentMatchers.anyList(),org.mockito.ArgumentMatchers.eq("ACKNOWLEDGE"),org.mockito.ArgumentMatchers.isNull(),org.mockito.ArgumentMatchers.isNull(),org.mockito.ArgumentMatchers.anyString());
+    }
+
+    @Test void inventoryTenantDenialPrecedesRepositoryAccess() throws Exception {
+        mockMvc.perform(browserGet("/browser/api/v1/tenants/"+TENANT_B+"/sensors")).andExpect(status().isNotFound());
+        org.mockito.Mockito.verifyNoInteractions(sensorRepository);
+    }
 
     @BeforeEach
     void authorizeBrowser() throws Exception {
@@ -282,6 +301,8 @@ class BrowserApiGatewayDispatchWebTest {
             ApiExceptionHandler.class,
             CorrelationIdFilter.class,
             TenantController.class,
+            com.platform.core.api.AlertController.class,
+            com.platform.core.api.SensorInventoryController.class,
             MeController.class,
             SecurityBeans.class
     })
@@ -355,7 +376,7 @@ class BrowserApiGatewayDispatchWebTest {
                 if (SUBJECT_A.equals(subject.subjectId())) {
                     return new PermissionGrantDirectory.PrincipalAuthorization(
                             Set.of(TENANT_A),
-                            Set.of(new PermissionGrant(
+                            Set.of(new PermissionGrant(TENANT_A,PlatformPermissions.ALERTS_ACK,ResourceScope.tenantWide(ResourceType.TENANT)),new PermissionGrant(
                                     TENANT_A,
                                     PlatformPermissions.TENANT_READ,
                                     ResourceScope.tenantWide(ResourceType.TENANT)),

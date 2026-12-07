@@ -11,7 +11,7 @@ public final class BrowserApiPaths {
     private static final java.util.regex.Pattern TENANT = java.util.regex.Pattern.compile(
             "^/api/v1/tenants(?:/" + UUID + ")?$");
     private static final java.util.regex.Pattern ENTITY = java.util.regex.Pattern.compile(
-            "^/api/v1/tenants/" + UUID + "/entities(?:/" + UUID + "(?:/metric-observations)?)?$");
+            "^/api/v1/tenants/" + UUID + "/entities(?:/" + UUID + "(?:/(?:metric-observations|typed-evidence))?)?$");
     private static final java.util.regex.Pattern HEALTH_QUERY = java.util.regex.Pattern.compile(
             "^/api/v1/tenants/" + UUID + "/query/health:(?:summary|grid)$");
     private static final java.util.regex.Pattern ALERTS = java.util.regex.Pattern.compile(
@@ -71,17 +71,23 @@ public final class BrowserApiPaths {
                 || ALERTS.matcher(path).matches()
                 || DISCOVERY.matcher(path).matches()
                 || ONBOARDING.matcher(path).matches()
+                || path.matches("^/api/v1/tenants/"+UUID+"/sensors$")
                 || RECURRING.matcher(path).matches()
-                || CREDENTIAL.matcher(path).matches();
+                || path.matches("^/api/v1/tenants/"+UUID+"/sites(?:/"+UUID+")?$")
+                || CREDENTIAL.matcher(path).matches()
+                || OperationalApiPaths.matches(method,path);
     }
 
     // Browser mutations still pass the browser session's CSRF filter and the
     // same tenant permission mapper as direct bearer requests.
     public static boolean coreWrite(String method, String path, String query) {
         if (path == null || query != null && !query.isEmpty()) return false;
+        if (path.contains("%") || path.contains("\\") || path.contains("//") || path.contains("..")) return false;
+        if (OperationalApiPaths.matches(method,path)) return true;
         String root = "^/api/v1/tenants/" + UUID;
         return "POST".equals(method) && (path.matches(root + "/discovery/requests$")
-                || path.matches(root + "/onboarding/candidates/" + UUID + ":decide$")
+                || path.matches(root + "/discovery/"+UUID+"/cancel$")
+                || path.matches(root + "/onboarding/candidates/" + UUID + ":(?:decide|activate)$")
                 || path.matches(root + "/credential-profiles$")
                 || path.matches(root + "/credential-profiles/" + UUID + ":(?:rotate|revoke)$"))
                 || "PUT".equals(method) && RECURRING.matcher(path).matches();

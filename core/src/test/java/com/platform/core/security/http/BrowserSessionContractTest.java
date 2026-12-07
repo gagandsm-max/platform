@@ -47,7 +47,7 @@ class BrowserSessionContractTest {
         assertEquals(
                 "/api/v1/tenants/" + tenant + "/alerts/" + alert,
                 BrowserApiPaths.target("GET", "/browser/api/v1/tenants/" + tenant + "/alerts/" + alert, null));
-        assertNull(BrowserApiPaths.target(
+        assertNotNull(BrowserApiPaths.target(
                 "POST", "/browser/api/v1/tenants/" + tenant + "/alerts/" + alert + ":acknowledge", null));
     }
 

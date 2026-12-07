@@ -33,7 +33,7 @@ import java.util.UUID;
  * Platform_17 §15.4 OP-MNT-* maintenance window endpoints.
  */
 @RestController
-@RequestMapping("/api/v1/tenants/{tenantId}/maintenance-windows")
+@RequestMapping("/api/v1/tenants/{tenantId}")
 public class MaintenanceWindowController {
 
     private final AlertLifecycleService lifecycle;
@@ -55,7 +55,7 @@ public class MaintenanceWindowController {
         this.memberships = memberships;
     }
 
-    @PostMapping
+    @PostMapping("/maintenance-windows")
     public ResponseEntity<MaintenanceWindowDto> create(
             @PathVariable UUID tenantId,
             @RequestBody MaintenanceCreateRequest req,
@@ -76,7 +76,7 @@ public class MaintenanceWindowController {
         return ResponseEntity.status(201).eTag("\"" + w.version() + "\"").body(toDto(w));
     }
 
-    @GetMapping
+    @GetMapping("/maintenance-windows")
     public List<MaintenanceWindowDto> list(
             @PathVariable UUID tenantId,
             @RequestParam(required = false) String state
@@ -85,7 +85,7 @@ public class MaintenanceWindowController {
                 .map(MaintenanceWindowController::toDto).toList();
     }
 
-    @PostMapping("/{windowId}:cancel")
+    @PostMapping("/maintenance-windows/{windowId}:cancel")
     public MaintenanceWindowDto cancel(
             @PathVariable UUID tenantId,
             @PathVariable UUID windowId,
@@ -95,7 +95,7 @@ public class MaintenanceWindowController {
         return toDto(lifecycle.transitionMaintenanceWindow(tenantId, windowId, expected, "CANCELLED"));
     }
 
-    @PostMapping("/{windowId}:end-early")
+    @PostMapping("/maintenance-windows/{windowId}:end-early")
     public MaintenanceWindowDto endEarly(
             @PathVariable UUID tenantId,
             @PathVariable UUID windowId,
@@ -105,7 +105,7 @@ public class MaintenanceWindowController {
         return toDto(lifecycle.transitionMaintenanceWindow(tenantId, windowId, expected, "ENDED"));
     }
 
-    @PatchMapping("/{windowId}")
+    @PatchMapping("/maintenance-windows/{windowId}")
     public ResponseEntity<MaintenanceWindowDto> update(
             @PathVariable UUID tenantId,
             @PathVariable UUID windowId,
@@ -121,7 +121,7 @@ public class MaintenanceWindowController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping(":preview")
+    @PostMapping("/maintenance-windows:preview")
     public MaintenancePreviewResponse preview(
             @PathVariable UUID tenantId,
             @RequestBody(required = false) MaintenancePreviewRequest req
