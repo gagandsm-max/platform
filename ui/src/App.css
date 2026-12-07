@@ -1706,8 +1706,19 @@ kbd {
 
 .provisioning__form fieldset {
   margin: 0;
+  min-width: 0;
+  max-width: 100%;
   border: 1px solid var(--border);
   border-radius: 8px;
+}
+
+.provisioning__field {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.provisioning__field > :is(input, select, textarea) {
+  max-width: 100%;
 }
 
 .provisioning__form .provisioning__choice {
@@ -1764,6 +1775,7 @@ kbd {
 
 .feature-availability {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.35rem;
   padding: 0.9rem 1rem;
   border: 1px solid var(--border-strong);
@@ -1795,4 +1807,4 @@ kbd {
 
 .feature-availability__title { margin: 0; font-size: 1rem; }
 .feature-availability__detail { margin: 0; color: var(--text-muted); }
-.feature-availability__code { margin: 0; font-size: 0.8rem; color: var(--text-muted); }
+.feature-availability__code { margin: 0; font-size: 0.8rem; color: var(--text-muted); overflow-wrap: anywhere; }

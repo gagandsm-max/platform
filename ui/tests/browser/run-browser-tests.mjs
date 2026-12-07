@@ -376,20 +376,26 @@ const tests = [
     await waitFor('document.body.innerText.includes("Branch SNMPv3")', 'list refreshed');
     await shot('p07-credential-created');
   }],
-  ['provisioning recurring monitoring is source-unavailable, not empty, and tabs follow the keyboard', async () => {
+  ['provisioning recurring monitoring shows execution as blocked, never empty or active, and tabs follow the keyboard', async () => {
     await open({ ...FIXTURE, route: '/provisioning' });
     await waitFor('document.querySelector("[role=tab][aria-selected=true]")', 'tabs');
     await evaluate('document.getElementById("provisioning-tab-review").focus()');
     await pressKey('ArrowLeft', 37);
     await waitFor('document.activeElement?.id === "provisioning-tab-recurring"', 'keyboard moved to last tab');
     assert.equal(await evaluate('document.getElementById("provisioning-tab-recurring").getAttribute("aria-selected")'), 'true');
-    await waitFor('document.querySelector("[data-testid=provisioning-recurring] .page-state--source-unavailable")', 'source-unavailable');
+    await waitFor('document.querySelector("[data-testid=provisioning-recurring] .feature-availability--blocked")', 'execution boundary');
     assert.equal(await evaluate('document.querySelectorAll("#provisioning-panel-recurring .page-state--empty").length'), 0);
     const panel = await evaluate('document.getElementById("provisioning-panel-recurring").innerText');
-    assert.match(panel, /not available yet/);
-    assert.doesNotMatch(panel.split('Technical details')[0], /SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE/);
-    assert.equal(await evaluate('document.querySelectorAll("#provisioning-panel-recurring form, #provisioning-panel-recurring input").length'), 0);
-    await shot('p05-recurring-source-unavailable');
+    assert.doesNotMatch(panel, /\bActive\b|(?<!not actively )\bmonitored\b/);
+    const codeOutsideLabel = await evaluate(`(() => {
+      const root = document.getElementById("provisioning-panel-recurring").cloneNode(true);
+      root.querySelectorAll(".feature-availability__code, details").forEach((n) => n.remove());
+      return root.textContent.includes("SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE");
+    })()`);
+    assert.equal(codeOutsideLabel, false, 'raw boundary code appears only in its labelled code line');
+    assert.equal(await evaluate('Boolean(document.getElementById("recurring-sensor-id"))'), true);
+    assert.equal(await evaluate('document.querySelectorAll("#provisioning-panel-recurring [data-testid=recurring-table], #provisioning-panel-recurring [data-testid=recurring-sync]").length'), 0);
+    await shot('p05-recurring-blocked-before-sensor');
   }],
   ['status pills and primary buttons meet 4.5:1 text contrast in both themes', async () => {
     for (const theme of ['dark', 'light']) {

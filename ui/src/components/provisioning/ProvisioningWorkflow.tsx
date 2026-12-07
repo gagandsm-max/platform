@@ -2,10 +2,9 @@ import React, { useEffect, useRef, useState } from 'react';
 import { PageState } from '../PageState';
 import { evidenceLabel, type MonitoringSession } from '../../platform/entity-monitoring';
 import { readTenantScopes } from '../../platform/home-overview-client';
-import { RECURRING_UNAVAILABLE } from '../../platform/provisioning-vm';
 import { CredentialProfilesPanel } from './CredentialProfilesPanel';
 import { DiscoveryPanel } from './DiscoveryPanel';
-import { TechnicalDetails } from './ProvisioningStatus';
+import { RecurringAssignmentsPanel } from './RecurringAssignmentsPanel';
 import { ReviewQueuePanel } from './ReviewQueuePanel';
 
 const TABS = [
@@ -112,17 +111,7 @@ export const ProvisioningWorkflow: React.FC<ProvisioningWorkflowProps> = ({ sess
             : tab.id === 'review' ? <ReviewQueuePanel session={session} tenantId={tenantId} />
               : tab.id === 'discovery' ? <DiscoveryPanel session={session} tenantId={tenantId} />
                 : tab.id === 'credentials' ? <CredentialProfilesPanel session={session} tenantId={tenantId} />
-                  : (
-                    <div data-testid="provisioning-recurring">
-                      <PageState
-                        kind="source-unavailable"
-                        title={RECURRING_UNAVAILABLE.title}
-                        message={RECURRING_UNAVAILABLE.message}
-                        evidence={RECURRING_UNAVAILABLE.evidence}
-                      />
-                      <TechnicalDetails summary={`Scheduled collection status: ${RECURRING_UNAVAILABLE.technicalCode}. No browser Sensor list route is available.`} />
-                    </div>
-                  )}
+                  : <RecurringAssignmentsPanel session={session} tenantId={tenantId} />}
         </div>
       ))}
     </div>

@@ -878,14 +878,14 @@ test('recurring error mapping follows ApiExceptionHandler codes', async () => {
   assert.equal(thrownGet.kind, 'unavailable');
 });
 
-test('assignmentSyncState distinguishes in-sync, pending-apply and never-applied', () => {
+test('assignmentSyncState distinguishes nothing-saved, in-sync, pending-apply and never-applied', () => {
   assert.equal(assignmentSyncState(assignmentsResponse()), 'in-sync');
   assert.equal(assignmentSyncState(assignmentsResponse({ desiredGeneration: 5 })), 'pending-apply');
   assert.equal(assignmentSyncState(assignmentsResponse({ appliedChecksum: 'b'.repeat(64) })), 'pending-apply');
   assert.equal(assignmentSyncState(assignmentsResponse({ appliedGeneration: 0, appliedChecksum: null, appliedAt: null })), 'never-applied');
   assert.equal(assignmentSyncState(assignmentsResponse({
     desiredGeneration: 0, desiredChecksum: null, appliedGeneration: 0, appliedChecksum: null, appliedAt: null, assignments: [],
-  })), 'in-sync');
+  })), 'nothing-saved');
 });
 
 test('recurring collection execution is reported as blocked, never as running', () => {

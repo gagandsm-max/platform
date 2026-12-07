@@ -30,7 +30,6 @@ import {
   type CredentialWriteInput,
   type SnmpCredentialMaterialInput,
 } from './credential-profile-client.js';
-import { RECURRING_COLLECTION_EXECUTION } from './recurring-assignment-client.js';
 
 export type FailureAction = 'reload' | 'retry' | 'none';
 
@@ -630,15 +629,3 @@ export function credentialFailure(failure: CoreFailure, action: 'create' | 'rota
       return unverifiedOutcome('credential profiles');
   }
 }
-
-export const RECURRING_UNAVAILABLE = {
-  title: 'Recurring monitoring is not available yet',
-  message:
-    'Recurring monitoring is configured per Sensor, and the server does not yet offer a list of Sensors to choose from, so nothing can be shown or edited here. Scheduled collection is also currently blocked by the server until Sensor poll execution is admitted.',
-  evidence: [
-    'Choosing a Sensor needs a Sensor list from the server, which is not available yet.',
-    'Scheduled polling on Sensors is blocked by the server in this release.',
-    'Discovery and candidate review on the other tabs are not affected.',
-  ],
-  technicalCode: RECURRING_COLLECTION_EXECUTION.code,
-} as const;
