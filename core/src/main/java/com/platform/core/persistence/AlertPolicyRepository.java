@@ -308,6 +308,14 @@ public class AlertPolicyRepository {
         ).stream().filter(java.util.Objects::nonNull).findFirst();
     }
 
+    public Optional<Instant> latestEvalUpdatedAtForPolicy(UUID tenantId, UUID policyId) {
+        return jdbc.query(
+                "SELECT MAX(updated_at) AS max_ts FROM platform.alert_policy_eval_state WHERE tenant_id = :tenantId AND policy_id = :policyId",
+                Map.of("tenantId", tenantId, "policyId", policyId),
+                (rs, rowNum) -> JdbcTime.instant(rs.getTimestamp("max_ts"))
+        ).stream().filter(java.util.Objects::nonNull).findFirst();
+    }
+
     private String writeJson(Object obj) {
         try {
             return mapper.writeValueAsString(obj);

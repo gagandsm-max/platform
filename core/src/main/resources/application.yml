@@ -87,6 +87,15 @@ platform:
   telemetry:
     consumer:
       enabled: ${PLATFORM_TELEMETRY_CONSUMER_ENABLED:false}
+  operational-intelligence:
+    scheduler:
+      enabled: ${PLATFORM_OP_INTEL_SCHEDULER_ENABLED:true}
+      interval-ms: ${PLATFORM_OP_INTEL_SCHEDULER_INTERVAL_MS:30000}
+      max-tenants-per-tick: 20
+      max-policies-per-tenant: 50
+      max-rca-per-tick: 25
+      lease-seconds: 90
+      telemetry-cooldown-seconds: 10
   sensor-control:
     # Development-only enrollment of docker Sensor certs. Must remain false outside local compose.
     dev-bootstrap-enrollment: ${PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT:false}

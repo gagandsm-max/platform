@@ -386,6 +386,24 @@ public class ReportRepository {
                 artifactMapper).stream().findFirst();
     }
 
+    public int updateArtifactState(UUID tenantId, UUID runId, String state) {
+        return jdbc.update("""
+                UPDATE platform.report_artifact
+                   SET state = :state
+                 WHERE tenant_id = :tenantId AND run_id = :runId
+                """,
+                Map.of("tenantId", tenantId, "runId", runId, "state", state));
+    }
+
+    public Optional<ReportRun> findRunByObligationAndPlannedAt(UUID tenantId, UUID obligationId, Instant plannedAt) {
+        return jdbc.query("""
+                SELECT * FROM platform.report_run
+                 WHERE tenant_id = :tenantId AND obligation_id = :obId AND planned_at = :plannedAt
+                """,
+                Map.of("tenantId", tenantId, "obId", obligationId, "plannedAt", JdbcTime.ts(plannedAt)),
+                runMapper).stream().findFirst();
+    }
+
     private Map<String, Object> parseMap(String json) {
         if (json == null || json.isBlank()) {
             return Map.of();

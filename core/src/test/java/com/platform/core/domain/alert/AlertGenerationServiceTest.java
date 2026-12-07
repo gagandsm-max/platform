@@ -210,6 +210,50 @@ class AlertGenerationServiceTest {
         org.junit.jupiter.api.Assertions.assertTrue(updated.overlayFlags().contains("MUTED"));
     }
 
+    @Test
+    void concurrentInsertDuplicateKeyDeduplicatesAgainstWinnerAndCadenceSkipsRecentPolicy() {
+        AlertPolicyDefinitionV1 def = cpuPolicyDef();
+        AlertPolicy active = new AlertPolicy(POLICY, TENANT, "cpu-high", "CPU", Map.of(), "ACTIVE", 1, 3L, NOW, NOW, "alice");
+        AlertPolicyVersion v1 = new AlertPolicyVersion(POLICY, TENANT, 1, def, "contract-cpu-v1",
+                new byte[]{1, 2}, "DRAFT", "bt-1", "sh-1", NOW, "alice", NOW);
+        Entity e1 = new Entity(ENTITY, TENANT, "server", "app-01", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
+
+        String key = "policy:" + POLICY + "|entity:" + ENTITY;
+        AlertCurrent winner = new AlertCurrent(
+                UUID.randomUUID(), TENANT, key, ENTITY, POLICY, 1,
+                "DEGRADED", "CRITICAL", "HIGH", "NEW", null, null, null, List.of(),
+                1, NOW.minusSeconds(10), NOW.minusSeconds(10), "evidence:0", null, 1L, NOW.minusSeconds(10), NOW.minusSeconds(10));
+
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(active));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(v1));
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1), 1, 500, 1, false));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any()))
+                .thenReturn(Map.of(ENTITY, new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "agent-1", NOW)));
+        when(policies.loadEvalState(TENANT, POLICY, ENTITY)).thenReturn(EvalStateSnapshot.initial());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, key))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(winner));
+        org.mockito.Mockito.doThrow(new org.springframework.dao.DuplicateKeyException("uq_alert_current_open_key"))
+                .when(alertRepo).insert(any());
+        when(alertRepo.updateAlertWithExpectedVersion(any(), eq(1L))).thenReturn(1);
+
+        var res = generationService.evaluatePolicy(
+                TENANT, POLICY, NOW,
+                Map.of(ENTITY, Map.of("cpu.utilization", new MetricSample("cpu.utilization", 95.0, null, 1, NOW, "%"))),
+                null, null, "system"
+        );
+        assertEquals(1, res.alerts().size());
+        assertEquals(winner.alertId(), res.alerts().get(0).alertId());
+        assertEquals(2, res.alerts().get(0).occurrenceCount());
+
+        // Cadence check skips policy evaluated 10s ago when interval_seconds is 60
+        when(policies.listPolicies(eq(TENANT), eq("ACTIVE"), anyInt(), anyLong())).thenReturn(List.of(active));
+        when(policies.latestEvalUpdatedAtForPolicy(TENANT, POLICY)).thenReturn(Optional.of(NOW.minusSeconds(10)));
+        var skipped = generationService.evaluateTenantPolicies(TENANT, NOW, "op-intel-scheduler", 50, true);
+        assertEquals(0, skipped.policiesEvaluated());
+    }
+
     private static AlertPolicyDefinitionV1 cpuPolicyDef() {
         return new AlertPolicyDefinitionV1(
                 "1.0",

@@ -22,6 +22,7 @@ import com.platform.core.persistence.MembershipRepository;
 import com.platform.core.persistence.SuppressionRuleRepository;
 import com.platform.core.persistence.TopologyDependencyRepository;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -143,21 +144,59 @@ public class AlertGenerationService {
             Instant evaluatedAtOverride,
             String actorId
     ) {
+        return evaluateTenantPolicies(tenantId, evaluatedAtOverride, actorId, 50, false);
+    }
+
+    /**
+     * Bounded evaluation of ACTIVE policies for a tenant.
+     * When {@code respectCadence} is true, policies whose latest evaluation timestamp is newer than
+     * their configured {@link EvaluationCadenceV1#intervalSeconds()} are skipped cleanly.
+     */
+    @Transactional
+    public TenantEvaluationSummary evaluateTenantPolicies(
+            UUID tenantId,
+            Instant evaluatedAtOverride,
+            String actorId,
+            int maxPoliciesPerCycle,
+            boolean respectCadence
+    ) {
         tenants.requireExists(tenantId);
-        List<AlertPolicy> activePolicies = policies.listPolicies(tenantId, "ACTIVE", PageResult.MAX_LIMIT, 0);
+        Instant now = evaluatedAtOverride == null ? Instant.now(clock) : evaluatedAtOverride;
+        int limit = Math.max(1, Math.min(maxPoliciesPerCycle, PageResult.MAX_LIMIT));
+        List<AlertPolicy> activePolicies = policies.listPolicies(tenantId, "ACTIVE", limit, 0);
         int created = 0;
         int updated = 0;
         int resolved = 0;
         List<PolicyEvaluationSummary> summaries = new ArrayList<>();
         for (AlertPolicy policy : activePolicies) {
+            if (respectCadence && !isPolicyDue(tenantId, policy, now)) {
+                continue;
+            }
             PolicyEvaluationSummary summary = evaluatePolicy(
-                    tenantId, policy.policyId(), evaluatedAtOverride, null, null, null, actorId);
+                    tenantId, policy.policyId(), now, null, null, null, actorId);
             summaries.add(summary);
             created += summary.alertsCreated();
             updated += summary.alertsUpdated();
             resolved += summary.alertsResolved();
         }
         return new TenantEvaluationSummary(tenantId, summaries.size(), created, updated, resolved, summaries);
+    }
+
+    private boolean isPolicyDue(UUID tenantId, AlertPolicy policy, Instant now) {
+        int intervalSec = 60;
+        if (policy.currentVersionNo() != null) {
+            Optional<AlertPolicyVersion> ver = policies.findVersion(tenantId, policy.policyId(), policy.currentVersionNo());
+            if (ver.isPresent() && ver.get().definition() != null
+                    && ver.get().definition().evaluationCadence() != null
+                    && ver.get().definition().evaluationCadence().intervalSeconds() != null) {
+                intervalSec = Math.max(1, ver.get().definition().evaluationCadence().intervalSeconds());
+            }
+        }
+        Optional<Instant> lastEval = policies.latestEvalUpdatedAtForPolicy(tenantId, policy.policyId());
+        if (lastEval.isEmpty()) {
+            return true;
+        }
+        return !now.isBefore(lastEval.get().plusSeconds(intervalSec));
     }
 
     /**
@@ -320,48 +359,24 @@ public class AlertGenerationService {
                         now,
                         now
                 );
-                alertRepo.insert(created);
-                appendEvent(tenantId, alertId, "NONE", "NEW", actorId, decision.reason(), now,
-                        Map.of("semanticState", decision.semanticState(), "severity", decision.severity(),
-                                "confidence", decision.confidence(), "evidenceRef", evidenceRef));
-                return created;
-            } else {
-                String targetLifecycle = "RESOLVED".equals(existingOpen.lifecycleState())
-                        || "MONITORING_RECOVERY".equals(existingOpen.lifecycleState())
-                        ? "NEW"
-                        : existingOpen.lifecycleState();
-                AlertCurrent updatedRow = new AlertCurrent(
-                        existingOpen.alertId(),
-                        tenantId,
-                        existingOpen.alertKey(),
-                        entityId,
-                        policy.policyId(),
-                        version.versionNo(),
-                        decision.semanticState(),
-                        decision.severity(),
-                        decision.confidence(),
-                        targetLifecycle,
-                        existingOpen.assigneeRef(),
-                        existingOpen.ackedBy(),
-                        existingOpen.ackedAt(),
-                        mergeOverlays(existingOpen.overlayFlags(), decision.overlayFlags()),
-                        existingOpen.occurrenceCount() + 1,
-                        existingOpen.firstFiredAt(),
-                        now,
-                        evidenceRef,
-                        existingOpen.incidentId(),
-                        existingOpen.version() + 1L,
-                        existingOpen.createdAt(),
-                        now
-                );
-                alertRepo.updateAlertWithExpectedVersion(updatedRow, existingOpen.version());
-                if (!targetLifecycle.equals(existingOpen.lifecycleState())
-                        || !decision.semanticState().equals(existingOpen.semanticState())) {
-                    appendEvent(tenantId, existingOpen.alertId(), existingOpen.lifecycleState(), targetLifecycle,
-                            actorId, decision.reason(), now,
-                            Map.of("occurrenceCount", updatedRow.occurrenceCount(), "evidenceRef", evidenceRef));
+                try {
+                    alertRepo.insert(created);
+                    appendEvent(tenantId, alertId, "NONE", "NEW", actorId, decision.reason(), now,
+                            Map.of("semanticState", decision.semanticState(), "severity", decision.severity(),
+                                    "confidence", decision.confidence(), "evidenceRef", evidenceRef));
+                    return created;
+                } catch (DuplicateKeyException concurrentInsert) {
+                    // Concurrent evaluator won the initial open-key race; lock winner and deduplicate cleanly.
+                    Optional<AlertCurrent> winner = alertRepo.findOpenByTenantAndKeyForUpdate(tenantId, alertKey);
+                    if (winner.isPresent()) {
+                        return applyFiringDeduplication(
+                                tenantId, policy, version, winner.get(), decision, evidenceRef, now, actorId);
+                    }
+                    throw concurrentInsert;
                 }
-                return updatedRow;
+            } else {
+                return applyFiringDeduplication(
+                        tenantId, policy, version, existingOpen, decision, evidenceRef, now, actorId);
             }
         }
 
@@ -408,6 +423,57 @@ public class AlertGenerationService {
             return recovered;
         }
         return null;
+    }
+
+    private AlertCurrent applyFiringDeduplication(
+            UUID tenantId,
+            AlertPolicy policy,
+            AlertPolicyVersion version,
+            AlertCurrent existingOpen,
+            EvaluationDecision decision,
+            String evidenceRef,
+            Instant now,
+            String actorId
+    ) {
+        String targetLifecycle = "RESOLVED".equals(existingOpen.lifecycleState())
+                || "MONITORING_RECOVERY".equals(existingOpen.lifecycleState())
+                ? "NEW"
+                : existingOpen.lifecycleState();
+        AlertCurrent updatedRow = new AlertCurrent(
+                existingOpen.alertId(),
+                tenantId,
+                existingOpen.alertKey(),
+                existingOpen.entityId(),
+                policy.policyId(),
+                version.versionNo(),
+                decision.semanticState(),
+                decision.severity(),
+                decision.confidence(),
+                targetLifecycle,
+                existingOpen.assigneeRef(),
+                existingOpen.ackedBy(),
+                existingOpen.ackedAt(),
+                mergeOverlays(existingOpen.overlayFlags(), decision.overlayFlags()),
+                existingOpen.occurrenceCount() + 1,
+                existingOpen.firstFiredAt(),
+                now,
+                evidenceRef,
+                existingOpen.incidentId(),
+                existingOpen.version() + 1L,
+                existingOpen.createdAt(),
+                now
+        );
+        int updated = alertRepo.updateAlertWithExpectedVersion(updatedRow, existingOpen.version());
+        if (updated == 0) {
+            throw new DomainException("STALE_VERSION", "Concurrent alert update conflict during evaluation");
+        }
+        if (!targetLifecycle.equals(existingOpen.lifecycleState())
+                || !decision.semanticState().equals(existingOpen.semanticState())) {
+            appendEvent(tenantId, existingOpen.alertId(), existingOpen.lifecycleState(), targetLifecycle,
+                    actorId, decision.reason(), now,
+                    Map.of("occurrenceCount", updatedRow.occurrenceCount(), "evidenceRef", evidenceRef));
+        }
+        return updatedRow;
     }
 
     private UUID createEvidence(

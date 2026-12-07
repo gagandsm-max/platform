@@ -1,0 +1,240 @@
+package com.platform.core.domain.intelligence;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.core.api.PageResult;
+import com.platform.core.api.dto.HealthQueryDtos.HealthDataQuality;
+import com.platform.core.api.dto.HealthQueryDtos.HealthSummaryDto;
+import com.platform.core.domain.DomainException;
+import com.platform.core.domain.alert.AlertCurrent;
+import com.platform.core.domain.alert.AlertGenerationService;
+import com.platform.core.domain.alert.AlertGenerationService.PolicyEvaluationSummary;
+import com.platform.core.domain.alert.AlertGenerationService.TenantEvaluationSummary;
+import com.platform.core.domain.health.HealthQueryService;
+import com.platform.core.domain.incident.Incident;
+import com.platform.core.domain.incident.IncidentCorrelationService;
+import com.platform.core.domain.incident.RcaEngineService;
+import com.platform.core.domain.incident.RcaRevision;
+import com.platform.core.domain.intelligence.OperationalIntelligencePipelineService.PipelineCycleResult;
+import com.platform.core.domain.reporting.ReportObligation;
+import com.platform.core.domain.reporting.ReportRun;
+import com.platform.core.domain.reporting.ReportingService;
+import com.platform.core.domain.reporting.ReportingService.ReportRunExecution;
+import com.platform.core.domain.tenant.TenantService;
+import com.platform.core.ingestion.ClickHouseClient;
+import com.platform.core.ingestion.ClickHouseTelemetryConsumer;
+import com.platform.core.ingestion.IngestionMetrics;
+import com.platform.core.ingestion.dto.CanonicalObservation;
+import com.platform.core.persistence.IncidentRepository;
+import com.platform.core.persistence.OperationalIntelligencePipelineRepository;
+import com.platform.core.persistence.ReportRepository;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.kafka.support.Acknowledgment;
+
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+@ExtendWith(MockitoExtension.class)
+class OperationalIntelligencePipelineTest {
+
+    private static final UUID TENANT_A = UUID.fromString("018f0e0a-0000-7000-8000-0000000000a1");
+    private static final UUID TENANT_B = UUID.fromString("018f0e0a-0000-7000-8000-0000000000b1");
+    private static final UUID ENTITY_1 = UUID.fromString("018f0e0a-0000-7000-8000-000000000e01");
+    private static final UUID POLICY_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000f001");
+    private static final UUID ALERT_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000a001");
+    private static final UUID INC_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000d001");
+    private static final UUID DEF_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000f101");
+    private static final UUID OB_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000f201");
+    private static final Instant NOW = Instant.parse("2026-12-07T14:00:00Z");
+
+    @Mock private TenantService tenants;
+    @Mock private OperationalIntelligencePipelineRepository pipelineRepo;
+    @Mock private AlertGenerationService alertGeneration;
+    @Mock private IncidentCorrelationService incidentCorrelation;
+    @Mock private IncidentRepository incidentRepo;
+    @Mock private RcaEngineService rcaEngine;
+    @Mock private HealthQueryService healthQueries;
+    @Mock private ReportRepository reportRepo;
+    @Mock private ReportingService reportingService;
+
+    private OperationalIntelligencePipelineService pipeline;
+
+    @BeforeEach
+    void setUp() {
+        pipeline = new OperationalIntelligencePipelineService(
+                tenants, pipelineRepo, alertGeneration, incidentCorrelation, incidentRepo,
+                rcaEngine, healthQueries, reportRepo, reportingService,
+                "core-node-01", 20, 50, 25, Duration.ofSeconds(90), Duration.ofSeconds(10),
+                Clock.fixed(NOW, ZoneOffset.UTC),
+                new DirectExecutorService()
+        );
+    }
+
+    @Test
+    void telemetryArrivalDrivesEndToEndEvaluationCorrelationRcaAndScheduledReporting() throws Exception {
+        doNothing().when(tenants).requireExists(TENANT_A);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), eq("core-node-01"), eq(NOW), any())).thenReturn(true);
+
+        AlertCurrent alert = new AlertCurrent(
+                ALERT_1, TENANT_A, "policy:" + POLICY_1 + "|entity:" + ENTITY_1, ENTITY_1, POLICY_1, 1,
+                "DEGRADED", "CRITICAL", "HIGH", "NEW", null, null, null, List.of(),
+                1, NOW, NOW, "evidence:1", null, 1L, NOW, NOW);
+        when(alertGeneration.evaluateTenantPolicies(TENANT_A, NOW, "op-intel-scheduler", 50, false))
+                .thenReturn(new TenantEvaluationSummary(
+                        TENANT_A, 1, 1, 0, 0,
+                        List.of(new PolicyEvaluationSummary(POLICY_1, 1, 1, 1, 0, 0, List.of(alert)))));
+
+        Incident inc = new Incident(
+                INC_1, TENANT_A, "root:" + ENTITY_1, "Correlated incident", "OPEN", "P1",
+                null, Map.of(), "PENDING", "NONE", NOW, null, null, null, 1L, NOW, NOW);
+        when(incidentCorrelation.correlateOpenAlerts(TENANT_A, "op-intel-scheduler")).thenReturn(List.of(inc));
+        when(incidentRepo.listByTenant(eq(TENANT_A), any(), any(), any(), eq(25), eq(0L))).thenReturn(List.of(inc));
+        when(rcaEngine.evaluateIncidentRca(TENANT_A, INC_1, "op-intel-scheduler")).thenReturn(new RcaRevision(
+                UUID.randomUUID(), TENANT_A, 1, "CONCLUDED", Map.of("entityId", ENTITY_1.toString()), "HIGH",
+                List.of(), List.of("evidence:1"), List.of(), List.of(), List.of(),
+                "ag-deterministic-rca-1.0", "rules-p22-v1", new byte[]{1}, NOW));
+        when(healthQueries.summary(TENANT_A, null, null, null, null, null))
+                .thenReturn(new HealthSummaryDto(
+                        TENANT_A.toString(), "DEGRADED", Map.of("DEGRADED", 1L), List.of(),
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+
+        ReportObligation ob = new ReportObligation(
+                OB_1, TENANT_A, DEF_1, "FREQ=DAILY", "UTC", List.of(), "ARTIFACT_ONLY",
+                "ACTIVE", "alice", 1L, NOW, NOW);
+        when(reportRepo.listObligations(TENANT_A, PageResult.MAX_LIMIT, 0L)).thenReturn(List.of(ob));
+        Instant dayBucket = Instant.parse("2026-12-07T00:00:00Z");
+        when(reportRepo.findRunByObligationAndPlannedAt(TENANT_A, OB_1, dayBucket)).thenReturn(Optional.empty());
+        when(reportingService.executeScheduledOccurrence(TENANT_A, ob, dayBucket, "op-intel-scheduler"))
+                .thenReturn(Optional.of(new ReportRunExecution(
+                        new ReportRun(UUID.randomUUID(), TENANT_A, DEF_1, 1, OB_1, dayBucket,
+                                "op-intel-scheduler", "SUCCEEDED", Map.of(), null, null, 1L, NOW, NOW),
+                        null)));
+
+        // Trigger via real ClickHouseTelemetryConsumer ingestion arrival path
+        ClickHouseClient chClient = mock(ClickHouseClient.class);
+        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        ClickHouseTelemetryConsumer consumer = new ClickHouseTelemetryConsumer(
+                chClient, mapper, new IngestionMetrics(), 3, 10, pipeline);
+        String payload = mapper.writeValueAsString(new CanonicalObservation(
+                TENANT_A.toString(), ENTITY_1.toString(), "cpu.utilization", "sensor-1",
+                NOW, 96.4, 1, 0, "1", "snmp"));
+        Acknowledgment ack = mock(Acknowledgment.class);
+
+        consumer.consume(new ConsumerRecord<>("telemetry.numeric.v1", 0, 10L, "k", payload), ack);
+
+        verify(ack).acknowledge();
+        verify(pipelineRepo).recordTelemetryArrival(TENANT_A, NOW, NOW);
+        verify(alertGeneration).evaluateTenantPolicies(TENANT_A, NOW, "op-intel-scheduler", 50, false);
+        verify(incidentCorrelation).correlateOpenAlerts(TENANT_A, "op-intel-scheduler");
+        verify(rcaEngine).evaluateIncidentRca(TENANT_A, INC_1, "op-intel-scheduler");
+        verify(reportingService).executeScheduledOccurrence(TENANT_A, ob, dayBucket, "op-intel-scheduler");
+        verify(pipelineRepo).completeCycle(
+                TENANT_A, "core-node-01", NOW, "SUCCEEDED", null, 1, 1, 1, 1, 1);
+        // Tenant B was never touched
+        verify(alertGeneration, never()).evaluateTenantPolicies(eq(TENANT_B), any(), any(), anyInt(), anyBoolean());
+    }
+
+    @Test
+    void heldLeaseSkipsOverlappingCycleAndFailingListenerNeverBlocksKafkaAck() throws Exception {
+        doNothing().when(tenants).requireExists(TENANT_A);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), eq("core-node-01"), eq(NOW), any())).thenReturn(false);
+
+        PipelineCycleResult skipped = pipeline.runTenantCycle(TENANT_A, true);
+        assertNull(skipped);
+        verify(alertGeneration, never()).evaluateTenantPolicies(any(), any(), any(), anyInt(), anyBoolean());
+
+        // Even if listener throws, ClickHouseTelemetryConsumer still succeeds and acks Kafka
+        ClickHouseClient chClient = mock(ClickHouseClient.class);
+        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        com.platform.core.domain.health.TelemetryArrivalListener throwingListener = (t, ts) -> {
+            throw new IllegalStateException("downstream busy");
+        };
+        ClickHouseTelemetryConsumer consumer = new ClickHouseTelemetryConsumer(
+                chClient, mapper, new IngestionMetrics(), 3, 10, throwingListener);
+        String payload = mapper.writeValueAsString(new CanonicalObservation(
+                TENANT_A.toString(), ENTITY_1.toString(), "cpu.utilization", "sensor-1",
+                NOW, 55.0, 1, 0, "2", "snmp"));
+        Acknowledgment ack = mock(Acknowledgment.class);
+        consumer.consume(new ConsumerRecord<>("telemetry.numeric.v1", 0, 11L, "k2", payload), ack);
+        verify(ack).acknowledge();
+    }
+
+    @Test
+    void failedCycleStillReleasesLeaseWithFailureCode() {
+        doNothing().when(tenants).requireExists(TENANT_A);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), eq("core-node-01"), eq(NOW), any())).thenReturn(true);
+        doThrow(new DomainException("ALERT_STORE_UNAVAILABLE", "ClickHouse down"))
+                .when(alertGeneration).evaluateTenantPolicies(TENANT_A, NOW, "op-intel-scheduler", 50, true);
+
+        DomainException ex = assertThrows(DomainException.class, () -> pipeline.runTenantCycle(TENANT_A, false));
+        assertEquals("ALERT_STORE_UNAVAILABLE", ex.getCode());
+        verify(pipelineRepo).completeCycle(
+                TENANT_A, "core-node-01", NOW, "FAILED", "ALERT_STORE_UNAVAILABLE", 0, 0, 0, 0, 0);
+        assertNotNull(OperationalIntelligencePipelineService.computeCurrentPlannedBucket(
+                new ReportObligation(OB_1, TENANT_A, DEF_1, "FREQ=HOURLY", "UTC", List.of(), "ARTIFACT_ONLY",
+                        "ACTIVE", "alice", 1L, NOW, NOW), NOW));
+    }
+
+    private static final class DirectExecutorService extends AbstractExecutorService {
+        private boolean shutdown;
+
+        @Override
+        public void shutdown() {
+            shutdown = true;
+        }
+
+        @Override
+        public List<Runnable> shutdownNow() {
+            shutdown = true;
+            return List.of();
+        }
+
+        @Override
+        public boolean isShutdown() {
+            return shutdown;
+        }
+
+        @Override
+        public boolean isTerminated() {
+            return shutdown;
+        }
+
+        @Override
+        public boolean awaitTermination(long timeout, TimeUnit unit) {
+            return true;
+        }
+
+        @Override
+        public void execute(Runnable command) {
+            command.run();
+        }
+    }
+}

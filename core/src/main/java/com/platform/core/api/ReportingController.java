@@ -250,6 +250,19 @@ public class ReportingController {
                 .body(art.payloadBytes());
     }
 
+    @PostMapping("/report-runs/{runId}/artifact:revoke")
+    public ReportArtifactSummaryDto revokeArtifact(@PathVariable UUID tenantId, @PathVariable UUID runId) {
+        ReportArtifact art = reporting.revokeArtifact(tenantId, runId);
+        return new ReportArtifactSummaryDto(
+                art.artifactId().toString(),
+                art.format(),
+                ReportingService.hex(art.checksum()),
+                art.sizeBytes(),
+                art.state(),
+                art.expiresAt().toString()
+        );
+    }
+
     private static Instant parseOptionalTs(String raw, String field) {
         if (raw == null || raw.isBlank()) {
             return null;

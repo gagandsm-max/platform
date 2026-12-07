@@ -15,6 +15,14 @@ import com.platform.core.domain.alert.AlertLifecycleService;
 import com.platform.core.domain.alert.AlertLifecycleService.BulkActionTarget;
 import com.platform.core.domain.alert.AlertLifecycleService.BulkItemResult;
 import com.platform.core.domain.alert.AlertQueryService;
+import com.platform.core.security.authorization.AuthorizationDecision;
+import com.platform.core.security.authorization.AuthorizationEvaluator;
+import com.platform.core.security.authorization.AuthorizationRequest;
+import com.platform.core.security.authorization.Permission;
+import com.platform.core.security.authorization.PlatformPermissions;
+import com.platform.core.security.authorization.PrincipalContext;
+import com.platform.core.security.authorization.ResourceType;
+import com.platform.core.security.http.PlatformAuthenticationToken;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.lang.Nullable;
@@ -31,14 +39,17 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 /**
  * Platform_17 §15.4 OP-ALERT-* read & lifecycle workflow endpoints under tenant API base.
  */
 @RestController
-@RequestMapping("/api/v1/tenants/{tenantId}/alerts")
+@RequestMapping("/api/v1/tenants/{tenantId}")
 public class AlertController {
+
+    private static final AuthorizationEvaluator AUTHORIZATION_EVALUATOR = new AuthorizationEvaluator();
 
     private final AlertQueryService alerts;
     private final AlertLifecycleService lifecycle;
@@ -53,7 +64,7 @@ public class AlertController {
         this.lifecycle = lifecycle;
     }
 
-    @GetMapping
+    @GetMapping("/alerts")
     public ResponseEntity<AlertListPage> list(
             @PathVariable UUID tenantId,
             @RequestParam(required = false) String state,
@@ -75,7 +86,7 @@ public class AlertController {
                 .body(page);
     }
 
-    @GetMapping("/{alertId}")
+    @GetMapping("/alerts/{alertId}")
     public ResponseEntity<AlertCurrentDto> get(@PathVariable UUID tenantId, @PathVariable UUID alertId) {
         AlertCurrentDto dto = alerts.get(tenantId, alertId);
         return ResponseEntity.ok()
@@ -83,7 +94,7 @@ public class AlertController {
                 .body(dto);
     }
 
-    @GetMapping("/{alertId}/events")
+    @GetMapping("/alerts/{alertId}/events")
     public List<AlertLifecycleEventDto> events(@PathVariable UUID tenantId, @PathVariable UUID alertId) {
         requireLifecycle();
         return lifecycle.listEvents(tenantId, alertId).stream()
@@ -93,7 +104,7 @@ public class AlertController {
                 .toList();
     }
 
-    @PostMapping("/{alertId}:acknowledge")
+    @PostMapping("/alerts/{alertId}:acknowledge")
     public ResponseEntity<AlertCurrentDto> acknowledge(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -109,7 +120,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping("/{alertId}:assign")
+    @PostMapping("/alerts/{alertId}:assign")
     public ResponseEntity<AlertCurrentDto> assign(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -125,7 +136,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping("/{alertId}:note")
+    @PostMapping("/alerts/{alertId}:note")
     public ResponseEntity<AlertCurrentDto> note(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -140,7 +151,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping("/{alertId}:resolve")
+    @PostMapping("/alerts/{alertId}:resolve")
     public ResponseEntity<AlertCurrentDto> resolve(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -155,7 +166,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping("/{alertId}:close")
+    @PostMapping("/alerts/{alertId}:close")
     public ResponseEntity<AlertCurrentDto> close(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -170,7 +181,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping("/{alertId}:mute")
+    @PostMapping("/alerts/{alertId}:mute")
     public ResponseEntity<AlertCurrentDto> mute(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -191,7 +202,7 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @DeleteMapping("/{alertId}/mute")
+    @DeleteMapping("/alerts/{alertId}/mute")
     public ResponseEntity<AlertCurrentDto> unmute(
             @PathVariable UUID tenantId,
             @PathVariable UUID alertId,
@@ -203,18 +214,42 @@ public class AlertController {
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
 
-    @PostMapping(":bulk-action")
+    @PostMapping("/alerts:bulk-action")
     public ResponseEntity<List<BulkItemResult>> bulkAction(
             @PathVariable UUID tenantId,
             @RequestBody AlertBulkActionRequest req,
             Authentication auth
     ) {
         requireLifecycle();
+        Permission required = requiredPermissionForBulkAction(req.action());
+        if (!(auth instanceof PlatformAuthenticationToken token)) {
+            throw new DomainException("SCOPE_NOT_AUTHORIZED",
+                    "Authenticated Platform principal required for bulk action " + req.action());
+        }
+        PrincipalContext principal = token.principalContext();
+        AuthorizationDecision decision = AUTHORIZATION_EVALUATOR.authorize(
+                principal, new AuthorizationRequest(tenantId, required, ResourceType.TENANT, tenantId));
+        if (!decision.allowed()) {
+            throw new DomainException("SCOPE_NOT_AUTHORIZED",
+                    "Missing permission " + required.value() + " for bulk action " + req.action());
+        }
         List<BulkActionTarget> targets = req.items() == null ? List.of() : req.items().stream()
                 .map(i -> new BulkActionTarget(i.alertId(), i.expectedVersion()))
                 .toList();
         return ResponseEntity.accepted()
                 .body(lifecycle.bulkAction(tenantId, targets, req.action(), req.assigneeRef(), req.reason(), actor(auth)));
+    }
+
+    static Permission requiredPermissionForBulkAction(String action) {
+        String norm = action == null ? "" : action.trim().toUpperCase(Locale.ROOT);
+        return switch (norm) {
+            case "ACKNOWLEDGE" -> PlatformPermissions.ALERTS_ACK;
+            case "ASSIGN" -> PlatformPermissions.ALERTS_ASSIGN;
+            case "NOTE" -> PlatformPermissions.ALERTS_NOTE;
+            case "RESOLVE", "CLOSE" -> PlatformPermissions.ALERTS_CLOSE;
+            case "MUTE", "UNMUTE" -> PlatformPermissions.ALERTS_MUTE;
+            default -> throw new DomainException("VALIDATION_FAILED", "Unsupported bulk action: " + action);
+        };
     }
 
     private void requireLifecycle() {

@@ -351,8 +351,10 @@ public class AlertLifecycleService {
                 AlertCurrent updated = switch (normalizedAction) {
                     case "ACKNOWLEDGE" -> acknowledge(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
                     case "ASSIGN" -> assign(tenantId, item.alertId(), item.expectedVersion(), actorId, assigneeRef, reasonOrNote);
+                    case "NOTE" -> note(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
                     case "RESOLVE" -> resolve(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
                     case "CLOSE" -> close(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
+                    case "UNMUTE" -> unmuteAlert(tenantId, item.alertId(), actorId, reasonOrNote);
                     default -> throw new DomainException("VALIDATION_FAILED", "Unsupported bulk action: " + action);
                 };
                 results.add(new BulkItemResult(item.alertId().toString(), "APPLIED", null, updated.version()));

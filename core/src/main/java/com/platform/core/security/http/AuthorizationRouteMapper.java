@@ -10,6 +10,7 @@ import com.platform.core.security.authorization.ResourceType;
 import org.springframework.http.HttpMethod;
 import org.springframework.stereotype.Component;
 
+import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
@@ -56,6 +57,21 @@ public class AuthorizationRouteMapper {
 
         UUID tenantId = UUID.fromString(tenantScoped.group(1));
         String remainder = tenantScoped.group(2) == null ? "" : tenantScoped.group(2);
+        List<Permission> anyPermissions = mapTenantScopedAnyPermissions(method, remainder);
+        if (!anyPermissions.isEmpty()) {
+            AuthorizationDecision lastDenial = AuthorizationDecision.deny(AuthorizationDecision.DenyReason.PERMISSION_DENIED);
+            for (Permission p : anyPermissions) {
+                ResourceType rt = com.platform.core.security.authorization.PermissionResourceBindings
+                        .requiredResourceType(p);
+                UUID rid = extractResourceId(remainder, rt, tenantId);
+                AuthorizationDecision d = evaluator.authorize(principal, new AuthorizationRequest(tenantId, p, rt, rid));
+                if (d.allowed()) {
+                    return Optional.of(d);
+                }
+                lastDenial = d;
+            }
+            return Optional.of(lastDenial);
+        }
         Permission permission = mapTenantScopedPermission(method, remainder);
         if (permission == null) {
             return Optional.of(AuthorizationDecision.deny(AuthorizationDecision.DenyReason.PERMISSION_DENIED));
@@ -199,9 +215,16 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
-        if (remainder.equals("/query/health:summary") || remainder.equals("/query/health:grid")) {
+        if (remainder.equals("/query/health:summary") || remainder.equals("/query/health:grid")
+                || remainder.equals("/operational-intelligence/status")) {
             if (isGet) {
                 return PlatformPermissions.HEALTH_READ;
+            }
+            return null;
+        }
+        if (remainder.equals("/operational-intelligence:run")) {
+            if (isPost) {
+                return PlatformPermissions.POLICY_MANAGE;
             }
             return null;
         }
@@ -309,11 +332,37 @@ public class AuthorizationRouteMapper {
                         : PlatformPermissions.REPORTS_RUN;
             }
             if (isPost) {
-                return PlatformPermissions.REPORTS_RUN;
+                return remainder.endsWith("/artifact:revoke")
+                        ? PlatformPermissions.REPORTS_MANAGE
+                        : PlatformPermissions.REPORTS_RUN;
             }
             return null;
         }
         return null;
+    }
+
+    private static List<Permission> mapTenantScopedAnyPermissions(String method, String remainder) {
+        boolean isGet = HttpMethod.GET.matches(method);
+        boolean isPost = HttpMethod.POST.matches(method);
+        if (isPost && remainder.equals("/alerts:bulk-action")) {
+            // Route gate admits callers holding at least one alert mutation grant;
+            // AlertController.bulkAction enforces exact per-action permission via AuthorizationEvaluator.
+            return List.of(
+                    PlatformPermissions.ALERTS_ACK,
+                    PlatformPermissions.ALERTS_ASSIGN,
+                    PlatformPermissions.ALERTS_NOTE,
+                    PlatformPermissions.ALERTS_CLOSE,
+                    PlatformPermissions.ALERTS_MUTE
+            );
+        }
+        if (isGet && (remainder.equals("/report-definitions") || remainder.startsWith("/report-definitions/")
+                || remainder.equals("/report-obligations") || remainder.startsWith("/report-obligations/"))) {
+            return List.of(PlatformPermissions.REPORTS_MANAGE, PlatformPermissions.REPORTS_RUN);
+        }
+        if (isGet && (remainder.equals("/report-runs") || (remainder.startsWith("/report-runs/") && !remainder.endsWith("/artifact")))) {
+            return List.of(PlatformPermissions.REPORTS_RUN, PlatformPermissions.REPORTS_DOWNLOAD);
+        }
+        return List.of();
     }
 
     private static final Pattern ALERT_NAMED = Pattern.compile(

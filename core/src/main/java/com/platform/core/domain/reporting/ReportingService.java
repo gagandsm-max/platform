@@ -23,6 +23,7 @@ import com.platform.core.persistence.IncidentRepository;
 import com.platform.core.persistence.RcaRepository;
 import com.platform.core.persistence.ReportRepository;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -63,6 +64,7 @@ public class ReportingService {
             "OPERATIONAL_EXECUTIVE"
     );
     private static final Duration ARTIFACT_TTL = Duration.ofDays(7);
+    public static final int MAX_REPORT_ROWS = 2000;
 
     private final TenantService tenants;
     private final ReportRepository reportRepo;
@@ -302,6 +304,60 @@ public class ReportingService {
         ComputedReportData data = buildReportData(
                 tenantId, def.type(), effSite, effGroup, effDomain, effectiveFrom, effectiveTo, now);
 
+        return persistRenderedRun(def, verNo, null, null, actorId, data, now);
+    }
+
+    /**
+     * Executes a scheduled {@link ReportObligation} occurrence idempotently.
+     * Duplicate ticks for the same {@code (tenantId, obligationId, plannedAt)} return the existing run.
+     */
+    @Transactional
+    public Optional<ReportRunExecution> executeScheduledOccurrence(
+            UUID tenantId,
+            ReportObligation obligation,
+            Instant plannedAt,
+            String actorId
+    ) {
+        tenants.requireExists(tenantId);
+        if (!"ACTIVE".equals(obligation.state())) {
+            return Optional.empty();
+        }
+        Optional<ReportRun> existing = reportRepo.findRunByObligationAndPlannedAt(
+                tenantId, obligation.obligationId(), plannedAt);
+        if (existing.isPresent()) {
+            ReportArtifact art = reportRepo.findArtifactByRun(tenantId, existing.get().runId()).orElse(null);
+            return Optional.of(new ReportRunExecution(existing.get(), art));
+        }
+        ReportDefinition def = getDefinition(tenantId, obligation.reportDefId());
+        Instant effectiveTo = plannedAt;
+        Instant effectiveFrom = effectiveTo.minus(Duration.ofHours(24));
+        String effSite = stringScope(def.scope(), "siteId");
+        String effGroup = stringScope(def.scope(), "groupId");
+        String effDomain = stringScope(def.scope(), "domain");
+        Instant now = Instant.now(clock);
+        ComputedReportData data = buildReportData(
+                tenantId, def.type(), effSite, effGroup, effDomain, effectiveFrom, effectiveTo, now);
+        try {
+            return Optional.of(persistRenderedRun(
+                    def, def.currentVersionNo(), obligation.obligationId(), plannedAt, actorId, data, now));
+        } catch (DuplicateKeyException concurrent) {
+            Optional<ReportRun> winner = reportRepo.findRunByObligationAndPlannedAt(
+                    tenantId, obligation.obligationId(), plannedAt);
+            return winner.map(r -> new ReportRunExecution(
+                    r, reportRepo.findArtifactByRun(tenantId, r.runId()).orElse(null)));
+        }
+    }
+
+    private ReportRunExecution persistRenderedRun(
+            ReportDefinition def,
+            int verNo,
+            UUID obligationId,
+            Instant plannedAt,
+            String actorId,
+            ComputedReportData data,
+            Instant now
+    ) {
+        UUID tenantId = def.tenantId();
         RenderedReport rendered;
         try {
             rendered = ReportRenderer.render(
@@ -321,7 +377,7 @@ public class ReportingService {
         UUID runId = UuidV7.generate();
         String finalState = data.partialData() ? "PARTIAL" : "SUCCEEDED";
         ReportRun run = new ReportRun(
-                runId, tenantId, def.reportDefId(), verNo, null, null,
+                runId, tenantId, def.reportDefId(), verNo, obligationId, plannedAt,
                 actorId == null ? "system" : actorId,
                 finalState, data.qualityMetadata(),
                 data.partialData() ? "PARTIAL_EVIDENCE_COVERAGE" : null,
@@ -395,6 +451,17 @@ public class ReportingService {
             throw new DomainException("ARTIFACT_EXPIRED", "Report artifact has expired or been revoked");
         }
         return artifact;
+    }
+
+    @Transactional
+    public ReportArtifact revokeArtifact(UUID tenantId, UUID runId) {
+        tenants.requireExists(tenantId);
+        reportRepo.findRun(tenantId, runId)
+                .orElseThrow(() -> new DomainException("REPORT_NOT_FOUND", "Report run not found"));
+        reportRepo.findArtifactByRun(tenantId, runId)
+                .orElseThrow(() -> new DomainException("REPORT_NOT_FOUND", "Report artifact not found"));
+        reportRepo.updateArtifactState(tenantId, runId, "REVOKED");
+        return reportRepo.findArtifactByRun(tenantId, runId).orElseThrow();
     }
 
     private ComputedReportData buildReportData(
@@ -659,11 +726,15 @@ public class ReportingService {
             rows.add(new ReportRow(type, "No Qualifying Evidence", tenantId.toString(),
                     "0", "NO_DATA", "NONE", "No monitored entities or alerts in selected scope"));
         }
+        boolean truncated = rows.size() > MAX_REPORT_ROWS;
+        List<ReportRow> boundedRows = truncated ? rows.subList(0, MAX_REPORT_ROWS) : rows;
+        quality.put("rowCount", boundedRows.size());
+        quality.put("truncated", truncated);
 
-        String qualityBanner = "partial=" + partial + ", type=" + type
+        String qualityBanner = "partial=" + partial + ", truncated=" + truncated + ", type=" + type
                 + (healthSummary != null ? ", coverage=" + healthSummary.dataQuality().coverage()
                 + ", reason=" + healthSummary.dataQuality().reason() : "");
-        return new ComputedReportData(rows, partial, quality, qualityBanner);
+        return new ComputedReportData(boundedRows, partial, quality, qualityBanner);
     }
 
     private static String normalizeType(String type) {

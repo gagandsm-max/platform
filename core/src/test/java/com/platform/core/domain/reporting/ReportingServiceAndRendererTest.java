@@ -213,4 +213,60 @@ class ReportingServiceAndRendererTest {
         assertEquals("STALE_VERSION", stale.getCode());
         assertNotNull(def.reportDefId());
     }
+
+    @Test
+    void scheduledOccurrenceIsIdempotentAndRevokedArtifactThrowsExpired() {
+        ReportDefinition def = service.createDefinition(
+                TENANT, "Daily SLA", "HEALTH_SUMMARY", Map.of(), Map.of(), "CSV", null);
+        ReportObligation ob = new ReportObligation(
+                UUID.randomUUID(), TENANT, def.reportDefId(), "FREQ=DAILY", "UTC",
+                List.of(), "ARTIFACT_ONLY", "ACTIVE", "alice", 1L, NOW, NOW);
+        Instant plannedAt = Instant.parse("2026-12-07T00:00:00Z");
+
+        when(reportRepo.findDefinition(TENANT, def.reportDefId())).thenReturn(Optional.of(def));
+        when(healthQueries.summary(eq(TENANT), any(), any(), any(), any(), any()))
+                .thenReturn(new HealthSummaryDto(
+                        TENANT.toString(), "UP", Map.of("UP", 1L), List.of(),
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+        when(healthQueries.grid(eq(TENANT), any(), any(), any(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new HealthGridPage(List.of(), null, PageResult.MAX_LIMIT, false,
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+
+        when(reportRepo.findRunByObligationAndPlannedAt(TENANT, ob.obligationId(), plannedAt))
+                .thenReturn(Optional.empty());
+        Optional<ReportingService.ReportRunExecution> first = service.executeScheduledOccurrence(
+                TENANT, ob, plannedAt, "op-intel-scheduler");
+        assertTrue(first.isPresent());
+        ReportRun existingRun = first.get().run();
+        ReportArtifact existingArt = first.get().artifact();
+        verify(reportRepo).insertRun(existingRun);
+
+        // Second execution for same (tenant, obligation, plannedAt) returns existing run without re-inserting
+        when(reportRepo.findRunByObligationAndPlannedAt(TENANT, ob.obligationId(), plannedAt))
+                .thenReturn(Optional.of(existingRun));
+        when(reportRepo.findArtifactByRun(TENANT, existingRun.runId()))
+                .thenReturn(Optional.of(existingArt));
+        Optional<ReportingService.ReportRunExecution> second = service.executeScheduledOccurrence(
+                TENANT, ob, plannedAt, "op-intel-scheduler");
+        assertTrue(second.isPresent());
+        assertEquals(existingRun.runId(), second.get().run().runId());
+        verify(reportRepo, org.mockito.Mockito.times(1)).insertRun(any());
+
+        // Revoking artifact marks REVOKED and subsequent download fails with ARTIFACT_EXPIRED
+        ReportArtifact revoked = new ReportArtifact(
+                existingArt.artifactId(), TENANT, existingRun.runId(), existingArt.format(),
+                existingArt.checksum(), existingArt.sizeBytes(), existingArt.storageRef(),
+                existingArt.payloadBytes(), existingArt.brandingRef(), "REVOKED",
+                existingArt.expiresAt(), NOW);
+        when(reportRepo.findRun(TENANT, existingRun.runId())).thenReturn(Optional.of(existingRun));
+        when(reportRepo.findArtifactByRun(TENANT, existingRun.runId()))
+                .thenReturn(Optional.of(existingArt))
+                .thenReturn(Optional.of(revoked))
+                .thenReturn(Optional.of(revoked));
+        ReportArtifact revokeResult = service.revokeArtifact(TENANT, existingRun.runId());
+        assertEquals("REVOKED", revokeResult.state());
+        verify(reportRepo).updateArtifactState(TENANT, existingRun.runId(), "REVOKED");
+        DomainException dlEx = assertThrows(DomainException.class, () -> service.downloadArtifact(TENANT, existingRun.runId()));
+        assertEquals("ARTIFACT_EXPIRED", dlEx.getCode());
+    }
 }
