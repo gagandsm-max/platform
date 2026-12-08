@@ -578,7 +578,7 @@ for family in icmp_observation flow_evidence syslog_event; do
   [[ -z "$typed_verify_sql" ]] || typed_verify_sql+=" UNION ALL "
   typed_verify_sql+="SELECT '${family}' AS family, (SELECT count() FROM ${family} WHERE sequence_id='typed-v006-replay') AS replay_count, (SELECT count() FROM ${family} WHERE sequence_id IN ('typed-v006-replay','typed-v006-distinct')) AS distinct_count, (SELECT any(JSONExtractString(payload_json,'rawCounter')) FROM ${family} WHERE sequence_id='typed-v006-replay') AS exact_counter, (SELECT any(toString(ts)) FROM ${family} WHERE sequence_id='typed-v006-replay') AS exact_ts"
 done
-docker exec "$SERVER" clickhouse-client --user "$USER" --password "$PASSWORD" --multiquery --query "$typed_seed_sql"
+docker exec "$SERVER" clickhouse-client --user "$USER" --password "$PASSWORD" --database platform --multiquery --query "$typed_seed_sql"
 run_migration
 docker restart "$SERVER" >/dev/null
 wait_ch

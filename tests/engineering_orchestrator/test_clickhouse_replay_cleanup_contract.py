@@ -191,6 +191,7 @@ def mock_docker(args):
             return 0
         if sql.startswith("INSERT INTO icmp_observation_raw") and "typed-v006-" in sql:
             assert "--multiquery" in rest, "typed seed requires explicit multiquery"
+            assert option("--database") == "platform", "typed seed must select its actual migration database, never default"
             for family in ("icmp_observation", "flow_evidence", "syslog_event"):
                 assert sql.count("INSERT INTO "+family+"_raw VALUES") == 3
             schema["typed_seeded"] = True
