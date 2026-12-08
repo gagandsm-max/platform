@@ -1505,6 +1505,72 @@ kbd {
   margin: 0;
 }
 
+.alert-console__detail-fields {
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr);
+}
+
+.alert-console__detail-fields dt,
+.alert-console__detail-fields dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.alert-console__bulk {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.5rem 0;
+}
+
+.alert-ops,
+.maintenance-ops {
+  display: grid;
+  gap: 1rem;
+  margin-top: 1rem;
+  min-width: 0;
+}
+
+.alert-ops input,
+.alert-ops textarea,
+.maintenance-ops input:not([type='checkbox']),
+.maintenance-ops select,
+.maintenance-ops textarea {
+  max-width: 100%;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-subtle);
+  border: 1px solid var(--control-border);
+  border-radius: 6px;
+  padding: 0.3rem 0.65rem;
+}
+
+.alert-ops textarea,
+.maintenance-ops textarea {
+  min-height: 4.5rem;
+}
+
+.alert-ops__events {
+  display: grid;
+  gap: 0.6rem;
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}
+
+.alert-ops__events li,
+.maintenance-ops td {
+  overflow-wrap: anywhere;
+}
+
+.alert-ops__event-meta {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+
+.alert-ops__event-detail {
+  margin: 0.2rem 0 0;
+}
+
 .entity-monitoring__ranges {
   display: flex;
   flex-wrap: wrap;

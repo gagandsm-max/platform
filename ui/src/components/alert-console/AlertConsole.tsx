@@ -12,14 +12,39 @@ import { loadAlertDetail, type AlertDetailResult } from '../../platform/alert-co
 import type { MonitoringSession } from '../../platform/entity-monitoring';
 import { PageState } from '../PageState';
 import type { PageStateKind } from '../../platform/screen-state';
+import { AlertOperationsPanel } from './AlertOperationsPanel';
+import { BULK_MAX, bulkAlertAction, type AlertRecord, type BulkItemResult } from '../../platform/alert-operations-client';
+import { operationFailureCopy, overlayLabel } from '../../platform/alert-operations-vm';
+import { OutcomeNotice } from '../provisioning/ProvisioningStatus';
 
 interface AlertConsoleProps {
   readonly workspace: WorkspaceDefinition;
   readonly model?: AlertConsoleVm | null;
   readonly onApplyFilters?: (filters: { state: string; severity: string }) => void;
+  /** Re-read the alert list with the current filters. */
+  readonly onReload?: () => void;
   /** Authenticated transport for the single-alert detail read. */
   readonly session?: MonitoringSession | null;
 }
+
+type RowPatch = Pick<AlertRecord, 'lifecycleState' | 'assigneeRef' | 'overlayFlags' | 'version'>;
+type BulkOutcome =
+  | { readonly kind: 'results'; readonly items: readonly (BulkItemResult & { readonly alertKey: string })[] }
+  | { readonly kind: 'failed'; readonly title: string; readonly message: string; readonly technical: string };
+
+const BULK_ERROR_COPY: Readonly<Record<string, string>> = {
+  STALE_VERSION: 'not applied: it changed after the list was loaded',
+  ALERT_CLOSED: 'not applied: the alert is closed',
+  ALERT_NOT_FOUND: 'not applied: the alert no longer exists',
+  VALIDATION_FAILED: 'not applied: the Core rejected the request',
+};
+
+const bulkItemText = (item: BulkItemResult): string => {
+  if (item.result === 'APPLIED') {
+    return item.noChange ? 'already acknowledged — no change' : `acknowledged (version ${item.version})`;
+  }
+  return item.errorCode && BULK_ERROR_COPY[item.errorCode] ? BULK_ERROR_COPY[item.errorCode] : 'not applied';
+};
 
 const LIFECYCLE_OPTIONS = ['', 'NEW', 'ACKNOWLEDGED', 'ASSIGNED', 'INVESTIGATING', 'MONITORING_RECOVERY', 'RESOLVED', 'CLOSED'] as const;
 const SEVERITY_OPTIONS = ['', 'CRITICAL', 'MAJOR', 'MINOR', 'WARNING', 'INFO'] as const;
@@ -49,6 +74,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
   workspace,
   model,
   onApplyFilters,
+  onReload,
   session = null,
 }) => {
   const view = useMemo(
@@ -80,10 +106,58 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
     }
   };
   const tenantId = view.tenantId;
+  const [detailKey, setDetailKey] = useState(0);
+  const [patches, setPatches] = useState<ReadonlyMap<string, RowPatch>>(new Map());
+  const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkOutcome, setBulkOutcome] = useState<BulkOutcome | null>(null);
+  const bulkOutcomeRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     setSelectedAlertId(null);
+    setPatches(new Map());
+    setChecked(new Set());
   }, [model]);
+
+  useEffect(() => {
+    if (bulkOutcome) bulkOutcomeRef.current?.focus();
+  }, [bulkOutcome]);
+
+  const rows = useMemo(() => view.rows.map((row) => {
+    const patch = patches.get(row.alertId);
+    return patch ? { ...row, ...patch } : row;
+  }), [view.rows, patches]);
+
+  const applyServerState = (record: AlertRecord) => {
+    const patch: RowPatch = {
+      lifecycleState: record.lifecycleState,
+      assigneeRef: record.assigneeRef,
+      overlayFlags: record.overlayFlags,
+      version: record.version,
+    };
+    setPatches((current) => new Map(current).set(record.alertId, patch));
+    setDetail((current) => (current && current !== 'loading' && current.state === 'ready' && current.alert.alertId === record.alertId
+      ? { state: 'ready', alert: { ...current.alert, ...patch, semanticState: record.semanticState, severity: record.severity, confidence: record.confidence } }
+      : current));
+  };
+
+  const bulkAcknowledge = async () => {
+    if (!session || !tenantId) return;
+    const targets = rows.filter((row) => checked.has(row.alertId)).map((row) => ({ alertId: row.alertId, expectedVersion: row.version }));
+    const keys = new Map(rows.map((row) => [row.alertId.toLowerCase(), row.alertKey]));
+    setBulkBusy(true);
+    setBulkOutcome(null);
+    const result = await bulkAlertAction(session, tenantId, 'ACKNOWLEDGE', targets);
+    setBulkBusy(false);
+    if (result.state === 'ok') {
+      setBulkOutcome({ kind: 'results', items: result.value.map((item) => ({ ...item, alertKey: keys.get(item.alertId.toLowerCase()) ?? item.alertId })) });
+      onReload?.();
+      return;
+    }
+    const copy = operationFailureCopy(result.failure, 'bulk-acknowledge');
+    setBulkOutcome({ kind: 'failed', title: copy.title, message: copy.message, technical: copy.technical });
+    if (copy.reload) onReload?.();
+  };
 
   useEffect(() => {
     if (selectedAlertId) {
@@ -99,10 +173,19 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
         cancelled = true;
       };
     }
-    setDetail('loading');
+    // A reload of the open alert keeps its panel (and any outcome) mounted until the new read lands.
+    setDetail((current) => (current && current !== 'loading' && current.state === 'ready' && current.alert.alertId === selectedAlertId
+      ? current
+      : 'loading'));
     loadAlertDetail(session, tenantId, selectedAlertId).then((result) => {
       if (!cancelled) {
         setDetail(result);
+        if (result.state === 'ready') {
+          const { lifecycleState, assigneeRef, overlayFlags, version } = result.alert;
+          setPatches((current) => new Map(current).set(result.alert.alertId, {
+            lifecycleState: lifecycleState as RowPatch['lifecycleState'], assigneeRef, overlayFlags, version,
+          }));
+        }
       }
     }).catch(() => {
       if (!cancelled) {
@@ -112,9 +195,16 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedAlertId, session, tenantId]);
+  }, [selectedAlertId, session, tenantId, detailKey]);
 
-  const selectedRow = view.rows.find((row) => row.alertId === selectedAlertId) ?? null;
+  const selectedRow = rows.find((row) => row.alertId === selectedAlertId) ?? null;
+  const canOperate = Boolean(session && tenantId);
+  const checkedCount = rows.filter((row) => checked.has(row.alertId)).length;
+  const toggleChecked = (alertId: string) => setChecked((current) => {
+    const next = new Set(current);
+    if (next.has(alertId)) next.delete(alertId); else next.add(alertId);
+    return next;
+  });
 
   return (
     <section
@@ -229,11 +319,43 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
         />
       ) : null}
 
-      <div className="alert-console__table-wrap" role="region" aria-label="Alert results">
+      {canOperate && rows.length > 0 ? (
+        <div className="alert-console__bulk provisioning__actions" role="group" aria-label="Bulk alert actions">
+          <button type="button" disabled={bulkBusy || checkedCount === 0 || checkedCount > BULK_MAX} onClick={bulkAcknowledge}>
+            {bulkBusy ? 'Acknowledging…' : `Acknowledge selected (${checkedCount})`}
+          </button>
+          {checkedCount > 0 ? (
+            <button type="button" disabled={bulkBusy} onClick={() => setChecked(new Set())}>Clear selection</button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {bulkOutcome?.kind === 'failed' ? (
+        <OutcomeNotice ref={bulkOutcomeRef} tone="error" title={bulkOutcome.title}
+          message={`${bulkOutcome.message} No selected alert was acknowledged.`}
+          technical={bulkOutcome.technical} testId="alert-bulk-outcome" />
+      ) : bulkOutcome?.kind === 'results' ? (
+        <div ref={bulkOutcomeRef} tabIndex={-1} data-testid="alert-bulk-outcome"
+          className={`provisioning__outcome provisioning__outcome--${bulkOutcome.items.every((i) => i.result === 'APPLIED') ? 'success' : 'error'}`}>
+          <strong>
+            {`Bulk acknowledge: ${bulkOutcome.items.filter((i) => i.result === 'APPLIED').length} applied, `
+              + `${bulkOutcome.items.filter((i) => i.result === 'FAILED').length} not applied`}
+          </strong>
+          <ul>
+            {bulkOutcome.items.map((item) => (
+              <li key={item.alertId} data-bulk-result={item.result}>{item.alertKey}: {bulkItemText(item)}</li>
+            ))}
+          </ul>
+          <button type="button" className="button button--secondary" onClick={() => setBulkOutcome(null)}>Dismiss</button>
+        </div>
+      ) : null}
+
+      <div className="alert-console__table-wrap provisioning__table-scroll" role="region" aria-label="Alert results" tabIndex={0}>
         <table ref={tableRef}>
           <caption className="sr-only">Current alerts for your tenant</caption>
           <thead>
             <tr>
+              {canOperate ? <th scope="col"><span className="sr-only">Select</span></th> : null}
               <th scope="col">Alert</th>
               <th scope="col">Entity</th>
               <th scope="col">Severity</th>
@@ -246,19 +368,26 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
             </tr>
           </thead>
           <tbody>
-            {view.rows.length === 0 ? (
+            {rows.length === 0 ? (
               <tr>
-                <td colSpan={9} data-testid="alert-console-empty-rows">
+                <td colSpan={canOperate ? 10 : 9} data-testid="alert-console-empty-rows">
                   {alertConsoleEmptyRowsMessage(view)}
                 </td>
               </tr>
             ) : (
-              view.rows.map((row) => (
+              rows.map((row) => (
                 <tr
                   key={row.alertId}
                   data-source-kind={row.sourceKind}
                   data-selected={row.alertId === selectedAlertId ? 'true' : undefined}
                 >
+                  {canOperate ? (
+                    <td>
+                      <input type="checkbox" className="alert-console__select" data-select-alert={row.alertId}
+                        aria-label={`Select ${row.alertKey}`} checked={checked.has(row.alertId)}
+                        disabled={bulkBusy} onChange={() => toggleChecked(row.alertId)} />
+                    </td>
+                  ) : null}
                   <td>
                     <button
                       type="button"
@@ -275,7 +404,10 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
                   <td data-severity={row.severity}>{humanize(row.severity)}</td>
                   <td>{humanize(row.confidence)}</td>
                   <td>{humanize(row.semanticState)}</td>
-                  <td>{humanize(row.lifecycleState)}</td>
+                  <td data-lifecycle={row.lifecycleState}>
+                    {humanize(row.lifecycleState)}
+                    {(row.overlayFlags ?? []).includes('MUTED') ? <span className="alert-console__overlay"> · {overlayLabel('MUTED')}</span> : null}
+                  </td>
                   <td title={row.firstFiredAt ?? undefined}>{formatTime(row.firstFiredAt)}</td>
                   <td title={row.lastEvaluatedAt ?? undefined}>{formatTime(row.lastEvaluatedAt)}</td>
                   <td>{row.incidentId ?? 'Not correlated'}</td>
@@ -295,6 +427,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
           {detail === 'loading' || detail === null ? (
             <p role="status">Loading alert detail…</p>
           ) : detail.state === 'ready' ? (
+            <>
             <dl className="alert-console__detail-fields">
               <dt>Entity</dt>
               <dd>{selectedRow?.entityName ?? detail.alert.entityId}</dd>
@@ -307,7 +440,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
               <dt>Evidence reference</dt>
               <dd>{detail.alert.evidenceRef ? <code>{detail.alert.evidenceRef}</code> : 'Not reported'}</dd>
               <dt>Overlays</dt>
-              <dd>{detail.alert.overlayFlags.length > 0 ? detail.alert.overlayFlags.map(humanize).join(', ') : 'None'}</dd>
+              <dd data-testid="alert-detail-overlays">{detail.alert.overlayFlags.length > 0 ? detail.alert.overlayFlags.map(overlayLabel).join(', ') : 'None'}</dd>
               <dt>Assignee</dt>
               <dd>{detail.alert.assigneeRef ?? 'Unassigned'}</dd>
               <dt>First fired / last evaluated</dt>
@@ -315,6 +448,16 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
               <dt>Alert ID</dt>
               <dd><code>{detail.alert.alertId}</code> (version {detail.alert.version})</dd>
             </dl>
+            {session && tenantId ? (
+              <AlertOperationsPanel
+                session={session}
+                tenantId={tenantId}
+                alert={detail.alert}
+                onUpdated={applyServerState}
+                onReload={() => setDetailKey((key) => key + 1)}
+              />
+            ) : null}
+            </>
           ) : (
             <p role="alert">
               {detail.state === 'not-found'

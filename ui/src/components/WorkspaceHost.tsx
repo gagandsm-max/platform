@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { PageState } from './PageState';
 import { AlertConsole } from './alert-console/AlertConsole';
 import { AlertPolicyWorkflow, type PolicySurfaceAvailability } from './alert-policy/AlertPolicyWorkflow';
+import { MaintenanceSuppression, type MaintenanceAvailability } from './maintenance/MaintenanceSuppression';
 import { EntityMonitoringWorkflow } from './entity-monitoring/EntityMonitoringWorkflow';
 import { InfrastructureHealthOverview } from './health-overview/InfrastructureHealthOverview';
 import { NetworkHealthOverview } from './health-overview/NetworkHealthOverview';
@@ -98,6 +99,9 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     state: '',
     severity: '',
   });
+  const [alertReloadKey, setAlertReloadKey] = useState(0);
+  const isMaintenance = workspace.id === 'ui-060' && monitoringSession !== null;
+  const [maintenanceAvailability, setMaintenanceAvailability] = useState<MaintenanceAvailability>('loading');
 
   useEffect(() => {
     let cancelled = false;
@@ -158,7 +162,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isAlertConsole, monitoringSession, alertFilters.state, alertFilters.severity]);
+  }, [isAlertConsole, monitoringSession, alertFilters.state, alertFilters.severity, alertReloadKey]);
 
   const injectedBinding = isHealthOverview ? readHealthOverviewBinding() : null;
   const healthBinding = liveHealthBinding ?? injectedBinding;
@@ -178,9 +182,11 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
       ? (alertLoading
         ? 'loading'
         : (alertModel?.presentationState ?? (dataState ?? foundationDataStateForCapability(workspace.backendCapability))))
-      : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
+      : isMaintenance
+        ? (maintenanceAvailability === 'loading' ? 'loading' : maintenanceAvailability === 'live' ? 'normal' : 'source-unavailable')
+        : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
   const availability = workspaceAvailability({
-    liveSurface: isHealthOverview || isAlertConsole || workspace.id === 'ui-010' || isPolicyTab,
+    liveSurface: isHealthOverview || isAlertConsole || isMaintenance || workspace.id === 'ui-010' || isPolicyTab,
     capabilityPending,
     evidenceClass: monitoringSession?.evidenceClass ?? null,
     displayedEvidenceClass: isHealthOverview ? (healthBinding?.evidenceClass ?? null) : undefined,
@@ -188,12 +194,16 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
       ? healthLoadState === 'failed' && !healthBinding
       : isPolicyTab
         ? policyAvailability === 'unavailable'
-        : isAlertConsole && alertModel !== null && !(alertModel.dataBound && alertModel.storeAvailable),
+        : isMaintenance
+          ? maintenanceAvailability === 'unavailable'
+          : isAlertConsole && alertModel !== null && !(alertModel.dataBound && alertModel.storeAvailable),
     displayLoading: isHealthOverview
       ? (healthLoadState === 'idle' || healthLoadState === 'loading') && !healthBinding
       : isPolicyTab
         ? policyAvailability === 'loading'
-        : isAlertConsole && alertLoading && alertModel === null,
+        : isMaintenance
+          ? maintenanceAvailability === 'loading'
+          : isAlertConsole && alertLoading && alertModel === null,
   });
 
   return (
@@ -351,10 +361,17 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             workspace={workspace}
             model={alertModel}
             onApplyFilters={(next) => setAlertFilters(next)}
+            onReload={() => setAlertReloadKey((key) => key + 1)}
             session={monitoringSession}
           />
         ) : isPolicyTab ? (
           <AlertPolicyWorkflow session={monitoringSession} onAvailability={setPolicyAvailability} />
+        ) : isMaintenance && monitoringSession ? (
+          <MaintenanceSuppression
+            session={monitoringSession}
+            activeTab={activeTabLabel}
+            onAvailability={setMaintenanceAvailability}
+          />
         ) : (
           <PageState
             kind={dataState ? resolvedDataState : 'source-unavailable'}
