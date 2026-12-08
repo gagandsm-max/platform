@@ -56,4 +56,13 @@ class ExistingSourceProvisioningAuthorityTest {
     @Test void missingCredentialReferenceDoesNotBorrowAnotherProfile(){available();var input=new ProvisioningAuthority.Selection(selection.profileId(),1,"sensor-1",null);assertTrue(assertThrows(ProvisioningAuthority.Blocked.class,()->authority.inspect(candidate(),input)).requirements().contains(ProvisioningAuthority.Requirement.CREDENTIAL));verifyNoInteractions(credentials);}
     @Test void databaseFailureIsNotConvertedIntoAuthoritativeBlockedReceipt(){available();when(credentials.find(tenant,profileId,CredentialProfileRepository.Lock.SHARE)).thenThrow(new IllegalStateException("database unavailable"));assertThrows(IllegalStateException.class,()->authority.inspect(candidate(),selection));}
     @Test void productionAdapterCannotInstallWithoutTheMissingAuthorities(){assertEquals("PROVISIONING_AUTHORITY_UNAVAILABLE",assertThrows(DomainException.class,()->authority.install(candidate(),selection,null)).getCode());verifyNoInteractions(sensors,credentials);}
+    @org.junit.jupiter.api.Test void knownIncompleteAuthorityDoesNotPoisonReceiptTransaction() throws Exception {
+        var source=new org.springframework.transaction.annotation.AnnotationTransactionAttributeSource();
+        var method=ExistingSourceProvisioningAuthority.class.getMethod("inspect",OnboardingCandidate.class,ProvisioningAuthority.Selection.class);
+        var rule=source.getTransactionAttribute(method,ExistingSourceProvisioningAuthority.class);
+        org.junit.jupiter.api.Assertions.assertNotNull(rule);
+        org.junit.jupiter.api.Assertions.assertFalse(rule.rollbackOn(new ProvisioningAuthority.Blocked(java.util.List.of(ProvisioningAuthority.Requirement.ENTITLEMENT))));
+        org.junit.jupiter.api.Assertions.assertTrue(rule.rollbackOn(new IllegalStateException("database failure")));
+        org.junit.jupiter.api.Assertions.assertEquals(org.springframework.transaction.TransactionDefinition.PROPAGATION_MANDATORY,rule.getPropagationBehavior());
+    }
 }

@@ -22,7 +22,7 @@ public class ExistingSourceProvisioningAuthority implements ProvisioningAuthorit
     public ExistingSourceProvisioningAuthority(SensorControlRepository sensors,CredentialProfileRepository credentials){this.sensors=sensors;this.credentials=credentials;}
 
     @Override
-    @Transactional(value="transactionManager",propagation=Propagation.MANDATORY)
+    @Transactional(value="transactionManager",propagation=Propagation.MANDATORY,noRollbackFor=ProvisioningAuthority.Blocked.class)
     public Reservation inspect(OnboardingCandidate candidate,Selection selection) {
         // Parent activation holds tenant/candidate first. Existing Sensor then profile SHARE
         // locks preserve canonical credential-writer ordering; no network or decryption occurs.
