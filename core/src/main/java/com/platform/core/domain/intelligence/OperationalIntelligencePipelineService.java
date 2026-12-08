@@ -36,10 +36,13 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Governed end-to-end Operational Intelligence pipeline coordinator:
@@ -56,6 +59,8 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
 
     private static final Logger log = LoggerFactory.getLogger(OperationalIntelligencePipelineService.class);
     private static final int MAX_PENDING_DIRTY_TENANTS = 1024;
+    private static final int MAX_OVERFLOW_TENANTS = 256;
+    private static final int MAX_DRAIN_EXECUTOR_QUEUE = 4;
 
     private final TenantService tenants;
     private final OperationalIntelligencePipelineRepository pipelineRepo;
@@ -75,8 +80,10 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
     private final Clock clock;
 
     private final ConcurrentHashMap<UUID, Instant> pendingTelemetryTenants = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<UUID, Instant> overflowTelemetryTenants = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Instant> lastTelemetryRunByTenant = new ConcurrentHashMap<>();
     private final AtomicBoolean asyncDrainScheduled = new AtomicBoolean(false);
+    private final AtomicLong droppedOverflowEvents = new AtomicLong(0);
     private final ExecutorService asyncExecutor;
 
     @Autowired
@@ -104,11 +111,19 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
                 Duration.ofSeconds(Math.max(15L, leaseSeconds)),
                 Duration.ofSeconds(Math.max(0L, telemetryCooldownSeconds)),
                 Clock.systemUTC(),
-                Executors.newSingleThreadExecutor(r -> {
-                    Thread t = new Thread(r, "op-intel-telemetry-trigger");
-                    t.setDaemon(true);
-                    return t;
-                })
+                new ThreadPoolExecutor(
+                        1,
+                        1,
+                        0L,
+                        TimeUnit.SECONDS,
+                        new ArrayBlockingQueue<>(MAX_DRAIN_EXECUTOR_QUEUE),
+                        r -> {
+                            Thread t = new Thread(r, "op-intel-telemetry-trigger");
+                            t.setDaemon(true);
+                            return t;
+                        },
+                        new ThreadPoolExecutor.DiscardPolicy()
+                )
         );
     }
 
@@ -162,19 +177,13 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
         if (pendingTelemetryTenants.size() < MAX_PENDING_DIRTY_TENANTS
                 || pendingTelemetryTenants.containsKey(tenantId)) {
             pendingTelemetryTenants.merge(tenantId, ts, (a, b) -> a.isAfter(b) ? a : b);
-        } else if (asyncExecutor != null) {
-            // Queue is full: durably mark last_telemetry_at asynchronously so listCandidateTenants catches up deterministically.
-            try {
-                Instant now = Instant.now(clock);
-                asyncExecutor.submit(() -> {
-                    try {
-                        pipelineRepo.recordTelemetryArrival(tenantId, ts, now);
-                    } catch (RuntimeException ex) {
-                        log.warn("Overflow telemetry durable mark failed tenant={} failureClass={}",
-                                tenantId, ex.getClass().getSimpleName());
-                    }
-                });
-            } catch (RuntimeException ignored) {
+        } else if (overflowTelemetryTenants.size() < MAX_OVERFLOW_TENANTS
+                || overflowTelemetryTenants.containsKey(tenantId)) {
+            overflowTelemetryTenants.merge(tenantId, ts, (a, b) -> a.isAfter(b) ? a : b);
+        } else {
+            long dropped = droppedOverflowEvents.incrementAndGet();
+            if (dropped == 1 || dropped % 100 == 0) {
+                log.warn("Operational intelligence bounded telemetry buffer saturated droppedOverflowEvents={}", dropped);
             }
         }
         if (asyncExecutor != null && asyncDrainScheduled.compareAndSet(false, true)) {
@@ -190,6 +199,10 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
                 asyncDrainScheduled.set(false);
             }
         }
+    }
+
+    public long getDroppedOverflowEvents() {
+        return droppedOverflowEvents.get();
     }
 
     /**
@@ -223,6 +236,22 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
     public List<PipelineCycleResult> drainTelemetryTriggers() {
         List<PipelineCycleResult> results = new ArrayList<>();
         Instant now = Instant.now(clock);
+        int overflowRecorded = 0;
+        for (Map.Entry<UUID, Instant> entry : overflowTelemetryTenants.entrySet()) {
+            if (overflowRecorded >= maxTenantsPerTick) {
+                break;
+            }
+            UUID tenantId = entry.getKey();
+            if (overflowTelemetryTenants.remove(tenantId, entry.getValue())) {
+                try {
+                    pipelineRepo.recordTelemetryArrival(tenantId, entry.getValue(), now);
+                    overflowRecorded++;
+                } catch (RuntimeException ex) {
+                    log.warn("Overflow telemetry durable mark failed tenant={} failureClass={}",
+                            tenantId, ex.getClass().getSimpleName());
+                }
+            }
+        }
         List<Map.Entry<UUID, Instant>> batch = new ArrayList<>();
         for (Map.Entry<UUID, Instant> entry : pendingTelemetryTenants.entrySet()) {
             if (batch.size() >= maxTenantsPerTick) {
@@ -275,6 +304,7 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
         boolean partial = false;
         String errorCode = null;
         String finalStatus = "SUCCEEDED";
+        boolean finalized = false;
 
         try {
             // 1. Bounded policy evaluation -> alert_current + evidence_ref + alert_lifecycle_event
@@ -283,9 +313,13 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             policiesEvaluated = evalSummary.policiesEvaluated();
             alertsTouched = evalSummary.alertsCreated() + evalSummary.alertsUpdated() + evalSummary.alertsResolved();
 
+            verifyActiveLeaseOrFail(tenantId, leaseClaimId, "correlation");
+
             // 2. Deterministic correlation -> deduplicated incidents
             List<Incident> correlated = incidentCorrelation.correlateOpenAlerts(tenantId, "op-intel-scheduler");
             incidentsTouched = correlated.size();
+
+            verifyActiveLeaseOrFail(tenantId, leaseClaimId, "rca");
 
             // 3. Deterministic RCA for newly correlated or open/inconclusive incidents (idempotent on evidence hash)
             Set<UUID> rcaCandidateIncidents = new LinkedHashSet<>();
@@ -312,6 +346,8 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
                 partial = true;
             }
 
+            verifyActiveLeaseOrFail(tenantId, leaseClaimId, "reporting");
+
             // 5. Execute due scheduled report obligations idempotently
             for (ReportObligation ob : reportRepo.listObligations(tenantId, PageResult.MAX_LIMIT, 0L)) {
                 if (!"ACTIVE".equals(ob.state())) {
@@ -331,6 +367,15 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
                 finalStatus = "PARTIAL";
                 errorCode = health.dataQuality().reason();
             }
+            Instant finishedAt = Instant.now(clock);
+            int updatedRows = pipelineRepo.completeCycle(
+                    tenantId, leaseClaimId, finishedAt, finalStatus, errorCode,
+                    policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated, reportsExecuted);
+            finalized = true;
+            if (updatedRows == 0) {
+                throw new DomainException("STALE_LEASE_LOST",
+                        "Operational intelligence cycle lost lease before completion commit");
+            }
             return new PipelineCycleResult(
                     tenantId, finalStatus, policiesEvaluated, alertsTouched,
                     incidentsTouched, rcaEvaluated, reportsExecuted, now);
@@ -343,9 +388,19 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             errorCode = ex.getClass().getSimpleName();
             throw ex;
         } finally {
-            pipelineRepo.completeCycle(
-                    tenantId, leaseClaimId, Instant.now(clock), finalStatus, errorCode,
-                    policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated, reportsExecuted);
+            if (!finalized) {
+                pipelineRepo.completeCycle(
+                        tenantId, leaseClaimId, Instant.now(clock), finalStatus, errorCode,
+                        policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated, reportsExecuted);
+            }
+        }
+    }
+
+    private void verifyActiveLeaseOrFail(UUID tenantId, String leaseClaimId, String stage) {
+        Instant checkNow = Instant.now(clock);
+        if (!pipelineRepo.renewOrVerifyLease(tenantId, leaseClaimId, checkNow, checkNow.plus(leaseDuration))) {
+            throw new DomainException("STALE_LEASE_LOST",
+                    "Operational intelligence cycle lost active lease before stage " + stage);
         }
     }
 

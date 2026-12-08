@@ -1,11 +1,18 @@
 package com.platform.core.domain.reporting;
 
+import java.awt.Color;
+import java.awt.Graphics2D;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.zip.DeflaterOutputStream;
+import javax.imageio.ImageIO;
 
 /**
  * Deterministic PDF 1.4 and RFC-4180 CSV renderer for operational intelligence reports.
@@ -20,18 +27,65 @@ import java.util.Locale;
  */
 public final class ReportRenderer {
 
+    private static final int LOGO_WIDTH = 72;
+    private static final int LOGO_HEIGHT = 56;
+    private static final String DEFAULT_LOGO_RESOURCE = "brand/amrud_blk.png";
+    private static final byte[] LOGO_IMAGE_RGB_FLATE = loadDeflatedLogoRgb();
+
     private ReportRenderer() {
     }
 
-    private static final java.util.regex.Pattern LICENSED_BRAND_PATTERN =
-            java.util.regex.Pattern.compile("^(?:tenant|msp|licensed):([A-Za-z0-9][A-Za-z0-9 ._-]{0,47})$");
+    private static byte[] loadDeflatedLogoRgb() {
+        try (InputStream in = ReportRenderer.class.getClassLoader().getResourceAsStream(DEFAULT_LOGO_RESOURCE)) {
+            if (in == null) {
+                return null;
+            }
+            BufferedImage source = ImageIO.read(in);
+            if (source == null) {
+                return null;
+            }
+            BufferedImage scaled = new BufferedImage(LOGO_WIDTH, LOGO_HEIGHT, BufferedImage.TYPE_INT_RGB);
+            Graphics2D g = scaled.createGraphics();
+            try {
+                g.setColor(Color.WHITE);
+                g.fillRect(0, 0, LOGO_WIDTH, LOGO_HEIGHT);
+                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BICUBIC);
+                g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+                g.drawImage(source, 0, 0, LOGO_WIDTH, LOGO_HEIGHT, null);
+            } finally {
+                g.dispose();
+            }
+            byte[] rgb = new byte[LOGO_WIDTH * LOGO_HEIGHT * 3];
+            int idx = 0;
+            for (int y = 0; y < LOGO_HEIGHT; y++) {
+                for (int x = 0; x < LOGO_WIDTH; x++) {
+                    int argb = scaled.getRGB(x, y);
+                    rgb[idx++] = (byte) ((argb >> 16) & 0xFF);
+                    rgb[idx++] = (byte) ((argb >> 8) & 0xFF);
+                    rgb[idx++] = (byte) (argb & 0xFF);
+                }
+            }
+            ByteArrayOutputStream deflated = new ByteArrayOutputStream();
+            try (DeflaterOutputStream dos = new DeflaterOutputStream(deflated)) {
+                dos.write(rgb);
+            }
+            return deflated.toByteArray();
+        } catch (Exception | LinkageError ex) {
+            return null;
+        }
+    }
 
     /**
-     * Validates and resolves commercial PDF branding without allowing arbitrary free-text white-labeling.
-     * Allowed inputs: null/blank/"amrudai"/"default"/"commercial-default" (resolves to "AmrudAi"),
-     * or licensed refs matching {@code (tenant|msp|licensed):<name>}.
+     * Resolves governed commercial branding through central white-label entitlement rules.
+     * Absent an explicitly entitled tenant/MSP white-label override, only default governed AmrudAi
+     * commercial branding is permitted (never treat arbitrary {@code tenant:/msp:/licensed:} strings
+     * as self-asserted license proof).
      */
     public static String validateAndResolveBrandName(String brandingRef) {
+        return validateAndResolveBrandName(brandingRef, null);
+    }
+
+    public static String validateAndResolveBrandName(String brandingRef, String entitledWhiteLabelBrand) {
         if (brandingRef == null || brandingRef.isBlank()) {
             return "AmrudAi";
         }
@@ -41,12 +95,17 @@ public final class ReportRenderer {
                 || "commercial-default".equalsIgnoreCase(trimmed)) {
             return "AmrudAi";
         }
-        java.util.regex.Matcher matcher = LICENSED_BRAND_PATTERN.matcher(trimmed);
-        if (matcher.matches()) {
-            return matcher.group(1).trim();
+        if (entitledWhiteLabelBrand != null && !entitledWhiteLabelBrand.isBlank()) {
+            String cleanEntitled = entitledWhiteLabelBrand.trim();
+            if (cleanEntitled.equals(trimmed)
+                    || ("licensed:" + cleanEntitled).equals(trimmed)
+                    || ("tenant:" + cleanEntitled).equals(trimmed)
+                    || ("msp:" + cleanEntitled).equals(trimmed)) {
+                return cleanEntitled;
+            }
         }
         throw new IllegalArgumentException(
-                "Unsupported brandingRef '" + trimmed + "'; use default AmrudAi or governed tenant:/msp:/licensed: prefix");
+                "Unauthorized or unentitled brandingRef '" + trimmed + "'; tenant has no active white-label license");
     }
 
     public static RenderedReport render(
@@ -133,13 +192,14 @@ public final class ReportRenderer {
         int rowsPerPage = 28;
         int totalPages = Math.max(1, (int) Math.ceil(safeRows.size() / (double) rowsPerPage));
 
+        boolean hasLogoImage = LOGO_IMAGE_RGB_FLATE != null;
         List<String> pageStreams = new ArrayList<>(totalPages);
         for (int p = 0; p < totalPages; p++) {
             int start = p * rowsPerPage;
             int end = Math.min(safeRows.size(), start + rowsPerPage);
             pageStreams.add(buildPageContent(
                     brandName, reportTitle, reportType, tenantId, generatedAtIso,
-                    qualityBanner, safeRows.subList(start, end), p + 1, totalPages));
+                    qualityBanner, safeRows.subList(start, end), p + 1, totalPages, hasLogoImage));
         }
 
         // Object layout:
@@ -147,8 +207,10 @@ public final class ReportRenderer {
         // 2: Pages
         // 3: Font Helvetica
         // 4: Font Helvetica-Bold
-        // For each page i (0..N-1): Page obj = 5 + 2*i, Content obj = 6 + 2*i
-        int objCount = 4 + totalPages * 2;
+        // 5 (optional): Governed AmrudAi Image XObject /Im1
+        // For each page i (0..N-1): Page obj = firstPageObj + 2*i, Content obj = Page obj + 1
+        int firstPageObj = hasLogoImage ? 6 : 5;
+        int objCount = (firstPageObj - 1) + totalPages * 2;
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         List<Integer> offsets = new ArrayList<>(objCount + 1);
         offsets.add(0);
@@ -166,7 +228,7 @@ public final class ReportRenderer {
             if (p > 0) {
                 kids.append(' ');
             }
-            kids.append(5 + 2 * p).append(" 0 R");
+            kids.append(firstPageObj + 2 * p).append(" 0 R");
         }
         writeAscii(out, "2 0 obj\n<< /Type /Pages /Kids [" + kids + "] /Count " + totalPages + " >>\nendobj\n");
 
@@ -176,14 +238,26 @@ public final class ReportRenderer {
         offsets.add(out.size());
         writeAscii(out, "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n");
 
+        // 5: Governed Commercial Logo Image XObject (brand/amrud_blk.png)
+        if (hasLogoImage) {
+            offsets.add(out.size());
+            writeAscii(out, "5 0 obj\n<< /Type /XObject /Subtype /Image /Width " + LOGO_WIDTH
+                    + " /Height " + LOGO_HEIGHT + " /ColorSpace /DeviceRGB /BitsPerComponent 8"
+                    + " /Filter /FlateDecode /Length " + LOGO_IMAGE_RGB_FLATE.length + " >>\nstream\n");
+            out.writeBytes(LOGO_IMAGE_RGB_FLATE);
+            writeAscii(out, "\nendstream\nendobj\n");
+        }
+
+        String xObjectRes = hasLogoImage ? " /XObject << /Im1 5 0 R >>" : "";
         for (int p = 0; p < totalPages; p++) {
-            int pageObj = 5 + 2 * p;
+            int pageObj = firstPageObj + 2 * p;
             int contentObj = pageObj + 1;
             byte[] streamBytes = pageStreams.get(p).getBytes(StandardCharsets.US_ASCII);
 
             offsets.add(out.size());
             writeAscii(out, pageObj + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-                    + "/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents " + contentObj + " 0 R >>\nendobj\n");
+                    + "/Resources << /Font << /F1 3 0 R /F2 4 0 R >>" + xObjectRes
+                    + " >> /Contents " + contentObj + " 0 R >>\nendobj\n");
 
             offsets.add(out.size());
             writeAscii(out, contentObj + " 0 obj\n<< /Length " + streamBytes.length + " >>\nstream\n");
@@ -210,14 +284,21 @@ public final class ReportRenderer {
             String qualityBanner,
             List<ReportRow> pageRows,
             int pageNo,
-            int totalPages
+            int totalPages,
+            boolean hasLogoImage
     ) {
         StringBuilder sb = new StringBuilder();
-        // Vector commercial logo badge (navy rounded mark + emerald signal arc)
-        sb.append("q\n");
-        sb.append("0.07 0.16 0.30 rg 36 732 28 28 re f\n");
-        sb.append("0.14 0.72 0.56 RG 2 w 42 740 m 47 752 l 53 744 l 59 755 l S\n");
-        sb.append("Q\n");
+        if (hasLogoImage) {
+            sb.append("q\n");
+            sb.append("36 0 0 28 36 732 cm\n");
+            sb.append("/Im1 Do\n");
+            sb.append("Q\n");
+        } else {
+            sb.append("q\n");
+            sb.append("0.07 0.16 0.30 rg 36 732 28 28 re f\n");
+            sb.append("0.14 0.72 0.56 RG 2 w 42 740 m 47 752 l 53 744 l 59 755 l S\n");
+            sb.append("Q\n");
+        }
 
         // Brand & title text
         drawText(sb, "F2", 14, 72, 748, brandName + " | Operational Intelligence Report");

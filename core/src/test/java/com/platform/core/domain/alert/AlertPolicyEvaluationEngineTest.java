@@ -90,6 +90,7 @@ class AlertPolicyEvaluationEngineTest {
         );
         assertEquals(TriState.UNKNOWN, decision.outcome());
         assertEquals("MONITORING_DEGRADED", decision.semanticState());
+        assertEquals("WARNING", decision.severity());
         assertEquals("LOW", decision.confidence());
         assertFalse("DOWN".equalsIgnoreCase(decision.semanticState()));
     }

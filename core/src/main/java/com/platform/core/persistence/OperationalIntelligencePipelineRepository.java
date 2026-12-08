@@ -112,7 +112,25 @@ public class OperationalIntelligencePipelineRepository {
                         .addValue("now", JdbcTime.ts(now)));
     }
 
-    public void completeCycle(
+    public boolean renewOrVerifyLease(UUID tenantId, String leaseClaimId, Instant now, Instant leaseExpiresAt) {
+        int rows = jdbc.update("""
+                UPDATE platform.op_intel_schedule_state
+                   SET lease_expires_at = :leaseExpiresAt,
+                       updated_at = :now
+                 WHERE tenant_id = :tenantId
+                   AND lease_owner = :leaseOwner
+                   AND lease_expires_at IS NOT NULL
+                   AND lease_expires_at >= :now
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("leaseOwner", leaseClaimId)
+                        .addValue("leaseExpiresAt", JdbcTime.ts(leaseExpiresAt))
+                        .addValue("now", JdbcTime.ts(now)));
+        return rows > 0;
+    }
+
+    public int completeCycle(
             UUID tenantId,
             String leaseClaimId,
             Instant now,
@@ -124,7 +142,7 @@ public class OperationalIntelligencePipelineRepository {
             int rcaEvaluated,
             int reportsExecuted
     ) {
-        jdbc.update("""
+        return jdbc.update("""
                 UPDATE platform.op_intel_schedule_state
                    SET last_run_at = :now,
                        last_status = :status,

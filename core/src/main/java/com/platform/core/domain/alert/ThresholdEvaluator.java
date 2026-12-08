@@ -61,7 +61,7 @@ public final class ThresholdEvaluator {
             return new EvaluationDecision(
                     TriState.UNKNOWN,
                     "MONITORING_DEGRADED",
-                    severityMapping.onTrue(),
+                    "WARNING",
                     "LOW",
                     null,
                     "Collector health is " + collector.status() + " (" + collector.reason() + "); blocking target assertion",

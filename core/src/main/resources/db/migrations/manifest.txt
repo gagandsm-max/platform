@@ -25,3 +25,5 @@ V023__alert_current_read_foundation.sql|MIG-PLAN-004 bounded alert_current read 
 V028__alert_policy_and_suppression.sql|MIG-PLAN-003 alert policy/version/eval state, maintenance window, suppression rule, mute, evidence_ref
 V029__alert_lifecycle_incident_and_rca.sql|MIG-PLAN-004 alert_lifecycle_event, incident, incident_alert_link, incident_event, rca_investigation/revision/feedback
 V030__topology_dependency_and_reporting.sql|MIG-PLAN-007 + operational topology/service impact graph and PDF/CSV reporting definitions/obligations/runs/artifacts
+# V031-V032 reserved and owned by Codex backend lane (sensor poll execution leases, discovery execution leases)
+V033__op_intel_schedule_state.sql|Operational intelligence automatic evaluation scheduler durable lease and status state

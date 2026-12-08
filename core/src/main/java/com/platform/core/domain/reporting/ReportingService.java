@@ -557,12 +557,35 @@ public class ReportingService {
                 : (healthSummary != null ? healthSummary.dataQuality().coverage() : "UNKNOWN");
 
         if (includeAll || "HEALTH_SUMMARY".equals(type)) {
-            rows.add(new ReportRow("HEALTH", "Scope Semantic State", healthSummary.scopeId(),
-                    healthSummary.semanticState(), healthSummary.semanticState(),
-                    healthSummary.dataQuality().coverage(), healthSummary.dataQuality().reason()));
-            for (Map.Entry<String, Long> e : healthSummary.countsByState().entrySet()) {
-                rows.add(new ReportRow("HEALTH", "State Count: " + e.getKey(), healthSummary.scopeId(),
-                        String.valueOf(e.getValue()), e.getKey(), healthSummary.dataQuality().coverage(), ""));
+            String summaryState = healthSummary.semanticState();
+            Map<String, Long> summaryCounts = healthSummary.countsByState();
+            String summaryScope = healthSummary.scopeId();
+            String summaryCoverage = healthSummary.dataQuality().coverage();
+            String summaryReason = healthSummary.dataQuality().reason();
+            if (domain != null && !domain.isBlank()) {
+                Map<String, Long> domainCounts = new LinkedHashMap<>();
+                String worstDomainState = "NO_DATA";
+                int worstRank = -1;
+                for (HealthGridItemDto item : healthGridItems) {
+                    String st = item.semanticState() == null ? "UNKNOWN" : item.semanticState();
+                    domainCounts.merge(st, 1L, Long::sum);
+                    int r = semanticStateRank(st);
+                    if (r > worstRank) {
+                        worstRank = r;
+                        worstDomainState = st;
+                    }
+                }
+                summaryState = worstDomainState;
+                summaryCounts = domainCounts;
+                summaryScope = healthSummary.scopeId() + ":domain=" + domain.trim();
+                summaryCoverage = dataTruncated ? "PARTIAL" : gridCoverage;
+                summaryReason = dataTruncated ? "BOUNDED_DOMAIN_GRID_CAP" : "DOMAIN_SCOPED_FROM_GRID";
+            }
+            rows.add(new ReportRow("HEALTH", "Scope Semantic State", summaryScope,
+                    summaryState, summaryState, summaryCoverage, summaryReason));
+            for (Map.Entry<String, Long> e : summaryCounts.entrySet()) {
+                rows.add(new ReportRow("HEALTH", "State Count: " + e.getKey(), summaryScope,
+                        String.valueOf(e.getValue()), e.getKey(), summaryCoverage, ""));
             }
             for (HealthGridItemDto item : healthGridItems) {
                 rows.add(new ReportRow("HEALTH_ENTITY", item.name(), item.id(),
@@ -633,15 +656,19 @@ public class ReportingService {
             String availPct = measured == 0
                     ? "UNEVALUATED"
                     : String.format(Locale.ROOT, "%.2f%%", (available * 100.0) / measured);
-            if (measured == 0 || unevaluated > 0) {
+            boolean requestedHistoricalWindow = periodStart != null || periodEnd != null;
+            if (measured == 0 || unevaluated > 0 || requestedHistoricalWindow) {
                 partial = true;
             }
+            String modeNote = requestedHistoricalWindow ? ",evidence_mode=CURRENT_SNAPSHOT_ONLY" : "";
             rows.add(new ReportRow("AVAILABILITY", "Evaluated Entity Availability", tenantId.toString(),
                     availPct, measured == 0 ? "UNEVALUATED" : "MEASURED",
                     "measured=" + measured + "/" + total + ",unevaluated=" + unevaluated,
-                    "available=" + available + ",degraded=" + degraded + ",down=" + unavailable));
+                    "available=" + available + ",degraded=" + degraded + ",down=" + unavailable + modeNote));
             quality.put("availabilityMeasuredEntities", measured);
             quality.put("availabilityUnevaluatedEntities", unevaluated);
+            quality.put("availabilityEvidenceMode",
+                    requestedHistoricalWindow ? "CURRENT_SNAPSHOT_ONLY" : "CURRENT_SNAPSHOT");
         }
 
         List<AlertCurrent> allAlerts = List.of();
@@ -770,33 +797,35 @@ public class ReportingService {
                 dataTruncated = true;
                 partial = true;
             }
-            boolean allowUnfilteredRcaFallback = !hasScopeFilter && scopedIncidentIds.isEmpty();
             List<RcaInvestigation> investigations = fetchedInvestigations.stream()
-                    .filter(inv -> allowUnfilteredRcaFallback
-                            || scopedIncidentIds.contains(inv.incidentId()))
+                    .filter(inv -> scopedIncidentIds.contains(inv.incidentId())
+                            && (inv.createdAt() == null || !inv.createdAt().isAfter(to)))
                     .toList();
             int concluded = 0;
             int inconclusive = 0;
             for (RcaInvestigation inv : investigations) {
                 List<RcaRevision> revs = rcaRepo.listRevisions(tenantId, inv.rcaId());
-                if (revs.isEmpty()) {
+                RcaRevision asOfRev = revs.stream()
+                        .filter(r -> r.createdAt() == null || !r.createdAt().isAfter(to))
+                        .findFirst()
+                        .orElse(null);
+                if (asOfRev == null) {
                     continue;
                 }
-                RcaRevision latest = revs.get(0);
-                if ("CONCLUDED".equals(latest.outcome())) {
+                if ("CONCLUDED".equals(asOfRev.outcome())) {
                     concluded++;
                 } else {
                     inconclusive++;
                 }
-                String causeSummary = latest.likelyCause() != null && latest.likelyCause().get("entityId") != null
-                        ? String.valueOf(latest.likelyCause().get("entityId"))
+                String causeSummary = asOfRev.likelyCause() != null && asOfRev.likelyCause().get("entityId") != null
+                        ? String.valueOf(asOfRev.likelyCause().get("entityId"))
                         : "NONE";
                 rows.add(new ReportRow("RCA", "Incident " + inv.incidentId(), inv.rcaId().toString(),
-                        "rev=" + latest.revisionNo() + ",cause=" + causeSummary,
-                        latest.outcome(), "confidence=" + latest.confidence(),
-                        "supporting=" + latest.supportingRefs().size()
-                                + ",contradicting=" + latest.contradictingRefs().size()
-                                + ",missing=" + latest.missingRefs().size()));
+                        "rev=" + asOfRev.revisionNo() + ",cause=" + causeSummary,
+                        asOfRev.outcome(), "confidence=" + asOfRev.confidence(),
+                        "supporting=" + asOfRev.supportingRefs().size()
+                                + ",contradicting=" + asOfRev.contradictingRefs().size()
+                                + ",missing=" + asOfRev.missingRefs().size()));
             }
             rows.add(new ReportRow("RCA_SUMMARY", "RCA Investigations", tenantId.toString(),
                     String.valueOf(investigations.size()), "OBSERVED",
@@ -880,6 +909,24 @@ public class ReportingService {
                 + (healthSummary != null ? ", coverage=" + healthSummary.dataQuality().coverage()
                 + ", reason=" + healthSummary.dataQuality().reason() : "");
         return new ComputedReportData(boundedRows, partial, quality, qualityBanner);
+    }
+
+    private static int semanticStateRank(String state) {
+        if (state == null) {
+            return 0;
+        }
+        return switch (state) {
+            case HealthQueryService.SEMANTIC_DOWN -> 90;
+            case HealthQueryService.SEMANTIC_SLA_DEGRADED -> 80;
+            case HealthQueryService.SEMANTIC_DEGRADED -> 70;
+            case HealthQueryService.SEMANTIC_REDUNDANCY_LOST -> 60;
+            case HealthQueryService.SEMANTIC_MONITORING_DEGRADED -> 50;
+            case HealthQueryService.SEMANTIC_STALE -> 40;
+            case HealthQueryService.SEMANTIC_UNKNOWN -> 30;
+            case HealthQueryService.SEMANTIC_EXPECTED_STATE -> 20;
+            case HealthQueryService.SEMANTIC_UP -> 10;
+            default -> 0;
+        };
     }
 
     private static String validateBranding(String brandingRef) {

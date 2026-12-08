@@ -149,6 +149,8 @@ class ReportingServiceAndRendererTest {
         String pdfText = new String(exec.artifact().payloadBytes(), StandardCharsets.US_ASCII);
         assertTrue(pdfText.startsWith("%PDF-1.4"));
         assertTrue(pdfText.contains("AmrudAi | Operational Intelligence Report"));
+        assertTrue(pdfText.contains("/Subtype /Image"));
+        assertTrue(pdfText.contains("/Im1 Do"));
         assertTrue(pdfText.contains("%%EOF"));
         verify(reportRepo).insertRun(any());
         verify(reportRepo).insertArtifact(any());
@@ -157,7 +159,7 @@ class ReportingServiceAndRendererTest {
     @Test
     void availabilityAndResponseNeverFabricateWhenNoDataOrZeroCohort() {
         ReportDefinition def = service.createDefinition(
-                TENANT, "Availability CSV", "AVAILABILITY", Map.of(), Map.of(), "CSV", "licensed:CustomBrand");
+                TENANT, "Availability CSV", "AVAILABILITY", Map.of(), Map.of(), "CSV", null);
         when(reportRepo.findDefinition(TENANT, def.reportDefId())).thenReturn(Optional.of(def));
 
         when(healthQueries.summary(eq(TENANT), any(), any(), any(), any(), any()))
@@ -180,10 +182,12 @@ class ReportingServiceAndRendererTest {
         assertEquals("CSV", exec.artifact().format());
         assertEquals(0, exec.run().quality().get("availabilityMeasuredEntities"));
         assertEquals(2, exec.run().quality().get("availabilityUnevaluatedEntities"));
+        assertEquals("CURRENT_SNAPSHOT_ONLY", exec.run().quality().get("availabilityEvidenceMode"));
 
         String csv = new String(exec.artifact().payloadBytes(), StandardCharsets.UTF_8);
         assertTrue(csv.startsWith("section,item,scope,value,status,quality_or_coverage,detail"));
         assertTrue(csv.contains("UNEVALUATED"));
+        assertTrue(csv.contains("evidence_mode=CURRENT_SNAPSHOT_ONLY"));
         assertFalse(csv.contains("AmrudAi")); // CSV contains tabular data only, no branding fluff
         assertFalse(csv.contains("100.00%"));
     }
@@ -277,6 +281,10 @@ class ReportingServiceAndRendererTest {
                 () -> service.createDefinition(TENANT, "Spoofed", "HEALTH_SUMMARY",
                         Map.of(), Map.of(), "PDF", "UnlicensedBankBrand"));
         assertEquals("VALIDATION_FAILED", badBrand.getCode());
+        DomainException unentitledPrefix = assertThrows(DomainException.class,
+                () -> service.createDefinition(TENANT, "Self-Asserted White-Label", "HEALTH_SUMMARY",
+                        Map.of(), Map.of(), "PDF", "licensed:CustomBrand"));
+        assertEquals("VALIDATION_FAILED", unentitledPrefix.getCode());
 
         UUID siteA = UUID.randomUUID();
         ReportDefinition scopedDef = service.createDefinition(
@@ -320,5 +328,23 @@ class ReportingServiceAndRendererTest {
         assertTrue(csv.contains("'+1"));
         assertTrue(csv.contains("'@cmd"));
         assertTrue(csv.contains(",-5.25%,"));
+
+        // OI3-RPT-02: zero-incident window must NOT fall back to older tenant RCA investigations
+        ReportDefinition rcaDef = service.createDefinition(
+                TENANT, "RCA Window", "RCA_EVIDENCE", Map.of(), Map.of(), "PDF", null);
+        when(reportRepo.findDefinition(TENANT, rcaDef.reportDefId())).thenReturn(Optional.of(rcaDef));
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), anyInt(), eq(0L)))
+                .thenReturn(List.of());
+        when(incidentRepo.listByTenant(eq(TENANT), any(), any(), any(), anyInt(), eq(0L)))
+                .thenReturn(List.of(new Incident(UUID.randomUUID(), TENANT, "root:old", "Old Incident",
+                        "CLOSED", "P2", null, Map.of(), "CONCLUDED", "HIGH",
+                        NOW.minusSeconds(10_000), NOW.minusSeconds(9_000), null, null, 1L,
+                        NOW.minusSeconds(10_000), NOW.minusSeconds(9_000))));
+        when(rcaRepo.listInvestigations(eq(TENANT), anyInt()))
+                .thenReturn(List.of(new RcaInvestigation(UUID.randomUUID(), TENANT, UUID.randomUUID(),
+                        "CONCLUDED", NOW.minusSeconds(9_500), null, 1L, NOW.minusSeconds(9_500))));
+        ReportingService.ReportRunExecution emptyRcaWindow = service.executeRun(
+                TENANT, rcaDef.reportDefId(), 1, NOW.minusSeconds(3600), NOW, null, null, null, "alice");
+        assertEquals(0, emptyRcaWindow.run().quality().get("rcaInvestigationCount"));
     }
 }

@@ -102,6 +102,10 @@ class OperationalIntelligencePipelineTest {
     void telemetryArrivalDrivesEndToEndEvaluationCorrelationRcaAndScheduledReporting() throws Exception {
         doNothing().when(tenants).requireExists(TENANT_A);
         when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
+        when(pipelineRepo.renewOrVerifyLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
+        when(pipelineRepo.completeCycle(
+                eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"),
+                eq(NOW), eq("SUCCEEDED"), eq(null), eq(1), eq(1), eq(1), eq(1), eq(1))).thenReturn(1);
 
         AlertCurrent alert = new AlertCurrent(
                 ALERT_1, TENANT_A, "policy:" + POLICY_1 + "|entity:" + ENTITY_1, ENTITY_1, POLICY_1, 1,
@@ -191,6 +195,10 @@ class OperationalIntelligencePipelineTest {
     void failedCycleStillReleasesLeaseWithFailureCode() {
         doNothing().when(tenants).requireExists(TENANT_A);
         when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
+        when(pipelineRepo.renewOrVerifyLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
+        when(pipelineRepo.completeCycle(
+                eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"),
+                eq(NOW), eq("SUCCEEDED"), eq(null), eq(1), eq(1), eq(1), eq(1), eq(1))).thenReturn(1);
         doThrow(new DomainException("ALERT_STORE_UNAVAILABLE", "ClickHouse down"))
                 .when(alertGeneration).evaluateTenantPolicies(TENANT_A, NOW, "op-intel-scheduler", 50, true);
 
@@ -203,6 +211,44 @@ class OperationalIntelligencePipelineTest {
         assertNotNull(OperationalIntelligencePipelineService.computeCurrentPlannedBucket(
                 new ReportObligation(OB_1, TENANT_A, DEF_1, "FREQ=HOURLY", "UTC", List.of(), "ARTIFACT_ONLY",
                         "ACTIVE", "alice", 1L, NOW, NOW), NOW));
+    }
+
+    @Test
+    void lostLeaseBeforeCorrelationFailsClosedWithoutExecutingRcaOrReporting() {
+        doNothing().when(tenants).requireExists(TENANT_A);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
+        when(alertGeneration.evaluateTenantPolicies(TENANT_A, NOW, "op-intel-scheduler", 50, false))
+                .thenReturn(new TenantEvaluationSummary(TENANT_A, 1, 0, 0, 0, List.of()));
+        when(pipelineRepo.renewOrVerifyLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(false);
+
+        DomainException ex = assertThrows(DomainException.class, () -> pipeline.runTenantCycle(TENANT_A, true));
+        assertEquals("STALE_LEASE_LOST", ex.getCode());
+        verify(incidentCorrelation, never()).correlateOpenAlerts(any(), any());
+        verify(rcaEngine, never()).evaluateIncidentRca(any(), any(), any());
+        verify(reportingService, never()).executeScheduledOccurrence(any(), any(), any(), any());
+    }
+
+    @Test
+    void boundedOverflowTelemetryBufferCoalescesAndNeverQueuesUnboundedTasks() {
+        List<Runnable> submitted = new java.util.ArrayList<>();
+        ExecutorService recording = new AbstractExecutorService() {
+            @Override public void shutdown() {}
+            @Override public List<Runnable> shutdownNow() { return List.of(); }
+            @Override public boolean isShutdown() { return false; }
+            @Override public boolean isTerminated() { return false; }
+            @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
+            @Override public void execute(Runnable command) { submitted.add(command); }
+        };
+        OperationalIntelligencePipelineService bounded = new OperationalIntelligencePipelineService(
+                tenants, pipelineRepo, alertGeneration, incidentCorrelation, incidentRepo,
+                rcaEngine, healthQueries, reportRepo, reportingService,
+                "core-node-01", 20, 50, 25, Duration.ofSeconds(90), Duration.ofSeconds(10),
+                Clock.fixed(NOW, ZoneOffset.UTC), recording);
+        for (int i = 0; i < 1500; i++) {
+            bounded.onTelemetryPersisted(UUID.randomUUID(), NOW);
+        }
+        assertEquals(1, submitted.size());
+        assertEquals(220L, bounded.getDroppedOverflowEvents());
     }
 
     private static final class DirectExecutorService extends AbstractExecutorService {
