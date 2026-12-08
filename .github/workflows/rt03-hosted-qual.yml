@@ -1,0 +1,136 @@
+name: RT03 Agent Runtime E2E Qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_observer_qualify:
+        description: "Run live Kafka committed-range qualification step before main E2E"
+        type: boolean
+        required: false
+        default: false
+      include_identity_profile:
+        description: "Include Keycloak/identity compose profile in RT03 E2E"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rt03-hosted-qual-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PLATFORM_CI: "1"
+
+jobs:
+  rt03-agent-runtime-e2e:
+    name: RT03 isolated Agent-Sensor-Core-Kafka E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Establish hosted RT03 budget with teardown reserve
+        run: |
+          set -euo pipefail
+          job_ceiling_seconds=$((60 * 60))
+          reserved_teardown_seconds=$((6 * 60))
+          work_budget_seconds=$((job_ceiling_seconds - reserved_teardown_seconds))
+          start_epoch=$(date +%s)
+          {
+            echo "PLATFORM_CI_JOB_START_EPOCH=${start_epoch}"
+            echo "PLATFORM_CI_WORK_CUTOFF_EPOCH=$((start_epoch + work_budget_seconds))"
+            echo "PLATFORM_CI_JOB_DEADLINE_EPOCH=$((start_epoch + job_ceiling_seconds))"
+          } >> "$GITHUB_ENV"
+          echo "RT03 hosted budget: ceiling=${job_ceiling_seconds}s work_cutoff=${work_budget_seconds}s reserved_teardown=${reserved_teardown_seconds}s."
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify exact source provenance
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_EVENT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$CI_EVENT_NAME" != "workflow_dispatch" ]]; then
+            echo "::error::Unsupported trigger event for RT03 hosted qualification: $CI_EVENT_NAME"
+            exit 1
+          fi
+          if [[ ! "$CI_EVENT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Missing or malformed source SHA: $CI_EVENT_SHA"
+            exit 1
+          fi
+          actual_sha=$(git rev-parse --verify 'HEAD^{commit}')
+          if [[ "$actual_sha" != "$CI_EVENT_SHA" ]]; then
+            echo "::error::Checked-out source ($actual_sha) does not match event SHA ($CI_EVENT_SHA)"
+            exit 1
+          fi
+          source_tree=$(git rev-parse --verify 'HEAD^{tree}')
+          source_parents=$(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p' | paste -sd ' ' -)
+          printf 'Qualification=rt03-hosted-workflow-dispatch event_sha=%s source_commit=%s source_tree=%s parents=%s\n' \
+            "$CI_EVENT_SHA" "$actual_sha" "$source_tree" "$source_parents" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install and verify job-local Docker Compose 5.5.0
+        run: |
+          set -euo pipefail
+          plugin_dir="$RUNNER_TEMP/platform-ci-docker-cli/cli-plugins"
+          mkdir -p "$plugin_dir"
+          curl --fail --location --retry 2 --silent --show-error \
+            https://github.com/docker/compose/releases/download/v5.5.0/docker-compose-linux-x86_64 \
+            --output "$plugin_dir/docker-compose"
+          printf '%s  %s\n' c57ab918abd5b05ca7e7d0f275875dd1330a695074f309dc9eab1b49efafcd4b "$plugin_dir/docker-compose" | sha256sum --check --status
+          chmod 0755 "$plugin_dir/docker-compose"
+          export DOCKER_CONFIG="$RUNNER_TEMP/platform-ci-docker-cli"
+          compose_version=$(docker compose version --short)
+          test "$compose_version" = "5.5.0"
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+
+      - name: Record runner baseline capacity and verify offline contracts
+        run: |
+          set -euo pipefail
+          df -h
+          free -m
+          nproc
+          python3 -m unittest tests/agent-runtime-e2e/test_hosted_rt03.py
+          python3 tests/engineering_orchestrator/run_tests.py
+
+      - name: Run isolated RT03 Agent-Sensor-Core-Kafka qualification
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          INCLUDE_OBSERVER_QUALIFY: ${{ inputs.include_observer_qualify }}
+          INCLUDE_IDENTITY_PROFILE: ${{ inputs.include_identity_profile }}
+        run: |
+          set -euo pipefail
+          args=(
+            run
+            --repo-root "$GITHUB_WORKSPACE"
+            --work-dir "$RUNNER_TEMP/rt03-qual"
+            --run-id "$RUN_ID"
+            --run-attempt "$RUN_ATTEMPT"
+          )
+          if [[ "$INCLUDE_OBSERVER_QUALIFY" == "true" ]]; then
+            args+=(--include-observer-qualify)
+          fi
+          if [[ "$INCLUDE_IDENTITY_PROFILE" == "true" ]]; then
+            args+=(--include-identity-profile)
+          fi
+          python3 tests/agent-runtime-e2e/hosted_rt03.py "${args[@]}"
+
+      - name: Verify zero residual RT03 containers, volumes, and networks
+        if: always()
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 tests/agent-runtime-e2e/hosted_rt03.py verify-clean \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT"
+          df -h
