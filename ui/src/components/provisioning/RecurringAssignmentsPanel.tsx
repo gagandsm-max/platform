@@ -9,6 +9,10 @@ import type { EntityRecord } from '../../platform/entity-monitoring';
 import { availabilityFromRead, knownBoundary } from '../../platform/feature-availability';
 import { MetricObservationClientError } from '../../platform/metric-observations';
 import {
+  getPrimaryManagementEndpoint,
+  primaryAssignmentTarget,
+} from '../../platform/management-endpoint-client';
+import {
   RECURRING_BOUNDS,
   RECURRING_SNMP_OPERATIONS,
   RECURRING_SNMP_VERSIONS,
@@ -60,6 +64,16 @@ type EntityName = { readonly state: 'loading' } | { readonly state: 'resolved'; 
 type Outcome = { tone: 'success' | 'error'; title?: string; message: string; technical: string | null; retry?: boolean; reload?: boolean };
 type FormState = { mode: 'add' | 'edit'; key: string | null; form: RowForm; issues: RowIssues };
 type Loaded = { sensorId: string; response: AssignmentsResponseRecord };
+/**
+ * Primary management-endpoint autofill status for the open assignment form.
+ * Addresses come only from GET …/management-endpoints/primary — never invented.
+ */
+type EndpointAutofill =
+  | { readonly state: 'idle' }
+  | { readonly state: 'loading'; readonly entityId: string }
+  | { readonly state: 'filled'; readonly entityId: string; readonly address: string }
+  | { readonly state: 'missing'; readonly entityId: string }
+  | { readonly state: 'unavailable'; readonly entityId: string };
 
 const formatTime = (iso: string): string => {
   const date = new Date(iso);
@@ -95,9 +109,11 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
   const [confirm, setConfirm] = useState<{ kind: 'save' } | { kind: 'switch'; sensorId: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [endpointAutofill, setEndpointAutofill] = useState<EndpointAutofill>({ state: 'idle' });
   const [focusTick, setFocusTick] = useState<{ target: 'outcome' | 'assignments' | 'sensor' | 'form' | 'invalid' | 'confirm' | 'changes'; n: number } | null>(null);
 
   const readAbort = useRef<AbortController | null>(null);
+  const endpointAbort = useRef<AbortController | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const sensorInputRef = useRef<HTMLInputElement>(null);
   const outcomeRef = useRef<HTMLDivElement>(null);
@@ -147,7 +163,10 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
     return () => controller.abort();
   }, [session, tenantId]);
 
-  useEffect(() => () => readAbort.current?.abort(), []);
+  useEffect(() => () => {
+    readAbort.current?.abort();
+    endpointAbort.current?.abort();
+  }, []);
 
   const saved = loaded?.response.assignments ?? [];
   const summary = useMemo(() => replacementSummary(saved, working), [saved, working]);
@@ -240,21 +259,79 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
     void startLoad(target);
   };
 
+  const applyEntitySelection = useCallback((entityId: string, opts: { clearTarget: boolean }) => {
+    const id = entityId.trim().toLowerCase();
+    endpointAbort.current?.abort();
+    if (!id) {
+      setEndpointAutofill({ state: 'idle' });
+      if (opts.clearTarget) setForm((f) => (f ? { ...f, form: { ...f.form, entityId: '', target: '' }, issues: {} } : f));
+      return;
+    }
+    if (opts.clearTarget) {
+      setForm((f) => (f ? { ...f, form: { ...f.form, entityId: id, target: '' }, issues: {} } : f));
+    } else {
+      setForm((f) => (f ? { ...f, form: { ...f.form, entityId: id }, issues: {} } : f));
+    }
+    const controller = new AbortController();
+    endpointAbort.current = controller;
+    setEndpointAutofill({ state: 'loading', entityId: id });
+    void getPrimaryManagementEndpoint(session, tenantId, id, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      if (result.kind === 'ok') {
+        const target = primaryAssignmentTarget(result.endpoint);
+        if (target.kind === 'ready') {
+          if (opts.clearTarget) {
+            setForm((f) => {
+              if (!f || f.form.entityId.toLowerCase() !== id) return f;
+              return {
+                ...f,
+                form: {
+                  ...f.form,
+                  target: target.address,
+                  ...(target.ipVersion && f.form.protocol === 'ICMP' ? { ipVersion: target.ipVersion } : {}),
+                },
+                issues: {},
+              };
+            });
+          }
+          setEndpointAutofill({ state: 'filled', entityId: id, address: target.address });
+          return;
+        }
+        setEndpointAutofill({ state: 'missing', entityId: id });
+        return;
+      }
+      if (result.kind === 'not-found') {
+        setEndpointAutofill({ state: 'missing', entityId: id });
+        return;
+      }
+      setEndpointAutofill({ state: 'unavailable', entityId: id });
+    });
+  }, [session, tenantId]);
+
   const openForm = (mode: 'add' | 'edit', row: WorkingRow | null, trigger: HTMLElement | null, protocol: RecurringProtocol = 'ICMP') => {
     returnFocus.current = trigger;
     setConfirm(null);
     setOutcome(null);
+    endpointAbort.current?.abort();
+    setEndpointAutofill({ state: 'idle' });
+    const nextForm = row ? rowFormFromDraft(row.draft) : newRowForm(protocol, newAssignmentId(protocol, randomId()));
     setForm({
       mode,
       key: row?.key ?? null,
-      form: row ? rowFormFromDraft(row.draft) : newRowForm(protocol, newAssignmentId(protocol, randomId())),
+      form: nextForm,
       issues: {},
     });
+    if (nextForm.entityId.trim()) {
+      // Edit/reopen: keep the saved target; refresh notice from Core without overwriting.
+      applyEntitySelection(nextForm.entityId, { clearTarget: false });
+    }
     if (!search.results && !search.loading) void runSearch('');
     focusLater('form');
   };
 
   const closeForm = () => {
+    endpointAbort.current?.abort();
+    setEndpointAutofill({ state: 'idle' });
     setForm(null);
     returnFocus.current?.focus();
   };
@@ -270,7 +347,13 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
     }
   };
 
-  const updateForm = (patch: Partial<RowForm>) => setForm((f) => (f ? { ...f, form: { ...f.form, ...patch }, issues: {} } : f));
+  const updateForm = (patch: Partial<RowForm>) => {
+    if (Object.prototype.hasOwnProperty.call(patch, 'entityId')) {
+      applyEntitySelection(String(patch.entityId ?? ''), { clearTarget: true });
+      return;
+    }
+    setForm((f) => (f ? { ...f, form: { ...f.form, ...patch }, issues: {} } : f));
+  };
 
   const submitForm = (event: React.FormEvent) => {
     event.preventDefault();
@@ -414,6 +497,21 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
     const entry = names[entityId.toLowerCase()];
     return entry?.state === 'resolved' ? entry.name : `device ${entityId}`;
   };
+  const targetHint = (() => {
+    if (endpointAutofill.state === 'loading') {
+      return 'Reading the device’s primary management address from Core…';
+    }
+    if (endpointAutofill.state === 'filled') {
+      return `Filled from the device’s primary ACTIVE management address (${endpointAutofill.address}). You can change it; Core still checks the exact primary when you save.`;
+    }
+    if (endpointAutofill.state === 'missing') {
+      return 'No primary ACTIVE management address is recorded for this device (or the browser cannot read it yet). Leave the target blank or type it manually; Core still checks the exact primary when you save.';
+    }
+    if (endpointAutofill.state === 'unavailable') {
+      return 'The browser cannot read the management endpoint for this device yet. Leave the target blank or type it manually; Core still checks the exact primary when you save.';
+    }
+    return 'Choose a device to fill the target from its primary ACTIVE management address. Until then, type the address manually; Core checks the exact primary when you save.';
+  })();
 
   return (
     <div className="provisioning__stack" data-testid="provisioning-recurring">
@@ -437,14 +535,22 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
         />
       ) : null}
 
+      {/*
+        CUR-to-CODEX-004 integration obligation: searchable Sensor selection remains blocked
+        until Codex publishes a browser-authorized Sensor inventory + BrowserApiPaths allowlist.
+        Typed Sensor ID is a temporary limitation; do not invent a Sensor list here.
+      */}
       <section className="provisioning__panel" aria-labelledby="recurring-sensor-heading">
         <h3 id="recurring-sensor-heading">Choose a Sensor</h3>
+        <p className="provisioning__note" data-testid="recurring-sensor-inventory-obligation" id="recurring-sensor-inventory-obligation">
+          Searchable Sensor selection is not available yet (CUR-to-CODEX-004). Type a Sensor ID for now; the browser will not invent a Sensor inventory.
+        </p>
         <form className="provisioning__form" noValidate onSubmit={(event) => { event.preventDefault(); requestLoad(sensorText); }}>
           <div className="provisioning__field">
             <label htmlFor="recurring-sensor-id">Sensor ID (required)</label>
             <input id="recurring-sensor-id" ref={sensorInputRef} type="text" autoComplete="off" spellCheck={false} value={sensorText}
               maxLength={128} aria-required aria-invalid={sensorIssue ? true : undefined}
-              aria-describedby={['recurring-sensor-id-hint', sensorIssue ? 'recurring-sensor-id-error' : null].filter(Boolean).join(' ')}
+              aria-describedby={['recurring-sensor-inventory-obligation', 'recurring-sensor-id-hint', sensorIssue ? 'recurring-sensor-id-error' : null].filter(Boolean).join(' ')}
               onChange={(event) => { setSensorText(event.target.value); setSensorIssue(null); }} />
             <span id="recurring-sensor-id-hint" className="provisioning__hint">
               Type the Sensor ID. Your Core does not offer a Sensor list to the browser yet.
@@ -693,8 +799,8 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
                     </div>
                     {numberField('samples', 'samples', 'Samples (required)', '1–8 echo requests per run.')}
                     {numberField('icmpTimeoutMs', 'icmpTimeoutMs', 'Per-sample timeout (ms, required)', '1–10,000 ms.')}
-                    <p id="recurring-target-hint" className="provisioning__hint">
-                      A literal IP address that is exactly the device’s primary management address recorded in Core. The browser cannot read that address, so the Core checks it when you save.
+                    <p id="recurring-target-hint" className="provisioning__hint" data-testid="recurring-target-hint" data-endpoint-autofill={endpointAutofill.state}>
+                      {targetHint} ICMP requires a literal IP address matching the IP version.
                     </p>
                   </fieldset>
                 ) : (
@@ -750,8 +856,8 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
                     {numberField('maxBulkRepetitions', 'maxBulkRepetitions', 'Max bulk repetitions (required)', 'Positive whole number.')}
                     {numberField('maxResults', 'maxResults', 'Max results (required)', 'Positive whole number.')}
                     {numberField('maxResultBytes', 'maxResultBytes', 'Max result size (bytes, required)', 'Positive whole number.')}
-                    <p id="recurring-target-hint" className="provisioning__hint">
-                      Must be exactly the device’s primary management address recorded in Core. The browser cannot read that address, so the Core checks it when you save.
+                    <p id="recurring-target-hint" className="provisioning__hint" data-testid="recurring-target-hint" data-endpoint-autofill={endpointAutofill.state}>
+                      {targetHint}
                     </p>
                   </fieldset>
                 )}

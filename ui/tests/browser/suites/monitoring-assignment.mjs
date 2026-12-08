@@ -44,6 +44,9 @@ export default (h) => {
     ['[monitoring-assignment] Sensor suggestions come from credential profiles; sync state, names and the blocked boundary are truthful', async () => {
       await openTab();
       await waitFor(`[...document.querySelectorAll("${PANEL} button")].some((b) => b.textContent === "fixture-sensor-2")`, 'suggestions');
+      const obligation = await evaluate('document.querySelector("[data-testid=recurring-sensor-inventory-obligation]").textContent');
+      assert.match(obligation, /CUR-to-CODEX-004/);
+      assert.match(obligation, /will not invent a Sensor inventory/);
       const hint = await evaluate('document.getElementById("recurring-suggestions-hint").textContent');
       assert.match(hint, /credential profiles.*not from a Sensor inventory/);
       const blocked = `${PANEL} .feature-availability--blocked`;
@@ -286,6 +289,59 @@ export default (h) => {
         }
         await shot(`ma09-contrast-${theme}`);
       }
+    }],
+
+    ['[monitoring-endpoint-autofill] selecting a device fills ICMP/SNMP target from primary ACTIVE management endpoint', async () => {
+      await openTab();
+      await loadSensor('fixture-sensor-1');
+      await waitLoaded('fixture-sensor-1');
+      await clickText(`${PANEL} button`, 'Add ICMP assignment');
+      await waitFor(`document.querySelector('#recurring-field-entity option[value="${E[2]}"]')`, 'device options');
+      await fill('#recurring-field-entity', E[2]);
+      await waitFor('document.getElementById("recurring-field-target")?.value === "192.0.2.12"', 'ICMP target autofilled');
+      assert.equal(await evaluate('document.getElementById("recurring-field-ipVersion").value'), '4');
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-target-hint]").textContent'), /Filled from the device’s primary ACTIVE management address \(192\.0\.2\.12\)/);
+      assert.equal(await evaluate('document.querySelector("[data-testid=recurring-target-hint]").dataset.endpointAutofill'), 'filled');
+      const gets = await evaluate('globalThis.__fixtureCalls.recurring?.endpointGets ?? []');
+      assert.ok(gets.some((g) => g.entityId === E[2] && g.primary === true), 'primary endpoint was read');
+      await pressKey('Escape', 27);
+      await clickText(`${PANEL} button`, 'Add SNMP assignment');
+      await waitFor(`document.querySelector('#recurring-field-entity option[value="${E[1]}"]')`, 'SNMP device options');
+      await fill('#recurring-field-entity', E[1]);
+      await waitFor('document.getElementById("recurring-field-target")?.value === "192.0.2.11"', 'SNMP target autofilled');
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-target-hint]").textContent'), /192\.0\.2\.11/);
+      await shot('ma10-endpoint-autofill');
+    }],
+
+    ['[monitoring-endpoint-autofill] missing primary leaves target blank with a truthful notice; manual entry remains', async () => {
+      await openTab({ mode: 'ma-endpoint-missing' });
+      await loadSensor('fixture-sensor-1');
+      await waitLoaded('fixture-sensor-1');
+      await clickText(`${PANEL} button`, 'Add ICMP assignment');
+      await waitFor(`document.querySelector('#recurring-field-entity option[value="${E[0]}"]')`, 'device options');
+      await fill('#recurring-field-entity', E[0]);
+      await waitFor('document.querySelector("[data-testid=recurring-target-hint]")?.dataset?.endpointAutofill === "missing"', 'missing notice');
+      assert.equal(await evaluate('document.getElementById("recurring-field-target").value'), '');
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-target-hint]").textContent'), /No primary ACTIVE management address is recorded|cannot read it yet/);
+      await fill('#recurring-field-target', '192.0.2.10');
+      assert.equal(await evaluate('document.getElementById("recurring-field-target").value'), '192.0.2.10', 'manual entry still works');
+      await shot('ma11-endpoint-missing');
+    }],
+
+    ['[monitoring-endpoint-autofill] concealed 404 leaves target blank; Sensor inventory obligation and known boundaries remain', async () => {
+      await openTab({ mode: 'ma-endpoint-404' });
+      await loadSensor('fixture-sensor-1');
+      await waitLoaded('fixture-sensor-1');
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-sensor-inventory-obligation]").textContent'), /CUR-to-CODEX-004/);
+      assert.equal(await evaluate(`document.querySelector("${PANEL} .feature-availability--blocked") !== null`), true);
+      assert.equal(await evaluate(`document.querySelector("${PANEL} .feature-availability--pending") !== null`), true);
+      await clickText(`${PANEL} button`, 'Add ICMP assignment');
+      await waitFor(`document.querySelector('#recurring-field-entity option[value="${E[2]}"]')`, 'device options');
+      await fill('#recurring-field-entity', E[2]);
+      await waitFor('document.querySelector("[data-testid=recurring-target-hint]")?.dataset?.endpointAutofill === "missing"', '404 treated as missing/unreadable');
+      assert.equal(await evaluate('document.getElementById("recurring-field-target").value'), '', 'never invents an address');
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-target-hint]").textContent'), /cannot read|No primary ACTIVE/);
+      await shot('ma12-endpoint-404');
     }],
   ];
 };

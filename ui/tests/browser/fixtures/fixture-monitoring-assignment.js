@@ -1,22 +1,53 @@
 // CONTROLLED FIXTURE for browser behaviour tests only. Not live product telemetry.
 // Sensor recurring assignments shaped exactly like Core b9ebf393 RecurringScheduleDtos.AssignmentsResponse /
 // AssignmentItem / SnmpParamsDto / IcmpParamsDto and ApiExceptionHandler error bodies.
+// Management-endpoint GETs mirror EntityManagementEndpointController / ManagementEndpointResponse
+// (addressType, address, state, primary, source — no secrets). BrowserApiPaths at b9ebf393 does not
+// allowlist these routes; fixture sessions exercise happy path; ma-endpoint-404 simulates live 404.
 // Modes: ma-conflict (first PUT loses a generation race), ma-403 (PUT target not the management address),
-// ma-scope (PUT entity outside the Sensor's scope), ma-404 (routes concealed as 404 RESOURCE_NOT_FOUND).
+// ma-scope (PUT entity outside the Sensor's scope), ma-404 (routes concealed as 404 RESOURCE_NOT_FOUND),
+// ma-endpoint-404 (management-endpoints concealed as 404; recurring assignments still work),
+// ma-endpoint-missing (entity has no ACTIVE primary; /primary → 404).
 (function () {
   const P1 = '018f0e0a-0000-7000-8000-0000000000f1';
   const P2 = '018f0e0a-0000-7000-8000-0000000000f2';
   const UNKNOWN_ENTITY = '018f0e0a-0000-7000-8000-0000000000e9';
   const SUBJECT = '018f0e0a-0000-7000-8000-0000000000aa';
+  const EP = {
+    '192.0.2.10': '018f0e0a-0000-7000-8000-0000000000d1',
+    '192.0.2.11': '018f0e0a-0000-7000-8000-0000000000d2',
+    '192.0.2.12': '018f0e0a-0000-7000-8000-0000000000d3',
+    '192.0.2.99': '018f0e0a-0000-7000-8000-0000000000d9',
+  };
   const checksum = (gen) => (gen === 0 ? null : `f1c7${String(gen).padStart(60, '0')}`);
   const err = (json, code, message, status) => json({ code, message, correlationId: `fixture-${code.toLowerCase()}`, timestamp: '2026-12-07T08:00:00Z' }, status);
 
   let state = null;
   const init = (ctx) => {
     if (state) return state;
-    const { E, now } = ctx;
+    const { E, now, T } = ctx;
     // The orphan entity exists for Core but is not visible to this user, so its name cannot be resolved.
     const managementAddress = { [E[0]]: '192.0.2.10', [E[1]]: '192.0.2.11', [E[2]]: '192.0.2.12', [UNKNOWN_ENTITY]: '192.0.2.99' };
+    const endpointDto = (entityId, address, primary = true, endpointState = 'ACTIVE') => ({
+      endpointId: EP[address],
+      tenantId: T,
+      entityId,
+      addressType: 'IPV4',
+      address,
+      state: endpointState,
+      source: 'MANUAL',
+      primary: primary && endpointState === 'ACTIVE',
+      createdBy: SUBJECT,
+      createdAt: now,
+      updatedBy: SUBJECT,
+      updatedAt: now,
+    });
+    const endpointsByEntity = {
+      [E[0]]: [endpointDto(E[0], '192.0.2.10')],
+      [E[1]]: [endpointDto(E[1], '192.0.2.11')],
+      [E[2]]: [endpointDto(E[2], '192.0.2.12')],
+      [UNKNOWN_ENTITY]: [endpointDto(UNKNOWN_ENTITY, '192.0.2.99')],
+    };
     const icmp = (assignmentId, entityId, target) => ({
       assignmentId, entityId, monitorDefinitionId: 'fixture-icmp-liveness', schedulingClass: 'LIVENESS', executionClass: 'NETWORK_POLL',
       cadenceMs: 60000, freshnessMs: 180000, phaseVersion: 1, executionTimeoutMs: 5000, credentialProfileRef: '', protocol: 'ICMP',
@@ -32,6 +63,8 @@
     };
     state = {
       managementAddress,
+      endpointsByEntity,
+      endpointGets: [],
       icmp,
       sensors: {
         'fixture-sensor-1': { desiredGeneration: 3, appliedGeneration: 2, appliedAt: '2026-12-07T07:30:00Z',
@@ -78,6 +111,26 @@
     if (p === `/api/v1/tenants/${T}/credential-profiles` && method === 'GET') {
       const offset = Number(url.searchParams.get('offset'));
       return json(profiles(T, now).slice(offset, offset + Number(url.searchParams.get('limit'))));
+    }
+    const ep = new RegExp(`^/api/v1/tenants/${T}/entities/([^/]+)/management-endpoints(/primary)?$`).exec(p);
+    if (ep) {
+      const s = init(ctx);
+      calls.recurring = s;
+      const entityId = decodeURIComponent(ep[1]).toLowerCase();
+      s.endpointGets.push({ entityId, primary: Boolean(ep[2]), method });
+      if (method !== 'GET') return err(json, 'METHOD_NOT_ALLOWED', 'HTTP method is not supported for this resource', 405);
+      if (mode === 'ma-endpoint-404') return err(json, 'RESOURCE_NOT_FOUND', 'Resource not found', 404);
+      if (mode === 'ma-endpoint-missing') {
+        if (ep[2]) return new Response(null, { status: 404 });
+        return json([]);
+      }
+      const list = s.endpointsByEntity[entityId] || [];
+      if (ep[2]) {
+        const primary = list.find((item) => item.primary && item.state === 'ACTIVE');
+        if (!primary) return new Response(null, { status: 404 });
+        return json(primary);
+      }
+      return json(list);
     }
     const m = new RegExp(`^/api/v1/tenants/${T}/sensors/([^/]+)/recurring-assignments$`).exec(p);
     if (!m) return null;
