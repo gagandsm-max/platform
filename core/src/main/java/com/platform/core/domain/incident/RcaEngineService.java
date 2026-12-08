@@ -84,7 +84,7 @@ public class RcaEngineService {
         this.clock = clock;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public RcaRevision evaluateIncidentRca(UUID tenantId, UUID incidentId, String actorId) {
         tenants.requireExists(tenantId);
         Instant now = Instant.now(clock);
@@ -217,7 +217,8 @@ public class RcaEngineService {
         Map<String, Object> likelyCause;
         if (linkedAlerts.isEmpty() || hypotheses.isEmpty()
                 || "MONITORING_FAILURE".equals(hypotheses.get(0).get("causalRole"))
-                || !contradictingRefs.isEmpty()) {
+                || !contradictingRefs.isEmpty()
+                || !missingRefs.isEmpty()) {
             outcome = "INCONCLUSIVE";
             confidence = missingRefs.isEmpty() && contradictingRefs.isEmpty() ? "LOW" : "UNKNOWN";
             likelyCause = hypotheses.isEmpty() ? null : Map.of(
@@ -235,7 +236,17 @@ public class RcaEngineService {
             );
         }
 
-        byte[] evidenceHash = sha256(incidentId + "|" + supportingRefs + "|" + contradictingRefs + "|" + missingRefs);
+        List<String> alertStateDigest = linkedAlerts.stream()
+                .map(a -> a.alertId() + ":" + a.lifecycleState() + ":" + a.semanticState())
+                .sorted()
+                .toList();
+        List<String> collectorDigest = collectorMap.entrySet().stream()
+                .map(e -> e.getKey() + ":" + e.getValue().status())
+                .sorted()
+                .toList();
+        byte[] evidenceHash = sha256(
+                incidentId + "|" + supportingRefs + "|" + contradictingRefs + "|"
+                        + missingRefs + "|" + alertStateDigest + "|" + collectorDigest);
         Optional<RcaInvestigation> existingInv = rcaRepo.findByTenantAndIncident(tenantId, incidentId);
         if (existingInv.isPresent()) {
             List<RcaRevision> priorRevs = rcaRepo.listRevisions(tenantId, existingInv.get().rcaId());

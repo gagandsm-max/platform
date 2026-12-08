@@ -9,6 +9,7 @@ import com.platform.core.persistence.AlertCurrentRepository;
 import com.platform.core.persistence.IncidentRepository;
 import com.platform.core.persistence.TopologyDependencyRepository;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -70,12 +71,22 @@ public class IncidentCorrelationService {
      * Deterministically correlates unlinked open alerts across topology/dependency edges and
      * entity scope, grouping symptoms with upstream root candidates into deduplicated incidents.
      */
-    @Transactional
+    private static final int MAX_CORRELATION_PAGES = 10;
+
+    @Transactional("transactionManager")
     public List<Incident> correlateOpenAlerts(UUID tenantId, String actorId) {
         tenants.requireExists(tenantId);
         Instant now = Instant.now(clock);
-        List<AlertCurrent> tenantAlerts = alertRepo.listFiltered(
-                tenantId, null, null, null, null, null, null, null, 500, 0L);
+        List<AlertCurrent> tenantAlerts = new ArrayList<>();
+        for (int p = 0; p < MAX_CORRELATION_PAGES; p++) {
+            long offset = (long) p * PageResult.MAX_LIMIT;
+            List<AlertCurrent> slice = alertRepo.listFiltered(
+                    tenantId, null, null, null, null, null, null, null, PageResult.MAX_LIMIT, offset);
+            tenantAlerts.addAll(slice);
+            if (slice.size() < PageResult.MAX_LIMIT) {
+                break;
+            }
+        }
 
         List<AlertCurrent> activeAlerts = tenantAlerts.stream()
                 .filter(a -> !"CLOSED".equalsIgnoreCase(a.lifecycleState())
@@ -122,14 +133,16 @@ public class IncidentCorrelationService {
             Optional<Incident> existing = incidentRepo.findOpenByCorrelationKeyForUpdate(tenantId, corrKey);
 
             Incident targetIncident;
+            boolean mergedIntoExisting = false;
             if (existing.isPresent()) {
                 targetIncident = existing.get();
+                mergedIntoExisting = true;
             } else {
                 UUID incId = UuidV7.generate();
                 String priority = highestPriority(clusterAlerts);
                 UUID rootEntity = UUID.fromString(corrKey.substring("root:".length()));
                 String title = "Correlated operational incident on scope " + rootEntity;
-                targetIncident = new Incident(
+                Incident candidate = new Incident(
                         incId,
                         tenantId,
                         corrKey,
@@ -148,19 +161,26 @@ public class IncidentCorrelationService {
                         now,
                         now
                 );
-                incidentRepo.insert(targetIncident);
-                appendEvent(tenantId, incId, "CREATED", actorId, "Correlated " + clusterAlerts.size() + " alerts", now,
-                        Map.of("correlationKey", corrKey));
+                if (incidentRepo.insertIfNoOpenConflict(candidate)) {
+                    appendEvent(tenantId, incId, "CREATED", actorId, "Correlated " + clusterAlerts.size() + " alerts", now,
+                            Map.of("correlationKey", corrKey));
+                    targetIncident = candidate;
+                } else {
+                    targetIncident = incidentRepo.findOpenByCorrelationKeyForUpdate(tenantId, corrKey)
+                            .orElseThrow(() -> new DomainException("RESOURCE_CONFLICT",
+                                    "Concurrent incident correlation race unresolved for " + corrKey));
+                    mergedIntoExisting = true;
+                }
             }
 
             for (AlertCurrent alert : clusterAlerts) {
                 linkAlertInternal(tenantId, targetIncident.incidentId(), alert.alertId(), actorId, now);
-                if (existing.isPresent()) {
+                if (mergedIntoExisting) {
                     appendEvent(tenantId, targetIncident.incidentId(), "ALERT_LINKED", actorId,
                             "Correlated alert " + alert.alertId(), now, Map.of("alertId", alert.alertId().toString()));
                 }
             }
-            if (existing.isPresent()) {
+            if (mergedIntoExisting) {
                 incidentRepo.updateIncidentStateWithVersionCheck(
                         tenantId, targetIncident.incidentId(), null, null, null,
                         "PENDING", null, null, targetIncident.version(), now);
@@ -172,7 +192,7 @@ public class IncidentCorrelationService {
         return touched;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Incident createManual(
             UUID tenantId,
             String title,
@@ -193,12 +213,14 @@ public class IncidentCorrelationService {
                 null, Map.of(), "PENDING", "NONE", now, null, null, null, 1L, now, now);
         incidentRepo.insert(inc);
         appendEvent(tenantId, incId, "CREATED", actorId, reason, now, Map.of("manual", true));
+        long curVer = 1L;
         if (linkedAlertIds != null) {
             for (UUID aid : linkedAlertIds) {
-                linkAlert(tenantId, incId, 1L, aid, actorId, reason);
+                Incident afterLink = linkAlert(tenantId, incId, curVer, aid, actorId, reason);
+                curVer = afterLink.version();
             }
         }
-        return inc;
+        return incidentRepo.findByTenantAndId(tenantId, incId).orElse(inc);
     }
 
     public Incident get(UUID tenantId, UUID incidentId) {
@@ -277,7 +299,7 @@ public class IncidentCorrelationService {
         return incidentRepo.findByTenantAndId(tenantId, incidentId).orElseThrow();
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Incident linkAlert(UUID tenantId, UUID incidentId, long expectedVersion, UUID alertId, String actorId, String reason) {
         Incident inc = requireForUpdate(tenantId, incidentId, expectedVersion);
         if ("CLOSED".equals(inc.state())) {
@@ -289,21 +311,23 @@ public class IncidentCorrelationService {
         }
         Instant now = Instant.now(clock);
         linkAlertInternal(tenantId, incidentId, alertId, actorId, now);
+        incidentRepo.updateIncidentStateWithVersionCheck(
+                tenantId, incidentId, null, null, null, null, null, null, expectedVersion, now);
         appendEvent(tenantId, incidentId, "ALERT_LINKED", actorId, reason, now, Map.of("alertId", alertId.toString()));
         return incidentRepo.findByTenantAndId(tenantId, incidentId).orElseThrow();
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Incident unlinkAlert(UUID tenantId, UUID incidentId, long expectedVersion, UUID alertId, String actorId, String reason) {
         requireForUpdate(tenantId, incidentId, expectedVersion);
         int removed = incidentRepo.unlinkAlert(tenantId, incidentId, alertId);
         if (removed == 0) {
             throw new DomainException("LINK_NOT_FOUND", "Active alert link not found on incident");
         }
+        Instant now = Instant.now(clock);
         Optional<AlertCurrent> alertOpt = alertRepo.findByTenantAndIdForUpdate(tenantId, alertId);
         if (alertOpt.isPresent()) {
             AlertCurrent a = alertOpt.get();
-            Instant now = Instant.now(clock);
             alertRepo.updateAlertWithExpectedVersion(new AlertCurrent(
                     a.alertId(), a.tenantId(), a.alertKey(), a.entityId(), a.policyId(), a.policyVersionNo(),
                     a.semanticState(), a.severity(), a.confidence(), a.lifecycleState(), a.assigneeRef(),
@@ -311,7 +335,8 @@ public class IncidentCorrelationService {
                     a.lastEvaluatedAt(), a.evidenceRef(), null, a.version() + 1L, a.createdAt(), now
             ), a.version());
         }
-        Instant now = Instant.now(clock);
+        incidentRepo.updateIncidentStateWithVersionCheck(
+                tenantId, incidentId, null, null, null, null, null, null, expectedVersion, now);
         appendEvent(tenantId, incidentId, "ALERT_UNLINKED", actorId, reason, now, Map.of("alertId", alertId.toString()));
         return incidentRepo.findByTenantAndId(tenantId, incidentId).orElseThrow();
     }
@@ -369,7 +394,7 @@ public class IncidentCorrelationService {
         return incidentRepo.findByTenantAndId(tenantId, incidentId).orElseThrow();
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Incident reopen(UUID tenantId, UUID incidentId, long expectedVersion, String actorId, String reason) {
         if (reason == null || reason.isBlank()) {
             throw new DomainException("VALIDATION_FAILED", "reason is required to reopen incident");
@@ -383,13 +408,18 @@ public class IncidentCorrelationService {
         if (closedOrResolved != null && Duration.between(closedOrResolved, now).compareTo(REOPEN_MAX_AGE) > 0) {
             throw new DomainException("REOPEN_WINDOW_EXPIRED", "Incident reopen window of 7 days has expired");
         }
-        incidentRepo.updateIncidentStateWithVersionCheck(
-                tenantId, incidentId, "INVESTIGATING", null, null, null, null, null, expectedVersion, now);
+        try {
+            incidentRepo.updateIncidentStateWithVersionCheck(
+                    tenantId, incidentId, "INVESTIGATING", null, null, null, null, null, expectedVersion, now);
+        } catch (DuplicateKeyException conflict) {
+            throw new DomainException("RESOURCE_CONFLICT",
+                    "An active incident with the same correlation key already exists");
+        }
         appendEvent(tenantId, incidentId, "REOPENED", actorId, reason.trim(), now, Map.of());
         return incidentRepo.findByTenantAndId(tenantId, incidentId).orElseThrow();
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Incident merge(
             UUID tenantId,
             UUID survivorId,
@@ -424,11 +454,13 @@ public class IncidentCorrelationService {
                     tenantId, srcId, "CLOSED", null, null, null, now, now, src.version(), now);
             appendEvent(tenantId, srcId, "MERGED_INTO", actorId, reason, now, Map.of("survivorId", survivorId.toString()));
         }
+        incidentRepo.updateIncidentStateWithVersionCheck(
+                tenantId, survivorId, null, null, null, "PENDING", null, null, expectedVersion, now);
         appendEvent(tenantId, survivorId, "MERGE_RECEIVED", actorId, reason, now, Map.of("mergedCount", sourceIncidentIds.size()));
         return incidentRepo.findByTenantAndId(tenantId, survivorId).orElseThrow();
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public List<Incident> split(
             UUID tenantId,
             UUID survivorId,
@@ -460,9 +492,11 @@ public class IncidentCorrelationService {
             incidentRepo.unlinkAlert(tenantId, survivorId, aid);
             linkAlertInternal(tenantId, splitId, aid, actorId, now);
         }
+        incidentRepo.updateIncidentStateWithVersionCheck(
+                tenantId, survivorId, null, null, null, null, null, null, expectedVersion, now);
         appendEvent(tenantId, survivorId, "SPLIT_CREATED", actorId, reason, now, Map.of("createdIncidentId", splitId.toString()));
         appendEvent(tenantId, splitId, "CREATED_FROM_SPLIT", actorId, reason, now, Map.of("survivorId", survivorId.toString()));
-        return List.of(survivor, created);
+        return List.of(incidentRepo.findByTenantAndId(tenantId, survivorId).orElse(survivor), created);
     }
 
     private void linkAlertInternal(UUID tenantId, UUID incidentId, UUID alertId, String actorId, Instant now) {

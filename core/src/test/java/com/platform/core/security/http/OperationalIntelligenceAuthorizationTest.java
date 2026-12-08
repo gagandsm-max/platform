@@ -29,10 +29,14 @@ class OperationalIntelligenceAuthorizationTest {
     void alertMutationsRequireGranularPermissionsAndRejectUnmappedCollectionPost() {
         String base = "/api/v1/tenants/" + TENANT + "/alerts";
         PrincipalContext ackOnly = principal(TENANT, PlatformPermissions.ALERTS_ACK);
+        PrincipalContext closeOnly = principal(TENANT, PlatformPermissions.ALERTS_CLOSE);
+        PrincipalContext readOnly = principal(TENANT, PlatformPermissions.ALERTS_READ);
         // Unmapped POST /alerts must remain denied even when caller holds ALERTS_ACK
         assertDenied(ackOnly, "POST", base);
+        assertDenied(readOnly, "POST", base + ":bulk-action");
         assertAllowed(ackOnly, "POST", base + "/" + ID_1 + ":acknowledge");
         assertAllowed(ackOnly, "POST", base + ":bulk-action");
+        assertAllowed(closeOnly, "POST", base + ":bulk-action");
         assertDenied(ackOnly, "POST", base + "/" + ID_1 + ":assign");
         assertDenied(ackOnly, "POST", base + "/" + ID_1 + ":close");
         assertDenied(ackOnly, "POST", base + "/" + ID_1 + ":mute");
@@ -89,18 +93,28 @@ class OperationalIntelligenceAuthorizationTest {
         PrincipalContext downloader = principal(TENANT, PlatformPermissions.REPORTS_DOWNLOAD);
 
         assertAllowed(mgr, "POST", root + "/report-definitions");
+        assertAllowed(mgr, "GET", root + "/report-definitions");
         assertAllowed(mgr, "PATCH", root + "/report-definitions/" + ID_1);
         assertAllowed(mgr, "POST", root + "/report-obligations/" + ID_1 + ":pause");
+        assertAllowed(mgr, "POST", root + "/report-runs/" + ID_1 + "/artifact:revoke");
         assertDenied(runner, "POST", root + "/report-definitions");
+        assertDenied(runner, "POST", root + "/report-runs/" + ID_1 + "/artifact:revoke");
 
         assertAllowed(runner, "GET", root + "/report-definitions");
         assertAllowed(runner, "POST", root + "/report-runs");
         assertAllowed(runner, "GET", root + "/report-runs/" + ID_1);
         assertDenied(runner, "GET", root + "/report-runs/" + ID_1 + "/artifact");
 
+        assertAllowed(downloader, "GET", root + "/report-runs/" + ID_1);
         assertAllowed(downloader, "GET", root + "/report-runs/" + ID_1 + "/artifact");
         assertDenied(downloader, "POST", root + "/report-runs");
         assertDenied(downloader, "GET", "/api/v1/tenants/" + OTHER_TENANT + "/report-runs/" + ID_1 + "/artifact");
+
+        // Pipeline status & run trigger authorization
+        assertAllowed(principal(TENANT, PlatformPermissions.HEALTH_READ), "GET", root + "/operational-intelligence/status");
+        assertDenied(principal(TENANT, PlatformPermissions.ALERTS_READ), "GET", root + "/operational-intelligence/status");
+        assertAllowed(principal(TENANT, PlatformPermissions.POLICY_MANAGE), "POST", root + "/operational-intelligence:run");
+        assertDenied(principal(TENANT, PlatformPermissions.POLICY_READ), "POST", root + "/operational-intelligence:run");
     }
 
     private static PrincipalContext principal(UUID tenantScope, Permission... permissions) {

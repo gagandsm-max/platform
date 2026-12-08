@@ -15,6 +15,14 @@ import com.platform.core.domain.alert.AlertLifecycleService;
 import com.platform.core.domain.alert.AlertLifecycleService.BulkActionTarget;
 import com.platform.core.domain.alert.AlertLifecycleService.BulkItemResult;
 import com.platform.core.domain.alert.AlertQueryService;
+import com.platform.core.security.authorization.AuthorizationDecision;
+import com.platform.core.security.authorization.AuthorizationEvaluator;
+import com.platform.core.security.authorization.AuthorizationRequest;
+import com.platform.core.security.authorization.Permission;
+import com.platform.core.security.authorization.PlatformPermissions;
+import com.platform.core.security.authorization.PrincipalContext;
+import com.platform.core.security.authorization.ResourceType;
+import com.platform.core.security.http.PlatformAuthenticationToken;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.lang.Nullable;
@@ -31,6 +39,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 /**
@@ -39,6 +48,8 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/v1/tenants/{tenantId}")
 public class AlertController {
+
+    private static final AuthorizationEvaluator AUTHORIZATION_EVALUATOR = new AuthorizationEvaluator();
 
     private final AlertQueryService alerts;
     private final AlertLifecycleService lifecycle;
@@ -210,12 +221,35 @@ public class AlertController {
             Authentication auth
     ) {
         requireLifecycle();
-        AlertBulkAuthorization.require(com.platform.core.security.http.PlatformSecurityContext.requirePrincipal(), tenantId, req.action());
+        Permission required = requiredPermissionForBulkAction(req.action());
+        if (!(auth instanceof PlatformAuthenticationToken token)) {
+            throw new DomainException("SCOPE_NOT_AUTHORIZED",
+                    "Authenticated Platform principal required for bulk action " + req.action());
+        }
+        PrincipalContext principal = token.principalContext();
+        AuthorizationDecision decision = AUTHORIZATION_EVALUATOR.authorize(
+                principal, new AuthorizationRequest(tenantId, required, ResourceType.TENANT, tenantId));
+        if (!decision.allowed()) {
+            throw new DomainException("SCOPE_NOT_AUTHORIZED",
+                    "Missing permission " + required.value() + " for bulk action " + req.action());
+        }
         List<BulkActionTarget> targets = req.items() == null ? List.of() : req.items().stream()
                 .map(i -> new BulkActionTarget(i.alertId(), i.expectedVersion()))
                 .toList();
         return ResponseEntity.accepted()
                 .body(lifecycle.bulkAction(tenantId, targets, req.action(), req.assigneeRef(), req.reason(), actor(auth)));
+    }
+
+    static Permission requiredPermissionForBulkAction(String action) {
+        String norm = action == null ? "" : action.trim().toUpperCase(Locale.ROOT);
+        return switch (norm) {
+            case "ACKNOWLEDGE" -> PlatformPermissions.ALERTS_ACK;
+            case "ASSIGN" -> PlatformPermissions.ALERTS_ASSIGN;
+            case "NOTE" -> PlatformPermissions.ALERTS_NOTE;
+            case "RESOLVE", "CLOSE" -> PlatformPermissions.ALERTS_CLOSE;
+            case "MUTE", "UNMUTE" -> PlatformPermissions.ALERTS_MUTE;
+            default -> throw new DomainException("VALIDATION_FAILED", "Unsupported bulk action: " + action);
+        };
     }
 
     private void requireLifecycle() {

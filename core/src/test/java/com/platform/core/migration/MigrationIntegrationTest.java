@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("postgres")
 class MigrationIntegrationTest {
 
-    static final int FULL_CATALOGUE_MIGRATION_COUNT = 32;
+    static final int FULL_CATALOGUE_MIGRATION_COUNT = 33;
 
     private PostgresTestSupport pg;
 
@@ -110,6 +110,7 @@ class MigrationIntegrationTest {
         assertEquals("V030", history.get(29).get("version"));
         assertEquals("V031", history.get(30).get("version"));
         assertEquals("V032", history.get(31).get("version"));
+        assertEquals("V033", history.get(32).get("version"));
         String checksum = String.valueOf(history.get(0).get("checksum"));
         assertTrue(checksum.matches("[a-f0-9]{64}"));
 
@@ -1546,7 +1547,7 @@ class MigrationIntegrationTest {
         pg.migrate();
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
-                "Successful repeat must remain idempotent at twenty-one history rows");
+                "Successful repeat must remain idempotent across full catalogue");
     }
 
     private static void assertLegacyWatermarkConserved(Map<String, Object> before, Map<String, Object> after) {

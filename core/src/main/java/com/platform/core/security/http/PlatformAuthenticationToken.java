@@ -42,6 +42,11 @@ public final class PlatformAuthenticationToken extends AbstractAuthenticationTok
         return principalContext;
     }
 
+    @Override
+    public String getName() {
+        return principalContext.subjectId().toString();
+    }
+
     public ResolvedAuthenticatedIdentity resolvedIdentity() {
         return resolvedIdentity;
     }

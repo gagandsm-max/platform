@@ -7,12 +7,7 @@ import java.util.UUID;
 final class AlertBulkAuthorization {
     private AlertBulkAuthorization() {}
     static void require(PrincipalContext principal, UUID tenantId, String action) {
-        Permission permission=switch(action==null ? "" : action.trim().toUpperCase(Locale.ROOT)) {
-            case "ACKNOWLEDGE" -> PlatformPermissions.ALERTS_ACK;
-            case "ASSIGN" -> PlatformPermissions.ALERTS_ASSIGN;
-            case "RESOLVE", "CLOSE" -> PlatformPermissions.ALERTS_CLOSE;
-            default -> throw new DomainException("VALIDATION_FAILED","Unsupported bulk action");
-        };
+        Permission permission=AlertController.requiredPermissionForBulkAction(action);
         if(!new AuthorizationEvaluator().authorize(principal,new AuthorizationRequest(tenantId,permission,ResourceType.TENANT,tenantId)).allowed())
             throw new DomainException("SCOPE_NOT_AUTHORIZED","Bulk action requires its individual action permission");
     }

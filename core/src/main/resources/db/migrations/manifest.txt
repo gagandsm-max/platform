@@ -30,3 +30,4 @@ V029__alert_lifecycle_incident_and_rca.sql|MIG-PLAN-004 alert_lifecycle_event, i
 V030__topology_dependency_and_reporting.sql|MIG-PLAN-007 + operational topology/service impact graph and PDF/CSV reporting definitions/obligations/runs/artifacts
 V031__sensor_poll_execution_leases.sql|Core-authoritative recurring execution leases, generation fencing and credential-resolution audit
 V032__discovery_execution_leases.sql|Durable discovery claims, historical result receipts and provisioning preflight
+V033__op_intel_schedule_state.sql|Operational intelligence automatic evaluation scheduler durable lease and status state

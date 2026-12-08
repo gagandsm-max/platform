@@ -71,6 +71,14 @@ class ReportingServiceAndRendererTest {
 
     private ReportingService service;
 
+    @Test
+    void missingMandatoryLogoFailsInsteadOfInventingBranding() {
+        DomainException missing = assertThrows(DomainException.class,
+                () -> ReportRenderer.requireGovernedLogo(null));
+        assertEquals("REPORT_BRANDING_UNAVAILABLE", missing.getCode());
+        assertThrows(DomainException.class, () -> ReportRenderer.requireGovernedLogo(new byte[0]));
+    }
+
     @BeforeEach
     void setUp() {
         doNothing().when(tenants).requireExists(TENANT);
@@ -149,6 +157,8 @@ class ReportingServiceAndRendererTest {
         String pdfText = new String(exec.artifact().payloadBytes(), StandardCharsets.US_ASCII);
         assertTrue(pdfText.startsWith("%PDF-1.4"));
         assertTrue(pdfText.contains("AmrudAi | Operational Intelligence Report"));
+        assertTrue(pdfText.contains("/Subtype /Image"));
+        assertTrue(pdfText.contains("/Im1 Do"));
         assertTrue(pdfText.contains("%%EOF"));
         verify(reportRepo).insertRun(any());
         verify(reportRepo).insertArtifact(any());
@@ -157,7 +167,7 @@ class ReportingServiceAndRendererTest {
     @Test
     void availabilityAndResponseNeverFabricateWhenNoDataOrZeroCohort() {
         ReportDefinition def = service.createDefinition(
-                TENANT, "Availability CSV", "AVAILABILITY", Map.of(), Map.of(), "CSV", "CustomBrand");
+                TENANT, "Availability CSV", "AVAILABILITY", Map.of(), Map.of(), "CSV", null);
         when(reportRepo.findDefinition(TENANT, def.reportDefId())).thenReturn(Optional.of(def));
 
         when(healthQueries.summary(eq(TENANT), any(), any(), any(), any(), any()))
@@ -180,10 +190,12 @@ class ReportingServiceAndRendererTest {
         assertEquals("CSV", exec.artifact().format());
         assertEquals(0, exec.run().quality().get("availabilityMeasuredEntities"));
         assertEquals(2, exec.run().quality().get("availabilityUnevaluatedEntities"));
+        assertEquals("CURRENT_SNAPSHOT_ONLY", exec.run().quality().get("availabilityEvidenceMode"));
 
         String csv = new String(exec.artifact().payloadBytes(), StandardCharsets.UTF_8);
         assertTrue(csv.startsWith("section,item,scope,value,status,quality_or_coverage,detail"));
         assertTrue(csv.contains("UNEVALUATED"));
+        assertTrue(csv.contains("evidence_mode=CURRENT_SNAPSHOT_ONLY"));
         assertFalse(csv.contains("AmrudAi")); // CSV contains tabular data only, no branding fluff
         assertFalse(csv.contains("100.00%"));
     }
@@ -212,5 +224,135 @@ class ReportingServiceAndRendererTest {
                 () -> service.updateDefinition(TENANT, def.reportDefId(), 2L, "r2", null, null, null, null));
         assertEquals("STALE_VERSION", stale.getCode());
         assertNotNull(def.reportDefId());
+    }
+
+    @Test
+    void scheduledOccurrenceIsIdempotentAndRevokedArtifactThrowsExpired() {
+        ReportDefinition def = service.createDefinition(
+                TENANT, "Daily SLA", "HEALTH_SUMMARY", Map.of(), Map.of(), "CSV", null);
+        ReportObligation ob = new ReportObligation(
+                UUID.randomUUID(), TENANT, def.reportDefId(), "FREQ=DAILY", "UTC",
+                List.of(), "ARTIFACT_ONLY", "ACTIVE", "alice", 1L, NOW, NOW);
+        Instant plannedAt = Instant.parse("2026-12-07T00:00:00Z");
+
+        when(reportRepo.findDefinition(TENANT, def.reportDefId())).thenReturn(Optional.of(def));
+        when(healthQueries.summary(eq(TENANT), any(), any(), any(), any(), any()))
+                .thenReturn(new HealthSummaryDto(
+                        TENANT.toString(), "UP", Map.of("UP", 1L), List.of(),
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+        when(healthQueries.grid(eq(TENANT), any(), any(), any(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new HealthGridPage(List.of(), null, PageResult.MAX_LIMIT, false,
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+
+        when(reportRepo.findRunByObligationAndPlannedAt(TENANT, ob.obligationId(), plannedAt))
+                .thenReturn(Optional.empty());
+        when(reportRepo.insertRunIfAbsent(any())).thenReturn(true);
+        Optional<ReportingService.ReportRunExecution> first = service.executeScheduledOccurrence(
+                TENANT, ob, plannedAt, "op-intel-scheduler");
+        assertTrue(first.isPresent());
+        ReportRun existingRun = first.get().run();
+        ReportArtifact existingArt = first.get().artifact();
+        verify(reportRepo).insertRunIfAbsent(existingRun);
+
+        // Second execution for same (tenant, obligation, plannedAt) returns existing run without re-inserting
+        when(reportRepo.findRunByObligationAndPlannedAt(TENANT, ob.obligationId(), plannedAt))
+                .thenReturn(Optional.of(existingRun));
+        when(reportRepo.findArtifactByRun(TENANT, existingRun.runId()))
+                .thenReturn(Optional.of(existingArt));
+        Optional<ReportingService.ReportRunExecution> second = service.executeScheduledOccurrence(
+                TENANT, ob, plannedAt, "op-intel-scheduler");
+        assertTrue(second.isPresent());
+        assertEquals(existingRun.runId(), second.get().run().runId());
+        verify(reportRepo, org.mockito.Mockito.times(1)).insertRunIfAbsent(any());
+
+        // Revoking artifact marks REVOKED and subsequent download fails with ARTIFACT_EXPIRED
+        ReportArtifact revoked = new ReportArtifact(
+                existingArt.artifactId(), TENANT, existingRun.runId(), existingArt.format(),
+                existingArt.checksum(), existingArt.sizeBytes(), existingArt.storageRef(),
+                existingArt.payloadBytes(), existingArt.brandingRef(), "REVOKED",
+                existingArt.expiresAt(), NOW);
+        when(reportRepo.findRun(TENANT, existingRun.runId())).thenReturn(Optional.of(existingRun));
+        when(reportRepo.findArtifactByRun(TENANT, existingRun.runId()))
+                .thenReturn(Optional.of(existingArt))
+                .thenReturn(Optional.of(revoked))
+                .thenReturn(Optional.of(revoked));
+        ReportArtifact revokeResult = service.revokeArtifact(TENANT, existingRun.runId());
+        assertEquals("REVOKED", revokeResult.state());
+        verify(reportRepo).updateArtifactState(TENANT, existingRun.runId(), "REVOKED");
+        DomainException dlEx = assertThrows(DomainException.class, () -> service.downloadArtifact(TENANT, existingRun.runId()));
+        assertEquals("ARTIFACT_EXPIRED", dlEx.getCode());
+    }
+
+    @Test
+    void enforcesBrandingAllowlistScopeAndPeriodFilteringAndCsvFormulaNeutralization() {
+        DomainException badBrand = assertThrows(DomainException.class,
+                () -> service.createDefinition(TENANT, "Spoofed", "HEALTH_SUMMARY",
+                        Map.of(), Map.of(), "PDF", "UnlicensedBankBrand"));
+        assertEquals("VALIDATION_FAILED", badBrand.getCode());
+        DomainException unentitledPrefix = assertThrows(DomainException.class,
+                () -> service.createDefinition(TENANT, "Self-Asserted White-Label", "HEALTH_SUMMARY",
+                        Map.of(), Map.of(), "PDF", "licensed:CustomBrand"));
+        assertEquals("VALIDATION_FAILED", unentitledPrefix.getCode());
+
+        UUID siteA = UUID.randomUUID();
+        ReportDefinition scopedDef = service.createDefinition(
+                TENANT, "Site Scoped Response", "RESPONSE_RESOLUTION",
+                Map.of("siteId", siteA.toString()), Map.of(), "CSV", null);
+        when(reportRepo.findDefinition(TENANT, scopedDef.reportDefId())).thenReturn(Optional.of(scopedDef));
+
+        when(healthQueries.grid(eq(TENANT), eq(siteA.toString()), any(), any(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new HealthGridPage(
+                        List.of(new HealthGridItemDto(ENTITY_1.toString(), "=cmd|' /C calc'!A0", "DEGRADED", 1, 0, "HEALTHY", "FRESH")),
+                        null, PageResult.MAX_LIMIT, false,
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+
+        AlertCurrent inScopeAndWindow = new AlertCurrent(
+                ALERT_1, TENANT, "k1", ENTITY_1, POLICY_1, 1, "DEGRADED", "MAJOR", "HIGH",
+                "ACKNOWLEDGED", "alice", "alice", NOW.minusSeconds(120), List.of(),
+                1, NOW.minusSeconds(300), NOW.minusSeconds(60), "evidence:1", null, 2L, NOW.minusSeconds(300), NOW);
+        AlertCurrent outOfScopeEntity = new AlertCurrent(
+                UUID.randomUUID(), TENANT, "k2", ENTITY_2, POLICY_1, 1, "DOWN", "CRITICAL", "HIGH",
+                "ACKNOWLEDGED", "alice", "alice", NOW.minusSeconds(100), List.of(),
+                1, NOW.minusSeconds(200), NOW.minusSeconds(60), "evidence:2", null, 2L, NOW.minusSeconds(200), NOW);
+        AlertCurrent outOfPeriod = new AlertCurrent(
+                UUID.randomUUID(), TENANT, "k3", ENTITY_1, POLICY_1, 1, "DEGRADED", "MINOR", "HIGH",
+                "ACKNOWLEDGED", "alice", "alice", NOW.minusSeconds(7000), List.of(),
+                1, NOW.minusSeconds(8000), NOW.minusSeconds(7200), "evidence:3", null, 2L, NOW.minusSeconds(8000), NOW);
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), anyInt(), eq(0L)))
+                .thenReturn(List.of(inScopeAndWindow, outOfScopeEntity, outOfPeriod));
+        when(incidentRepo.listByTenant(eq(TENANT), any(), any(), any(), anyInt(), eq(0L)))
+                .thenReturn(List.of());
+        when(alertEventRepo.listByTenant(eq(TENANT), anyInt())).thenReturn(List.of());
+
+        ReportingService.ReportRunExecution exec = service.executeRun(
+                TENANT, scopedDef.reportDefId(), 1, NOW.minusSeconds(3600), NOW, null, null, null, "alice");
+        assertEquals(1, exec.run().quality().get("mttaSampleCount")); // excludes ENTITY_2 and 2h-old alert
+
+        ReportRenderer.RenderedReport formulaCsv = ReportRenderer.render(
+                "CSV", "Formula Test", "HEALTH_SUMMARY", TENANT.toString(), null, NOW.toString(), "partial=false",
+                List.of(new ReportRenderer.ReportRow("HEALTH", "=HYPERLINK(\"http://evil\")", "s", "-5.25%", "UP", "+1", "@cmd")));
+        String csv = new String(formulaCsv.payload(), StandardCharsets.UTF_8);
+        assertTrue(csv.contains("'=HYPERLINK"));
+        assertTrue(csv.contains("'+1"));
+        assertTrue(csv.contains("'@cmd"));
+        assertTrue(csv.contains(",-5.25%,"));
+
+        // OI3-RPT-02: zero-incident window must NOT fall back to older tenant RCA investigations
+        ReportDefinition rcaDef = service.createDefinition(
+                TENANT, "RCA Window", "RCA_EVIDENCE", Map.of(), Map.of(), "PDF", null);
+        when(reportRepo.findDefinition(TENANT, rcaDef.reportDefId())).thenReturn(Optional.of(rcaDef));
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), anyInt(), eq(0L)))
+                .thenReturn(List.of());
+        when(incidentRepo.listByTenant(eq(TENANT), any(), any(), any(), anyInt(), eq(0L)))
+                .thenReturn(List.of(new Incident(UUID.randomUUID(), TENANT, "root:old", "Old Incident",
+                        "CLOSED", "P2", null, Map.of(), "CONCLUDED", "HIGH",
+                        NOW.minusSeconds(10_000), NOW.minusSeconds(9_000), null, null, 1L,
+                        NOW.minusSeconds(10_000), NOW.minusSeconds(9_000))));
+        when(rcaRepo.listInvestigations(eq(TENANT), anyInt()))
+                .thenReturn(List.of(new RcaInvestigation(UUID.randomUUID(), TENANT, UUID.randomUUID(),
+                        "CONCLUDED", NOW.minusSeconds(9_500), null, 1L, NOW.minusSeconds(9_500))));
+        ReportingService.ReportRunExecution emptyRcaWindow = service.executeRun(
+                TENANT, rcaDef.reportDefId(), 1, NOW.minusSeconds(3600), NOW, null, null, null, "alice");
+        assertEquals(0, emptyRcaWindow.run().quality().get("rcaInvestigationCount"));
     }
 }

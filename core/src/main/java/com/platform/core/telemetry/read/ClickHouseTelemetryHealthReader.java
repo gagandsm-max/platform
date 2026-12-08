@@ -100,11 +100,28 @@ public class ClickHouseTelemetryHealthReader implements TelemetryHealthEvidenceP
         if (tenantId == null || entityIds == null || entityIds.isEmpty()) {
             return new TelemetryEvidenceBatch(true, Map.of());
         }
-        List<UUID> bounded = entityIds.size() > 200 ? entityIds.subList(0, 200) : entityIds;
+        Map<UUID, EntityTelemetrySnapshot> merged = new LinkedHashMap<>();
+        for (int start = 0; start < entityIds.size(); start += 200) {
+            List<UUID> chunk = entityIds.subList(start, Math.min(entityIds.size(), start + 200));
+            TelemetryEvidenceBatch batch = readChunkForEntities(tenantId, chunk, fromInclusive, toExclusive);
+            if (!batch.available()) {
+                return new TelemetryEvidenceBatch(false, Map.of());
+            }
+            merged.putAll(batch.snapshotsByEntity());
+        }
+        return new TelemetryEvidenceBatch(true, merged);
+    }
+
+    private TelemetryEvidenceBatch readChunkForEntities(
+            UUID tenantId,
+            List<UUID> chunk,
+            Instant fromInclusive,
+            Instant toExclusive
+    ) {
         String sql = buildStaticLatestSql();
         String uri = baseUrl
                 + "/?param_tenant_id=" + enc(tenantId.toString())
-                + "&param_entity_ids=" + enc(formatUuidArray(bounded))
+                + "&param_entity_ids=" + enc(formatUuidArray(chunk))
                 + "&param_from_ts=" + enc(CH_TS.format(fromInclusive))
                 + "&param_to_ts=" + enc(CH_TS.format(toExclusive))
                 + "&param_row_limit=" + MAX_ROWS_PER_BATCH

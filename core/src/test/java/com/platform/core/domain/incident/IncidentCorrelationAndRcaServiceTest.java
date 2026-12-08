@@ -84,11 +84,12 @@ class IncidentCorrelationAndRcaServiceTest {
                 UUID.randomUUID(), TENANT, DOWNSTREAM_SW, UPSTREAM_ROUTER,
                 "DEPENDS_ON", "LLDP", "HIGH", NOW.minusSeconds(60), 3600, true, 1L, NOW, NOW);
 
-        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), eq(500), eq(0L)))
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt(), eq(0L)))
                 .thenReturn(List.of(rootAlert, childAlert));
         when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of(edge));
         when(incidentRepo.findOpenByCorrelationKeyForUpdate(TENANT, "root:" + UPSTREAM_ROUTER))
                 .thenReturn(Optional.empty());
+        when(incidentRepo.insertIfNoOpenConflict(any())).thenReturn(true);
         when(alertRepo.findByTenantAndIdForUpdate(eq(TENANT), any())).thenAnswer(inv -> {
             UUID id = inv.getArgument(1);
             return Optional.of(id.equals(ALERT_UP) ? rootAlert : childAlert);
@@ -207,6 +208,30 @@ class IncidentCorrelationAndRcaServiceTest {
         RcaRevision rerun = rcaService.rerunByRcaId(TENANT, rev.rcaId(), "alice");
         assertEquals(rev.revisionNo(), rerun.revisionNo());
         assertEquals(rev.rcaId(), rerun.rcaId());
+    }
+
+    @Test
+    void rcaForcesInconclusiveWhenCollectorMissingEvenForOperationalAlerts() {
+        UUID incId = UUID.fromString("018f0e0a-0000-7000-8000-00000000d004");
+        Incident inc = new Incident(incId, TENANT, "entity:" + UPSTREAM_ROUTER, "Partial collector outage",
+                "OPEN", "P1", null, Map.of(), "PENDING", "NONE", NOW, null, null, null, 1L, NOW, NOW);
+        AlertCurrent opAlert = alert(ALERT_UP, UPSTREAM_ROUTER, "DOWN", "CRITICAL", "HIGH", "NEW", incId);
+
+        when(incidentRepo.findByTenantAndIdForUpdate(TENANT, incId)).thenReturn(Optional.of(inc));
+        when(incidentRepo.listLinkedAlertIds(TENANT, incId)).thenReturn(List.of(ALERT_UP));
+        when(alertRepo.findByTenantAndId(TENANT, ALERT_UP)).thenReturn(Optional.of(opAlert));
+        when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of());
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                UPSTREAM_ROUTER, new CollectorHealthAssessment("DEGRADED", "WATERMARK_LAGGING", "s1", NOW.minusSeconds(120))
+        ));
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT, incId)).thenReturn(Optional.empty());
+        when(incidentRepo.updateIncidentStateWithVersionCheck(eq(TENANT), eq(incId), any(), any(), any(), any(), any(), any(), eq(1L), any()))
+                .thenReturn(1);
+
+        RcaRevision rev = rcaService.evaluateIncidentRca(TENANT, incId, "rca-engine");
+        assertEquals("INCONCLUSIVE", rev.outcome());
+        assertFalse(rev.missingRefs().isEmpty());
     }
 
     private static AlertCurrent alert(

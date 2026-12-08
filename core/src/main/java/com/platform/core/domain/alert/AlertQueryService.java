@@ -145,8 +145,8 @@ public class AlertQueryService {
                     Instant lastEval = policies.latestEvalUpdatedAt(tenantId).orElse(evaluatedAt);
                     boolean fresh = Duration.between(lastEval, evaluatedAt).compareTo(Duration.ofMinutes(15)) <= 0;
                     return new AlertDataQuality(
-                            "FULL",
-                            "POLICY_EVALUATION_CURRENT",
+                            fresh ? "FULL" : "PARTIAL",
+                            fresh ? "POLICY_EVALUATION_CURRENT" : "POLICY_EVALUATION_STALE",
                             lastEval.toString(),
                             fresh ? "FRESH" : "STALE",
                             incidents != null,

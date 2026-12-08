@@ -2,6 +2,7 @@ package com.platform.core.ingestion;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.core.domain.health.TelemetryArrivalListener;
 import com.platform.core.ingestion.dto.CanonicalCounterObservation;
 import com.platform.core.ingestion.dto.CanonicalObservation;
 import com.platform.core.logging.CoreSupportabilityEventCodes;
@@ -13,10 +14,13 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.support.Acknowledgment;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.List;
+import java.util.UUID;
 
 @Component
 public class ClickHouseTelemetryConsumer {
@@ -44,13 +48,24 @@ public class ClickHouseTelemetryConsumer {
     private final IngestionMetrics metrics;
     private final int maxRetries;
     private final long backoffMs;
+    private final TelemetryArrivalListener arrivalListener;
 
     public ClickHouseTelemetryConsumer(
             ClickHouseClient clickHouseClient,
             ObjectMapper objectMapper,
             IngestionMetrics metrics
     ) {
-        this(clickHouseClient, objectMapper, metrics, 5, 200);
+        this(clickHouseClient, objectMapper, metrics, 5, 200, null);
+    }
+
+    public ClickHouseTelemetryConsumer(
+            ClickHouseClient clickHouseClient,
+            ObjectMapper objectMapper,
+            IngestionMetrics metrics,
+            int maxRetries,
+            long backoffMs
+    ) {
+        this(clickHouseClient, objectMapper, metrics, maxRetries, backoffMs, null);
     }
 
     @Autowired
@@ -59,13 +74,15 @@ public class ClickHouseTelemetryConsumer {
             ObjectMapper objectMapper,
             IngestionMetrics metrics,
             @Value("${platform.telemetry.consumer.max-retries:5}") int maxRetries,
-            @Value("${platform.telemetry.consumer.backoff-ms:200}") long backoffMs
+            @Value("${platform.telemetry.consumer.backoff-ms:200}") long backoffMs,
+            @Nullable TelemetryArrivalListener arrivalListener
     ) {
         this.clickHouseClient = clickHouseClient;
         this.objectMapper = objectMapper;
         this.metrics = metrics;
         this.maxRetries = maxRetries;
         this.backoffMs = backoffMs;
+        this.arrivalListener = arrivalListener;
     }
 
     @KafkaListener(
@@ -110,6 +127,7 @@ public class ClickHouseTelemetryConsumer {
                     acknowledgment.acknowledge();
                 }
                 metrics.recordConsumerHealthy();
+                notifyArrivalSafely(record.value());
                 return;
             } catch (Exception e) {
                 lastException = e;
@@ -210,5 +228,31 @@ public class ClickHouseTelemetryConsumer {
                 throw new RuntimeException(e);
             }
         };
+    }
+
+    private void notifyArrivalSafely(String payload) {
+        if (arrivalListener == null || payload == null) {
+            return;
+        }
+        try {
+            JsonNode root = objectMapper.readTree(payload);
+            String tenantRaw = root.path("tenantId").asText("").trim();
+            if (tenantRaw.isEmpty()) {
+                return;
+            }
+            UUID tenantId = UUID.fromString(tenantRaw);
+            Instant observedAt = Instant.now();
+            String tsRaw = root.path("timestamp").asText("").trim();
+            if (!tsRaw.isEmpty()) {
+                try {
+                    observedAt = Instant.parse(tsRaw);
+                } catch (Exception ignored) {
+                    // Use current UTC instant if telemetry timestamp format is non-ISO
+                }
+            }
+            arrivalListener.onTelemetryPersisted(tenantId, observedAt);
+        } catch (Exception ignored) {
+            // Ingestion throughput and ACK durability strictly take precedence over evaluation signaling.
+        }
     }
 }

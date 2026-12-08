@@ -69,25 +69,44 @@ public class IncidentRepository {
                     CAST(:rootScope AS JSONB), :rcaStatus, :itsmSyncState, :openedAt, :resolvedAt, :closedAt,
                     :reopenOf, :version, :createdAt, :updatedAt
                 )
-                """,
-                new MapSqlParameterSource()
-                        .addValue("incidentId", inc.incidentId())
-                        .addValue("tenantId", inc.tenantId())
-                        .addValue("correlationKey", inc.correlationKey())
-                        .addValue("title", inc.title())
-                        .addValue("state", inc.state())
-                        .addValue("priority", inc.priority())
-                        .addValue("ownerRef", inc.ownerRef())
-                        .addValue("rootScope", writeJson(inc.rootScope()))
-                        .addValue("rcaStatus", inc.rcaStatus())
-                        .addValue("itsmSyncState", inc.itsmSyncState())
-                        .addValue("openedAt", JdbcTime.ts(inc.openedAt()))
-                        .addValue("resolvedAt", JdbcTime.ts(inc.resolvedAt()))
-                        .addValue("closedAt", JdbcTime.ts(inc.closedAt()))
-                        .addValue("reopenOf", inc.reopenOf())
-                        .addValue("version", inc.version())
-                        .addValue("createdAt", JdbcTime.ts(inc.createdAt()))
-                        .addValue("updatedAt", JdbcTime.ts(inc.updatedAt())));
+                """, incidentParams(inc));
+    }
+
+    public boolean insertIfNoOpenConflict(Incident inc) {
+        int rows = jdbc.update("""
+                INSERT INTO platform.incident (
+                    incident_id, tenant_id, correlation_key, title, state, priority, owner_ref,
+                    root_scope, rca_status, itsm_sync_state, opened_at, resolved_at, closed_at,
+                    reopen_of, version, created_at, updated_at
+                ) VALUES (
+                    :incidentId, :tenantId, :correlationKey, :title, :state, :priority, :ownerRef,
+                    CAST(:rootScope AS JSONB), :rcaStatus, :itsmSyncState, :openedAt, :resolvedAt, :closedAt,
+                    :reopenOf, :version, :createdAt, :updatedAt
+                )
+                ON CONFLICT (tenant_id, correlation_key) WHERE state IN ('OPEN', 'ACKNOWLEDGED', 'INVESTIGATING') DO NOTHING
+                """, incidentParams(inc));
+        return rows > 0;
+    }
+
+    private MapSqlParameterSource incidentParams(Incident inc) {
+        return new MapSqlParameterSource()
+                .addValue("incidentId", inc.incidentId())
+                .addValue("tenantId", inc.tenantId())
+                .addValue("correlationKey", inc.correlationKey())
+                .addValue("title", inc.title())
+                .addValue("state", inc.state())
+                .addValue("priority", inc.priority())
+                .addValue("ownerRef", inc.ownerRef())
+                .addValue("rootScope", writeJson(inc.rootScope()))
+                .addValue("rcaStatus", inc.rcaStatus())
+                .addValue("itsmSyncState", inc.itsmSyncState())
+                .addValue("openedAt", JdbcTime.ts(inc.openedAt()))
+                .addValue("resolvedAt", JdbcTime.ts(inc.resolvedAt()))
+                .addValue("closedAt", JdbcTime.ts(inc.closedAt()))
+                .addValue("reopenOf", inc.reopenOf())
+                .addValue("version", inc.version())
+                .addValue("createdAt", JdbcTime.ts(inc.createdAt()))
+                .addValue("updatedAt", JdbcTime.ts(inc.updatedAt()));
     }
 
     public Optional<Incident> findByTenantAndId(UUID tenantId, UUID incidentId) {
@@ -158,8 +177,14 @@ public class IncidentRepository {
                        priority = COALESCE(:priority, priority),
                        owner_ref = COALESCE(:ownerRef, owner_ref),
                        rca_status = COALESCE(:rcaStatus, rca_status),
-                       resolved_at = COALESCE(:resolvedAt, resolved_at),
-                       closed_at = COALESCE(:closedAt, closed_at),
+                       resolved_at = CASE
+                           WHEN :state IN ('OPEN', 'ACKNOWLEDGED', 'INVESTIGATING') THEN NULL
+                           ELSE COALESCE(:resolvedAt, resolved_at)
+                       END,
+                       closed_at = CASE
+                           WHEN :state IN ('OPEN', 'ACKNOWLEDGED', 'INVESTIGATING') THEN NULL
+                           ELSE COALESCE(:closedAt, closed_at)
+                       END,
                        version = version + 1,
                        updated_at = :updatedAt
                  WHERE tenant_id = :tenantId AND incident_id = :incidentId AND version = :expectedVersion

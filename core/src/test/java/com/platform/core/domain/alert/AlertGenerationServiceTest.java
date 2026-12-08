@@ -109,6 +109,7 @@ class AlertGenerationServiceTest {
         // 1. First breach -> NEW alert created
         when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, "policy:" + POLICY + "|entity:" + ENTITY))
                 .thenReturn(Optional.empty());
+        when(alertRepo.insertIfNoOpenConflict(any())).thenReturn(true);
         var createRes = generationService.evaluatePolicy(
                 TENANT, POLICY, NOW,
                 Map.of(ENTITY, Map.of("cpu.utilization", new MetricSample("cpu.utilization", 95.0, null, 1, NOW, "%"))),
@@ -120,7 +121,7 @@ class AlertGenerationServiceTest {
         assertEquals("DEGRADED", created.semanticState());
         assertEquals("CRITICAL", created.severity());
         assertEquals("HIGH", created.confidence());
-        verify(alertRepo).insert(any());
+        verify(alertRepo).insertIfNoOpenConflict(any());
         verify(evidenceRepo).insert(any());
 
         // 2. Repeated breach -> occurrenceCount increments to 2
@@ -195,6 +196,7 @@ class AlertGenerationServiceTest {
         when(policies.loadEvalState(TENANT, POLICY, ENTITY)).thenReturn(EvalStateSnapshot.initial());
         when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, "policy:" + POLICY + "|entity:" + ENTITY))
                 .thenReturn(Optional.of(openAlert));
+        when(alertRepo.updateAlertWithExpectedVersion(any(), anyLong())).thenReturn(1);
         when(maintenanceRepo.listByTenant(TENANT, null)).thenReturn(List.of(window));
         when(muteRepo.listActive(TENANT, NOW)).thenReturn(List.of(
                 new AlertMute(UUID.randomUUID(), TENANT, "alice", null, "ENTITY", ENTITY.toString(),
@@ -208,6 +210,99 @@ class AlertGenerationServiceTest {
         assertEquals("EXPECTED_STATE", updated.semanticState());
         org.junit.jupiter.api.Assertions.assertTrue(updated.overlayFlags().contains("MAINTENANCE_EXPECTED_STATE"));
         org.junit.jupiter.api.Assertions.assertTrue(updated.overlayFlags().contains("MUTED"));
+    }
+
+    @Test
+    void concurrentInsertDuplicateKeyDeduplicatesAgainstWinnerAndCadenceSkipsRecentPolicy() {
+        AlertPolicyDefinitionV1 def = cpuPolicyDef();
+        AlertPolicy active = new AlertPolicy(POLICY, TENANT, "cpu-high", "CPU", Map.of(), "ACTIVE", 1, 3L, NOW, NOW, "alice");
+        AlertPolicyVersion v1 = new AlertPolicyVersion(POLICY, TENANT, 1, def, "contract-cpu-v1",
+                new byte[]{1, 2}, "DRAFT", "bt-1", "sh-1", NOW, "alice", NOW);
+        Entity e1 = new Entity(ENTITY, TENANT, "server", "app-01", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
+
+        String key = "policy:" + POLICY + "|entity:" + ENTITY;
+        AlertCurrent winner = new AlertCurrent(
+                UUID.randomUUID(), TENANT, key, ENTITY, POLICY, 1,
+                "DEGRADED", "CRITICAL", "HIGH", "NEW", null, null, null, List.of(),
+                1, NOW.minusSeconds(10), NOW.minusSeconds(10), "evidence:0", null, 1L, NOW.minusSeconds(10), NOW.minusSeconds(10));
+
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(active));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(v1));
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1), 1, 500, 1, false));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any()))
+                .thenReturn(Map.of(ENTITY, new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "agent-1", NOW)));
+        when(policies.loadEvalState(TENANT, POLICY, ENTITY)).thenReturn(EvalStateSnapshot.initial());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, key))
+                .thenReturn(Optional.empty())
+                .thenReturn(Optional.of(winner));
+        when(alertRepo.insertIfNoOpenConflict(any())).thenReturn(false);
+        when(alertRepo.updateAlertWithExpectedVersion(any(), eq(1L))).thenReturn(1);
+
+        var res = generationService.evaluatePolicy(
+                TENANT, POLICY, NOW,
+                Map.of(ENTITY, Map.of("cpu.utilization", new MetricSample("cpu.utilization", 95.0, null, 1, NOW, "%"))),
+                null, null, "system"
+        );
+        assertEquals(1, res.alerts().size());
+        assertEquals(winner.alertId(), res.alerts().get(0).alertId());
+        assertEquals(2, res.alerts().get(0).occurrenceCount());
+
+        // Cadence check skips policy evaluated 10s ago when interval_seconds is 60
+        when(policies.listPolicies(eq(TENANT), eq("ACTIVE"), anyInt(), anyLong())).thenReturn(List.of(active));
+        when(policies.latestEvalUpdatedAtForPolicy(TENANT, POLICY)).thenReturn(Optional.of(NOW.minusSeconds(10)));
+        var skipped = generationService.evaluateTenantPolicies(TENANT, NOW, "op-intel-scheduler", 50, true);
+        assertEquals(0, skipped.policiesEvaluated());
+    }
+
+    @Test
+    void newVersionOnActivePolicyRemainsDraftWithoutAdvancingActivePointerAndMuteExpiryClearsOverlay() {
+        AlertPolicyDefinitionV1 def = cpuPolicyDef();
+        AlertPolicy active = new AlertPolicy(POLICY, TENANT, "cpu-high", "CPU", Map.of(), "ACTIVE", 1, 3L, NOW, NOW, "alice");
+        AlertPolicyVersion v1 = new AlertPolicyVersion(POLICY, TENANT, 1, def, "contract-cpu-v1",
+                new byte[]{1, 2}, "ACTIVE", "bt-1", "sh-1", NOW, "alice", NOW);
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(active));
+        when(policies.listVersions(TENANT, POLICY)).thenReturn(List.of(v1));
+        when(policies.updatePolicyLifecycleWithVersionCheck(TENANT, POLICY, "ACTIVE", 1, 3L, NOW)).thenReturn(1);
+
+        AlertPolicyVersion v2 = policyService.createVersion(TENANT, POLICY, 3L, def);
+        assertEquals(2, v2.versionNo());
+        assertEquals("DRAFT", v2.stateAtCreation());
+        verify(policies).updatePolicyLifecycleWithVersionCheck(TENANT, POLICY, "ACTIVE", 1, 3L, NOW);
+
+        // Expired mute -> recomputeOverlays removes stale MUTED flag on subsequent tick
+        AlertCurrent previouslyMuted = new AlertCurrent(
+                UUID.randomUUID(), TENANT, "policy:" + POLICY + "|entity:" + ENTITY, ENTITY, POLICY, 1,
+                "DEGRADED", "CRITICAL", "HIGH", "NEW", null, null, null, List.of("MUTED"),
+                1, NOW.minusSeconds(60), NOW.minusSeconds(30), "evidence:0", null, 1L, NOW, NOW);
+        Entity e1 = new Entity(ENTITY, TENANT, "server", "app-01", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
+        MaintenanceWindowRepository maintenanceRepo = org.mockito.Mockito.mock(MaintenanceWindowRepository.class);
+        AlertMuteRepository muteRepo = org.mockito.Mockito.mock(AlertMuteRepository.class);
+        SuppressionRuleRepository suppressionRepo = org.mockito.Mockito.mock(SuppressionRuleRepository.class);
+        TopologyDependencyRepository topologyRepo = org.mockito.Mockito.mock(TopologyDependencyRepository.class);
+        AlertGenerationService wired = new AlertGenerationService(
+                tenants, entities, policies, alertRepo, eventRepo, evidenceRepo,
+                telemetryPort, collectorPort, memberships,
+                maintenanceRepo, muteRepo, suppressionRepo, topologyRepo, Clock.fixed(NOW, ZoneOffset.UTC));
+
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(v1));
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1), 1, 500, 1, false));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any()))
+                .thenReturn(Map.of(ENTITY, new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "agent-1", NOW)));
+        when(policies.loadEvalState(TENANT, POLICY, ENTITY)).thenReturn(EvalStateSnapshot.initial());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, "policy:" + POLICY + "|entity:" + ENTITY))
+                .thenReturn(Optional.of(previouslyMuted));
+        when(maintenanceRepo.listByTenant(TENANT, null)).thenReturn(List.of());
+        when(muteRepo.listActive(TENANT, NOW)).thenReturn(List.of());
+        when(suppressionRepo.listByTenant(TENANT)).thenReturn(List.of());
+        when(alertRepo.updateAlertWithExpectedVersion(any(), anyLong())).thenReturn(1);
+
+        var res = wired.evaluatePolicy(
+                TENANT, POLICY, NOW,
+                Map.of(ENTITY, Map.of("cpu.utilization", new MetricSample("cpu.utilization", 95.0, null, 1, NOW, "%"))),
+                null, null, "system");
+        assertEquals(0, res.alerts().get(0).overlayFlags().size());
     }
 
     private static AlertPolicyDefinitionV1 cpuPolicyDef() {

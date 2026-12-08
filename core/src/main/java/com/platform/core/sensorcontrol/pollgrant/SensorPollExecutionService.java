@@ -82,11 +82,11 @@ public class SensorPollExecutionService {
  }
  @Transactional("transactionManager") public java.util.Map<String,Object> admissionStatus(UUID tenant,String sensor){
   leases.lockTenant(tenant);
-  var observations=leases.recentObservations(tenant,sensor,101);
+  var observations=leases.heldObservations(tenant,sensor,101);
   return java.util.Map.of("state","CORE_LEASE_REQUIRED","provider","POSTGRESQL",
    "observedAt",leases.now(),"unexpiredLeaseRecords",leases.countActive(tenant,sensor),
    "unresolvedPriorExecutionCustody",leases.countUnconfirmed(tenant,sensor),
-   "recentLeaseRecords",observations.stream().limit(100).toList(),"recentLeaseRecordsTruncated",observations.size()>100,
+   "heldLeaseRecords",observations.stream().limit(100).toList(),"heldLeaseRecordsTruncated",observations.size()>100,
    "executionOutcome","NOT_ESTABLISHED_BY_LEASE_RECORDS");
  }
  /** Matches existing Sensor FNV-1a length-prefixed phase v1, quantized to PG microseconds. */

@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("postgres")
 class G0IamMigrationIntegrationTest {
 
-    static final int FULL_CATALOGUE_MIGRATION_COUNT = 32;
+    static final int FULL_CATALOGUE_MIGRATION_COUNT = 33;
 
     private static final String[] COMBINED_PLATFORM_TABLES = {
             "tenant", "site", "entity_group", "tag", "entity", "entity_identifier",
@@ -493,7 +493,7 @@ class G0IamMigrationIntegrationTest {
         pg.migrate();
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
-                "Successful repeat must remain idempotent at twenty-one history rows");
+                "Successful repeat must remain idempotent across full catalogue");
         assertEquals(43, countNamedPlatformTables(jdbc, COMBINED_PLATFORM_TABLES));
         assertEquals("trigger", queryZeroArgTrustRetargetFunction(jdbc).get("return_type"));
     }

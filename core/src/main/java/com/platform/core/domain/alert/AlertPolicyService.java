@@ -6,6 +6,7 @@ import com.platform.core.domain.DomainException;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.id.UuidV7;
 import com.platform.core.persistence.AlertPolicyRepository;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -53,7 +54,7 @@ public class AlertPolicyService {
         this.clock = clock;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public PolicyCreateResult create(
             UUID tenantId,
             String name,
@@ -100,7 +101,11 @@ public class AlertPolicyService {
                 now
         );
         policies.insertPolicy(policy);
-        policies.insertVersion(version);
+        try {
+            policies.insertVersion(version);
+        } catch (DuplicateKeyException dup) {
+            throw new DomainException("RESOURCE_CONFLICT", "Policy definition is identical to an existing version");
+        }
         return new PolicyCreateResult(policy, version);
     }
 
@@ -128,7 +133,7 @@ public class AlertPolicyService {
         return policies.listPolicies(tenantId, normalized, normLimit, PageResult.offset(normPage, normLimit));
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public AlertPolicyVersion createVersion(
             UUID tenantId,
             UUID policyId,
@@ -153,16 +158,24 @@ public class AlertPolicyService {
                 definition,
                 definition.evidenceContractRef(),
                 hashDefinition(definition),
-                policy.lifecycleState(),
+                "DRAFT",
                 null,
                 null,
                 null,
                 null,
                 now
         );
-        policies.insertVersion(version);
+        try {
+            policies.insertVersion(version);
+        } catch (DuplicateKeyException dup) {
+            throw new DomainException("RESOURCE_CONFLICT", "Policy definition is identical to an existing version");
+        }
+        // Preserve active pointer when policy is ACTIVE/SHADOW/BACKTEST so unvalidated versions cannot go live without promotion.
+        int updatedVersionPointer = "DRAFT".equals(policy.lifecycleState())
+                ? nextVer
+                : (policy.currentVersionNo() == null ? 1 : policy.currentVersionNo());
         int updated = policies.updatePolicyLifecycleWithVersionCheck(
-                tenantId, policyId, policy.lifecycleState(), nextVer, expectedVersion, now);
+                tenantId, policyId, policy.lifecycleState(), updatedVersionPointer, expectedVersion, now);
         if (updated == 0) {
             throw new DomainException("STALE_VERSION", "Policy modified concurrently");
         }

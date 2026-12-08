@@ -24,10 +24,10 @@ public class SensorPollLeaseRepository {
  public long countUnconfirmed(UUID tenant,String sensor){grants.requireHeldCallerTransaction("pollLeaseCustodyStatus");return jdbc.queryForObject("SELECT COUNT(*) FROM platform.sensor_poll_execution_lease WHERE tenant_id=:tenant AND sensor_id=:sensor AND status='HELD' AND expires_at<=clock_timestamp()",Map.of("tenant",tenant,"sensor",sensor),Long.class);}
  /** Browser-safe observations: never select owner token, owner identity or grant material. */
  public record Observation(UUID leaseId,UUID entityId,String monitorId,String protocol,long fence,Instant slotDue,Instant expiresAt,String status) {}
- public List<Observation> recentObservations(UUID tenant,String sensor,int limit){
+ public List<Observation> heldObservations(UUID tenant,String sensor,int limit){
   grants.requireHeldCallerTransaction("pollLeaseObservations");
   if(limit<1 || limit>200)throw new IllegalArgumentException("Invalid observation limit");
-  return jdbc.query("SELECT lease_id,entity_id,monitor_id,protocol,fence,slot_due,expires_at,status FROM platform.sensor_poll_execution_lease WHERE tenant_id=:tenant AND sensor_id=:sensor ORDER BY slot_due DESC,lease_id DESC LIMIT :limit",Map.of("tenant",tenant,"sensor",sensor,"limit",limit),
+  return jdbc.query("SELECT lease_id,entity_id,monitor_id,protocol,fence,slot_due,expires_at,status FROM platform.sensor_poll_execution_lease WHERE tenant_id=:tenant AND sensor_id=:sensor AND status='HELD' ORDER BY expires_at DESC LIMIT :limit",Map.of("tenant",tenant,"sensor",sensor,"limit",limit),
    (r,n)->new Observation(r.getObject("lease_id",UUID.class),r.getObject("entity_id",UUID.class),r.getString("monitor_id"),r.getString("protocol"),r.getLong("fence"),r.getTimestamp("slot_due").toInstant(),r.getTimestamp("expires_at").toInstant(),r.getString("status")));
  }
  private static Map<String,Object> params(SensorPollLease x){Map<String,Object> m=new HashMap<>();m.put("id",x.leaseId());m.put("tenant",x.tenantId());m.put("sensor",x.sensorId());m.put("entity",x.entityId());m.put("monitor",x.monitorId());m.put("protocol",x.protocol());m.put("grant",x.grantId());m.put("owner",x.ownerId());m.put("token",x.token());m.put("fence",x.fence());m.put("due",Timestamp.from(x.slotDue()));m.put("expiry",Timestamp.from(x.expiresAt()));m.put("status",x.status());return m;}

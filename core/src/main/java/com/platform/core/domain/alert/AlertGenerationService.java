@@ -22,6 +22,7 @@ import com.platform.core.persistence.MembershipRepository;
 import com.platform.core.persistence.SuppressionRuleRepository;
 import com.platform.core.persistence.TopologyDependencyRepository;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -137,21 +138,42 @@ public class AlertGenerationService {
     /**
      * Evaluates all ACTIVE policies in a tenant against real ClickHouse/Collector evidence.
      */
-    @Transactional
+    @Transactional("transactionManager")
     public TenantEvaluationSummary evaluateTenantPolicies(
             UUID tenantId,
             Instant evaluatedAtOverride,
             String actorId
     ) {
+        return evaluateTenantPolicies(tenantId, evaluatedAtOverride, actorId, 50, false);
+    }
+
+    /**
+     * Bounded evaluation of ACTIVE policies for a tenant.
+     * When {@code respectCadence} is true, policies whose latest evaluation timestamp is newer than
+     * their configured {@link EvaluationCadenceV1#intervalSeconds()} are skipped cleanly.
+     */
+    @Transactional("transactionManager")
+    public TenantEvaluationSummary evaluateTenantPolicies(
+            UUID tenantId,
+            Instant evaluatedAtOverride,
+            String actorId,
+            int maxPoliciesPerCycle,
+            boolean respectCadence
+    ) {
         tenants.requireExists(tenantId);
-        List<AlertPolicy> activePolicies = policies.listPolicies(tenantId, "ACTIVE", PageResult.MAX_LIMIT, 0);
+        Instant now = evaluatedAtOverride == null ? Instant.now(clock) : evaluatedAtOverride;
+        int limit = Math.max(1, Math.min(maxPoliciesPerCycle, PageResult.MAX_LIMIT));
+        List<AlertPolicy> activePolicies = policies.listPolicies(tenantId, "ACTIVE", limit, 0);
         int created = 0;
         int updated = 0;
         int resolved = 0;
         List<PolicyEvaluationSummary> summaries = new ArrayList<>();
         for (AlertPolicy policy : activePolicies) {
+            if (respectCadence && !isPolicyDue(tenantId, policy, now)) {
+                continue;
+            }
             PolicyEvaluationSummary summary = evaluatePolicy(
-                    tenantId, policy.policyId(), evaluatedAtOverride, null, null, null, actorId);
+                    tenantId, policy.policyId(), now, null, null, null, actorId);
             summaries.add(summary);
             created += summary.alertsCreated();
             updated += summary.alertsUpdated();
@@ -160,11 +182,28 @@ public class AlertGenerationService {
         return new TenantEvaluationSummary(tenantId, summaries.size(), created, updated, resolved, summaries);
     }
 
+    private boolean isPolicyDue(UUID tenantId, AlertPolicy policy, Instant now) {
+        int intervalSec = 60;
+        if (policy.currentVersionNo() != null) {
+            Optional<AlertPolicyVersion> ver = policies.findVersion(tenantId, policy.policyId(), policy.currentVersionNo());
+            if (ver.isPresent() && ver.get().definition() != null
+                    && ver.get().definition().evaluationCadence() != null
+                    && ver.get().definition().evaluationCadence().intervalSeconds() != null) {
+                intervalSec = Math.max(1, ver.get().definition().evaluationCadence().intervalSeconds());
+            }
+        }
+        Optional<Instant> lastEval = policies.latestEvalUpdatedAtForPolicy(tenantId, policy.policyId());
+        if (lastEval.isEmpty()) {
+            return true;
+        }
+        return !now.isBefore(lastEval.get().plusSeconds(intervalSec));
+    }
+
     /**
      * Evaluates an ACTIVE policy across matching tenant entities using live ClickHouse/Collector evidence
      * (or caller-supplied deterministic samples when testing/replaying bounded ticks).
      */
-    @Transactional
+    @Transactional("transactionManager")
     public PolicyEvaluationSummary evaluatePolicy(
             UUID tenantId,
             UUID policyId,
@@ -320,48 +359,23 @@ public class AlertGenerationService {
                         now,
                         now
                 );
-                alertRepo.insert(created);
-                appendEvent(tenantId, alertId, "NONE", "NEW", actorId, decision.reason(), now,
-                        Map.of("semanticState", decision.semanticState(), "severity", decision.severity(),
-                                "confidence", decision.confidence(), "evidenceRef", evidenceRef));
-                return created;
-            } else {
-                String targetLifecycle = "RESOLVED".equals(existingOpen.lifecycleState())
-                        || "MONITORING_RECOVERY".equals(existingOpen.lifecycleState())
-                        ? "NEW"
-                        : existingOpen.lifecycleState();
-                AlertCurrent updatedRow = new AlertCurrent(
-                        existingOpen.alertId(),
-                        tenantId,
-                        existingOpen.alertKey(),
-                        entityId,
-                        policy.policyId(),
-                        version.versionNo(),
-                        decision.semanticState(),
-                        decision.severity(),
-                        decision.confidence(),
-                        targetLifecycle,
-                        existingOpen.assigneeRef(),
-                        existingOpen.ackedBy(),
-                        existingOpen.ackedAt(),
-                        mergeOverlays(existingOpen.overlayFlags(), decision.overlayFlags()),
-                        existingOpen.occurrenceCount() + 1,
-                        existingOpen.firstFiredAt(),
-                        now,
-                        evidenceRef,
-                        existingOpen.incidentId(),
-                        existingOpen.version() + 1L,
-                        existingOpen.createdAt(),
-                        now
-                );
-                alertRepo.updateAlertWithExpectedVersion(updatedRow, existingOpen.version());
-                if (!targetLifecycle.equals(existingOpen.lifecycleState())
-                        || !decision.semanticState().equals(existingOpen.semanticState())) {
-                    appendEvent(tenantId, existingOpen.alertId(), existingOpen.lifecycleState(), targetLifecycle,
-                            actorId, decision.reason(), now,
-                            Map.of("occurrenceCount", updatedRow.occurrenceCount(), "evidenceRef", evidenceRef));
+                boolean inserted = alertRepo.insertIfNoOpenConflict(created);
+                if (inserted) {
+                    appendEvent(tenantId, alertId, "NONE", "NEW", actorId, decision.reason(), now,
+                            Map.of("semanticState", decision.semanticState(), "severity", decision.severity(),
+                                    "confidence", decision.confidence(), "evidenceRef", evidenceRef));
+                    return created;
                 }
-                return updatedRow;
+                // Concurrent evaluator won the initial open-key race without aborting the PostgreSQL transaction; lock winner and deduplicate.
+                Optional<AlertCurrent> winner = alertRepo.findOpenByTenantAndKeyForUpdate(tenantId, alertKey);
+                if (winner.isPresent()) {
+                    return applyFiringDeduplication(
+                            tenantId, policy, version, winner.get(), decision, evidenceRef, now, actorId);
+                }
+                throw new DomainException("RESOURCE_CONFLICT", "Concurrent open alert race unresolved for key " + alertKey);
+            } else {
+                return applyFiringDeduplication(
+                        tenantId, policy, version, existingOpen, decision, evidenceRef, now, actorId);
             }
         }
 
@@ -391,7 +405,7 @@ public class AlertGenerationService {
                     existingOpen.assigneeRef(),
                     existingOpen.ackedBy(),
                     existingOpen.ackedAt(),
-                    mergeOverlays(existingOpen.overlayFlags(), decision.overlayFlags()),
+                    recomputeOverlays(existingOpen.overlayFlags(), decision.overlayFlags()),
                     existingOpen.occurrenceCount(),
                     existingOpen.firstFiredAt(),
                     now,
@@ -401,13 +415,107 @@ public class AlertGenerationService {
                     existingOpen.createdAt(),
                     now
             );
-            alertRepo.updateAlertWithExpectedVersion(recovered, existingOpen.version());
+            int rows = alertRepo.updateAlertWithExpectedVersion(recovered, existingOpen.version());
+            if (rows == 0) {
+                Optional<AlertCurrent> refreshed = alertRepo.findOpenByTenantAndKeyForUpdate(tenantId, existingOpen.alertKey());
+                if (refreshed.isPresent() && !"RESOLVED".equals(refreshed.get().lifecycleState())) {
+                    AlertCurrent current = refreshed.get();
+                    AlertCurrent retryRecovered = new AlertCurrent(
+                            current.alertId(), tenantId, current.alertKey(), entityId, policy.policyId(), version.versionNo(),
+                            decision.semanticState(), current.severity(), decision.confidence(), nextLifecycle,
+                            current.assigneeRef(), current.ackedBy(), current.ackedAt(),
+                            recomputeOverlays(current.overlayFlags(), decision.overlayFlags()),
+                            current.occurrenceCount(), current.firstFiredAt(), now, evidenceRef,
+                            current.incidentId(), current.version() + 1L, current.createdAt(), now);
+                    int retried = alertRepo.updateAlertWithExpectedVersion(retryRecovered, current.version());
+                    if (retried == 0) {
+                        throw new DomainException("STALE_VERSION", "Concurrent alert update conflict during recovery");
+                    }
+                    appendEvent(tenantId, current.alertId(), current.lifecycleState(), nextLifecycle,
+                            actorId, "Recovery qualified: " + decision.reason(), now,
+                            Map.of("evidenceRef", evidenceRef, "semanticState", decision.semanticState()));
+                    return retryRecovered;
+                }
+                throw new DomainException("STALE_VERSION", "Concurrent alert update conflict during recovery");
+            }
             appendEvent(tenantId, existingOpen.alertId(), existingOpen.lifecycleState(), nextLifecycle,
                     actorId, "Recovery qualified: " + decision.reason(), now,
                     Map.of("evidenceRef", evidenceRef, "semanticState", decision.semanticState()));
             return recovered;
         }
         return null;
+    }
+
+    private AlertCurrent applyFiringDeduplication(
+            UUID tenantId,
+            AlertPolicy policy,
+            AlertPolicyVersion version,
+            AlertCurrent existingOpen,
+            EvaluationDecision decision,
+            String evidenceRef,
+            Instant now,
+            String actorId
+    ) {
+        return applyFiringDeduplicationAttempt(tenantId, policy, version, existingOpen, decision, evidenceRef, now, actorId, true);
+    }
+
+    private AlertCurrent applyFiringDeduplicationAttempt(
+            UUID tenantId,
+            AlertPolicy policy,
+            AlertPolicyVersion version,
+            AlertCurrent existingOpen,
+            EvaluationDecision decision,
+            String evidenceRef,
+            Instant now,
+            String actorId,
+            boolean allowRetry
+    ) {
+        String targetLifecycle = "RESOLVED".equals(existingOpen.lifecycleState())
+                || "MONITORING_RECOVERY".equals(existingOpen.lifecycleState())
+                ? "NEW"
+                : existingOpen.lifecycleState();
+        AlertCurrent updatedRow = new AlertCurrent(
+                existingOpen.alertId(),
+                tenantId,
+                existingOpen.alertKey(),
+                existingOpen.entityId(),
+                policy.policyId(),
+                version.versionNo(),
+                decision.semanticState(),
+                decision.severity(),
+                decision.confidence(),
+                targetLifecycle,
+                existingOpen.assigneeRef(),
+                existingOpen.ackedBy(),
+                existingOpen.ackedAt(),
+                recomputeOverlays(existingOpen.overlayFlags(), decision.overlayFlags()),
+                existingOpen.occurrenceCount() + 1,
+                existingOpen.firstFiredAt(),
+                now,
+                evidenceRef,
+                existingOpen.incidentId(),
+                existingOpen.version() + 1L,
+                existingOpen.createdAt(),
+                now
+        );
+        int updated = alertRepo.updateAlertWithExpectedVersion(updatedRow, existingOpen.version());
+        if (updated == 0) {
+            if (allowRetry) {
+                Optional<AlertCurrent> refreshed = alertRepo.findOpenByTenantAndKeyForUpdate(tenantId, existingOpen.alertKey());
+                if (refreshed.isPresent()) {
+                    return applyFiringDeduplicationAttempt(
+                            tenantId, policy, version, refreshed.get(), decision, evidenceRef, now, actorId, false);
+                }
+            }
+            throw new DomainException("STALE_VERSION", "Concurrent alert update conflict during evaluation");
+        }
+        if (!targetLifecycle.equals(existingOpen.lifecycleState())
+                || !decision.semanticState().equals(existingOpen.semanticState())) {
+            appendEvent(tenantId, existingOpen.alertId(), existingOpen.lifecycleState(), targetLifecycle,
+                    actorId, decision.reason(), now,
+                    Map.of("occurrenceCount", updatedRow.occurrenceCount(), "evidenceRef", evidenceRef));
+        }
+        return updatedRow;
     }
 
     private UUID createEvidence(
@@ -474,21 +582,28 @@ public class AlertGenerationService {
     }
 
     private List<Entity> resolveScopedEntities(UUID tenantId, SubjectSelectorV1 selector) {
-        PageResult<Entity> all = entities.list(tenantId, 1, PageResult.MAX_LIMIT);
+        List<Entity> allItems = new ArrayList<>();
+        for (int page = 1; page <= 20; page++) {
+            PageResult<Entity> slice = entities.list(tenantId, page, PageResult.MAX_LIMIT);
+            allItems.addAll(slice.items());
+            if (!slice.hasMore() || slice.items().isEmpty()) {
+                break;
+            }
+        }
         if (selector == null || "TENANT".equals(selector.scopeKind())) {
-            return all.items();
+            return List.copyOf(allItems);
         }
         if ("ENTITY".equals(selector.scopeKind())) {
-            return all.items().stream().filter(e -> e.entityId().equals(selector.scopeId())).toList();
+            return allItems.stream().filter(e -> e.entityId().equals(selector.scopeId())).toList();
         }
         if ("SITE".equals(selector.scopeKind())) {
-            return all.items().stream().filter(e -> selector.scopeId().equals(e.siteId())).toList();
+            return allItems.stream().filter(e -> selector.scopeId().equals(e.siteId())).toList();
         }
         if ("GROUP".equals(selector.scopeKind()) && memberships != null) {
             Set<UUID> groupMembers = new HashSet<>(memberships.listEntityIdsInGroup(tenantId, selector.scopeId()));
-            return all.items().stream().filter(e -> groupMembers.contains(e.entityId())).toList();
+            return allItems.stream().filter(e -> groupMembers.contains(e.entityId())).toList();
         }
-        return all.items();
+        return List.copyOf(allItems);
     }
 
     private static Map<UUID, Map<String, MetricSample>> toSamplesMap(Map<UUID, EntityTelemetrySnapshot> snapshots) {
@@ -518,13 +633,22 @@ public class AlertGenerationService {
         return "policy:" + policyId + "|entity:" + entityId;
     }
 
-    private static List<String> mergeOverlays(List<String> existing, List<String> additions) {
+    private static final Set<String> TRANSIENT_EVAL_OVERLAYS = Set.of(
+            "MUTED", "MAINTENANCE_EXPECTED_STATE", "SUPPRESSED_MAINTENANCE",
+            "SUPPRESSED_DEPENDENCY", "COLLECTOR_OFFLINE", "COLLECTOR_DEGRADED", "FLAPPING"
+    );
+
+    private static List<String> recomputeOverlays(List<String> existing, List<String> computedThisTick) {
         Set<String> merged = new HashSet<>();
         if (existing != null) {
-            merged.addAll(existing);
+            for (String flag : existing) {
+                if (!TRANSIENT_EVAL_OVERLAYS.contains(flag)) {
+                    merged.add(flag);
+                }
+            }
         }
-        if (additions != null) {
-            merged.addAll(additions);
+        if (computedThisTick != null) {
+            merged.addAll(computedThisTick);
         }
         return merged.stream().sorted().toList();
     }

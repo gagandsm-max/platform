@@ -148,8 +148,15 @@ public class HealthQueryService {
             );
         }
 
-        PageResult<Entity> pageResult = entities.list(tenantId, 1, PageResult.MAX_LIMIT);
-        List<Entity> scoped = filterByScope(tenantId, pageResult.items(), siteId, groupId, null);
+        List<Entity> allEntities = new ArrayList<>();
+        for (int p = 1; p <= 10; p++) {
+            PageResult<Entity> pageResult = entities.list(tenantId, p, PageResult.MAX_LIMIT);
+            allEntities.addAll(pageResult.items());
+            if (!pageResult.hasMore() || pageResult.items().isEmpty()) {
+                break;
+            }
+        }
+        List<Entity> scoped = filterByScope(tenantId, allEntities, siteId, groupId, null);
         EvaluationOutcome outcome = evaluateEntities(tenantId, scoped, evaluatedAt, effectiveAsOf);
 
         if (scoped.isEmpty()) {
@@ -279,11 +286,17 @@ public class HealthQueryService {
         boolean alertStoreAvailable = true;
         Map<UUID, List<AlertCurrent>> alertsByEntity = new HashMap<>();
         try {
-            List<AlertCurrent> tenantAlerts = alerts.listFiltered(
-                    tenantId, null, null, null, null, null, null, null, PageResult.MAX_LIMIT, 0);
-            for (AlertCurrent alert : tenantAlerts) {
-                if (!"CLOSED".equalsIgnoreCase(alert.lifecycleState())) {
-                    alertsByEntity.computeIfAbsent(alert.entityId(), k -> new ArrayList<>()).add(alert);
+            for (int p = 0; p < 10; p++) {
+                List<AlertCurrent> tenantAlerts = alerts.listFiltered(
+                        tenantId, null, null, null, null, null, null, null,
+                        PageResult.MAX_LIMIT, (long) p * PageResult.MAX_LIMIT);
+                for (AlertCurrent alert : tenantAlerts) {
+                    if (!"CLOSED".equalsIgnoreCase(alert.lifecycleState())) {
+                        alertsByEntity.computeIfAbsent(alert.entityId(), k -> new ArrayList<>()).add(alert);
+                    }
+                }
+                if (tenantAlerts.size() < PageResult.MAX_LIMIT) {
+                    break;
                 }
             }
         } catch (DataAccessException ex) {

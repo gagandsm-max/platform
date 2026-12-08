@@ -20,4 +20,10 @@ class AlertBulkAuthorizationTest {
         assertThrows(DomainException.class,()->AlertBulkAuthorization.require(principal,UUID.randomUUID(),"CLOSE"));
         assertThrows(DomainException.class,()->AlertBulkAuthorization.require(principal,tenant,"MUTE"));
     }
+    @Test void noteAndUnmuteUseTheirExactActionPermission() {
+        assertDoesNotThrow(()->AlertBulkAuthorization.require(principal(PlatformPermissions.ALERTS_NOTE),tenant,"NOTE"));
+        assertDoesNotThrow(()->AlertBulkAuthorization.require(principal(PlatformPermissions.ALERTS_MUTE),tenant,"UNMUTE"));
+        assertThrows(DomainException.class,()->AlertBulkAuthorization.require(principal(PlatformPermissions.ALERTS_NOTE),tenant,"UNMUTE"));
+        assertThrows(DomainException.class,()->AlertBulkAuthorization.require(principal(PlatformPermissions.ALERTS_ACK),tenant,"NOTE"));
+    }
 }
