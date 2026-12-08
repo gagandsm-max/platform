@@ -148,6 +148,22 @@ export default (h) => {
       await shot('home-cx-03-reports-landing');
     }],
 
+    ['[home-cx] Device inventory journey reaches ICMP typed-evidence NO_DATA without device-down', async () => {
+      await open({ ...FIXTURE, route: '/' });
+      await waitFor('document.querySelector("[data-testid=home-journey-device-inventory]")', 'inventory CTA');
+      await clickText('[data-testid=home-journey-device-inventory]', 'Open inventory');
+      await waitFor('location.pathname === "/inventory"', 'inventory route');
+      await waitFor('document.body.innerText.includes("Fixture tenant")', 'tenant list');
+      await clickText('button', 'Fixture tenant');
+      await waitFor('document.body.innerText.includes("edge-sw-1 (fixture)")', 'entity list');
+      await clickText('button', 'edge-sw-1 (fixture)');
+      await waitFor('document.querySelector("[data-testid=icmp-typed-evidence-state]")', 'typed evidence');
+      const copy = await evaluate('document.querySelector("[data-testid=icmp-typed-evidence-state]").innerText');
+      assert.match(copy, /not device down/i);
+      assert.doesNotMatch(copy, /DEVICE_DOWN/);
+      await shot('home-cx-04-inventory-icmp-typed-evidence');
+    }],
+
     ['[home-cx] Journey CTAs are keyboard-focusable and Home reflows at 320 CSS px', async () => {
       await open({ ...FIXTURE, route: '/' });
       await waitFor('document.querySelector("[data-testid=home-journey-device-inventory]")', 'inventory CTA');
