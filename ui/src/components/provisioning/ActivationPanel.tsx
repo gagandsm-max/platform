@@ -23,6 +23,10 @@ import {
   type CredentialProfileRecord,
 } from '../../platform/credential-profile-client';
 import {
+  getMonitoringProfileVersion,
+  type MonitoringProfileSnapshot,
+} from '../../platform/monitoring-profile-client';
+import {
   listSensors,
   preferSensorsWithCapability,
   selectableSensors,
@@ -31,6 +35,8 @@ import {
   type SensorSummaryRecord,
 } from '../../platform/sensor-inventory-client';
 import { OutcomeNotice, TechnicalDetails } from './ProvisioningStatus';
+import { isPositiveSafeInteger } from '../../platform/core-api-http';
+import { isUuid } from '../../platform/metric-observations';
 
 interface ActivationPanelProps {
   session: CoreApiSession;
@@ -60,6 +66,11 @@ export const ActivationPanel: React.FC<ActivationPanelProps> = ({
     failure: CoreFailure | null;
     items: readonly CredentialProfileRecord[] | null;
   }>({ loading: true, failure: null, items: null });
+  const [profileCheck, setProfileCheck] = useState<{
+    loading: boolean;
+    failure: CoreFailure | null;
+    snapshot: MonitoringProfileSnapshot | null;
+  }>({ loading: false, failure: null, snapshot: null });
   const idempotency = useRef<{ fingerprint: string; key: string } | null>(null);
   const outcomeRef = useRef<HTMLDivElement>(null);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
@@ -70,6 +81,7 @@ export const ActivationPanel: React.FC<ActivationPanelProps> = ({
     setIssues({});
     setResult(null);
     setFailure(null);
+    setProfileCheck({ loading: false, failure: null, snapshot: null });
     idempotency.current = null;
   }, [candidate.candidateId, candidate.revision]);
 
@@ -112,6 +124,25 @@ export const ActivationPanel: React.FC<ActivationPanelProps> = ({
   const updateDraft = (patch: Partial<ActivationFormDraft>) => {
     setDraft((current) => ({ ...current, ...patch }));
     setIssues({});
+    if (patch.profileId !== undefined || patch.profileVersion !== undefined) {
+      setProfileCheck({ loading: false, failure: null, snapshot: null });
+    }
+  };
+
+  const verifyProfile = async () => {
+    const profileId = draft.profileId.trim();
+    const version = Number(draft.profileVersion.trim());
+    if (!isUuid(profileId) || !isPositiveSafeInteger(version)) {
+      setIssues(activationFormIssues(draft));
+      return;
+    }
+    setProfileCheck({ loading: true, failure: null, snapshot: null });
+    const outcome = await getMonitoringProfileVersion(session, tenantId, profileId, version);
+    if (outcome.kind === 'ok') {
+      setProfileCheck({ loading: false, failure: null, snapshot: outcome.profile });
+    } else {
+      setProfileCheck({ loading: false, failure: outcome, snapshot: null });
+    }
   };
 
   const submit = async (event: React.FormEvent) => {
@@ -239,6 +270,35 @@ export const ActivationPanel: React.FC<ActivationPanelProps> = ({
             onChange={(event) => updateDraft({ profileVersion: event.target.value })}
           />
           {issues.profileVersion ? <span id="provisioning-activate-profile-version-error" className="provisioning__field-error">{issues.profileVersion}</span> : null}
+          <div className="provisioning__row-actions">
+            <button
+              type="button"
+              className="button"
+              data-testid="provisioning-activate-verify-profile"
+              disabled={profileCheck.loading}
+              onClick={() => { void verifyProfile(); }}
+            >
+              {profileCheck.loading ? 'Verifying profile…' : 'Verify exact profile version'}
+            </button>
+          </div>
+          {profileCheck.snapshot ? (
+            <p className="provisioning__hint" data-testid="provisioning-activate-profile-verified" role="status">
+              Immutable revision confirmed · digest {profileCheck.snapshot.digest.slice(0, 16)}…
+              {' '}· {profileCheck.snapshot.monitors.length} monitors
+              {' '}· cost model {profileCheck.snapshot.demand.costModelVersion}
+              {profileCheck.snapshot.etag ? ` · ETag ${profileCheck.snapshot.etag}` : ''}
+              . Profile demand is validated by Core against certified capacity — this UI does not invent occupancy.
+            </p>
+          ) : null}
+          {profileCheck.failure ? (
+            <p className="provisioning__note" data-testid="provisioning-activate-profile-verify-error" role="alert">
+              {profileCheck.failure.code === 'PROFILE_UNAVAILABLE'
+                ? 'Exact monitoring profile version was not found (requires profile.read).'
+                : profileCheck.failure.kind === 'forbidden' || profileCheck.failure.kind === 'not-found'
+                  ? 'Profile read is not permitted for your role, or the version is not visible for this tenant.'
+                  : 'Profile version could not be verified. Activation still requires Core to re-check the exact revision.'}
+            </p>
+          ) : null}
         </div>
         <div className="provisioning__field">
           <label htmlFor="provisioning-activate-sensor-id">Sensor</label>
