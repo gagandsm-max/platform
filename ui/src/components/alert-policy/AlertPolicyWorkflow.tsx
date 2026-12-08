@@ -149,10 +149,10 @@ export const AlertPolicyWorkflow: React.FC<AlertPolicyWorkflowProps> = ({ sessio
         <button type="button" onClick={() => setListKey((k) => k + 1)}>Refresh</button>
       </div>
 
-      {created ? (
+      {created && created.lifecycleState === 'DRAFT' ? (
         <OutcomeNotice ref={createdRef} tone="success" title="Draft policy created"
           message={`“${created.name}” was created as a draft (version ${created.currentVersionNo ?? 1}). It does not raise customer alerts until it passes backtest and shadow and is activated.`}
-          technical={`policy ${created.policyId} · revision ${created.version}`} testId="alert-policy-created" />
+          technical={`policy ${created.policyId} · revision ${created.version} · stage ${created.lifecycleState}`} testId="alert-policy-created" />
       ) : null}
 
       {creating ? (

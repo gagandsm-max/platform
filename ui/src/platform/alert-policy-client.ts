@@ -416,7 +416,14 @@ export async function createAlertPolicy(
   if (name.length === 0 || name.length > POLICY_NAME_MAX) issues.push(`name must be 1..${POLICY_NAME_MAX} characters`);
   if (issues.length > 0) return invalidInput(issues);
   const outcome = await readParsed(session, alertPoliciesPath(tenantId), jsonMutationInit('POST', serializeCreate(name, input.definition), {}, signal),
-    201, STALE_CODES, (raw, response) => withEtag(raw, response, tenantId, null));
+    201, STALE_CODES, (raw, response) => {
+      const value = withEtag(raw, response, tenantId, null);
+      // Contract: create always lands as DRAFT. Refuse non-DRAFT success bodies (no silent ACTIVE create).
+      if (value.policy.lifecycleState !== 'DRAFT') {
+        contextMismatch('create response lifecycleState must be DRAFT');
+      }
+      return value;
+    });
   return outcome.state === 'ok' ? { kind: 'created', ...outcome.value } : outcome.failure;
 }
 

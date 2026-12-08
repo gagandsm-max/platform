@@ -7,12 +7,14 @@ import {
   getAlertPolicyVersion,
   listAlertPolicyVersions,
   validateAlertPolicyVersion,
+  type AlertPolicyDefinition,
   type AlertPolicySummary,
   type AlertPolicyVersion,
   type ThresholdExpr,
 } from '../../platform/alert-policy-client';
 import {
   ACTIVE_NEW_VERSION_BLOCKED,
+  LIFECYCLE_NEW_VERSION_BLOCKED,
   REASON_MAX,
   TIME_BASED_CAVEAT,
   usesTimeBasedCondition,
@@ -53,7 +55,9 @@ interface AlertPolicyDetailProps {
 
 type Load<T> = { loading: boolean; failure: CoreFailure | null; value: T | null };
 type Outcome = { tone: 'success' | 'error'; title?: string; message: string; technical: string | null; issues?: readonly { path: string; message: string }[] };
-type Confirm = { kind: 'transition'; option: TransitionOption } | { kind: 'evaluate' };
+type Confirm =
+  | { kind: 'transition'; option: TransitionOption }
+  | { kind: 'evaluate'; definition: AlertPolicyDefinition | null };
 
 const EMPTY_TRANSITION: TransitionDraft = { evidenceRef: '', reason: '', acknowledged: false };
 const when = (iso: string | null) => (iso ? iso.replace('T', ' ').replace(/\.\d+Z$|Z$/, ' UTC') : 'Not recorded');
@@ -167,6 +171,32 @@ export const AlertPolicyDetail: React.FC<AlertPolicyDetailProps> = ({ session, t
     ? versions.value.find((v) => v.versionNo === current.currentVersionNo) ?? null
     : null;
 
+  /** Prefer an already-loaded version-detail body; else list definition; else GET …/versions/{current}. */
+  const resolveCurrentDefinition = async (): Promise<AlertPolicyDefinition | null | 'failed'> => {
+    if (!current) return null;
+    if (versionDetail.value?.versionNo === current.currentVersionNo && versionDetail.value.definition) {
+      return versionDetail.value.definition;
+    }
+    if (currentVersion?.definition) return currentVersion.definition;
+    const versionNo = current.currentVersionNo;
+    if (versionNo == null) return null;
+    const result = await getAlertPolicyVersion(session, tenantId, policyId, versionNo);
+    if (result.kind !== 'ok') {
+      failed(result, 'read');
+      return 'failed';
+    }
+    return result.version.definition;
+  };
+
+  const openEvaluateConfirm = async (trigger: HTMLElement) => {
+    if (busy) return;
+    setBusy(true);
+    const definition = await resolveCurrentDefinition();
+    setBusy(false);
+    if (definition === 'failed') return;
+    openConfirm({ kind: 'evaluate', definition }, trigger);
+  };
+
   const submitTransition = async (option: TransitionOption) => {
     if (!current || busy) return;
     const gate = evidenceGate(option, currentVersion);
@@ -214,6 +244,7 @@ export const AlertPolicyDetail: React.FC<AlertPolicyDetailProps> = ({ session, t
 
   const submitEvaluate = async () => {
     if (!current || busy) return;
+    const loadedDefinition = confirm?.kind === 'evaluate' ? confirm.definition : null;
     setBusy(true);
     const result = await evaluateAlertPolicy(session, tenantId, current.policyId);
     setBusy(false);
@@ -223,8 +254,9 @@ export const AlertPolicyDetail: React.FC<AlertPolicyDetailProps> = ({ session, t
       return;
     }
     const r = result.result;
-    const evaluated = versions.value?.find((v) => v.versionNo === r.versionNo) ?? null;
-    const caveat = usesTimeBasedCondition(evaluated?.definition?.root_condition) ? ` ${TIME_BASED_CAVEAT}` : '';
+    const listDef = versions.value?.find((v) => v.versionNo === r.versionNo)?.definition ?? null;
+    const caveatRoot = loadedDefinition?.root_condition ?? listDef?.root_condition;
+    const caveat = usesTimeBasedCondition(caveatRoot) ? ` ${TIME_BASED_CAVEAT}` : '';
     finish({
       tone: 'success',
       title: 'Evaluation finished',
@@ -333,7 +365,7 @@ export const AlertPolicyDetail: React.FC<AlertPolicyDetailProps> = ({ session, t
             </button>
           ))}
           {current.lifecycleState === 'ACTIVE' ? (
-            <button type="button" className="button button--secondary" disabled={busy} onClick={(event) => openConfirm({ kind: 'evaluate' }, event.currentTarget)}>
+            <button type="button" className="button button--secondary" disabled={busy} onClick={(event) => { void openEvaluateConfirm(event.currentTarget); }}>
               Run evaluation now
             </button>
           ) : null}
@@ -419,7 +451,7 @@ export const AlertPolicyDetail: React.FC<AlertPolicyDetailProps> = ({ session, t
             This is not a preview. The Core evaluates version {current.currentVersionNo ?? 1} against current evidence for its whole scope and raises, updates or
             resolves customer alerts as a result. Maintenance windows, mutes and suppression rules still apply.
           </p>
-          {usesTimeBasedCondition(currentVersion?.definition?.root_condition)
+          {usesTimeBasedCondition(confirm.definition?.root_condition)
             ? <p className="provisioning__note" data-testid="alert-policy-time-based-caveat">{TIME_BASED_CAVEAT}</p> : null}
           <div className="provisioning__actions">
             <button type="button" className="button button--primary" disabled={busy} onClick={submitEvaluate}>{busy ? 'Evaluating…' : 'Evaluate and update alerts'}</button>
@@ -537,7 +569,10 @@ export const AlertPolicyDetail: React.FC<AlertPolicyDetailProps> = ({ session, t
                 {shownVersion.definition && current.lifecycleState === 'ACTIVE' ? (
                   <p className="provisioning__note" data-testid="alert-policy-active-version-blocked">{ACTIVE_NEW_VERSION_BLOCKED}</p>
                 ) : null}
-                {shownVersion.definition && current.lifecycleState !== 'RETIRED' && current.lifecycleState !== 'ACTIVE' ? (
+                {shownVersion.definition && (current.lifecycleState === 'BACKTEST' || current.lifecycleState === 'SHADOW') ? (
+                  <p className="provisioning__note" data-testid="alert-policy-lifecycle-version-blocked">{LIFECYCLE_NEW_VERSION_BLOCKED}</p>
+                ) : null}
+                {shownVersion.definition && current.lifecycleState === 'DRAFT' ? (
                   <button type="button" className="button button--secondary" onClick={(event) => {
                     returnFocus.current = event.currentTarget;
                     setConfirm(null);

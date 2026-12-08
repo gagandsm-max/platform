@@ -251,6 +251,22 @@ export default (h) => {
       assert.match(await evaluate('document.querySelector("[data-testid=alert-policy-outcome]").innerText'), /This version is not valid/);
       await shot('ap11-validate-failed');
     }],
+    ['[alert-policy] shadow/backtest policies block Create next version while Activate remains reachable', async () => {
+      await openList();
+      await selectPolicy('Branch WAN latency (fixture)');
+      assert.equal(await evaluate('document.querySelector(".alert-policy__stepper [aria-current=step]").dataset.state'), 'SHADOW');
+      assert.equal(await evaluate('[...document.querySelectorAll(".alert-policy__actions button")].some((b) => b.textContent.trim() === "Activate")'), true);
+      await clickText('.alert-policy__row-link', 'View');
+      await waitFor('document.querySelector("[data-testid=alert-policy-definition]")', 'definition');
+      await waitFor('document.querySelector("[data-testid=alert-policy-lifecycle-version-blocked]")', 'lifecycle version block');
+      assert.match(await evaluate('document.querySelector("[data-testid=alert-policy-lifecycle-version-blocked]").innerText'), /clear backtest and shadow evidence/);
+      assert.match(await evaluate('document.querySelector("[data-testid=alert-policy-lifecycle-version-blocked]").innerText'), /does not offer a path to record that evidence again/);
+      assert.equal(await evaluate('[...document.querySelectorAll("button")].some((b) => b.textContent.includes("Create next version"))'), false);
+      await clickText('.alert-policy__actions button', 'Activate');
+      await waitFor('document.querySelector("[data-testid=alert-policy-evidence-checklist]")', 'activate checklist still available');
+      assert.deepEqual(await evaluate('[...document.querySelectorAll("[data-testid=alert-policy-evidence-checklist] li")].map((l) => l.dataset.met)'), ['true', 'true']);
+      await shot('ap15-shadow-next-version-blocked');
+    }],
     ['[alert-policy] evaluation is offered only for active policies, needs confirmation and reports the server outcome', async () => {
       await openList();
       await selectPolicy('Core uplink utilisation (fixture)');
@@ -259,12 +275,25 @@ export default (h) => {
       await clickText('button', 'Run evaluation now');
       await waitFor('document.querySelector("[data-testid=alert-policy-evaluate-confirm]")', 'confirm');
       assert.match(await evaluate('document.querySelector("[data-testid=alert-policy-evaluate-confirm]").innerText'), /This is not a preview/);
+      assert.ok(await evaluate('Boolean(document.querySelector("[data-testid=alert-policy-time-based-caveat]"))'), 'time-based caveat when definition is loaded');
       assert.equal((await calls('evaluates')).length, 0);
       await clickText('button', 'Evaluate and update alerts');
       await waitFor('document.querySelector("[data-testid=alert-policy-outcome]")', 'outcome');
       assert.match(await evaluate('document.querySelector("[data-testid=alert-policy-outcome]").innerText'), /evaluated 3 entities: 1 alerts raised, 0 updated, 0 resolved/);
       assert.deepEqual(await calls('evaluates'), [{ hasBody: false }]);
       await shot('ap12-evaluate-outcome');
+    }],
+    ['[alert-policy] evaluate time-based caveat still appears when the version list omits definitions', async () => {
+      await openList('policydefless');
+      await selectPolicy('Interface error rate (fixture)');
+      const beforeDetail = await reads(`${detailPath(3)}/versions/1`);
+      await clickText('button', 'Run evaluation now');
+      await waitFor('document.querySelector("[data-testid=alert-policy-evaluate-confirm]")', 'confirm');
+      await waitFor(`(globalThis.__fixtureCalls.byPath[${JSON.stringify(`${detailPath(3)}/versions/1`)}] || 0) > ${beforeDetail}`, 'GET /versions/{current} for evaluate definition');
+      assert.ok(await evaluate('Boolean(document.querySelector("[data-testid=alert-policy-time-based-caveat]"))'), 'caveat from version-detail definition');
+      assert.match(await evaluate('document.querySelector("[data-testid=alert-policy-time-based-caveat]").innerText'), /does not fire time-based conditions yet/);
+      assert.equal((await calls('evaluates')).length, 0);
+      await shot('ap16-evaluate-caveat-defless-list');
     }],
     ['[alert-policy] reflows at 320 CSS px and keeps 4.5:1 text contrast in both themes', async () => {
       await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 800, deviceScaleFactor: 1, mobile: false });

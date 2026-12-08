@@ -688,6 +688,9 @@ export const TIME_BASED_CAVEAT = 'This version uses a time-based condition (hold
 
 export const ACTIVE_NEW_VERSION_BLOCKED = 'New versions cannot be created while the policy is active. In this Core build a new version of an active policy would go live immediately, without backtest or shadow. Retire this policy and create a new one instead.';
 
+/** BACKTEST/SHADOW: creating a next version clears evidence refs while transitionOptions offers no re-record path. */
+export const LIFECYCLE_NEW_VERSION_BLOCKED = 'A new version is not offered while this policy is in backtest or shadow. Creating one would clear backtest and shadow evidence on the new current version, and this screen does not offer a path to record that evidence again. Finish activation on the current version, or retire and create a new policy.';
+
 export function conditionChildren(node: ThresholdExpr): readonly ThresholdExpr[] {
   const out: ThresholdExpr[] = [];
   if (node.child && typeof node.child === 'object' && !Array.isArray(node.child)) out.push(node.child as ThresholdExpr);

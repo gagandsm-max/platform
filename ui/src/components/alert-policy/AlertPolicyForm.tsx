@@ -130,6 +130,16 @@ export const AlertPolicyForm: React.FC<AlertPolicyFormProps> = ({ session, tenan
       : await createAlertPolicyVersion(session, tenantId, mode.policy.policyId, mode.policy.version, definition);
     setBusy(false);
     if (result.kind === 'created') {
+      // Defense in depth: createAlertPolicy already CONTEXT_MISMATCH unless DRAFT.
+      if (result.policy.lifecycleState !== 'DRAFT') {
+        setNotice({
+          title: 'Unexpected create response',
+          message: 'The Core did not return a draft policy. Nothing was applied as a trusted create.',
+          technical: `policy ${result.policy.policyId} · stage ${result.policy.lifecycleState}`,
+        });
+        setFocusNotice((n) => n + 1);
+        return;
+      }
       onCreated(result.policy);
       return;
     }

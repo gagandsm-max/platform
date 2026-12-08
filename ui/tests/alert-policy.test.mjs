@@ -99,6 +99,7 @@ test('create posts name, empty scope and the snake_case definition; 201 with ETa
   const s = session(() => [201, summary({ version: 1 }), { etag: '"1"' }]);
   const r = await createAlertPolicy(s, T, { name: '  Uplink  ', definition });
   assert.equal(r.kind, 'created');
+  assert.equal(r.policy.lifecycleState, 'DRAFT');
   assert.equal(s.calls[0].init.method, 'POST');
   assert.equal(s.calls[0].path, `/api/v1/tenants/${T}/alert-policies`);
   assert.deepEqual(JSON.parse(s.calls[0].init.body), { name: 'Uplink', scope: {}, definition });
@@ -106,6 +107,15 @@ test('create posts name, empty scope and the snake_case definition; 201 with ETa
   assert.equal(v.kind, 'validation');
   assert.deepEqual(v.fieldErrors, { 'subject_selector.scope_id': 'scope_id is required for non-TENANT scope' });
   assert.equal((await createAlertPolicy(s, T, { name: ' ', definition })).kind, 'invalid-input');
+});
+
+test('create rejects a non-DRAFT 201 body as invalid-response CONTEXT_MISMATCH', async () => {
+  const active = await createAlertPolicy(session(() => [201, summary({ lifecycleState: 'ACTIVE', version: 1 }), { etag: '"1"' }]), T, { name: 'Silent active', definition });
+  assert.equal(active.kind, 'invalid-response');
+  assert.equal(active.code, 'CONTEXT_MISMATCH');
+  const shadow = await createAlertPolicy(session(() => [201, summary({ lifecycleState: 'SHADOW', version: 1 }), { etag: '"1"' }]), T, { name: 'Silent shadow', definition });
+  assert.equal(shadow.kind, 'invalid-response');
+  assert.equal(shadow.code, 'CONTEXT_MISMATCH');
 });
 
 test('new version and advance always send If-Match with the issued version; STALE_VERSION is stale', async () => {

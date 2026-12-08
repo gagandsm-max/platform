@@ -2,7 +2,8 @@
 // Shapes follow AlertPolicyDtos at ag-oi/02bc1bd5 and lifecycle rules of AlertPolicyService.advanceLifecycle.
 // Modes: policy404 (routes absent -> concealed 404), policystale (writes -> 409 STALE_VERSION),
 // policyinvalid (create/version -> 400 VALIDATION_FAILED fieldErrors), policyevidence (advance -> 400 EVIDENCE_REQUIRED),
-// policyvalidatefail (validate -> 400 VALIDATION_FAILED fieldErrors).
+// policyvalidatefail (validate -> 400 VALIDATION_FAILED fieldErrors),
+// policydefless (GET /versions list omits definition bodies; GET /versions/{n} still returns them).
 (function () {
   const P = (n) => '018f0e0a-0000-7000-8000-0000000003' + String(n).padStart(2, '0');
   const policies = [];
@@ -32,7 +33,7 @@
     add(1, 'Core uplink utilisation (fixture)', 'DRAFT', [{ definition: def('if.utilisation'), stateAtCreation: 'DRAFT' }]);
     add(2, 'Branch WAN latency (fixture)', 'SHADOW', [{ definition: def('wan.latency_ms', { root_condition: { expr_id: 'hold', kind: 'DURATION', duration_seconds: 300, unknown_behavior: 'PAUSE', unknown_grace_seconds: 60, child: { expr_id: 'condition', kind: 'STATIC', input_ref: 'wan.latency_ms', fire: { operator: 'GT', threshold: 150, unit: 'ms' } } } }), stateAtCreation: 'DRAFT', backtestRef: 'backtest://run/2026-11-30 (fixture)', shadowRef: 'shadow://run/2026-12-05 (fixture)' }]);
     add(3, 'Interface error rate (fixture)', 'ACTIVE', [
-      { definition: def('if.errors'), stateAtCreation: 'DRAFT', backtestRef: 'backtest://run/a (fixture)', shadowRef: 'shadow://run/a (fixture)', activatedAt: '2026-12-01T09:00:00Z', activatedBy: 'fixture-admin' },
+      { definition: def('if.errors', { root_condition: { expr_id: 'hold', kind: 'DURATION', duration_seconds: 120, unknown_behavior: 'PAUSE', unknown_grace_seconds: 30, child: { expr_id: 'condition', kind: 'STATIC', input_ref: 'if.errors', fire: { operator: 'GT', threshold: 85, unit: 'percent' } } } }), stateAtCreation: 'DRAFT', backtestRef: 'backtest://run/a (fixture)', shadowRef: 'shadow://run/a (fixture)', activatedAt: '2026-12-01T09:00:00Z', activatedBy: 'fixture-admin' },
     ]);
     add(4, 'Syslog silence (fixture)', 'SHADOW', [
       { definition: def('syslog.rate'), stateAtCreation: 'DRAFT', backtestRef: 'backtest://run/b (fixture)', shadowRef: 'shadow://run/b (fixture)' },
@@ -98,7 +99,11 @@
       return im ? Number(im.replace(/"/g, '')) : b.expectedVersion;
     };
     if (rest === '' && method === 'GET') return withEtag(policy, 200, json);
-    if (rest === '/versions' && method === 'GET') return json([...vers].reverse());
+    if (rest === '/versions' && method === 'GET') {
+      const list = [...vers].reverse();
+      if (mode === 'policydefless') return json(list.map((v) => ({ ...v, definition: null })));
+      return json(list);
+    }
     const vm = /^\/versions\/([0-9]+)(:validate)?$/.exec(rest);
     if (vm) {
       const v = vers.find((x) => x.versionNo === Number(vm[1]));
