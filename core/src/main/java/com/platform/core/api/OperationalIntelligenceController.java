@@ -43,6 +43,10 @@ public class OperationalIntelligenceController {
         payload.put("reportsExecuted", state.reportsExecuted());
         payload.put("leaseActive", state.leaseOwner() != null);
         payload.put("pendingTelemetryTriggers", pipeline.pendingTelemetryTenantCount());
+        Map<String, Long> telemetry = pipeline.getSelfObservabilitySnapshot();
+        if (telemetry != null) {
+            payload.putAll(telemetry);
+        }
         return payload;
     }
 

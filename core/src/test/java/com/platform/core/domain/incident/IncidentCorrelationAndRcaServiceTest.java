@@ -234,6 +234,66 @@ class IncidentCorrelationAndRcaServiceTest {
         assertFalse(rev.missingRefs().isEmpty());
     }
 
+    @Test
+    void staleTopologyAndBidirectionalEdgesForceInconclusiveAndSimilarMemoryRemainsAdvisory() {
+        UUID incId = UUID.fromString("018f0e0a-0000-7000-8000-00000000d005");
+        UUID histId = UUID.fromString("018f0e0a-0000-7000-8000-00000000d099");
+        Incident inc = new Incident(incId, TENANT, "root:" + UPSTREAM_ROUTER, "Current ambiguity",
+                "OPEN", "P1", null, Map.of(), "PENDING", "NONE", NOW, null, null, null, 1L, NOW, NOW);
+        Incident hist = new Incident(histId, TENANT, "root:" + UPSTREAM_ROUTER, "Historical match",
+                "RESOLVED", "P1", "alice", Map.of(), "CONCLUDED", "NONE", NOW.minusSeconds(7200),
+                NOW.minusSeconds(3600), null, null, 2L, NOW.minusSeconds(7200), NOW.minusSeconds(3600));
+        AlertCurrent opAlert = alert(ALERT_UP, UPSTREAM_ROUTER, "DOWN", "CRITICAL", "HIGH", "NEW", incId);
+        EntityDependencyEdge staleEdge = new EntityDependencyEdge(
+                UUID.randomUUID(), TENANT, DOWNSTREAM_SW, UPSTREAM_ROUTER,
+                "DEPENDS_ON", "LLDP", "LOW", NOW.minusSeconds(7200), 60, true, 1L, NOW, NOW);
+
+        when(incidentRepo.findByTenantAndIdForUpdate(TENANT, incId)).thenReturn(Optional.of(inc));
+        when(incidentRepo.listLinkedAlertIds(TENANT, incId)).thenReturn(List.of(ALERT_UP));
+        when(alertRepo.findByTenantAndId(TENANT, ALERT_UP)).thenReturn(Optional.of(opAlert));
+        when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of(staleEdge));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                UPSTREAM_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(incidentRepo.listByTenant(eq(TENANT), eq(null), eq(null), eq(null), eq(50), eq(0L)))
+                .thenReturn(List.of(inc, hist));
+        when(incidentRepo.listLinkedAlertIds(TENANT, histId)).thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT, incId)).thenReturn(Optional.empty());
+        when(incidentRepo.updateIncidentStateWithVersionCheck(eq(TENANT), eq(incId), any(), any(), any(), any(), any(), any(), eq(1L), any()))
+                .thenReturn(1);
+
+        RcaRevision rev = rcaService.evaluateIncidentRca(TENANT, incId, "rca-engine");
+        assertEquals("INCONCLUSIVE", rev.outcome());
+        assertTrue(rev.missingRefs().stream().anyMatch(r -> r.startsWith("topology:stale_or_low_confidence:")));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> similar = (List<Map<String, Object>>) rev.likelyCause().get("advisorySimilarIncidents");
+        assertNotNull(similar);
+        assertEquals(1, similar.size());
+        assertEquals(Boolean.TRUE, similar.get(0).get("advisoryOnly"));
+        assertEquals(Boolean.FALSE, similar.get(0).get("causalAuthority"));
+
+        // ServiceImpactService separates MONITORING_DEGRADED member from HEALTHY and marks restorationVerified=false
+        ServiceDefinition svc = new ServiceDefinition(SERVICE_ID, TENANT, "Payments WAN", "CRITICAL", 2, 1L, NOW, NOW);
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembers(TENANT, SERVICE_ID)).thenReturn(List.of(
+                new ServiceMember(SERVICE_ID, TENANT, UPSTREAM_ROUTER, "PRIMARY", 1, NOW),
+                new ServiceMember(SERVICE_ID, TENANT, STANDBY_ROUTER, "REDUNDANT", 1, NOW)
+        ));
+        AlertCurrent monDegraded = alert(ALERT_DOWN, STANDBY_ROUTER, "MONITORING_DEGRADED", "WARNING", "LOW", "NEW", incId);
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(UPSTREAM_ROUTER), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of());
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(STANDBY_ROUTER), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of(monDegraded));
+
+        List<Map<String, Object>> impact = serviceImpact.assessImpactedServices(TENANT, java.util.Set.of(UPSTREAM_ROUTER));
+        assertEquals(1, impact.size());
+        assertEquals("MONITORING_DEGRADED", impact.get(0).get("redundancyStatus"));
+        assertEquals("MONITORING_DEGRADED", impact.get(0).get("semanticState"));
+        assertEquals(1, impact.get(0).get("unevaluatedMembers"));
+        assertEquals(Boolean.FALSE, impact.get(0).get("restorationVerified"));
+    }
+
     private static AlertCurrent alert(
             UUID id, UUID entityId, String semantic, String severity, String confidence, String lifecycle, UUID incId
     ) {

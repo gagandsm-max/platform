@@ -88,6 +88,13 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
     private long catchupScanGeneration;
     private volatile UUID catchupCursor;
     private final AtomicLong droppedOverflowEvents = new AtomicLong(0);
+    private final AtomicLong cyclesStarted = new AtomicLong(0);
+    private final AtomicLong cyclesSucceeded = new AtomicLong(0);
+    private final AtomicLong cyclesPartial = new AtomicLong(0);
+    private final AtomicLong cyclesFailed = new AtomicLong(0);
+    private final AtomicLong catchupDeferredCount = new AtomicLong(0);
+    private final AtomicLong prefetchDriftRetries = new AtomicLong(0);
+    private final AtomicLong lastCycleDurationMs = new AtomicLong(0);
     private final ExecutorService asyncExecutor;
 
     @Autowired
@@ -277,6 +284,7 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
                 }
             } catch (RuntimeException failure) {
                 // Retain cursor/generation and keep unrelated pending work eligible this tick.
+                catchupDeferredCount.incrementAndGet();
                 log.warn("Operational intelligence catch-up deferred failureClass={}",failure.getClass().getSimpleName());
             }
         }
@@ -324,6 +332,8 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
         if (!pipelineRepo.tryClaimTenantLease(tenantId, leaseClaimId, now, now.plus(leaseDuration))) {
             return null;
         }
+        cyclesStarted.incrementAndGet();
+        long cycleStartNanos = System.nanoTime();
 
         try {
             // Pre-read ClickHouse telemetry outside the PostgreSQL FOR UPDATE NOWAIT transaction.
@@ -332,6 +342,7 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             FencedMutationCounts counts = pipelineRepo.executeFencedCycle(tenantId, leaseClaimId,
                     () -> executeFencedMutations(tenantId, bypassPolicyCadence, now, prefetched));
             if (!counts.deferredPolicyIds().isEmpty()) {
+                prefetchDriftRetries.incrementAndGet();
                 // At most one bounded re-prefetch outside the lock if policy/target drift occurred.
                 AlertGenerationService.PrefetchedTenantTelemetry reprefetched = alertGeneration.prefetchTenantTelemetry(
                         tenantId, now, maxPoliciesPerTenant, !bypassPolicyCadence);
@@ -344,8 +355,17 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
                         counts.rcaEvaluated() + retryCounts.rcaEvaluated(),
                         retryCounts.deferredPolicyIds());
             }
-            return finalizeCycleOutsideLock(tenantId, now, leaseClaimId, counts);
+            PipelineCycleResult result = finalizeCycleOutsideLock(tenantId, now, leaseClaimId, counts);
+            lastCycleDurationMs.set(Math.max(0L, Duration.ofNanos(System.nanoTime() - cycleStartNanos).toMillis()));
+            if ("PARTIAL".equals(result.status())) {
+                cyclesPartial.incrementAndGet();
+            } else {
+                cyclesSucceeded.incrementAndGet();
+            }
+            return result;
         } catch (RuntimeException failure) {
+            cyclesFailed.incrementAndGet();
+            lastCycleDurationMs.set(Math.max(0L, Duration.ofNanos(System.nanoTime() - cycleStartNanos).toMillis()));
             // The fenced transaction has rolled back. Record failure separately, without
             // clearing a replacement claim or masking the original failure.
             try {
@@ -474,6 +494,20 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
 
     public int pendingTelemetryTenantCount() {
         return pendingTelemetryTenants.size();
+    }
+
+    public Map<String, Long> getSelfObservabilitySnapshot() {
+        return Map.of(
+                "cyclesStarted", cyclesStarted.get(),
+                "cyclesSucceeded", cyclesSucceeded.get(),
+                "cyclesPartial", cyclesPartial.get(),
+                "cyclesFailed", cyclesFailed.get(),
+                "catchupDeferredCount", catchupDeferredCount.get(),
+                "prefetchDriftRetries", prefetchDriftRetries.get(),
+                "droppedOverflowEvents", droppedOverflowEvents.get(),
+                "overflowTelemetryTriggers", (long) overflowTelemetryTenants.size(),
+                "lastCycleDurationMs", lastCycleDurationMs.get()
+        );
     }
 
     static Instant computeCurrentPlannedBucket(ReportObligation ob, Instant now) {

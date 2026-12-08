@@ -108,6 +108,7 @@ class OperationalIntelligencePipelineTest {
         // Failed scan is not acknowledged; a later tick attempts the same bounded catch-up.
         pipeline.drainTelemetryTriggers();
         verify(pipelineRepo,org.mockito.Mockito.atLeast(2)).listActiveTenantsAfter(org.mockito.ArgumentMatchers.nullable(UUID.class),anyInt());
+        assertEquals(2L, pipeline.getSelfObservabilitySnapshot().get("catchupDeferredCount"));
     }
 
     @Test

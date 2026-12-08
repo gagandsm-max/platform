@@ -105,16 +105,26 @@ public class RcaEngineService {
         Map<UUID, CollectorHealthAssessment> collectorMap = entityIds.isEmpty()
                 ? Map.of()
                 : collectorPort.assessEntities(tenantId, entityIds, now);
-        List<EntityDependencyEdge> freshEdges = topologyRepo.listActiveEdges(tenantId).stream()
-                .filter(e -> e.isFreshAt(now) && !"LOW".equals(e.confidence()))
-                .toList();
-        List<Map<String, Object>> impactedServices = serviceImpactService.assessImpactedServices(tenantId, entitySet);
-
+        List<EntityDependencyEdge> allEdges = topologyRepo.listActiveEdges(tenantId);
+        List<EntityDependencyEdge> freshEdges = new ArrayList<>();
         List<String> supportingRefs = new ArrayList<>();
         List<String> contradictingRefs = new ArrayList<>();
         List<String> missingRefs = new ArrayList<>();
+        for (EntityDependencyEdge e : allEdges) {
+            boolean touchesIncident = entitySet.contains(e.srcEntityId()) || entitySet.contains(e.dstEntityId());
+            if (e.isFreshAt(now) && !"LOW".equals(e.confidence())) {
+                freshEdges.add(e);
+            } else if (touchesIncident) {
+                missingRefs.add("topology:stale_or_low_confidence:" + e.edgeId());
+            }
+        }
+        List<Map<String, Object>> impactedServices = serviceImpactService.assessImpactedServices(tenantId, entitySet);
+
         for (AlertCurrent a : linkedAlerts) {
             supportingRefs.add(a.evidenceRef());
+            if (a.overlayFlags() != null && a.overlayFlags().contains("MAINTENANCE_EXPECTED_STATE")) {
+                contradictingRefs.add("maintenance:expected_state:" + a.alertId());
+            }
         }
 
         // Check collector degradation / missing evidence first (Platform_22: collector failure != device fault).
@@ -137,11 +147,24 @@ public class RcaEngineService {
 
         // Topology scoring: score each entity hypothesis by upstream precedence + severity + counterfactual downstream fit.
         Map<UUID, List<UUID>> downstreamByParent = new HashMap<>();
+        Set<String> directedPairs = new HashSet<>();
         for (EntityDependencyEdge e : freshEdges) {
+            UUID parent = null;
+            UUID child = null;
             if ("DEPENDS_ON".equals(e.relationship()) || "HOSTED_ON".equals(e.relationship())) {
-                downstreamByParent.computeIfAbsent(e.dstEntityId(), k -> new ArrayList<>()).add(e.srcEntityId());
+                parent = e.dstEntityId();
+                child = e.srcEntityId();
             } else if ("UPSTREAM_OF".equals(e.relationship()) || "SERVES".equals(e.relationship())) {
-                downstreamByParent.computeIfAbsent(e.srcEntityId(), k -> new ArrayList<>()).add(e.dstEntityId());
+                parent = e.srcEntityId();
+                child = e.dstEntityId();
+            }
+            if (parent != null && child != null) {
+                downstreamByParent.computeIfAbsent(parent, k -> new ArrayList<>()).add(child);
+                directedPairs.add(parent + "->" + child);
+                if (directedPairs.contains(child + "->" + parent)
+                        && (entitySet.contains(parent) || entitySet.contains(child))) {
+                    contradictingRefs.add("topology:bidirectional_dependency:" + parent + ":" + child);
+                }
             }
         }
 
@@ -191,7 +214,7 @@ public class RcaEngineService {
                         : (downstreamByParent.getOrDefault(primaryEntity, List.of()).contains(cand.entityId())
                         ? "SYMPTOM"
                         : "CONTRIBUTING_CAUSE");
-                if (cand.missingDownstreamEffects() > 0 && isPrimary && scored.size() == 1) {
+                if (cand.missingDownstreamEffects() > 0 && isPrimary) {
                     contradictingRefs.add("counterfactual:healthy_downstream_members:" + cand.missingDownstreamEffects());
                 }
                 Map<String, Object> h = new LinkedHashMap<>();
@@ -212,6 +235,7 @@ public class RcaEngineService {
             }
         }
 
+        List<Map<String, Object>> advisorySimilar = findAdvisorySimilarIncidents(tenantId, incidentId, entitySet);
         String outcome;
         String confidence;
         Map<String, Object> likelyCause;
@@ -221,19 +245,29 @@ public class RcaEngineService {
                 || !missingRefs.isEmpty()) {
             outcome = "INCONCLUSIVE";
             confidence = missingRefs.isEmpty() && contradictingRefs.isEmpty() ? "LOW" : "UNKNOWN";
-            likelyCause = hypotheses.isEmpty() ? null : Map.of(
-                    "entityId", hypotheses.get(0).get("candidateEntityId"),
-                    "causalRole", hypotheses.get(0).get("causalRole"),
-                    "summary", "Inconclusive due to collector health degradation, missing signals, or contradictory effects"
-            );
+            if (hypotheses.isEmpty()) {
+                likelyCause = null;
+            } else {
+                Map<String, Object> lc = new LinkedHashMap<>();
+                lc.put("entityId", hypotheses.get(0).get("candidateEntityId"));
+                lc.put("causalRole", hypotheses.get(0).get("causalRole"));
+                lc.put("summary", "Inconclusive due to collector health degradation, missing signals, or contradictory effects");
+                if (!advisorySimilar.isEmpty()) {
+                    lc.put("advisorySimilarIncidents", advisorySimilar);
+                }
+                likelyCause = Map.copyOf(lc);
+            }
         } else {
             outcome = "CONCLUDED";
             confidence = "HIGH";
-            likelyCause = Map.of(
-                    "entityId", hypotheses.get(0).get("candidateEntityId"),
-                    "causalRole", hypotheses.get(0).get("causalRole"),
-                    "summary", "Evidenced upstream/primary fault corroborated by incident telemetry"
-            );
+            Map<String, Object> lc = new LinkedHashMap<>();
+            lc.put("entityId", hypotheses.get(0).get("candidateEntityId"));
+            lc.put("causalRole", hypotheses.get(0).get("causalRole"));
+            lc.put("summary", "Evidenced upstream/primary fault corroborated by incident telemetry");
+            if (!advisorySimilar.isEmpty()) {
+                lc.put("advisorySimilarIncidents", advisorySimilar);
+            }
+            likelyCause = Map.copyOf(lc);
         }
 
         List<String> alertStateDigest = linkedAlerts.stream()
@@ -322,6 +356,64 @@ public class RcaEngineService {
                 actorId == null ? "system" : actorId, Instant.now(clock));
         rcaRepo.saveFeedback(fb);
         return fb;
+    }
+
+    /**
+     * Strictly advisory Similar Incident Memory lookup: historical matches never determine
+     * current causal outcome or override missing/contradictory evidence.
+     */
+    private List<Map<String, Object>> findAdvisorySimilarIncidents(
+            UUID tenantId,
+            UUID currentIncidentId,
+            Set<UUID> entitySet
+    ) {
+        if (entitySet.isEmpty()) {
+            return List.of();
+        }
+        List<Incident> candidates = incidentRepo.listByTenant(tenantId, null, null, null, 50, 0L);
+        if (candidates == null || candidates.isEmpty()) {
+            return List.of();
+        }
+        List<Map<String, Object>> matches = new ArrayList<>();
+        for (Incident hist : candidates) {
+            if (currentIncidentId.equals(hist.incidentId())) {
+                continue;
+            }
+            if (!"RESOLVED".equals(hist.state()) && !"CLOSED".equals(hist.state())) {
+                continue;
+            }
+            List<UUID> histAlerts = incidentRepo.listLinkedAlertIds(tenantId, hist.incidentId());
+            int overlap = 0;
+            for (UUID aid : histAlerts) {
+                Optional<AlertCurrent> alert = alertRepo.findByTenantAndId(tenantId, aid);
+                if (alert.isPresent() && entitySet.contains(alert.get().entityId())) {
+                    overlap++;
+                }
+            }
+            if (overlap == 0 && hist.correlationKey() != null && hist.correlationKey().startsWith("root:")) {
+                try {
+                    UUID rootId = UUID.fromString(hist.correlationKey().substring("root:".length()));
+                    if (entitySet.contains(rootId)) {
+                        overlap = 1;
+                    }
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
+            if (overlap > 0) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("incidentId", hist.incidentId().toString());
+                item.put("state", hist.state());
+                item.put("rcaStatus", hist.rcaStatus());
+                item.put("matchedEntityCount", overlap);
+                item.put("advisoryOnly", true);
+                item.put("causalAuthority", false);
+                matches.add(item);
+                if (matches.size() >= 5) {
+                    break;
+                }
+            }
+        }
+        return List.copyOf(matches);
     }
 
     private static int severityWeight(List<AlertCurrent> list) {

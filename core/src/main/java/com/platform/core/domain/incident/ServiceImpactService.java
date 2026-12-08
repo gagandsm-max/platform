@@ -49,6 +49,7 @@ public class ServiceImpactService {
             }
 
             int healthyCount = 0;
+            int unevaluatedCount = 0;
             int impactedPrimaryCount = 0;
             int impactedRedundantCount = 0;
             List<String> impactedEntityIds = new ArrayList<>();
@@ -64,6 +65,13 @@ public class ServiceImpactService {
                             || "DEGRADED".equals(a.semanticState())
                             || "SLA_DEGRADED".equals(a.semanticState())
                             || "REDUNDANCY_LOST".equals(a.semanticState())));
+                boolean monitoringGap = !impaired && memberAlerts.stream().anyMatch(a ->
+                        !"CLOSED".equalsIgnoreCase(a.lifecycleState())
+                        && !"RESOLVED".equalsIgnoreCase(a.lifecycleState())
+                        && ("MONITORING_DEGRADED".equals(a.semanticState())
+                            || "STALE".equals(a.semanticState())
+                            || "UNKNOWN".equals(a.semanticState())
+                            || "NO_DATA".equals(a.semanticState())));
                 if (impaired) {
                     impactedEntityIds.add(member.entityId().toString());
                     if ("REDUNDANT".equals(member.role())) {
@@ -71,6 +79,8 @@ public class ServiceImpactService {
                     } else {
                         impactedPrimaryCount++;
                     }
+                } else if (monitoringGap) {
+                    unevaluatedCount++;
                 } else {
                     healthyCount++;
                 }
@@ -79,20 +89,32 @@ public class ServiceImpactService {
             String redundancyStatus;
             String serviceSemanticState;
             if (healthyCount < svc.minHealthyMembers()) {
-                redundancyStatus = impactedPrimaryCount > 0 && impactedRedundantCount > 0
-                        ? "FAILOVER_FAILURE"
-                        : "SERVICE_IMPACT";
-                serviceSemanticState = "SLA_DEGRADED";
+                if (impactedPrimaryCount == 0 && impactedRedundantCount == 0 && unevaluatedCount > 0) {
+                    redundancyStatus = "MONITORING_DEGRADED";
+                    serviceSemanticState = "MONITORING_DEGRADED";
+                } else {
+                    redundancyStatus = impactedPrimaryCount > 0 && impactedRedundantCount > 0
+                            ? "FAILOVER_FAILURE"
+                            : "SERVICE_IMPACT";
+                    serviceSemanticState = "SLA_DEGRADED";
+                }
             } else if (impactedRedundantCount > 0 || impactedPrimaryCount > 0) {
                 redundancyStatus = members.stream().anyMatch(m -> "REDUNDANT".equals(m.role()))
                         && impactedRedundantCount == 0
                         ? "COMPONENT_FAILURE_REDUNDANCY_HEALTHY"
                         : "COMPONENT_FAILURE_REDUNDANCY_DEGRADED";
                 serviceSemanticState = "REDUNDANCY_LOST";
+            } else if (unevaluatedCount > 0) {
+                redundancyStatus = "MONITORING_DEGRADED_REDUNDANCY_UNVERIFIED";
+                serviceSemanticState = "MONITORING_DEGRADED";
             } else {
                 redundancyStatus = "HEALTHY";
                 serviceSemanticState = "UP";
             }
+
+            boolean restorationVerified = healthyCount >= svc.minHealthyMembers()
+                    && impactedEntityIds.isEmpty()
+                    && unevaluatedCount == 0;
 
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("serviceId", svc.serviceId().toString());
@@ -101,7 +123,9 @@ public class ServiceImpactService {
             item.put("redundancyStatus", redundancyStatus);
             item.put("semanticState", serviceSemanticState);
             item.put("healthyMembers", healthyCount);
+            item.put("unevaluatedMembers", unevaluatedCount);
             item.put("requiredMinHealthy", svc.minHealthyMembers());
+            item.put("restorationVerified", restorationVerified);
             item.put("impactedEntityIds", impactedEntityIds);
             impacts.add(item);
         }
