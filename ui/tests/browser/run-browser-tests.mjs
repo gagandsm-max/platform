@@ -310,6 +310,7 @@ const tests = [
     assert.match(await evaluate('document.querySelector("[data-testid=provisioning-activate-blockers]").innerText'), /Provisioning authority is not available/);
     const [sent] = await evaluate('globalThis.__fixtureCalls.provisioning.activate');
     assert.equal(sent.ifMatch, '"4"');
+    assert.match(sent.idempotencyKey, UUID);
     assert.equal(sent.body.selection.sensorId, 'fixture-sensor-1');
     assert.equal(sent.body.selection.profileVersion, 1);
     await shot('p02b-activate-preflight-blockers');

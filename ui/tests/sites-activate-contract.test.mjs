@@ -124,6 +124,11 @@ test('activationEligible requires PROVISIONING + NONE + entityId', () => {
     identityConflictState: 'NONE',
     entityId: ENTITY,
   }), false);
+  assert.equal(activationEligible({
+    lifecycleState: 'PROVISIONING',
+    identityConflictState: 'HOSTNAME_COLLISION',
+    entityId: ENTITY,
+  }), false);
 });
 
 test('validateActivationInput and activateCandidate POST :activate with PREFLIGHT blockers', async () => {

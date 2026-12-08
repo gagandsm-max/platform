@@ -82,11 +82,12 @@ export default (h) => {
       await shot('home-cx-01-estate-journeys');
     }],
 
-    ['[home-cx] Journey CTA navigates into provisioning without inventing a workspace', async () => {
+    ['[home-cx] Journey CTA navigates into provisioning Discovery tab without inventing a workspace', async () => {
       await open({ ...FIXTURE, route: '/' });
       await waitFor('document.querySelector("[data-testid=home-journey-discovery-onboarding]")', 'discovery CTA');
       await clickText('[data-testid=home-journey-discovery-onboarding]', 'Open provisioning');
-      await waitFor('location.pathname === "/provisioning"', 'provisioning route');
+      await waitFor('location.pathname === "/provisioning" && location.search.includes("tab=discovery")', 'discovery deep link');
+      await waitFor('document.getElementById("provisioning-tab-discovery")?.getAttribute("aria-selected") === "true"', 'discovery tab selected');
       await waitFor('document.querySelector("[data-primary-nav-id=provisioning]")', 'provisioning landing');
     }],
 

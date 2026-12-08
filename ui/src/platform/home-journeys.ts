@@ -69,6 +69,7 @@ export const HOME_JOURNEY_SPECS: readonly HomeJourneySpec[] = [
     cta: 'Open provisioning',
     targetKind: 'primary',
     targetId: 'provisioning',
+    search: '?tab=discovery',
   },
   {
     id: 'monitoring-configuration',

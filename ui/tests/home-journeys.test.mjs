@@ -38,6 +38,7 @@ test('home journeys resolve only existing primary-nav and workspace targets', ()
 test('home journeys cover discovery, monitoring, credentials, inventory, alerts, health and reports when supported', () => {
   const byId = Object.fromEntries(resolveHomeJourneys().map((journey) => [journey.id, journey]));
   assert.equal(byId['discovery-onboarding']?.targetId, 'provisioning');
+  assert.equal(byId['discovery-onboarding']?.search, '?tab=discovery');
   assert.equal(byId['monitoring-configuration']?.targetId, 'provisioning');
   assert.equal(byId['monitoring-configuration']?.path, '/provisioning?tab=recurring');
   assert.equal(byId['credential-profiles']?.path, '/provisioning?tab=credentials');
