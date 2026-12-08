@@ -29,9 +29,12 @@
     ...(mode === 'manypages' ? Array.from({ length: 30 }, (_, i) => ({ candidateId: `018f0e0a-0000-7000-8000-0000000001${String(i).padStart(2, '0')}`, discoveredName: `bulk-host-${i} (fixture)`, lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'NONE', revision: 1 })) : []),
   ].map((c) => ({ tenantId: T, sourceType: 'NETWORK_DISCOVERY', sourceRef: null, entityId: null, proposedDisplayName: null, proposedSiteId: null, firstSeenAt: now, lastSeenAt: now, ...c }));
   const discoveryRecord = (o) => ({ tenantId: T, correlationId: 'fixture-corr', idempotencyKey: null, siteId: null, sensorPoolId: null, assignedSensorId: null, requestedMethods: ['ICMP'], credentialProfileRef: null, snmpPort: 161, timeoutMs: 1000, maxRetries: 1, createdBy: null, createdAt: now, startedAt: null, completedAt: null, summary: {}, failureReason: null, ...o });
-  const discoveries = [discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d7', name: 'Lab sweep (fixture)', status: 'COMPLETED', assignedSensorId: 'fixture-sensor-1', startedAt: now, completedAt: now })];
+  const discoveries = [
+    discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d6', name: 'Pending lab sweep (fixture)', status: 'PENDING', failureReason: 'ERR_NO_ELIGIBLE_SENSOR' }),
+    discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d7', name: 'Lab sweep (fixture)', status: 'COMPLETED', assignedSensorId: 'fixture-sensor-1', startedAt: now, completedAt: now }),
+  ];
   const profiles = [{ profileId: '018f0e0a-0000-7000-8000-0000000000f1', tenantId: T, type: 'SNMP', displayName: 'Core SNMPv3 (fixture)', status: 'ACTIVE', revision: 1, allowedSensorIds: ['fixture-sensor-1'], nonsecretParameters: { version: '3', legacyAcknowledged: false, username: 'fixture-ops', securityLevel: 'AUTH_PRIV', authProtocol: 'SHA256', privacyProtocol: 'AES', contextName: null }, createdBy: null, updatedAt: now }];
-  const prov = (calls.provisioning = { decide: [], discovery: [], activate: [] });
+  const prov = (calls.provisioning = { decide: [], discovery: [], activate: [], discoveryCancel: [] });
   const headerOf = (init, name) => (init && init.headers ? init.headers[name] ?? null : null);
   const page = (items, url) => {
     const pg = Number(url.searchParams.get('page'));
@@ -86,6 +89,24 @@
       const record = discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d8', name: body.name, status: 'PENDING', requestedMethods: body.requestedMethods, credentialProfileRef: body.credentialProfileRef ?? null, failureReason: 'ERR_NO_ELIGIBLE_SENSOR' });
       discoveries.unshift(record);
       return json(record, 202);
+    }
+    // BrowserApiPaths cancel is /discovery/{id}/cancel (not under /requests/).
+    const cancel = /\/discovery\/([0-9a-f-]+)\/cancel$/.exec(p);
+    if (cancel && method === 'POST') {
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      prov.discoveryCancel.push({ requestId: cancel[1], body });
+      const d = discoveries.find((x) => x.requestId === cancel[1]);
+      if (!d) return json({ code: 'RESOURCE_NOT_FOUND' }, 404);
+      if (d.status === 'COMPLETED' || d.status === 'FAILED') {
+        return json({ code: 'INVALID_STATE_TRANSITION', message: 'Terminal discovery request cannot be cancelled' }, 409);
+      }
+      if (!body.reason || typeof body.reason !== 'string' || body.reason.trim().length === 0) {
+        return json({ code: 'VALIDATION_FAILED', fieldErrors: { reason: 'required' } }, 400);
+      }
+      d.status = 'CANCELLED';
+      d.completedAt = now;
+      d.failureReason = String(body.reason).trim().slice(0, 1000);
+      return json(d);
     }
     if (p === `${TR}/discovery/requests`) return page(discoveries, url);
     for (const d of discoveries) {

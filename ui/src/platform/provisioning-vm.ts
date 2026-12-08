@@ -585,6 +585,53 @@ export function discoverySubmitMessage(result: AcceptedSubmit): string {
   return `${view.label}. ${view.detail}`;
 }
 
+export function discoveryCancelMessage(request: { readonly name: string }): string {
+  return `Discovery “${request.name}” was cancelled. It will not run further probes.`;
+}
+
+export function discoveryCancelFailure(failure: CoreFailure): CustomerFailure {
+  switch (failure.kind) {
+    case 'forbidden':
+    case 'not-found':
+      return {
+        state: 'permission-restricted',
+        title: 'Cancellation not allowed',
+        message: 'Your role does not allow cancelling this discovery, or it no longer exists for your tenant. Nothing was changed.',
+        action: 'none',
+      };
+    case 'unauthenticated':
+      return sessionExpired();
+    case 'unavailable':
+      return {
+        state: 'source-unavailable',
+        title: 'Server not reachable',
+        message: 'The server could not be reached, so cancellation may not have been recorded. Try again without changing the reason.',
+        action: 'retry',
+      };
+    case 'validation':
+    case 'invalid-input':
+    case 'conflict':
+    case 'rejected':
+      return {
+        state: 'error',
+        title: 'Cancellation rejected',
+        message: failure.code === 'INVALID_STATE_TRANSITION'
+          ? 'Completed or failed discoveries cannot be cancelled.'
+          : 'Core rejected the cancellation. Reload the request and try again.',
+        action: 'reload',
+      };
+    case 'invalid-response':
+      return unverifiedOutcome('discovery request');
+    default:
+      return {
+        state: 'error',
+        title: 'Cancellation failed',
+        message: 'Cancellation could not be completed. Reload the request before trying again.',
+        action: 'reload',
+      };
+  }
+}
+
 export function discoveryFailure(failure: CoreFailure): CustomerFailure {
   switch (failure.kind) {
     case 'forbidden':

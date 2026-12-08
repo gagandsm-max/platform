@@ -2,7 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import type { CoreApiSession, CoreFailure, Page } from '../../platform/core-api-http';
 import { codeLabel } from '../../platform/customer-labels';
 import {
+  DISCOVERY_CANCEL_REASON_MAX,
   DISCOVERY_INPUT_BOUNDS,
+  cancelDiscovery,
+  discoveryCancelable,
   getDiscoveryRequest,
   listDiscoveryCandidates,
   listDiscoveryEvidence,
@@ -15,6 +18,8 @@ import {
 import { listCredentialProfiles, type CredentialProfileRecord } from '../../platform/credential-profile-client';
 import {
   EMPTY_DISCOVERY_DRAFT,
+  discoveryCancelFailure,
+  discoveryCancelMessage,
   discoveryFailure,
   discoveryFormIssues,
   discoveryInputFromDraft,
@@ -61,6 +66,9 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
     { loading: false, profiles: null },
   );
   const [submitting, setSubmitting] = useState(false);
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancelIssue, setCancelIssue] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const [outcome, setOutcome] = useState<{ tone: 'success' | 'error'; title?: string; message: string; technical: string | null } | null>(null);
   const idempotency = useRef<{ fingerprint: string; key: string } | null>(null);
   const openButtonRef = useRef<HTMLButtonElement>(null);
@@ -83,6 +91,8 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
     const controller = new AbortController();
     const detailWindow = { page: 1, limit: DETAIL_LIMIT };
     setDetail({ loading: true, failure: null, request: null });
+    setCancelReason('');
+    setCancelIssue(null);
     setCandidates(LOADING);
     setEvidence(LOADING);
     getDiscoveryRequest(session, tenantId, selectedId, controller.signal).then((next) => {
@@ -166,6 +176,35 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
       setDetailKey((key) => key + 1);
     } else {
       const customer = discoveryFailure(result);
+      setOutcome({ tone: 'error', title: customer.title, message: customer.message, technical: technicalSummary(result) });
+    }
+    setFocusOutcome((count) => count + 1);
+  };
+
+  const cancelSelected = async () => {
+    if (!selectedId || cancelling || !detail.request || !discoveryCancelable(detail.request.status)) return;
+    const trimmed = cancelReason.trim();
+    if (trimmed.length === 0 || trimmed.length > DISCOVERY_CANCEL_REASON_MAX) {
+      setCancelIssue(`Enter a cancellation reason (1–${DISCOVERY_CANCEL_REASON_MAX} characters).`);
+      document.getElementById('provisioning-discovery-cancel-reason')?.focus();
+      return;
+    }
+    setCancelIssue(null);
+    setCancelling(true);
+    setOutcome(null);
+    const result = await cancelDiscovery(session, tenantId, selectedId, trimmed);
+    setCancelling(false);
+    if (result.kind === 'cancelled') {
+      setOutcome({
+        tone: 'success',
+        message: discoveryCancelMessage(result.request),
+        technical: `request ${result.request.requestId} · status ${result.request.status}${result.request.failureReason ? ` · ${result.request.failureReason}` : ''}`,
+      });
+      setCancelReason('');
+      setListKey((key) => key + 1);
+      setDetailKey((key) => key + 1);
+    } else {
+      const customer = discoveryCancelFailure(result);
       setOutcome({ tone: 'error', title: customer.title, message: customer.message, technical: technicalSummary(result) });
     }
     setFocusOutcome((count) => count + 1);
@@ -411,6 +450,40 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                 <div><dt>Completed</dt><dd>{when(detail.request.completedAt)}</dd></div>
               </dl>
               <TechnicalDetails summary={`request ${detail.request.requestId} · status ${detail.request.status}${detail.request.failureReason ? ` · ${detail.request.failureReason}` : ''}${detail.request.assignedSensorId ? ` · sensor ${detail.request.assignedSensorId}` : ''}${detail.request.correlationId ? ` · correlation ${detail.request.correlationId}` : ''}`} />
+
+              {discoveryCancelable(detail.request.status) && detail.request.status !== 'CANCELLED' ? (
+                <div className="provisioning__cancel" data-testid="provisioning-discovery-cancel">
+                  <h3 id="provisioning-discovery-cancel-heading">Cancel discovery</h3>
+                  <p className="provisioning__hint">Stops further placement and probes for this request. Completed or failed discoveries cannot be cancelled.</p>
+                  <label htmlFor="provisioning-discovery-cancel-reason">Cancellation reason</label>
+                  <textarea
+                    id="provisioning-discovery-cancel-reason"
+                    data-testid="provisioning-discovery-cancel-reason"
+                    value={cancelReason}
+                    maxLength={DISCOVERY_CANCEL_REASON_MAX}
+                    rows={2}
+                    disabled={cancelling}
+                    aria-invalid={cancelIssue ? true : undefined}
+                    aria-describedby={cancelIssue ? 'provisioning-discovery-cancel-reason-error' : undefined}
+                    onChange={(event) => {
+                      setCancelReason(event.target.value);
+                      setCancelIssue(null);
+                    }}
+                  />
+                  {cancelIssue ? (
+                    <span id="provisioning-discovery-cancel-reason-error" className="provisioning__field-error">{cancelIssue}</span>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="provisioning__button provisioning__button--danger"
+                    data-testid="provisioning-discovery-cancel-submit"
+                    disabled={cancelling}
+                    onClick={() => { void cancelSelected(); }}
+                  >
+                    {cancelling ? 'Cancelling…' : 'Cancel discovery'}
+                  </button>
+                </div>
+              ) : null}
 
               <h3>Found devices</h3>
               <ReadStatus state={candidateState} failure={candidates.failure} scope="collection" loadingTitle="Loading found devices"

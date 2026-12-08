@@ -380,6 +380,25 @@ const tests = [
     assert.doesNotMatch(await evaluate('document.querySelector("tr[data-status=PENDING]").innerText'), /Running|Completed/);
     await shot('p04-discovery-waiting-for-sensor');
   }],
+  ['provisioning discovery: cancel posts /discovery/{id}/cancel and shows CANCELLED', async () => {
+    await open({ ...FIXTURE, route: '/provisioning' });
+    await waitFor('document.querySelector("[role=tab]")', 'tabs');
+    await clickText('[role=tab]', 'Discovery');
+    await waitFor('document.body.innerText.includes("Pending lab sweep (fixture)")', 'pending discovery list');
+    await clickText('button.provisioning__row-link', 'Pending lab sweep (fixture)');
+    await waitFor('document.querySelector("[data-testid=provisioning-discovery-cancel]")', 'cancel panel');
+    await fill('#provisioning-discovery-cancel-reason', 'Operator stopped pending scan');
+    await clickText('[data-testid=provisioning-discovery-cancel-submit]', 'Cancel discovery');
+    await waitFor('document.querySelector("[data-testid=provisioning-discovery-outcome]")', 'cancel outcome');
+    const outcome = await evaluate('document.querySelector("[data-testid=provisioning-discovery-outcome] p").innerText');
+    assert.match(outcome, /was cancelled/);
+    await waitFor('document.querySelector("[data-testid=provisioning-discovery-status]")?.innerText === "Cancelled"', 'cancelled status');
+    const [cancelCall] = await evaluate('globalThis.__fixtureCalls.provisioning.discoveryCancel');
+    assert.equal(cancelCall.requestId, '018f0e0a-0000-7000-8000-0000000000d6');
+    assert.deepEqual(cancelCall.body, { reason: 'Operator stopped pending scan' });
+    assert.equal(await evaluate('!!document.querySelector("[data-testid=provisioning-discovery-cancel]")'), false);
+    await shot('p04b-discovery-cancelled');
+  }],
   ['provisioning credential profile create sends secrets once and never shows them again', async () => {
     await open({ ...FIXTURE, route: '/provisioning' });
     await waitFor('document.querySelector("[role=tab]")', 'tabs');
