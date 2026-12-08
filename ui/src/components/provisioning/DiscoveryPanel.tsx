@@ -16,6 +16,7 @@ import {
   type DiscoveryRequestRecord,
 } from '../../platform/discovery-client';
 import { listCredentialProfiles, type CredentialProfileRecord } from '../../platform/credential-profile-client';
+import { listSites, type SiteRecord } from '../../platform/sites-client';
 import {
   EMPTY_DISCOVERY_DRAFT,
   discoveryCancelFailure,
@@ -64,6 +65,9 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
   const [issues, setIssues] = useState<Partial<Record<DiscoveryFormField, string>>>({});
   const [profiles, setProfiles] = useState<{ loading: boolean; profiles: readonly CredentialProfileRecord[] | null }>(
     { loading: false, profiles: null },
+  );
+  const [sites, setSites] = useState<{ loading: boolean; items: readonly SiteRecord[] | null }>(
+    { loading: false, items: null },
   );
   const [submitting, setSubmitting] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
@@ -114,9 +118,14 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
     if (!formOpen) return undefined;
     const controller = new AbortController();
     setProfiles({ loading: true, profiles: null });
+    setSites({ loading: true, items: null });
     listCredentialProfiles(session, tenantId, { limit: 100, offset: 0 }, controller.signal).then((next) => {
       if (controller.signal.aborted) return;
       setProfiles({ loading: false, profiles: next.kind === 'ok' ? next.profiles : null });
+    });
+    listSites(session, tenantId, { page: 1, limit: 50 }, controller.signal).then((next) => {
+      if (controller.signal.aborted) return;
+      setSites({ loading: false, items: next.kind === 'ok' ? next.page.items : null });
     });
     formHeadingRef.current?.focus();
     return () => controller.abort();
@@ -355,16 +364,40 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                 {fieldError('maxRetries')}
               </div>
             </div>
-            <details className="provisioning__advanced" open={Boolean(issues.siteId || issues.sensorPoolId)}>
-              <summary>Advanced: site ID / sensor pool ID (optional)</summary>
+            <details className="provisioning__advanced" open={Boolean(issues.siteId || issues.sensorPoolId || draft.siteId)}>
+              <summary>Advanced: site / sensor pool (optional)</summary>
               <p className="provisioning__hint">
-                Site and Sensor pool pickers are not available yet because the server does not offer these lists to the browser.
-                Leave both blank to let the server choose an eligible Sensor.
+                Choose a site from the authorized inventory when placement should prefer that site. Sensor pool lists are not
+                browser-allowlisted yet — leave the pool blank to let the server choose an eligible Sensor.
               </p>
               <div className="provisioning__field">
                 <label htmlFor="provisioning-discovery-siteId">Site ID</label>
                 <input id="provisioning-discovery-siteId" type="text" value={draft.siteId} aria-invalid={issues.siteId ? true : undefined}
-                  aria-describedby={describedBy('siteId')} onChange={(event) => update({ siteId: event.target.value })} />
+                  aria-describedby={describedBy('siteId', 'provisioning-discovery-site-hint')} onChange={(event) => update({ siteId: event.target.value })} />
+                <span id="provisioning-discovery-site-hint" className="provisioning__hint">
+                  {sites.loading
+                    ? 'Loading sites…'
+                    : sites.items && sites.items.length > 0
+                      ? 'Select a site below, or paste a site UUID.'
+                      : 'Site inventory unavailable; paste a site UUID if required.'}
+                </span>
+                {sites.items && sites.items.length > 0 ? (
+                  <ul className="provisioning__row-actions" data-testid="provisioning-discovery-site-results">
+                    {sites.items.slice(0, 12).map((site) => (
+                      <li key={site.siteId}>
+                        <button
+                          type="button"
+                          className="provisioning__row-link"
+                          aria-pressed={draft.siteId === site.siteId}
+                          data-testid={`provisioning-discovery-site-pick-${site.siteId}`}
+                          onClick={() => update({ siteId: draft.siteId === site.siteId ? '' : site.siteId })}
+                        >
+                          {draft.siteId === site.siteId ? `Selected · ${site.name}` : site.name}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
                 {fieldError('siteId')}
               </div>
               <div className="provisioning__field">

@@ -366,6 +366,10 @@ const tests = [
     await clickText('button', 'New discovery');
     await waitFor('document.activeElement?.id === "provisioning-discovery-form-heading"', 'focus on form heading');
     await waitFor('!document.body.innerText.includes("Loading credential profiles")', 'profiles loaded');
+    await evaluate('document.querySelector(".provisioning__advanced")?.setAttribute("open", "")');
+    await waitFor('document.querySelector("[data-testid=provisioning-discovery-site-pick-018f0e0a-0000-7000-8000-0000000000c8]")', 'site inventory pick');
+    await evaluate('document.querySelector("[data-testid=provisioning-discovery-site-pick-018f0e0a-0000-7000-8000-0000000000c8]").click()');
+    await waitFor('document.querySelector("#provisioning-discovery-siteId")?.value === "018f0e0a-0000-7000-8000-0000000000c8"', 'site id filled');
     await fill('#provisioning-discovery-name', 'Branch 12 sweep');
     await fill('#provisioning-discovery-targets', '192.0.2.0/29\n192.0.2.20');
     await clickText('button', 'Start discovery');
@@ -376,7 +380,12 @@ const tests = [
     assert.equal(await evaluate('document.activeElement?.dataset?.testid'), 'provisioning-discovery-outcome');
     const [sent] = await evaluate('globalThis.__fixtureCalls.provisioning.discovery');
     assert.match(sent.idempotencyKey, UUID);
-    assert.deepEqual(sent.body, { name: 'Branch 12 sweep', targets: ['192.0.2.0/29', '192.0.2.20'], requestedMethods: ['ICMP'] });
+    assert.deepEqual(sent.body, {
+      name: 'Branch 12 sweep',
+      targets: ['192.0.2.0/29', '192.0.2.20'],
+      requestedMethods: ['ICMP'],
+      siteId: '018f0e0a-0000-7000-8000-0000000000c8',
+    });
     await waitFor('document.querySelector("[data-testid=provisioning-discovery-status]")?.innerText === "Accepted, waiting for an eligible Sensor"', 'request detail status');
     assert.doesNotMatch(await evaluate('document.querySelector("tr[data-status=PENDING]").innerText'), /Running|Completed/);
     await shot('p04-discovery-waiting-for-sensor');
