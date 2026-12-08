@@ -273,7 +273,11 @@ export const AlertPolicyForm: React.FC<AlertPolicyFormProps> = ({ session, tenan
                           : entities.items && entities.items.length > 0
                             ? 'Choose an entity below, or paste its UUID from Inventory.'
                             : 'No entities were returned; paste the entity UUID from Inventory.')
-                      : 'Paste the UUID shown for this scope in Inventory. Region, group and service pickers are not available yet.',
+                      : draft.scopeKind === 'SERVICE'
+                        ? 'Paste the business-service UUID. Core H9 filters health/alert evaluation by service membership; there is no browser service inventory list yet, so this UI will not invent one.'
+                        : draft.scopeKind === 'REGION'
+                          ? 'Region scope is not modeled for health filtering yet. Core rejects region_id with VALIDATION_FAILED; paste a UUID only if your Core alert-policy path still accepts REGION separately from health queries.'
+                          : 'Paste the UUID shown for this scope in Inventory. Group picker is not available yet.',
                 )}
                 {draft.scopeKind === 'SITE' && sites.failure ? (
                   <p className="provisioning__hint" role="status" data-testid="alert-policy-site-inventory-unavailable">

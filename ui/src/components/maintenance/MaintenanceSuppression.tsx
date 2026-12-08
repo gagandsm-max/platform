@@ -445,7 +445,12 @@ const MaintenanceWindowsSection: React.FC<WindowsSectionProps> = ({
               <form className="provisioning__form" onSubmit={submit} noValidate autoComplete="off">
                 <div className="provisioning__field">
                   <label htmlFor="mw-scopeKind">Applies to</label>
-                  <select ref={firstFieldRef} {...fieldA11y('scopeKind')} value={draft.scopeKind} onChange={set('scopeKind')}>
+                  <select
+                    ref={firstFieldRef}
+                    {...fieldA11y('scopeKind')}
+                    value={draft.scopeKind}
+                    onChange={(event) => setDraft((d) => ({ ...d, scopeKind: event.target.value as ScopeKind, scopeId: '' }))}
+                  >
                     {SCOPE_KINDS.map((k) => <option key={k} value={k}>{SCOPE_KIND_LABELS[k]}</option>)}
                   </select>
                 </div>
