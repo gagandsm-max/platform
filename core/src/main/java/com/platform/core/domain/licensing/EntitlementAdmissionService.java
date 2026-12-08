@@ -24,8 +24,44 @@ public class EntitlementAdmissionService {
     public EntitlementAdmissionService(NamedParameterJdbcTemplate jdbc){this.jdbc=jdbc;}
     public record Admission(UUID deploymentId,UUID tenantId,UUID entityId,String moduleId,String meterKey,String deploymentHash,String tenantHash,Instant validUntil) {}
     public record Reservation(UUID id,Admission admission,boolean alreadyActive) {}
+    private record VerifiedGrant(EffectiveGrantVerifier.Grant grant,Instant trustUntil) {}
     private record Current(EffectiveGrantVerifier.Installation installation,Instant now) {}
     private record Stored(UUID id,String compact,String hash,long revision,UUID scope,UUID lineage,UUID tenant) {}
+
+    /** Acquire before tenant/candidate locks in all composing authority writers. No rights are granted. */
+    @Transactional(value="transactionManager",propagation=Propagation.MANDATORY,noRollbackFor=DomainException.class)
+    public void lockAuthority(){lockDeployment();}
+
+    /** Existing ACTIVE canonical usage only. No growth, reservation, import or telemetry mutation.
+     * The returned bound must cap the execution lease or authorization minted by the caller. */
+    @Transactional(value="transactionManager",propagation=Propagation.MANDATORY,noRollbackFor=DomainException.class)
+    public Instant requirePolling(UUID tenant,UUID entity){
+        Instant until=checkPolling(tenant,entity);
+        if(!TransactionSynchronizationManager.isActualTransactionActive()||!TransactionSynchronizationManager.isSynchronizationActive())throw deny("LICENCE_TRANSACTION_REQUIRED");
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){
+            @Override public void beforeCommit(boolean readOnly){if(checkPolling(tenant,entity).isBefore(until))throw deny("LICENCE_AUTHORITY_CHANGED");}
+        });
+        return until;
+    }
+    private Instant checkPolling(UUID tenant,UUID entity){
+        if(tenant==null||entity==null)throw deny("LICENCE_ENTITY_INVALID");
+        Current c=lockDeployment();var p=new MapSqlParameterSource("deployment",c.installation().deploymentId()).addValue("tenant",tenant).addValue("entity",entity);
+        var identities=jdbc.query("SELECT entity_id FROM platform.entity WHERE tenant_id=:tenant AND entity_id=:entity AND lifecycle_state='ACTIVE' FOR SHARE",p,(r,n)->r.getObject(1,UUID.class));
+        if(identities.size()!=1)throw deny("LICENCE_ENTITY_INVALID");
+        var usage=jdbc.query("SELECT module_id,meter_key FROM platform.licence_usage_reservation WHERE deployment_id=:deployment AND tenant_id=:tenant AND entity_id=:entity AND state='ACTIVE' ORDER BY meter_key FOR SHARE",p,(r,n)->new String[]{r.getString(1),r.getString(2)});
+        if(usage.isEmpty())throw deny("LICENCE_ACTIVE_USAGE_REQUIRED");
+        var stored=jdbc.query("SELECT licence_id,compact_jws,artifact_hash,accepted_revision,scope_id,lineage_id,tenant_id FROM platform.licence_entitlement WHERE deployment_id=:deployment AND (scope_type='DEPLOYMENT' OR tenant_id=:tenant) ORDER BY scope_type FOR SHARE",p,(r,n)->stored(r));
+        if(stored.size()!=2||stored.stream().filter(g->g.tenant()==null).count()!=1)throw deny("LICENCE_MISSING");
+        Instant until=c.installation().clockVerifiedUntil();
+        for(Stored snapshot:stored){
+            var bound=verifiedBound(snapshot,c);var g=bound.grant();
+            if(g.tenantId()!=null&&!tenant.equals(g.tenantId()))throw deny("LICENCE_SCOPE_INVALID");
+            for(String[] actual:usage){requireCatalogue(actual[0],actual[1],"COUNT");requireRights(g,actual[0],actual[1],c.now(),false);}
+            until=minimum(until,bound.trustUntil());
+            if(g.expiresAt()!=null)until=minimum(until,g.expiresAt().plus(Duration.ofDays(15)));
+        }
+        return until;
+    }
 
     @Transactional(value="transactionManager",propagation=Propagation.MANDATORY,noRollbackFor=DomainException.class)
     public Admission inspectForProfile(UUID tenant,UUID entity,UUID profile,long version){
@@ -42,15 +78,15 @@ public class EntitlementAdmissionService {
         requireCatalogue(module,meter,"COUNT");
         List<Stored> stored=jdbc.query("SELECT licence_id,compact_jws,artifact_hash,accepted_revision,scope_id,lineage_id,tenant_id FROM platform.licence_entitlement WHERE deployment_id=:deployment AND (scope_type='DEPLOYMENT' OR tenant_id=:tenant) ORDER BY scope_type FOR UPDATE",p,(r,n)->stored(r));
         if(stored.size()!=2||stored.stream().filter(s->s.tenant()==null).count()!=1)throw deny("LICENCE_MISSING");
-        EffectiveGrantVerifier.Grant deployment=null,scoped=null;
-        for(Stored s:stored){var g=verifiedStored(s,current);if(g.tenantId()==null)deployment=g;else if(tenant.equals(g.tenantId()))scoped=g;else throw deny("LICENCE_SCOPE_INVALID");}
+        EffectiveGrantVerifier.Grant deployment=null,scoped=null;Instant trustUntil=current.installation().clockVerifiedUntil();
+        for(Stored s:stored){var bound=verifiedBound(s,current);trustUntil=minimum(trustUntil,bound.trustUntil());var g=bound.grant();if(g.tenantId()==null)deployment=g;else if(tenant.equals(g.tenantId()))scoped=g;else throw deny("LICENCE_SCOPE_INVALID");}
         if(deployment==null||scoped==null)throw deny("LICENCE_MISSING");
         requireRights(deployment,module,meter,current.now(),true);requireRights(scoped,module,meter,current.now(),true);
         boolean already=Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM platform.licence_usage_reservation WHERE deployment_id=:deployment AND tenant_id=:tenant AND entity_id=:entity AND meter_key=:meter AND state IN('RESERVED','ACTIVE'))",p,Boolean.class));
         long total=Objects.requireNonNull(jdbc.queryForObject("SELECT count(*) FROM platform.licence_usage_reservation WHERE deployment_id=:deployment AND meter_key=:meter AND state IN('RESERVED','ACTIVE')",p,Long.class));
         long local=Objects.requireNonNull(jdbc.queryForObject("SELECT count(*) FROM platform.licence_usage_reservation WHERE deployment_id=:deployment AND tenant_id=:tenant AND meter_key=:meter AND state IN('RESERVED','ACTIVE')",p,Long.class));
         checkLimit(deployment.meters().get(meter),total,already);checkLimit(scoped.meters().get(meter),local,already);
-        Instant until=current.installation().clockVerifiedUntil();if(deployment.expiresAt()!=null&&deployment.expiresAt().isBefore(until))until=deployment.expiresAt();if(scoped.expiresAt()!=null&&scoped.expiresAt().isBefore(until))until=scoped.expiresAt();
+        Instant until=trustUntil;if(deployment.expiresAt()!=null&&deployment.expiresAt().isBefore(until))until=deployment.expiresAt();if(scoped.expiresAt()!=null&&scoped.expiresAt().isBefore(until))until=scoped.expiresAt();
         return new Admission(current.installation().deploymentId(),tenant,entity,module,meter,deployment.artifactHash(),scoped.artifactHash(),until);
     }
     public Reservation reserve(Admission expected,String key,String actor){
@@ -115,14 +151,16 @@ public class EntitlementAdmissionService {
         var rows=jdbc.query("SELECT deployment_id,epoch,proof_key_sha256,product_version,wire_profile,trust_revision,clock_verified_until,clock_timestamp() FROM platform.licence_deployment WHERE active FOR UPDATE",Map.of(),(r,n)->new Current(new EffectiveGrantVerifier.Installation(r.getObject(1,UUID.class),r.getLong(2),r.getString(3),r.getString(4),r.getString(5),r.getLong(6),r.getTimestamp(7).toInstant()),r.getTimestamp(8).toInstant()));
         if(rows.size()!=1||!rows.getFirst().now().isBefore(rows.getFirst().installation().clockVerifiedUntil()))throw deny("LICENCE_TRUST_UNAVAILABLE");return rows.getFirst();
     }
-    private EffectiveGrantVerifier.Grant verifiedStored(Stored s,Current c){var g=verify(s.compact(),c);if(!g.artifactHash().equals(s.hash())||g.revision()!=s.revision()||!g.scopeId().equals(s.scope())||!g.lineageId().equals(s.lineage())||!Objects.equals(g.tenantId(),s.tenant()))throw deny("LICENCE_STATE_INCONSISTENT");return g;}
-    private EffectiveGrantVerifier.Grant verify(String compact,Current c){
+    private VerifiedGrant verifiedBound(Stored s,Current c){var bound=verifyBound(s.compact(),c);var g=bound.grant();if(!g.artifactHash().equals(s.hash())||g.revision()!=s.revision()||!g.scopeId().equals(s.scope())||!g.lineageId().equals(s.lineage())||!Objects.equals(g.tenantId(),s.tenant()))throw deny("LICENCE_STATE_INCONSISTENT");return bound;}
+    private EffectiveGrantVerifier.Grant verify(String compact,Current c){return verifyBound(compact,c).grant();}
+    private VerifiedGrant verifyBound(String compact,Current c){
         String kid=verifier.keyId(compact);var keys=jdbc.query("SELECT kid,issuer_id,purpose,spki,trust_revision,synthetic,revoked,valid_from,valid_until FROM platform.licence_trust_key WHERE deployment_id=:deployment AND kid=:kid FOR SHARE",new MapSqlParameterSource("deployment",c.installation().deploymentId()).addValue("kid",kid),(r,n)->{
             try {return new EffectiveGrantVerifier.TrustedKey(r.getString(1),r.getString(2),r.getString(3),(ECPublicKey)KeyFactory.getInstance("EC").generatePublic(new X509EncodedKeySpec(r.getBytes(4))),r.getLong(5),r.getBoolean(6),r.getBoolean(7),r.getTimestamp(8).toInstant(),r.getTimestamp(9).toInstant());}
             catch(GeneralSecurityException ex){throw deny("LICENCE_TRUST_INVALID");}
         });
-        if(keys.size()!=1)throw deny("LICENCE_TRUST_UNAVAILABLE");return verifier.verify(compact,c.installation(),keys.getFirst(),c.now());
+        if(keys.size()!=1)throw deny("LICENCE_TRUST_UNAVAILABLE");return new VerifiedGrant(verifier.verify(compact,c.installation(),keys.getFirst(),c.now()),keys.getFirst().validUntil());
     }
+    private static Instant minimum(Instant a,Instant b){return a.isBefore(b)?a:b;}
     private static Stored stored(java.sql.ResultSet r)throws java.sql.SQLException{return new Stored(r.getObject(1,UUID.class),r.getString(2),r.getString(3),r.getLong(4),r.getObject(5,UUID.class),r.getObject(6,UUID.class),r.getObject(7,UUID.class));}
     private boolean catalogueIdentifier(String column,String value){return catalogueIdentifier(column,value,null);}
     private boolean catalogueIdentifier(String column,String value,String unit){return Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM platform.licence_catalogue WHERE "+column+"=:value AND active AND length(trim(approval_reference))>0"+(unit==null?"":" AND unit=:unit")+")",new MapSqlParameterSource("value",value).addValue("unit",unit),Boolean.class));}
