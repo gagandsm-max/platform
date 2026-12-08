@@ -19,6 +19,7 @@ import {
 import {
   getSensor,
   listSensors,
+  preferSensorsWithCapability,
   selectableSensors,
   sensorLabel,
   sensorSupportsProtocol,
@@ -207,7 +208,7 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
       }
       setInventory({
         loading: false,
-        items: selectableSensors(result.page.items),
+        items: preferSensorsWithCapability(selectableSensors(result.page.items), 'ICMP'),
         failure: null,
         total: result.page.total,
       });
