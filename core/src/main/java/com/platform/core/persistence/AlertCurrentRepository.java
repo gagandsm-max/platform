@@ -76,6 +76,28 @@ public class AlertCurrentRepository {
                 """, params);
     }
 
+    /**
+     * Atomically inserts an open alert or skips cleanly without aborting the PostgreSQL transaction
+     * if a concurrent writer won {@code uq_alert_current_open_key}.
+     */
+    public boolean insertIfNoOpenConflict(AlertCurrent alert) {
+        int rows = jdbc.update("""
+                INSERT INTO platform.alert_current (
+                    alert_id, tenant_id, alert_key, entity_id, policy_id, policy_version_no,
+                    semantic_state, severity, confidence, lifecycle_state, assignee_ref,
+                    acked_by, acked_at, overlay_flags, occurrence_count, first_fired_at,
+                    last_evaluated_at, evidence_ref, incident_id, version, created_at, updated_at
+                ) VALUES (
+                    :alertId, :tenantId, :alertKey, :entityId, :policyId, :policyVersionNo,
+                    :semanticState, :severity, :confidence, :lifecycleState, :assigneeRef,
+                    :ackedBy, :ackedAt, :overlayFlags, :occurrenceCount, :firstFiredAt,
+                    :lastEvaluatedAt, :evidenceRef, :incidentId, :version, :createdAt, :updatedAt
+                )
+                ON CONFLICT (tenant_id, alert_key) WHERE lifecycle_state <> 'CLOSED' DO NOTHING
+                """, params(alert));
+        return rows > 0;
+    }
+
     public Optional<AlertCurrent> findByTenantAndId(UUID tenantId, UUID alertId) {
         List<AlertCurrent> rows = jdbc.query(
                 """

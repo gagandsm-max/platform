@@ -41,22 +41,34 @@ public class OperationalIntelligencePipelineRepository {
 
     public List<UUID> listCandidateTenants(int limit) {
         return jdbc.queryForList("""
-                SELECT DISTINCT t.tenant_id
+                SELECT t.tenant_id
                   FROM platform.tenant t
+                  LEFT JOIN platform.op_intel_schedule_state s
+                    ON s.tenant_id = t.tenant_id
                  WHERE t.status = 'ACTIVE'
                    AND (
                         EXISTS (SELECT 1 FROM platform.alert_policy ap WHERE ap.tenant_id = t.tenant_id AND ap.lifecycle_state = 'ACTIVE')
                      OR EXISTS (SELECT 1 FROM platform.report_obligation ro WHERE ro.tenant_id = t.tenant_id AND ro.state = 'ACTIVE')
                      OR EXISTS (SELECT 1 FROM platform.alert_current ac WHERE ac.tenant_id = t.tenant_id AND ac.lifecycle_state <> 'CLOSED')
+                     OR (s.last_telemetry_at IS NOT NULL AND (s.last_run_at IS NULL OR s.last_telemetry_at > s.last_run_at))
+                     OR s.last_status IN ('FAILED', 'RUNNING')
                    )
-                 ORDER BY t.tenant_id ASC
+                 ORDER BY
+                    CASE
+                        WHEN s.last_status IN ('FAILED', 'RUNNING')
+                          OR (s.last_telemetry_at IS NOT NULL AND (s.last_run_at IS NULL OR s.last_telemetry_at > s.last_run_at))
+                        THEN 0
+                        ELSE 1
+                    END ASC,
+                    COALESCE(s.last_run_at, TIMESTAMPTZ '1970-01-01 00:00:00+00') ASC,
+                    t.tenant_id ASC
                  LIMIT :limit
                 """,
                 Map.of("limit", Math.max(1, Math.min(limit, 200))),
                 UUID.class);
     }
 
-    public boolean tryClaimTenantLease(UUID tenantId, String leaseOwner, Instant now, Instant leaseExpiresAt) {
+    public boolean tryClaimTenantLease(UUID tenantId, String leaseClaimId, Instant now, Instant leaseExpiresAt) {
         int rows = jdbc.update("""
                 INSERT INTO platform.op_intel_schedule_state (
                     tenant_id, last_status, lease_owner, lease_expires_at, version, updated_at
@@ -71,11 +83,10 @@ public class OperationalIntelligencePipelineRepository {
                     updated_at = EXCLUDED.updated_at
                  WHERE platform.op_intel_schedule_state.lease_expires_at IS NULL
                     OR platform.op_intel_schedule_state.lease_expires_at < :now
-                    OR platform.op_intel_schedule_state.lease_owner = :leaseOwner
                 """,
                 new MapSqlParameterSource()
                         .addValue("tenantId", tenantId)
-                        .addValue("leaseOwner", leaseOwner)
+                        .addValue("leaseOwner", leaseClaimId)
                         .addValue("leaseExpiresAt", JdbcTime.ts(leaseExpiresAt))
                         .addValue("now", JdbcTime.ts(now)));
         return rows > 0;
@@ -103,7 +114,7 @@ public class OperationalIntelligencePipelineRepository {
 
     public void completeCycle(
             UUID tenantId,
-            String leaseOwner,
+            String leaseClaimId,
             Instant now,
             String status,
             String errorCode,
@@ -128,11 +139,11 @@ public class OperationalIntelligencePipelineRepository {
                        version = version + 1,
                        updated_at = :now
                  WHERE tenant_id = :tenantId
-                   AND (lease_owner = :leaseOwner OR lease_owner IS NULL)
+                   AND lease_owner = :leaseOwner
                 """,
                 new MapSqlParameterSource()
                         .addValue("tenantId", tenantId)
-                        .addValue("leaseOwner", leaseOwner)
+                        .addValue("leaseOwner", leaseClaimId)
                         .addValue("now", JdbcTime.ts(now))
                         .addValue("status", status)
                         .addValue("errorCode", errorCode)

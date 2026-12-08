@@ -23,6 +23,32 @@ public final class ReportRenderer {
     private ReportRenderer() {
     }
 
+    private static final java.util.regex.Pattern LICENSED_BRAND_PATTERN =
+            java.util.regex.Pattern.compile("^(?:tenant|msp|licensed):([A-Za-z0-9][A-Za-z0-9 ._-]{0,47})$");
+
+    /**
+     * Validates and resolves commercial PDF branding without allowing arbitrary free-text white-labeling.
+     * Allowed inputs: null/blank/"amrudai"/"default"/"commercial-default" (resolves to "AmrudAi"),
+     * or licensed refs matching {@code (tenant|msp|licensed):<name>}.
+     */
+    public static String validateAndResolveBrandName(String brandingRef) {
+        if (brandingRef == null || brandingRef.isBlank()) {
+            return "AmrudAi";
+        }
+        String trimmed = brandingRef.trim();
+        if ("amrudai".equalsIgnoreCase(trimmed)
+                || "default".equalsIgnoreCase(trimmed)
+                || "commercial-default".equalsIgnoreCase(trimmed)) {
+            return "AmrudAi";
+        }
+        java.util.regex.Matcher matcher = LICENSED_BRAND_PATTERN.matcher(trimmed);
+        if (matcher.matches()) {
+            return matcher.group(1).trim();
+        }
+        throw new IllegalArgumentException(
+                "Unsupported brandingRef '" + trimmed + "'; use default AmrudAi or governed tenant:/msp:/licensed: prefix");
+    }
+
     public static RenderedReport render(
             String format,
             String reportTitle,
@@ -64,14 +90,29 @@ public final class ReportRenderer {
         if (raw == null) {
             return "";
         }
-        boolean needsQuotes = raw.indexOf(',') >= 0
-                || raw.indexOf('"') >= 0
-                || raw.indexOf('\n') >= 0
-                || raw.indexOf('\r') >= 0;
+        String neutralized = neutralizeCsvFormula(raw);
+        boolean needsQuotes = neutralized.indexOf(',') >= 0
+                || neutralized.indexOf('"') >= 0
+                || neutralized.indexOf('\n') >= 0
+                || neutralized.indexOf('\r') >= 0;
         if (!needsQuotes) {
+            return neutralized;
+        }
+        return "\"" + neutralized.replace("\"", "\"\"") + "\"";
+    }
+
+    private static String neutralizeCsvFormula(String raw) {
+        if (raw.isEmpty()) {
             return raw;
         }
-        return "\"" + raw.replace("\"", "\"\"") + "\"";
+        char first = raw.charAt(0);
+        if (first == '=' || first == '+' || first == '@' || first == '\t' || first == '\r') {
+            return "'" + raw;
+        }
+        if (first == '-' && !raw.matches("^-\\d+(?:\\.\\d+)?%?$")) {
+            return "'" + raw;
+        }
+        return raw;
     }
 
     /**
@@ -87,7 +128,7 @@ public final class ReportRenderer {
             String qualityBanner,
             List<ReportRow> rows
     ) {
-        String brandName = (brandingRef != null && !brandingRef.isBlank()) ? brandingRef.trim() : "AmrudAi";
+        String brandName = validateAndResolveBrandName(brandingRef);
         List<ReportRow> safeRows = rows == null ? List.of() : rows;
         int rowsPerPage = 28;
         int totalPages = Math.max(1, (int) Math.ceil(safeRows.size() / (double) rowsPerPage));
@@ -210,7 +251,7 @@ public final class ReportRenderer {
         }
 
         drawText(sb, "F1", 7, 36, 28,
-                brandName + " Platform Report Artifact (PDF/CSV governed; NO_DATA is never collapsed to DEVICE_DOWN)");
+                brandName + " | Format=PDF | Governed Commercial Operational Report");
         return sb.toString();
     }
 

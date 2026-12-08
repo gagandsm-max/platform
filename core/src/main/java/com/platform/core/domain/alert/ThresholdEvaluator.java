@@ -52,10 +52,10 @@ public final class ThresholdEvaluator {
             );
         }
 
-        // 2. Collector health gate BEFORE non-MISSING operational assertions (Platform_22 §5).
+        // 2. Collector health gate BEFORE all operational assertions including MISSING (Platform_22 §5).
         String kind = root == null ? "" : root.kind();
         CollectorHealthAssessment collector = ctx.collectorHealth();
-        if (!"MISSING".equals(kind) && collector != null
+        if (collector != null
                 && (CollectorHealthAssessment.OFFLINE.equals(collector.status())
                 || CollectorHealthAssessment.DEGRADED.equals(collector.status()))) {
             return new EvaluationDecision(
@@ -64,7 +64,7 @@ public final class ThresholdEvaluator {
                     severityMapping.onTrue(),
                     "LOW",
                     null,
-                    "Collector health is " + collector.status() + " (" + collector.reason() + "); blocking target DOWN assertion",
+                    "Collector health is " + collector.status() + " (" + collector.reason() + "); blocking target assertion",
                     ctx.evalState(),
                     List.of("COLLECTOR_" + collector.status()),
                     false
@@ -74,8 +74,8 @@ public final class ThresholdEvaluator {
         // 3. Evaluate root threshold tree.
         EvaluationDecision raw = evaluateNode(root, ctx);
 
-        // 4. Flapping detection across state flip window.
-        EvalStateSnapshot updated = updateFlapState(ctx.evalState(), raw.outcome(), ctx.evaluatedAt());
+        // 4. Flapping detection across state flip window, preserving duration/consecutive/rate nextState.
+        EvalStateSnapshot updated = updateFlapState(raw.nextState(), raw.outcome(), ctx.evaluatedAt());
         List<String> flags = new ArrayList<>(raw.overlayFlags());
         if (updated.flapping() && !flags.contains("FLAPPING")) {
             flags.add("FLAPPING");
@@ -89,7 +89,9 @@ public final class ThresholdEvaluator {
         String confidence;
         if ("MISSING".equals(kind)) {
             if (raw.outcome() == TriState.TRUE) {
-                semanticState = (ctx.samples() == null || ctx.samples().isEmpty()) ? "STALE" : "NO_DATA";
+                boolean seenBefore = ctx.evalState().lastObservedAt() != null
+                        || (ctx.samples() != null && !ctx.samples().isEmpty());
+                semanticState = seenBefore ? "STALE" : "NO_DATA";
                 confidence = "MEDIUM";
             } else if (raw.outcome() == TriState.FALSE) {
                 semanticState = "UP";
@@ -104,7 +106,9 @@ public final class ThresholdEvaluator {
         }
 
         if (raw.outcome() == TriState.TRUE) {
-            semanticState = semanticFromEvidenceClass(evidenceClass, severityMapping.onTrue());
+            boolean corroboratedMultiSource = "COMPOSITE".equals(kind)
+                    || (evidenceClass != null && evidenceClass.toUpperCase(Locale.ROOT).contains("CORROBORATED"));
+            semanticState = semanticFromEvidenceClass(evidenceClass, severityMapping.onTrue(), corroboratedMultiSource);
             confidence = raw.overlayFlags().contains("SUPPRESSED_DEPENDENCY") ? "MEDIUM" : "HIGH";
         } else if (raw.outcome() == TriState.FALSE) {
             semanticState = "UP";
@@ -517,11 +521,23 @@ public final class ThresholdEvaluator {
     }
 
     private static EvalStateSnapshot updateFlapState(EvalStateSnapshot prev, TriState current, Instant now) {
-        if (current == TriState.UNKNOWN || prev.lastEvalResult() == TriState.UNKNOWN) {
+        if (current == TriState.UNKNOWN) {
             return prev;
         }
-        if (prev.lastEvalResult() == current) {
-            return prev;
+        if (prev.lastEvalResult() == TriState.UNKNOWN || prev.lastEvalResult() == current) {
+            return new EvalStateSnapshot(
+                    prev.consecutiveTrueCount(),
+                    prev.consecutiveClearCount(),
+                    prev.conditionStartedAt(),
+                    prev.lastUnknownAt(),
+                    current,
+                    prev.lastObservedAt(),
+                    prev.lastCounterValue(),
+                    prev.lastNumericValue(),
+                    prev.flapTransitions(),
+                    prev.flapWindowStartedAt(),
+                    prev.flapping()
+            );
         }
         Instant windowStart = prev.flapWindowStartedAt() == null
                 || Duration.between(prev.flapWindowStartedAt(), now).getSeconds() > FLAP_WINDOW_SECONDS
@@ -536,7 +552,7 @@ public final class ThresholdEvaluator {
                 prev.consecutiveClearCount(),
                 prev.conditionStartedAt(),
                 prev.lastUnknownAt(),
-                prev.lastEvalResult(),
+                current,
                 prev.lastObservedAt(),
                 prev.lastCounterValue(),
                 prev.lastNumericValue(),
@@ -546,13 +562,13 @@ public final class ThresholdEvaluator {
         );
     }
 
-    private static String semanticFromEvidenceClass(String evidenceClass, String severity) {
+    private static String semanticFromEvidenceClass(String evidenceClass, String severity, boolean corroboratedMultiSource) {
         if (evidenceClass == null) {
             return "DEGRADED";
         }
         String upper = evidenceClass.toUpperCase(Locale.ROOT);
         if (upper.contains("DEVICE_DOWN") && "CRITICAL".equalsIgnoreCase(severity)) {
-            return "DOWN";
+            return corroboratedMultiSource ? "DOWN" : "DEGRADED";
         }
         if (upper.contains("REDUNDANCY")) {
             return "REDUNDANCY_LOST";

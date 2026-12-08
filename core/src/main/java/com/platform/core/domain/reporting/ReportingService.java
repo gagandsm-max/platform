@@ -1,6 +1,7 @@
 package com.platform.core.domain.reporting;
 
 import com.platform.core.api.PageResult;
+import com.platform.core.api.dto.HealthQueryDtos.HealthDataQuality;
 import com.platform.core.api.dto.HealthQueryDtos.HealthGridItemDto;
 import com.platform.core.api.dto.HealthQueryDtos.HealthGridPage;
 import com.platform.core.api.dto.HealthQueryDtos.HealthSummaryDto;
@@ -65,6 +66,8 @@ public class ReportingService {
     );
     private static final Duration ARTIFACT_TTL = Duration.ofDays(7);
     public static final int MAX_REPORT_ROWS = 2000;
+    private static final int MAX_FETCH_PAGES = 10;
+    private static final int MAX_FETCH_RECORDS = 5000;
 
     private final TenantService tenants;
     private final ReportRepository reportRepo;
@@ -113,7 +116,7 @@ public class ReportingService {
         this.clock = clock;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public ReportDefinition createDefinition(
             UUID tenantId,
             String name,
@@ -129,13 +132,14 @@ public class ReportingService {
         }
         String normType = normalizeType(type);
         String normFormat = normalizeFormat(format);
+        String normBrand = validateBranding(brandingRef);
         Instant now = Instant.now(clock);
         UUID defId = UuidV7.generate();
         Map<String, Object> safeScope = scope == null ? Map.of() : Map.copyOf(scope);
         Map<String, Object> safePeriod = periodSpec == null ? Map.of() : Map.copyOf(periodSpec);
         ReportDefinition def = new ReportDefinition(
                 defId, tenantId, name.trim(), normType, safeScope, safePeriod,
-                normFormat, blankToNull(brandingRef), 1, 1L, now, now);
+                normFormat, normBrand, 1, 1L, now, now);
         Map<String, Object> snapshot = Map.of(
                 "name", def.name(),
                 "type", def.type(),
@@ -160,7 +164,7 @@ public class ReportingService {
                 .orElseThrow(() -> new DomainException("REPORT_NOT_FOUND", "Report definition not found"));
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public ReportDefinition updateDefinition(
             UUID tenantId,
             UUID reportDefId,
@@ -176,11 +180,12 @@ public class ReportingService {
             throw new DomainException("STALE_VERSION", "Report definition version conflict");
         }
         String normFormat = format == null ? null : normalizeFormat(format);
+        String normBrand = brandingRef == null ? null : validateBranding(brandingRef);
         int nextVerNo = existing.currentVersionNo() + 1;
         Instant now = Instant.now(clock);
         int rows = reportRepo.updateDefinitionWithVersionCheck(
                 tenantId, reportDefId, blankToNull(name), scope, periodSpec,
-                normFormat, blankToNull(brandingRef), nextVerNo, expectedVersion, now);
+                normFormat, normBrand, nextVerNo, expectedVersion, now);
         if (rows == 0) {
             throw new DomainException("STALE_VERSION", "Report definition modified concurrently");
         }
@@ -382,7 +387,16 @@ public class ReportingService {
                 finalState, data.qualityMetadata(),
                 data.partialData() ? "PARTIAL_EVIDENCE_COVERAGE" : null,
                 null, 1L, now, now);
-        reportRepo.insertRun(run);
+        if (obligationId != null && plannedAt != null) {
+            if (!reportRepo.insertRunIfAbsent(run)) {
+                ReportRun winner = reportRepo.findRunByObligationAndPlannedAt(tenantId, obligationId, plannedAt)
+                        .orElse(run);
+                ReportArtifact winnerArt = reportRepo.findArtifactByRun(tenantId, winner.runId()).orElse(null);
+                return new ReportRunExecution(winner, winnerArt);
+            }
+        } else {
+            reportRepo.insertRun(run);
+        }
 
         UUID artifactId = UuidV7.generate();
         String ext = "CSV".equals(def.format()) ? "csv" : "pdf";
@@ -483,12 +497,18 @@ public class ReportingService {
         quality.put("evaluatedAt", now.toString());
 
         boolean includeAll = "OPERATIONAL_EXECUTIVE".equals(type);
+        boolean hasScopeFilter = siteId != null || groupId != null || domain != null;
+        boolean dataTruncated = false;
 
         HealthSummaryDto healthSummary = null;
-        HealthGridPage healthGrid = null;
-        if (includeAll || "HEALTH_SUMMARY".equals(type) || "AVAILABILITY".equals(type) || "MONITORING_COVERAGE".equals(type)) {
+        List<HealthGridItemDto> healthGridItems = List.of();
+        HealthDataQuality gridDataQuality = null;
+        java.util.Set<UUID> scopedEntityIds = null;
+
+        boolean needHealthSummary = includeAll || "HEALTH_SUMMARY".equals(type)
+                || "AVAILABILITY".equals(type) || "MONITORING_COVERAGE".equals(type);
+        if (needHealthSummary) {
             healthSummary = healthQueries.summary(tenantId, siteId, groupId, null, null, null);
-            healthGrid = healthQueries.grid(tenantId, siteId, groupId, null, null, domain, null, PageResult.MAX_LIMIT, null);
             String cov = healthSummary.dataQuality().coverage();
             if (!HealthQueryService.COVERAGE_FULL.equals(cov)) {
                 partial = true;
@@ -498,6 +518,44 @@ public class ReportingService {
             quality.put("healthFreshness", healthSummary.dataQuality().freshness());
         }
 
+        if (needHealthSummary || hasScopeFilter) {
+            List<HealthGridItemDto> collectedGrid = new ArrayList<>();
+            String cursor = null;
+            for (int pageNo = 0; pageNo < MAX_FETCH_PAGES; pageNo++) {
+                HealthGridPage gridPage = healthQueries.grid(
+                        tenantId, siteId, groupId, null, null, domain, cursor, PageResult.MAX_LIMIT, null);
+                if (gridPage != null && gridPage.items() != null) {
+                    collectedGrid.addAll(gridPage.items());
+                    gridDataQuality = gridPage.dataQuality();
+                    if (gridPage.truncated() && gridPage.nextCursor() == null) {
+                        dataTruncated = true;
+                        partial = true;
+                    }
+                }
+                if (gridPage == null || gridPage.nextCursor() == null) {
+                    break;
+                }
+                if (pageNo == MAX_FETCH_PAGES - 1) {
+                    dataTruncated = true;
+                    partial = true;
+                }
+                cursor = gridPage.nextCursor();
+            }
+            healthGridItems = List.copyOf(collectedGrid);
+            if (hasScopeFilter) {
+                java.util.Set<UUID> ids = new java.util.HashSet<>();
+                for (HealthGridItemDto item : healthGridItems) {
+                    try {
+                        ids.add(UUID.fromString(item.id()));
+                    } catch (IllegalArgumentException ignored) {
+                    }
+                }
+                scopedEntityIds = java.util.Set.copyOf(ids);
+            }
+        }
+        String gridCoverage = gridDataQuality != null ? gridDataQuality.coverage()
+                : (healthSummary != null ? healthSummary.dataQuality().coverage() : "UNKNOWN");
+
         if (includeAll || "HEALTH_SUMMARY".equals(type)) {
             rows.add(new ReportRow("HEALTH", "Scope Semantic State", healthSummary.scopeId(),
                     healthSummary.semanticState(), healthSummary.semanticState(),
@@ -506,7 +564,7 @@ public class ReportingService {
                 rows.add(new ReportRow("HEALTH", "State Count: " + e.getKey(), healthSummary.scopeId(),
                         String.valueOf(e.getValue()), e.getKey(), healthSummary.dataQuality().coverage(), ""));
             }
-            for (HealthGridItemDto item : healthGrid.items()) {
+            for (HealthGridItemDto item : healthGridItems) {
                 rows.add(new ReportRow("HEALTH_ENTITY", item.name(), item.id(),
                         "alerts=" + valueOrUnevidenced(item.openAlerts()) + ",incidents=" + valueOrUnevidenced(item.openIncidents()),
                         item.semanticState(),
@@ -517,34 +575,46 @@ public class ReportingService {
         if (includeAll || "MONITORING_COVERAGE".equals(type)) {
             Map<String, Integer> collectorCounts = new LinkedHashMap<>();
             Map<String, Integer> freshnessCounts = new LinkedHashMap<>();
-            for (HealthGridItemDto item : healthGrid.items()) {
+            for (HealthGridItemDto item : healthGridItems) {
                 collectorCounts.merge(item.collectorHealth(), 1, Integer::sum);
                 freshnessCounts.merge(item.freshness(), 1, Integer::sum);
             }
             for (Map.Entry<String, Integer> c : collectorCounts.entrySet()) {
                 rows.add(new ReportRow("COVERAGE", "Collector Health: " + c.getKey(), tenantId.toString(),
-                        String.valueOf(c.getValue()), c.getKey(), healthGrid.dataQuality().coverage(), ""));
+                        String.valueOf(c.getValue()), c.getKey(), gridCoverage, ""));
             }
             for (Map.Entry<String, Integer> f : freshnessCounts.entrySet()) {
                 rows.add(new ReportRow("COVERAGE", "Telemetry Freshness: " + f.getKey(), tenantId.toString(),
-                        String.valueOf(f.getValue()), f.getKey(), healthGrid.dataQuality().coverage(), ""));
+                        String.valueOf(f.getValue()), f.getKey(), gridCoverage, ""));
             }
-            List<AlertPolicy> activePolicies = policyRepo.listPolicies(tenantId, "ACTIVE", PageResult.MAX_LIMIT, 0);
+            List<AlertPolicy> activePolicies = new ArrayList<>();
+            for (int pageNo = 0; pageNo < MAX_FETCH_PAGES; pageNo++) {
+                List<AlertPolicy> slice = policyRepo.listPolicies(
+                        tenantId, "ACTIVE", PageResult.MAX_LIMIT, (long) pageNo * PageResult.MAX_LIMIT);
+                activePolicies.addAll(slice);
+                if (slice.size() < PageResult.MAX_LIMIT) {
+                    break;
+                }
+                if (pageNo == MAX_FETCH_PAGES - 1) {
+                    dataTruncated = true;
+                    partial = true;
+                }
+            }
             long evalStates = policyRepo.countEvaluatedStates(tenantId);
             rows.add(new ReportRow("COVERAGE", "Active Alert Policies", tenantId.toString(),
                     String.valueOf(activePolicies.size()), activePolicies.isEmpty() ? "NONE" : "ACTIVE",
-                    "eval_states=" + evalStates, ""));
+                    "eval_states=" + evalStates, dataTruncated ? "truncated_at_cap=true" : ""));
             quality.put("activePolicyCount", activePolicies.size());
             quality.put("evaluatedStateCount", evalStates);
         }
 
         if (includeAll || "AVAILABILITY".equals(type)) {
-            int total = healthGrid.items().size();
+            int total = healthGridItems.size();
             int unevaluated = 0;
             int available = 0;
             int degraded = 0;
             int unavailable = 0;
-            for (HealthGridItemDto item : healthGrid.items()) {
+            for (HealthGridItemDto item : healthGridItems) {
                 String st = item.semanticState();
                 if (HealthQueryService.SEMANTIC_NO_DATA.equals(st) || HealthQueryService.SEMANTIC_UNKNOWN.equals(st)
                         || HealthQueryService.SEMANTIC_STALE.equals(st) || HealthQueryService.SEMANTIC_MONITORING_DEGRADED.equals(st)) {
@@ -576,9 +646,55 @@ public class ReportingService {
 
         List<AlertCurrent> allAlerts = List.of();
         List<Incident> allIncidents = List.of();
-        if (includeAll || "ALERT_INCIDENT_SUMMARY".equals(type) || "HISTORICAL_PERFORMANCE".equals(type) || "RESPONSE_RESOLUTION".equals(type)) {
-            allAlerts = alertRepo.listFiltered(tenantId, null, null, null, null, null, null, null, PageResult.MAX_LIMIT, 0);
-            allIncidents = incidentRepo.listByTenant(tenantId, null, null, null, PageResult.MAX_LIMIT, 0);
+        boolean needAlertOrIncident = includeAll || "ALERT_INCIDENT_SUMMARY".equals(type)
+                || "HISTORICAL_PERFORMANCE".equals(type) || "RESPONSE_RESOLUTION".equals(type)
+                || "RCA_EVIDENCE".equals(type);
+        if (needAlertOrIncident) {
+            List<AlertCurrent> fetchedAlerts = new ArrayList<>();
+            for (int pageNo = 0; pageNo < MAX_FETCH_PAGES; pageNo++) {
+                List<AlertCurrent> slice = alertRepo.listFiltered(
+                        tenantId, null, null, null, null, null, null, null,
+                        PageResult.MAX_LIMIT, (long) pageNo * PageResult.MAX_LIMIT);
+                fetchedAlerts.addAll(slice);
+                if (slice.size() < PageResult.MAX_LIMIT) {
+                    break;
+                }
+                if (pageNo == MAX_FETCH_PAGES - 1) {
+                    dataTruncated = true;
+                    partial = true;
+                }
+            }
+            List<Incident> fetchedIncidents = new ArrayList<>();
+            for (int pageNo = 0; pageNo < MAX_FETCH_PAGES; pageNo++) {
+                List<Incident> slice = incidentRepo.listByTenant(
+                        tenantId, null, null, null, PageResult.MAX_LIMIT, (long) pageNo * PageResult.MAX_LIMIT);
+                fetchedIncidents.addAll(slice);
+                if (slice.size() < PageResult.MAX_LIMIT) {
+                    break;
+                }
+                if (pageNo == MAX_FETCH_PAGES - 1) {
+                    dataTruncated = true;
+                    partial = true;
+                }
+            }
+
+            // Enforce requested scope (site/group/domain) and requested period [from, to]
+            final java.util.Set<UUID> scopeEntities = scopedEntityIds;
+            allAlerts = fetchedAlerts.stream()
+                    .filter(a -> scopeEntities == null || scopeEntities.contains(a.entityId()))
+                    .filter(a -> !a.lastEvaluatedAt().isBefore(from) && !a.firstFiredAt().isAfter(to))
+                    .toList();
+
+            java.util.Set<UUID> incidentsTouchedByScopedAlerts = new java.util.HashSet<>();
+            for (AlertCurrent a : fetchedAlerts) {
+                if (a.incidentId() != null && (scopeEntities == null || scopeEntities.contains(a.entityId()))) {
+                    incidentsTouchedByScopedAlerts.add(a.incidentId());
+                }
+            }
+            allIncidents = fetchedIncidents.stream()
+                    .filter(inc -> !inc.openedAt().isBefore(from) && !inc.openedAt().isAfter(to))
+                    .filter(inc -> scopeEntities == null || incidentMatchesScope(inc, scopeEntities, incidentsTouchedByScopedAlerts))
+                    .toList();
         }
 
         if (includeAll || "ALERT_INCIDENT_SUMMARY".equals(type)) {
@@ -588,15 +704,17 @@ public class ReportingService {
                 bySev.merge(a.severity(), 1, Integer::sum);
                 byLifecycle.merge(a.lifecycleState(), 1, Integer::sum);
             }
-            rows.add(new ReportRow("ALERTS", "Total Alerts", tenantId.toString(),
-                    String.valueOf(allAlerts.size()), "CURRENT", "AUTHORITATIVE_STORE", ""));
+            String sourceLabel = dataTruncated ? "BOUNDED_PARTIAL_CAP" : "AUTHORITATIVE_STORE";
+            rows.add(new ReportRow("ALERTS", "Scoped Alerts in Window", tenantId.toString(),
+                    String.valueOf(allAlerts.size()), "CURRENT", sourceLabel,
+                    dataTruncated ? "truncated_at_cap=true" : ""));
             for (Map.Entry<String, Integer> e : bySev.entrySet()) {
                 rows.add(new ReportRow("ALERTS", "Severity " + e.getKey(), tenantId.toString(),
-                        String.valueOf(e.getValue()), e.getKey(), "AUTHORITATIVE_STORE", ""));
+                        String.valueOf(e.getValue()), e.getKey(), sourceLabel, ""));
             }
             for (Map.Entry<String, Integer> e : byLifecycle.entrySet()) {
                 rows.add(new ReportRow("ALERTS", "Lifecycle " + e.getKey(), tenantId.toString(),
-                        String.valueOf(e.getValue()), e.getKey(), "AUTHORITATIVE_STORE", ""));
+                        String.valueOf(e.getValue()), e.getKey(), sourceLabel, ""));
             }
 
             Map<String, Integer> incByState = new LinkedHashMap<>();
@@ -605,15 +723,16 @@ public class ReportingService {
                 incByState.merge(inc.state(), 1, Integer::sum);
                 incByPrio.merge(inc.priority(), 1, Integer::sum);
             }
-            rows.add(new ReportRow("INCIDENTS", "Total Incidents", tenantId.toString(),
-                    String.valueOf(allIncidents.size()), "CURRENT", "AUTHORITATIVE_STORE", ""));
+            rows.add(new ReportRow("INCIDENTS", "Scoped Incidents in Window", tenantId.toString(),
+                    String.valueOf(allIncidents.size()), "CURRENT", sourceLabel,
+                    dataTruncated ? "truncated_at_cap=true" : ""));
             for (Map.Entry<String, Integer> e : incByState.entrySet()) {
                 rows.add(new ReportRow("INCIDENTS", "State " + e.getKey(), tenantId.toString(),
-                        String.valueOf(e.getValue()), e.getKey(), "AUTHORITATIVE_STORE", ""));
+                        String.valueOf(e.getValue()), e.getKey(), sourceLabel, ""));
             }
             for (Map.Entry<String, Integer> e : incByPrio.entrySet()) {
                 rows.add(new ReportRow("INCIDENTS", "Priority " + e.getKey(), tenantId.toString(),
-                        String.valueOf(e.getValue()), e.getKey(), "AUTHORITATIVE_STORE", ""));
+                        String.valueOf(e.getValue()), e.getKey(), sourceLabel, ""));
             }
         }
 
@@ -637,11 +756,25 @@ public class ReportingService {
                     String.valueOf(alertsInWindow), "OBSERVED", "occurrences=" + totalOccurrences,
                     "flapping=" + flappingAlerts));
             rows.add(new ReportRow("HISTORY", "Incidents Opened in Window", from + ".." + to,
-                    String.valueOf(incidentsInWindow), "OBSERVED", "AUTHORITATIVE_STORE", ""));
+                    String.valueOf(incidentsInWindow), "OBSERVED",
+                    dataTruncated ? "BOUNDED_PARTIAL_CAP" : "AUTHORITATIVE_STORE", ""));
         }
 
         if (includeAll || "RCA_EVIDENCE".equals(type)) {
-            List<RcaInvestigation> investigations = rcaRepo.listInvestigations(tenantId, 200);
+            java.util.Set<UUID> scopedIncidentIds = new java.util.HashSet<>();
+            for (Incident inc : allIncidents) {
+                scopedIncidentIds.add(inc.incidentId());
+            }
+            List<RcaInvestigation> fetchedInvestigations = rcaRepo.listInvestigations(tenantId, MAX_FETCH_RECORDS);
+            if (fetchedInvestigations.size() >= MAX_FETCH_RECORDS) {
+                dataTruncated = true;
+                partial = true;
+            }
+            boolean allowUnfilteredRcaFallback = !hasScopeFilter && scopedIncidentIds.isEmpty();
+            List<RcaInvestigation> investigations = fetchedInvestigations.stream()
+                    .filter(inv -> allowUnfilteredRcaFallback
+                            || scopedIncidentIds.contains(inv.incidentId()))
+                    .toList();
             int concluded = 0;
             int inconclusive = 0;
             for (RcaInvestigation inv : investigations) {
@@ -667,15 +800,20 @@ public class ReportingService {
             }
             rows.add(new ReportRow("RCA_SUMMARY", "RCA Investigations", tenantId.toString(),
                     String.valueOf(investigations.size()), "OBSERVED",
-                    "concluded=" + concluded + ",inconclusive=" + inconclusive, ""));
+                    "concluded=" + concluded + ",inconclusive=" + inconclusive,
+                    dataTruncated ? "truncated_at_cap=true" : ""));
             quality.put("rcaInvestigationCount", investigations.size());
         }
 
         if (includeAll || "RESPONSE_RESOLUTION".equals(type)) {
-            List<AlertLifecycleEvent> events = alertEventRepo.listByTenant(tenantId, 5000);
+            List<AlertLifecycleEvent> events = alertEventRepo.listByTenant(tenantId, MAX_FETCH_RECORDS);
+            if (events.size() >= MAX_FETCH_RECORDS) {
+                dataTruncated = true;
+                partial = true;
+            }
             Map<UUID, Instant> firstResolvedByAlert = new HashMap<>();
             for (AlertLifecycleEvent ev : events) {
-                if ("RESOLVED".equals(ev.toState())) {
+                if ("RESOLVED".equals(ev.toState()) && !ev.occurredAt().isBefore(from) && !ev.occurredAt().isAfter(to)) {
                     firstResolvedByAlert.merge(ev.alertId(), ev.occurredAt(),
                             (a, b) -> a.isBefore(b) ? a : b);
                 }
@@ -685,7 +823,8 @@ public class ReportingService {
             long resSumSec = 0L;
             int resCount = 0;
             for (AlertCurrent a : allAlerts) {
-                if (a.ackedAt() != null && !a.ackedAt().isBefore(a.firstFiredAt())) {
+                if (a.ackedAt() != null && !a.ackedAt().isBefore(a.firstFiredAt())
+                        && !a.ackedAt().isBefore(from) && !a.ackedAt().isAfter(to)) {
                     ackSumSec += Duration.between(a.firstFiredAt(), a.ackedAt()).getSeconds();
                     ackCount++;
                 }
@@ -698,7 +837,8 @@ public class ReportingService {
             long incMttrSumSec = 0L;
             int incMttrCount = 0;
             for (Incident inc : allIncidents) {
-                if (inc.resolvedAt() != null && !inc.resolvedAt().isBefore(inc.openedAt())) {
+                if (inc.resolvedAt() != null && !inc.resolvedAt().isBefore(inc.openedAt())
+                        && !inc.resolvedAt().isBefore(from) && !inc.resolvedAt().isAfter(to)) {
                     incMttrSumSec += Duration.between(inc.openedAt(), inc.resolvedAt()).getSeconds();
                     incMttrCount++;
                 }
@@ -726,15 +866,50 @@ public class ReportingService {
             rows.add(new ReportRow(type, "No Qualifying Evidence", tenantId.toString(),
                     "0", "NO_DATA", "NONE", "No monitored entities or alerts in selected scope"));
         }
-        boolean truncated = rows.size() > MAX_REPORT_ROWS;
-        List<ReportRow> boundedRows = truncated ? rows.subList(0, MAX_REPORT_ROWS) : rows;
+        boolean rowTruncated = rows.size() > MAX_REPORT_ROWS;
+        List<ReportRow> boundedRows = rowTruncated ? rows.subList(0, MAX_REPORT_ROWS) : rows;
+        boolean truncated = dataTruncated || rowTruncated;
+        if (truncated) {
+            partial = true;
+        }
         quality.put("rowCount", boundedRows.size());
         quality.put("truncated", truncated);
+        quality.put("dataTruncated", dataTruncated);
 
         String qualityBanner = "partial=" + partial + ", truncated=" + truncated + ", type=" + type
                 + (healthSummary != null ? ", coverage=" + healthSummary.dataQuality().coverage()
                 + ", reason=" + healthSummary.dataQuality().reason() : "");
         return new ComputedReportData(boundedRows, partial, quality, qualityBanner);
+    }
+
+    private static String validateBranding(String brandingRef) {
+        String normalized = blankToNull(brandingRef);
+        if (normalized == null) {
+            return null;
+        }
+        try {
+            ReportRenderer.validateAndResolveBrandName(normalized);
+            return normalized;
+        } catch (IllegalArgumentException ex) {
+            throw new DomainException("VALIDATION_FAILED", ex.getMessage());
+        }
+    }
+
+    private static boolean incidentMatchesScope(
+            Incident inc,
+            java.util.Set<UUID> scopedEntityIds,
+            java.util.Set<UUID> incidentsTouchedByScopedAlerts
+    ) {
+        if (incidentsTouchedByScopedAlerts.contains(inc.incidentId())) {
+            return true;
+        }
+        if (inc.rootScope() != null && inc.rootScope().get("rootEntityId") != null) {
+            try {
+                return scopedEntityIds.contains(UUID.fromString(inc.rootScope().get("rootEntityId").toString()));
+            } catch (IllegalArgumentException ignored) {
+            }
+        }
+        return false;
     }
 
     private static String normalizeType(String type) {

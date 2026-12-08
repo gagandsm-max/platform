@@ -8,8 +8,13 @@ import com.platform.core.persistence.AlertLifecycleEventRepository;
 import com.platform.core.persistence.AlertMuteRepository;
 import com.platform.core.persistence.MaintenanceWindowRepository;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Clock;
 import java.time.Instant;
@@ -39,6 +44,7 @@ public class AlertLifecycleService {
     private final AlertMuteRepository muteRepo;
     private final MaintenanceWindowRepository maintenanceRepo;
     private final Clock clock;
+    private final TransactionTemplate itemTxTemplate;
 
     @Autowired
     public AlertLifecycleService(
@@ -46,9 +52,20 @@ public class AlertLifecycleService {
             AlertCurrentRepository alertRepo,
             AlertLifecycleEventRepository eventRepo,
             AlertMuteRepository muteRepo,
+            MaintenanceWindowRepository maintenanceRepo,
+            @Autowired(required = false) @Qualifier("transactionManager") @Nullable PlatformTransactionManager txManager
+    ) {
+        this(tenants, alertRepo, eventRepo, muteRepo, maintenanceRepo, Clock.systemUTC(), txManager);
+    }
+
+    public AlertLifecycleService(
+            TenantService tenants,
+            AlertCurrentRepository alertRepo,
+            AlertLifecycleEventRepository eventRepo,
+            AlertMuteRepository muteRepo,
             MaintenanceWindowRepository maintenanceRepo
     ) {
-        this(tenants, alertRepo, eventRepo, muteRepo, maintenanceRepo, Clock.systemUTC());
+        this(tenants, alertRepo, eventRepo, muteRepo, maintenanceRepo, Clock.systemUTC(), null);
     }
 
     AlertLifecycleService(
@@ -59,15 +76,34 @@ public class AlertLifecycleService {
             MaintenanceWindowRepository maintenanceRepo,
             Clock clock
     ) {
+        this(tenants, alertRepo, eventRepo, muteRepo, maintenanceRepo, clock, null);
+    }
+
+    AlertLifecycleService(
+            TenantService tenants,
+            AlertCurrentRepository alertRepo,
+            AlertLifecycleEventRepository eventRepo,
+            AlertMuteRepository muteRepo,
+            MaintenanceWindowRepository maintenanceRepo,
+            Clock clock,
+            @Nullable PlatformTransactionManager txManager
+    ) {
         this.tenants = tenants;
         this.alertRepo = alertRepo;
         this.eventRepo = eventRepo;
         this.muteRepo = muteRepo;
         this.maintenanceRepo = maintenanceRepo;
         this.clock = clock;
+        if (txManager != null) {
+            TransactionTemplate tpl = new TransactionTemplate(txManager);
+            tpl.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.itemTxTemplate = tpl;
+        } else {
+            this.itemTxTemplate = null;
+        }
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public AlertCurrent acknowledge(
             UUID tenantId,
             UUID alertId,
@@ -345,24 +381,57 @@ public class AlertLifecycleService {
             throw new DomainException("VALIDATION_FAILED", "targets must contain 1.." + MAX_BULK_IDS + " items");
         }
         String normalizedAction = action == null ? "" : action.trim().toUpperCase(Locale.ROOT);
+        if (!Set.of("ACKNOWLEDGE", "ASSIGN", "NOTE", "RESOLVE", "CLOSE", "UNMUTE").contains(normalizedAction)) {
+            throw new DomainException("VALIDATION_FAILED", "Unsupported bulk action: " + action);
+        }
         List<BulkItemResult> results = new ArrayList<>(targets.size());
         for (BulkActionTarget item : targets) {
+            if (item == null || item.alertId() == null) {
+                throw new DomainException("VALIDATION_FAILED", "Each bulk action item requires a non-null alertId");
+            }
             try {
-                AlertCurrent updated = switch (normalizedAction) {
-                    case "ACKNOWLEDGE" -> acknowledge(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
-                    case "ASSIGN" -> assign(tenantId, item.alertId(), item.expectedVersion(), actorId, assigneeRef, reasonOrNote);
-                    case "NOTE" -> note(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
-                    case "RESOLVE" -> resolve(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
-                    case "CLOSE" -> close(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
-                    case "UNMUTE" -> unmuteAlert(tenantId, item.alertId(), actorId, reasonOrNote);
-                    default -> throw new DomainException("VALIDATION_FAILED", "Unsupported bulk action: " + action);
-                };
+                AlertCurrent updated = executeBulkItem(
+                        tenantId, item, normalizedAction, assigneeRef, reasonOrNote, actorId);
                 results.add(new BulkItemResult(item.alertId().toString(), "APPLIED", null, updated.version()));
             } catch (DomainException ex) {
                 results.add(new BulkItemResult(item.alertId().toString(), "FAILED", ex.getCode(), null));
             }
         }
         return results;
+    }
+
+    private AlertCurrent executeBulkItem(
+            UUID tenantId,
+            BulkActionTarget item,
+            String normalizedAction,
+            String assigneeRef,
+            String reasonOrNote,
+            String actorId
+    ) {
+        if (itemTxTemplate != null) {
+            return itemTxTemplate.execute(status -> dispatchBulkItem(
+                    tenantId, item, normalizedAction, assigneeRef, reasonOrNote, actorId));
+        }
+        return dispatchBulkItem(tenantId, item, normalizedAction, assigneeRef, reasonOrNote, actorId);
+    }
+
+    private AlertCurrent dispatchBulkItem(
+            UUID tenantId,
+            BulkActionTarget item,
+            String normalizedAction,
+            String assigneeRef,
+            String reasonOrNote,
+            String actorId
+    ) {
+        return switch (normalizedAction) {
+            case "ACKNOWLEDGE" -> acknowledge(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
+            case "ASSIGN" -> assign(tenantId, item.alertId(), item.expectedVersion(), actorId, assigneeRef, reasonOrNote);
+            case "NOTE" -> note(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
+            case "RESOLVE" -> resolve(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
+            case "CLOSE" -> close(tenantId, item.alertId(), item.expectedVersion(), actorId, reasonOrNote);
+            case "UNMUTE" -> unmuteAlert(tenantId, item.alertId(), actorId, reasonOrNote);
+            default -> throw new DomainException("VALIDATION_FAILED", "Unsupported bulk action: " + normalizedAction);
+        };
     }
 
     public List<AlertLifecycleEvent> listEvents(UUID tenantId, UUID alertId) {
@@ -433,6 +502,10 @@ public class AlertLifecycleService {
         if (existing.version() != expectedVersion) {
             throw new DomainException("STALE_VERSION", "Maintenance window version mismatch");
         }
+        if ("CANCELLED".equals(existing.state()) || "ENDED".equals(existing.state())) {
+            throw new DomainException("INVALID_TRANSITION",
+                    "Maintenance window in terminal state " + existing.state() + " cannot transition to " + targetState);
+        }
         Instant now = Instant.now(clock);
         Instant endedEarlyAt = "ENDED".equals(targetState) ? now : null;
         int rows = maintenanceRepo.updateState(tenantId, windowId, targetState, endedEarlyAt, expectedVersion, now);
@@ -447,7 +520,7 @@ public class AlertLifecycleService {
         return maintenanceRepo.listByTenant(tenantId, state);
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public MaintenanceWindow updateMaintenanceWindow(
             UUID tenantId,
             UUID windowId,

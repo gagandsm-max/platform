@@ -16,6 +16,7 @@ import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.persistence.IncidentRepository;
 import com.platform.core.persistence.OperationalIntelligencePipelineRepository;
 import com.platform.core.persistence.ReportRepository;
+import com.platform.core.id.UuidV7;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -161,6 +162,20 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
         if (pendingTelemetryTenants.size() < MAX_PENDING_DIRTY_TENANTS
                 || pendingTelemetryTenants.containsKey(tenantId)) {
             pendingTelemetryTenants.merge(tenantId, ts, (a, b) -> a.isAfter(b) ? a : b);
+        } else if (asyncExecutor != null) {
+            // Queue is full: durably mark last_telemetry_at asynchronously so listCandidateTenants catches up deterministically.
+            try {
+                Instant now = Instant.now(clock);
+                asyncExecutor.submit(() -> {
+                    try {
+                        pipelineRepo.recordTelemetryArrival(tenantId, ts, now);
+                    } catch (RuntimeException ex) {
+                        log.warn("Overflow telemetry durable mark failed tenant={} failureClass={}",
+                                tenantId, ex.getClass().getSimpleName());
+                    }
+                });
+            } catch (RuntimeException ignored) {
+            }
         }
         if (asyncExecutor != null && asyncDrainScheduled.compareAndSet(false, true)) {
             try {
@@ -247,7 +262,8 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
     public PipelineCycleResult runTenantCycle(UUID tenantId, boolean bypassPolicyCadence) {
         tenants.requireExists(tenantId);
         Instant now = Instant.now(clock);
-        if (!pipelineRepo.tryClaimTenantLease(tenantId, leaseOwner, now, now.plus(leaseDuration))) {
+        String leaseClaimId = leaseOwner + ":" + UuidV7.generate();
+        if (!pipelineRepo.tryClaimTenantLease(tenantId, leaseClaimId, now, now.plus(leaseDuration))) {
             return null;
         }
 
@@ -271,13 +287,14 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             List<Incident> correlated = incidentCorrelation.correlateOpenAlerts(tenantId, "op-intel-scheduler");
             incidentsTouched = correlated.size();
 
-            // 3. Deterministic RCA for newly correlated or pending open incidents
+            // 3. Deterministic RCA for newly correlated or open/inconclusive incidents (idempotent on evidence hash)
             Set<UUID> rcaCandidateIncidents = new LinkedHashSet<>();
             for (Incident inc : correlated) {
                 rcaCandidateIncidents.add(inc.incidentId());
             }
             for (Incident openInc : incidentRepo.listByTenant(tenantId, null, null, null, maxRcaPerTick, 0L)) {
-                if (!"CLOSED".equals(openInc.state()) && "PENDING".equals(openInc.rcaStatus())) {
+                if (!"CLOSED".equals(openInc.state())
+                        && ("PENDING".equals(openInc.rcaStatus()) || "INCONCLUSIVE".equals(openInc.rcaStatus()))) {
                     rcaCandidateIncidents.add(openInc.incidentId());
                 }
             }
@@ -327,7 +344,7 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             throw ex;
         } finally {
             pipelineRepo.completeCycle(
-                    tenantId, leaseOwner, Instant.now(clock), finalStatus, errorCode,
+                    tenantId, leaseClaimId, Instant.now(clock), finalStatus, errorCode,
                     policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated, reportsExecuted);
         }
     }

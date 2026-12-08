@@ -101,7 +101,7 @@ class OperationalIntelligencePipelineTest {
     @Test
     void telemetryArrivalDrivesEndToEndEvaluationCorrelationRcaAndScheduledReporting() throws Exception {
         doNothing().when(tenants).requireExists(TENANT_A);
-        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), eq("core-node-01"), eq(NOW), any())).thenReturn(true);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
 
         AlertCurrent alert = new AlertCurrent(
                 ALERT_1, TENANT_A, "policy:" + POLICY_1 + "|entity:" + ENTITY_1, ENTITY_1, POLICY_1, 1,
@@ -157,7 +157,7 @@ class OperationalIntelligencePipelineTest {
         verify(rcaEngine).evaluateIncidentRca(TENANT_A, INC_1, "op-intel-scheduler");
         verify(reportingService).executeScheduledOccurrence(TENANT_A, ob, dayBucket, "op-intel-scheduler");
         verify(pipelineRepo).completeCycle(
-                TENANT_A, "core-node-01", NOW, "SUCCEEDED", null, 1, 1, 1, 1, 1);
+                eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), eq("SUCCEEDED"), eq(null), eq(1), eq(1), eq(1), eq(1), eq(1));
         // Tenant B was never touched
         verify(alertGeneration, never()).evaluateTenantPolicies(eq(TENANT_B), any(), any(), anyInt(), anyBoolean());
     }
@@ -165,7 +165,7 @@ class OperationalIntelligencePipelineTest {
     @Test
     void heldLeaseSkipsOverlappingCycleAndFailingListenerNeverBlocksKafkaAck() throws Exception {
         doNothing().when(tenants).requireExists(TENANT_A);
-        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), eq("core-node-01"), eq(NOW), any())).thenReturn(false);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(false);
 
         PipelineCycleResult skipped = pipeline.runTenantCycle(TENANT_A, true);
         assertNull(skipped);
@@ -190,14 +190,16 @@ class OperationalIntelligencePipelineTest {
     @Test
     void failedCycleStillReleasesLeaseWithFailureCode() {
         doNothing().when(tenants).requireExists(TENANT_A);
-        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), eq("core-node-01"), eq(NOW), any())).thenReturn(true);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
         doThrow(new DomainException("ALERT_STORE_UNAVAILABLE", "ClickHouse down"))
                 .when(alertGeneration).evaluateTenantPolicies(TENANT_A, NOW, "op-intel-scheduler", 50, true);
 
         DomainException ex = assertThrows(DomainException.class, () -> pipeline.runTenantCycle(TENANT_A, false));
         assertEquals("ALERT_STORE_UNAVAILABLE", ex.getCode());
         verify(pipelineRepo).completeCycle(
-                TENANT_A, "core-node-01", NOW, "FAILED", "ALERT_STORE_UNAVAILABLE", 0, 0, 0, 0, 0);
+                eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"),
+                eq(NOW), eq("FAILED"), eq("ALERT_STORE_UNAVAILABLE"),
+                eq(0), eq(0), eq(0), eq(0), eq(0));
         assertNotNull(OperationalIntelligencePipelineService.computeCurrentPlannedBucket(
                 new ReportObligation(OB_1, TENANT_A, DEF_1, "FREQ=HOURLY", "UTC", List.of(), "ARTIFACT_ONLY",
                         "ACTIVE", "alice", 1L, NOW, NOW), NOW));

@@ -273,22 +273,41 @@ public class ReportRepository {
                     :plannedAt, :requestedBy, :state, CAST(:quality AS JSONB), :failureCode, :leaseExpiresAt,
                     :version, :createdAt, :updatedAt
                 )
-                """,
-                new MapSqlParameterSource()
-                        .addValue("runId", run.runId())
-                        .addValue("tenantId", run.tenantId())
-                        .addValue("defId", run.reportDefId())
-                        .addValue("verNo", run.definitionVersionNo())
-                        .addValue("obId", run.obligationId())
-                        .addValue("plannedAt", JdbcTime.ts(run.plannedAt()))
-                        .addValue("requestedBy", run.requestedBy())
-                        .addValue("state", run.state())
-                        .addValue("quality", writeJson(run.quality()))
-                        .addValue("failureCode", run.failureCode())
-                        .addValue("leaseExpiresAt", JdbcTime.ts(run.leaseExpiresAt()))
-                        .addValue("version", run.version())
-                        .addValue("createdAt", JdbcTime.ts(run.createdAt()))
-                        .addValue("updatedAt", JdbcTime.ts(run.updatedAt())));
+                """, runParams(run));
+    }
+
+    public boolean insertRunIfAbsent(ReportRun run) {
+        int rows = jdbc.update("""
+                INSERT INTO platform.report_run (
+                    run_id, tenant_id, report_def_id, definition_version_no, obligation_id,
+                    planned_at, requested_by, state, quality, failure_code, lease_expires_at,
+                    version, created_at, updated_at
+                ) VALUES (
+                    :runId, :tenantId, :defId, :verNo, :obId,
+                    :plannedAt, :requestedBy, :state, CAST(:quality AS JSONB), :failureCode, :leaseExpiresAt,
+                    :version, :createdAt, :updatedAt
+                )
+                ON CONFLICT (tenant_id, obligation_id, planned_at) DO NOTHING
+                """, runParams(run));
+        return rows > 0;
+    }
+
+    private MapSqlParameterSource runParams(ReportRun run) {
+        return new MapSqlParameterSource()
+                .addValue("runId", run.runId())
+                .addValue("tenantId", run.tenantId())
+                .addValue("defId", run.reportDefId())
+                .addValue("verNo", run.definitionVersionNo())
+                .addValue("obId", run.obligationId())
+                .addValue("plannedAt", JdbcTime.ts(run.plannedAt()))
+                .addValue("requestedBy", run.requestedBy())
+                .addValue("state", run.state())
+                .addValue("quality", writeJson(run.quality()))
+                .addValue("failureCode", run.failureCode())
+                .addValue("leaseExpiresAt", JdbcTime.ts(run.leaseExpiresAt()))
+                .addValue("version", run.version())
+                .addValue("createdAt", JdbcTime.ts(run.createdAt()))
+                .addValue("updatedAt", JdbcTime.ts(run.updatedAt()));
     }
 
     public int updateRunStateWithVersionCheck(

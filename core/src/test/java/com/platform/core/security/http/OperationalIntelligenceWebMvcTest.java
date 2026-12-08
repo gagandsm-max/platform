@@ -119,7 +119,7 @@ class OperationalIntelligenceWebMvcTest {
                 ALERT_1, TENANT_A, "k", UUID.randomUUID(), UUID.randomUUID(), 1,
                 "DEGRADED", "MAJOR", "HIGH", "ACKNOWLEDGED", null, "op-admin", NOW,
                 List.of(), 1, NOW, NOW, "ev:1", null, 2L, NOW, NOW);
-        when(alertLifecycleService.acknowledge(eq(TENANT_A), eq(ALERT_1), eq(1L), any(), any()))
+        when(alertLifecycleService.acknowledge(eq(TENANT_A), eq(ALERT_1), eq(1L), eq(SUBJECT_ADMIN.toString()), any()))
                 .thenReturn(acked);
 
         mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/alerts/" + ALERT_1 + ":acknowledge")

@@ -190,6 +190,59 @@ class AlertPolicyEvaluationEngineTest {
         assertFalse("DOWN".equalsIgnoreCase(missDecision.semanticState()));
     }
 
+    @Test
+    void evaluatePolicyPreservesConsecutiveAndFlappingStateAcrossTicksAndBlocksMissingOnCollectorOffline() {
+        ThresholdExprV1 base = ThresholdExprV1.staticExpr(
+                "cpu-hi", "cpu.utilization", ComparisonV1.simple("GT", 80.0, "%"), null);
+        ThresholdExprV1 consec2 = ThresholdExprV1.consecutive("consec-2", base, 2, "RESET");
+        SeverityMappingV1 sev = new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE");
+
+        // Multi-tick through evaluatePolicy (not evaluateNode directly) to verify raw.nextState() preservation
+        EvaluationDecision p1 = ThresholdEvaluator.evaluatePolicy(
+                consec2, sev, "DEVICE_DOWN", ctxWithSample("cpu.utilization", 92.0, T0, EvalStateSnapshot.initial()));
+        assertEquals(TriState.FALSE, p1.outcome());
+        assertEquals(1, p1.nextState().consecutiveTrueCount());
+        assertEquals(TriState.FALSE, p1.nextState().lastEvalResult());
+
+        EvaluationDecision p2 = ThresholdEvaluator.evaluatePolicy(
+                consec2, sev, "DEVICE_DOWN", ctxWithSample("cpu.utilization", 95.0, T0.plusSeconds(30), p1.nextState()));
+        assertEquals(TriState.TRUE, p2.outcome());
+        assertEquals(2, p2.nextState().consecutiveTrueCount());
+        assertEquals(TriState.TRUE, p2.nextState().lastEvalResult());
+        // Single-metric DEVICE_DOWN must NOT assert bare DOWN without corroboration
+        assertEquals("DEGRADED", p2.semanticState());
+
+        // Flapping across ticks updates flapTransitions & triggers FLAPPING overlay at threshold 4
+        EvalStateSnapshot state = p2.nextState();
+        for (int i = 1; i <= 4; i++) {
+            double val = (i % 2 == 1) ? 40.0 : 95.0;
+            EvaluationDecision step = ThresholdEvaluator.evaluatePolicy(
+                    base, sev, "CPU", ctxWithSample("cpu.utilization", val, T0.plusSeconds(60L * i), state));
+            state = step.nextState();
+        }
+        assertTrue(state.flapping());
+        assertTrue(state.flapTransitions() >= 4);
+
+        // M1: Never-observed entity -> NO_DATA; collector OFFLINE -> MONITORING_DEGRADED even for MISSING rules
+        ThresholdExprV1 missing = ThresholdExprV1.missing("miss-1", "cpu.utilization", 60, 180);
+        EvaluationDecision neverSeen = ThresholdEvaluator.evaluatePolicy(
+                missing, sev, "TELEMETRY_MISSING",
+                new EvaluationContext(
+                        TENANT, ENTITY, T0, Map.of(),
+                        new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", T0),
+                        null, EvalStateSnapshot.initial()));
+        assertEquals("NO_DATA", neverSeen.semanticState());
+
+        EvaluationDecision collectorDownMissing = ThresholdEvaluator.evaluatePolicy(
+                missing, sev, "TELEMETRY_MISSING",
+                new EvaluationContext(
+                        TENANT, ENTITY, T0, Map.of(),
+                        new CollectorHealthAssessment("OFFLINE", "SENSOR_OFFLINE", "s1", T0.minusSeconds(600)),
+                        null, EvalStateSnapshot.initial()));
+        assertEquals("MONITORING_DEGRADED", collectorDownMissing.semanticState());
+        assertEquals(TriState.UNKNOWN, collectorDownMissing.outcome());
+    }
+
     private static EvaluationContext ctxWithSample(String metricId, Double val, Instant ts, EvalStateSnapshot state) {
         Map<String, MetricSample> samples = val == null
                 ? Map.of()

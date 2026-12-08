@@ -1,0 +1,444 @@
+package com.platform.core.domain.intelligence;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.core.domain.DomainException;
+import com.platform.core.domain.alert.AlertCurrent;
+import com.platform.core.domain.alert.AlertGenerationService;
+import com.platform.core.domain.alert.AlertLifecycleService;
+import com.platform.core.domain.alert.AlertPolicy;
+import com.platform.core.domain.alert.AlertPolicyDefinitionV1;
+import com.platform.core.domain.alert.AlertPolicyService;
+import com.platform.core.domain.alert.AlertPolicyService.PolicyCreateResult;
+import com.platform.core.domain.alert.AlertPolicyVersion;
+import com.platform.core.domain.alert.ComparisonV1;
+import com.platform.core.domain.alert.EvaluationCadenceV1;
+import com.platform.core.domain.alert.SeverityMappingV1;
+import com.platform.core.domain.alert.SubjectSelectorV1;
+import com.platform.core.domain.alert.ThresholdExprV1;
+import com.platform.core.domain.health.CollectorHealthAssessment;
+import com.platform.core.domain.health.CollectorHealthPort;
+import com.platform.core.domain.health.EntityTelemetrySnapshot;
+import com.platform.core.domain.health.HealthQueryService;
+import com.platform.core.domain.health.TelemetryEvidenceBatch;
+import com.platform.core.domain.health.TelemetryHealthEvidencePort;
+import com.platform.core.domain.incident.EntityDependencyEdge;
+import com.platform.core.domain.incident.Incident;
+import com.platform.core.domain.incident.IncidentCorrelationService;
+import com.platform.core.domain.incident.RcaEngineService;
+import com.platform.core.domain.incident.RcaRevision;
+import com.platform.core.domain.incident.ServiceImpactService;
+import com.platform.core.domain.inventory.Entity;
+import com.platform.core.domain.inventory.EntityGroupService;
+import com.platform.core.domain.inventory.EntityService;
+import com.platform.core.domain.inventory.LifecycleState;
+import com.platform.core.domain.inventory.Site;
+import com.platform.core.domain.inventory.SiteService;
+import com.platform.core.domain.inventory.TagService;
+import com.platform.core.domain.reporting.ReportArtifact;
+import com.platform.core.domain.reporting.ReportDefinition;
+import com.platform.core.domain.reporting.ReportObligation;
+import com.platform.core.domain.reporting.ReportingService;
+import com.platform.core.domain.tenant.TenantService;
+import com.platform.core.persistence.AlertCurrentRepository;
+import com.platform.core.persistence.AlertLifecycleEventRepository;
+import com.platform.core.persistence.AlertMuteRepository;
+import com.platform.core.persistence.AlertPolicyRepository;
+import com.platform.core.persistence.EntityAttributeRepository;
+import com.platform.core.persistence.EntityGroupRepository;
+import com.platform.core.persistence.EntityIdentifierRepository;
+import com.platform.core.persistence.EntityRepository;
+import com.platform.core.persistence.EvidenceRefRepository;
+import com.platform.core.persistence.IncidentRepository;
+import com.platform.core.persistence.MaintenanceWindowRepository;
+import com.platform.core.persistence.MembershipRepository;
+import com.platform.core.persistence.OperationalIntelligencePipelineRepository;
+import com.platform.core.persistence.RcaRepository;
+import com.platform.core.persistence.ReportRepository;
+import com.platform.core.persistence.SiteRepository;
+import com.platform.core.persistence.SuppressionRuleRepository;
+import com.platform.core.persistence.TagRepository;
+import com.platform.core.persistence.TenantRepository;
+import com.platform.core.persistence.TopologyDependencyRepository;
+import com.platform.core.support.PostgresTestSupport;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Real PostgreSQL end-to-end qualification of Operational Intelligence Increment 3:
+ * <ul>
+ *   <li>Concurrent duplicate alert prevention under real {@code uq_alert_current_open_key} + transaction integrity</li>
+ *   <li>Scheduler per-claim lease fencing (same-node & cross-node), expired lease takeover, and restart recovery</li>
+ *   <li>Dirty-tenant queue overflow (>1024) durable catch-up without tenant starvation</li>
+ *   <li>Automatic alert recovery, incident correlation, reopen timestamp reset, version bumps, and RCA reevaluation</li>
+ *   <li>Concurrent scheduled reporting idempotency & artifact revocation</li>
+ *   <li>Cross-tenant isolation across PostgreSQL repositories</li>
+ * </ul>
+ */
+@Tag("postgres")
+class OperationalIntelligenceEndToEndIntegrationTest {
+
+    private static PostgresTestSupport pg;
+    private static JdbcTemplate jdbc;
+    private static TransactionTemplate reqNewTx;
+
+    private static TenantService tenants;
+    private static EntityService entities;
+    private static SiteService sites;
+    private static AlertPolicyRepository policyRepo;
+    private static AlertCurrentRepository alertRepo;
+    private static AlertLifecycleEventRepository alertEventRepo;
+    private static EvidenceRefRepository evidenceRepo;
+    private static MaintenanceWindowRepository maintenanceRepo;
+    private static AlertMuteRepository muteRepo;
+    private static SuppressionRuleRepository suppressionRepo;
+    private static IncidentRepository incidentRepo;
+    private static TopologyDependencyRepository topologyRepo;
+    private static RcaRepository rcaRepo;
+    private static ReportRepository reportRepo;
+    private static OperationalIntelligencePipelineRepository pipelineRepo;
+
+    private static AlertPolicyService policyService;
+    private static AlertLifecycleService lifecycleService;
+    private static IncidentCorrelationService incidentService;
+    private static ServiceImpactService serviceImpactService;
+    private static ReportingService reportingService;
+
+    private static final AtomicReference<Map<UUID, Double>> SIMULATED_CPU = new AtomicReference<>(Map.of());
+    private static final AtomicReference<Map<UUID, String>> SIMULATED_COLLECTOR = new AtomicReference<>(Map.of());
+
+    private static AlertGenerationService alertGeneration;
+    private static RcaEngineService rcaEngine;
+    private static HealthQueryService healthQueries;
+    private static OperationalIntelligencePipelineService pipeline;
+
+    @BeforeAll
+    static void startPostgresAndWireServices() throws Exception {
+        pg = new PostgresTestSupport();
+        pg.start();
+        pg.migrate();
+        jdbc = pg.jdbc();
+        NamedParameterJdbcTemplate namedJdbc = pg.namedJdbc();
+        DataSourceTransactionManager txManager = new DataSourceTransactionManager(pg.dataSource());
+        reqNewTx = new TransactionTemplate(txManager);
+        reqNewTx.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+
+        TenantRepository tenantRepo = new TenantRepository(namedJdbc);
+        tenants = new TenantService(tenantRepo);
+        SiteRepository siteRepo = new SiteRepository(namedJdbc);
+        sites = new SiteService(siteRepo, tenants);
+        EntityRepository entityRepo = new EntityRepository(namedJdbc);
+        EntityIdentifierRepository idRepo = new EntityIdentifierRepository(namedJdbc);
+        EntityAttributeRepository attrRepo = new EntityAttributeRepository(namedJdbc);
+        MembershipRepository membershipRepo = new MembershipRepository(namedJdbc);
+        EntityGroupService groupService = new EntityGroupService(new EntityGroupRepository(namedJdbc), tenants);
+        TagService tagService = new TagService(new TagRepository(namedJdbc), tenants);
+        entities = new EntityService(entityRepo, idRepo, attrRepo, membershipRepo, siteRepo, groupService, tagService, tenants);
+
+        policyRepo = new AlertPolicyRepository(namedJdbc, mapper);
+        alertRepo = new AlertCurrentRepository(namedJdbc);
+        alertEventRepo = new AlertLifecycleEventRepository(namedJdbc, mapper);
+        evidenceRepo = new EvidenceRefRepository(namedJdbc, mapper);
+        maintenanceRepo = new MaintenanceWindowRepository(namedJdbc, mapper);
+        muteRepo = new AlertMuteRepository(namedJdbc);
+        suppressionRepo = new SuppressionRuleRepository(namedJdbc, mapper);
+        incidentRepo = new IncidentRepository(namedJdbc, mapper);
+        topologyRepo = new TopologyDependencyRepository(namedJdbc);
+        rcaRepo = new RcaRepository(namedJdbc, mapper);
+        reportRepo = new ReportRepository(namedJdbc, mapper);
+        pipelineRepo = new OperationalIntelligencePipelineRepository(namedJdbc);
+
+        TelemetryHealthEvidencePort telemetryPort = (tenantId, entityIds, windowStart, windowEnd) -> {
+            Instant now = Instant.now();
+            Map<UUID, Double> values = SIMULATED_CPU.get();
+            Map<UUID, EntityTelemetrySnapshot> snaps = new java.util.HashMap<>();
+            for (UUID eid : entityIds) {
+                Double val = values.get(eid);
+                if (val != null) {
+                    snaps.put(eid, new EntityTelemetrySnapshot(
+                            eid, 1, now, 1, "sensor-pg", "SNMP",
+                            Map.of("cpu.utilization", val), Map.of("cpu.utilization", 1), Map.of()));
+                }
+            }
+            return new TelemetryEvidenceBatch(true, snaps);
+        };
+
+        CollectorHealthPort collectorPort = (tenantId, entityIds, asOf) -> {
+            Instant now = Instant.now();
+            Map<UUID, String> statuses = SIMULATED_COLLECTOR.get();
+            Map<UUID, CollectorHealthAssessment> map = new java.util.HashMap<>();
+            for (UUID eid : entityIds) {
+                String st = statuses.getOrDefault(eid, CollectorHealthAssessment.HEALTHY);
+                String reason = CollectorHealthAssessment.HEALTHY.equals(st)
+                        ? "SENSOR_ACTIVE" : "SENSOR_WATERMARK_STALE";
+                map.put(eid, new CollectorHealthAssessment(st, reason, "sensor-pg", now));
+            }
+            return map;
+        };
+
+        policyService = new AlertPolicyService(tenants, policyRepo, mapper);
+        alertGeneration = new AlertGenerationService(
+                tenants, entities, policyRepo, alertRepo, alertEventRepo, evidenceRepo,
+                telemetryPort, collectorPort, membershipRepo,
+                maintenanceRepo, muteRepo, suppressionRepo, topologyRepo);
+        lifecycleService = new AlertLifecycleService(
+                tenants, alertRepo, alertEventRepo, muteRepo, maintenanceRepo, txManager);
+        incidentService = new IncidentCorrelationService(tenants, alertRepo, incidentRepo, topologyRepo);
+        serviceImpactService = new ServiceImpactService(topologyRepo, alertRepo);
+        rcaEngine = new RcaEngineService(
+                tenants, incidentRepo, alertRepo, rcaRepo, topologyRepo, collectorPort, serviceImpactService);
+        healthQueries = new HealthQueryService(
+                tenants, entities, alertRepo, telemetryPort, collectorPort, membershipRepo, 300L);
+        reportingService = new ReportingService(
+                tenants, reportRepo, healthQueries, alertRepo, alertEventRepo, policyRepo, incidentRepo, rcaRepo);
+        pipeline = new OperationalIntelligencePipelineService(
+                tenants, pipelineRepo, alertGeneration, incidentService, incidentRepo,
+                rcaEngine, healthQueries, reportRepo, reportingService,
+                "core-node-01", 20, 50, 25, Duration.ofSeconds(90), Duration.ofSeconds(0),
+                Clock.systemUTC(), new java.util.concurrent.AbstractExecutorService() {
+                    @Override public void shutdown() {}
+                    @Override public List<Runnable> shutdownNow() { return List.of(); }
+                    @Override public boolean isShutdown() { return false; }
+                    @Override public boolean isTerminated() { return false; }
+                    @Override public boolean awaitTermination(long timeout, TimeUnit unit) { return true; }
+                    @Override public void execute(Runnable command) { command.run(); }
+                });
+    }
+
+    @AfterAll
+    static void stopPostgres() {
+        if (pg != null) {
+            pg.stop();
+        }
+    }
+
+    @Test
+    void realPostgresEndToEndConcurrencyFencingRecoveryRcaReevalAndIsolation() throws Exception {
+        UUID tenantA = UUID.randomUUID();
+        UUID tenantB = UUID.randomUUID();
+        pg.tx().executeWithoutResult(tx -> {
+            jdbc.update("""
+                    INSERT INTO platform.tenant (tenant_id, name, mode, status, timezone, created_at, updated_at)
+                    VALUES (?, 'pg-oi-a', 'SINGLE', 'ACTIVE', 'UTC', NOW(), NOW()),
+                           (?, 'pg-oi-b', 'SINGLE', 'ACTIVE', 'UTC', NOW(), NOW())
+                    """, tenantA, tenantB);
+        });
+
+        Site siteA = reqNewTx.execute(s -> sites.create(tenantA, null, "dc-east", null, "UTC"));
+        Site siteOther = reqNewTx.execute(s -> sites.create(tenantA, null, "dc-west", null, "UTC"));
+        Entity router = reqNewTx.execute(s -> entities.create(tenantA, "router", "edge-rtr-01", null, null,
+                LifecycleState.ACTIVE, siteA.siteId(), null, null, null, null, "pg-test", List.of()));
+        Entity sw = reqNewTx.execute(s -> entities.create(tenantA, "switch", "access-sw-02", null, null,
+                LifecycleState.ACTIVE, siteA.siteId(), null, null, null, null, "pg-test", List.of()));
+        Entity entityOtherSite = reqNewTx.execute(s -> entities.create(tenantA, "server", "west-app-01", null, null,
+                LifecycleState.ACTIVE, siteOther.siteId(), null, null, null, null, "pg-test", List.of()));
+
+        // Topology edge: sw DEPENDS_ON router
+        topologyRepo.upsertEdge(new EntityDependencyEdge(
+                UUID.randomUUID(), tenantA, sw.entityId(), router.entityId(),
+                "DEPENDS_ON", "LLDP", "HIGH", Instant.now(), 3600, true, 1L, Instant.now(), Instant.now()));
+
+        // Create & promote CPU alert policy to ACTIVE (DRAFT -> BACKTEST -> SHADOW -> ACTIVE)
+        AlertPolicyDefinitionV1 def = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("SITE", siteA.siteId(), "cpu.utilization", null, false),
+                "CPU",
+                ThresholdExprV1.staticExpr("cpu-hi", "cpu.utilization",
+                        ComparisonV1.simple("GT", 90.0, "%"),
+                        ComparisonV1.simple("LE", 75.0, "%")),
+                null,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
+                new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300),
+                "contract-cpu-v1",
+                Map.of());
+        PolicyCreateResult created = reqNewTx.execute(s -> policyService.create(tenantA, "cpu-high", "CPU", Map.of(), def, "alice"));
+        AlertPolicy policy = created.policy();
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantA, policy.policyId(), 1, "BACKTEST", "bt-pg-1", 1L, "alice"));
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantA, policy.policyId(), 1, "SHADOW", "sh-pg-1", 2L, "alice"));
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantA, policy.policyId(), 1, "ACTIVE", null, 3L, "alice"));
+
+        // Verify identical definition rejects cleanly with RESOURCE_CONFLICT and distinct v2 stays DRAFT without advancing active pointer
+        DomainException dupDefEx = assertThrows(DomainException.class,
+                () -> reqNewTx.execute(s -> policyService.createVersion(tenantA, policy.policyId(), 4L, def)));
+        assertEquals("RESOURCE_CONFLICT", dupDefEx.getCode());
+
+        AlertPolicyDefinitionV1 defV2 = new AlertPolicyDefinitionV1(
+                "1.0", def.subjectSelector(), def.evidenceClass(),
+                ThresholdExprV1.staticExpr("cpu-hi-v2", "cpu.utilization",
+                        ComparisonV1.simple("GT", 95.0, "%"),
+                        ComparisonV1.simple("LE", 75.0, "%")),
+                null, def.severityMapping(), def.evaluationCadence(), def.evidenceContractRef(), Map.of());
+        AlertPolicyVersion v2 = reqNewTx.execute(s -> policyService.createVersion(tenantA, policy.policyId(), 4L, defV2));
+        assertEquals("DRAFT", v2.stateAtCreation());
+        assertEquals(1, policyRepo.findPolicy(tenantA, policy.policyId()).orElseThrow().currentVersionNo());
+
+        // 1. Concurrent alert generation under real PostgreSQL uq_alert_current_open_key & transaction lock
+        SIMULATED_CPU.set(Map.of(router.entityId(), 96.0, sw.entityId(), 94.0, entityOtherSite.entityId(), 99.0));
+        SIMULATED_COLLECTOR.set(Map.of(router.entityId(), CollectorHealthAssessment.OFFLINE));
+
+        ExecutorService pool = Executors.newFixedThreadPool(3);
+        try {
+            CountDownLatch ready = new CountDownLatch(3);
+            CountDownLatch go = new CountDownLatch(1);
+            List<Future<Integer>> futures = new ArrayList<>();
+            for (int t = 0; t < 3; t++) {
+                futures.add(pool.submit(() -> {
+                    ready.countDown();
+                    assertTrue(go.await(10, TimeUnit.SECONDS));
+                    return reqNewTx.execute(s -> alertGeneration.evaluatePolicy(
+                            tenantA, policy.policyId(), Instant.now(), null, null, null, "conc-eval").evaluatedEntities());
+                }));
+            }
+            assertTrue(ready.await(10, TimeUnit.SECONDS));
+            go.countDown();
+            for (Future<Integer> f : futures) {
+                assertEquals(2, f.get(30, TimeUnit.SECONDS));
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        // Exactly 2 open alerts in tenantA (router & sw; entityOtherSite excluded by SITE scope), each occurrence_count == 3
+        List<AlertCurrent> openAlerts = alertRepo.listFiltered(tenantA, null, null, null, null, null, null, null, 50, 0L);
+        assertEquals(2, openAlerts.size());
+        for (AlertCurrent a : openAlerts) {
+            assertEquals(3, a.occurrenceCount());
+        }
+        // TenantB sees 0 alerts (cross-tenant DB isolation)
+        assertTrue(alertRepo.listFiltered(tenantB, null, null, null, null, null, null, null, 50, 0L).isEmpty());
+        assertThrows(DomainException.class, () -> lifecycleService.acknowledge(tenantB, openAlerts.get(0).alertId(), 1L, "b-user", "try"));
+
+        // 2. Lease fencing verification against real PostgreSQL op_intel_schedule_state
+        Instant tNow = Instant.now();
+        assertTrue(pipelineRepo.tryClaimTenantLease(tenantA, "core-node-01:claimA", tNow, tNow.plusSeconds(60)));
+        // Concurrent second claim on SAME node must fail while unexpired
+        assertFalse(pipelineRepo.tryClaimTenantLease(tenantA, "core-node-01:claimB", tNow.plusSeconds(5), tNow.plusSeconds(65)));
+        // After lease expiry, another node steals lease; stale completeCycle from claimA must NOT clobber claimC!
+        assertTrue(pipelineRepo.tryClaimTenantLease(tenantA, "core-node-02:claimC", tNow.plusSeconds(61), tNow.plusSeconds(121)));
+        pipelineRepo.completeCycle(tenantA, "core-node-01:claimA", tNow.plusSeconds(62), "FAILED", "STALE", 0, 0, 0, 0, 0);
+        assertEquals("core-node-02:claimC", pipelineRepo.findByTenant(tenantA).orElseThrow().leaseOwner());
+        pipelineRepo.completeCycle(tenantA, "core-node-02:claimC", tNow.plusSeconds(63), "SUCCEEDED", null, 0, 0, 0, 0, 0);
+        assertNull(pipelineRepo.findByTenant(tenantA).orElseThrow().leaseOwner());
+
+        // 3. Scheduled cycle: correlate alerts + run RCA (collector OFFLINE -> INCONCLUSIVE rev 1) + concurrent report idempotency
+        ReportDefinition reportDef = reportingService.createDefinition(
+                tenantA, "Site A Exec", "OPERATIONAL_EXECUTIVE",
+                Map.of("siteId", siteA.siteId().toString()), Map.of(), "PDF", "licensed:AmrudTenant");
+        ReportObligation ob = reportingService.createObligation(
+                tenantA, reportDef.reportDefId(), "FREQ=DAILY", "UTC", List.of(), "ARTIFACT_ONLY", "alice");
+
+        OperationalIntelligencePipelineService.PipelineCycleResult cycle1 = reqNewTx.execute(
+                s -> pipeline.runTenantCycle(tenantA, true));
+        assertNotNull(cycle1);
+        assertEquals(1, cycle1.incidentsTouched());
+        assertTrue(cycle1.rcaEvaluated() >= 1);
+        assertEquals(1, cycle1.reportsExecuted());
+
+        Incident correlatedInc = incidentRepo.listByTenant(tenantA, null, null, null, 20, 0L).get(0);
+        assertEquals("INCONCLUSIVE", correlatedInc.rcaStatus());
+        List<RcaRevision> revs1 = rcaRepo.listRevisions(tenantA, rcaRepo.findByTenantAndIncident(tenantA, correlatedInc.incidentId()).orElseThrow().rcaId());
+        assertEquals(1, revs1.size());
+        assertEquals("INCONCLUSIVE", revs1.get(0).outcome());
+
+        // 4. Collector recovers HEALTHY + router fault persists -> automatic RCA reevaluation promotes INCONCLUSIVE -> CONCLUDED rev 2
+        SIMULATED_COLLECTOR.set(Map.of(
+                router.entityId(), CollectorHealthAssessment.HEALTHY,
+                sw.entityId(), CollectorHealthAssessment.HEALTHY));
+        OperationalIntelligencePipelineService.PipelineCycleResult cycle2 = reqNewTx.execute(
+                s -> pipeline.runTenantCycle(tenantA, true));
+        assertNotNull(cycle2);
+        // Same day bucket -> obligation NOT re-executed
+        assertEquals(0, cycle2.reportsExecuted());
+        Incident incAfterRecovery = incidentRepo.findByTenantAndId(tenantA, correlatedInc.incidentId()).orElseThrow();
+        assertEquals("CONCLUDED", incAfterRecovery.rcaStatus());
+        List<RcaRevision> revs2 = rcaRepo.listRevisions(tenantA, rcaRepo.findByTenantAndIncident(tenantA, incAfterRecovery.incidentId()).orElseThrow().rcaId());
+        assertEquals(2, revs2.size());
+        assertEquals("CONCLUDED", revs2.get(0).outcome());
+
+        // Re-running with unchanged evidence produces NO duplicate rev 3
+        reqNewTx.execute(s -> pipeline.runTenantCycle(tenantA, true));
+        assertEquals(2, rcaRepo.listRevisions(tenantA, revs2.get(0).rcaId()).size());
+
+        // 5. Concurrent scheduled report obligation execution -> PostgreSQL unique index guarantees 1 run & 1 artifact
+        Instant hourlyBucket = Instant.parse("2026-12-08T10:00:00Z");
+        ExecutorService rptPool = Executors.newFixedThreadPool(2);
+        try {
+            CountDownLatch rReady = new CountDownLatch(2);
+            CountDownLatch rGo = new CountDownLatch(1);
+            List<Future<UUID>> rFutures = new ArrayList<>();
+            for (int i = 0; i < 2; i++) {
+                rFutures.add(rptPool.submit(() -> {
+                    rReady.countDown();
+                    assertTrue(rGo.await(10, TimeUnit.SECONDS));
+                    return reqNewTx.execute(s -> reportingService.executeScheduledOccurrence(
+                            tenantA, ob, hourlyBucket, "pg-conc-sched").orElseThrow().run().runId());
+                }));
+            }
+            assertTrue(rReady.await(10, TimeUnit.SECONDS));
+            rGo.countDown();
+            assertEquals(rFutures.get(0).get(30, TimeUnit.SECONDS), rFutures.get(1).get(30, TimeUnit.SECONDS));
+        } finally {
+            rptPool.shutdownNow();
+        }
+        ReportArtifact art = reportingService.downloadArtifact(tenantA, reportRepo.findRunByObligationAndPlannedAt(tenantA, ob.obligationId(), hourlyBucket).orElseThrow().runId());
+        assertTrue(new String(art.payloadBytes(), StandardCharsets.US_ASCII).contains("AmrudTenant | Operational Intelligence Report"));
+        reportingService.revokeArtifact(tenantA, art.runId());
+        DomainException revokedEx = assertThrows(DomainException.class, () -> reportingService.downloadArtifact(tenantA, art.runId()));
+        assertEquals("ARTIFACT_EXPIRED", revokedEx.getCode());
+
+        // 6. Automatic alert recovery (CPU drops below clear threshold <= 75) -> alert RESOLVED, then incident resolve + reopen clears timestamps!
+        SIMULATED_CPU.set(Map.of(router.entityId(), 35.0, sw.entityId(), 30.0));
+        reqNewTx.execute(s -> pipeline.runTenantCycle(tenantA, true));
+        for (AlertCurrent a : alertRepo.listFiltered(tenantA, null, null, null, null, null, null, null, 50, 0L)) {
+            assertEquals("RESOLVED", a.lifecycleState());
+            assertEquals("UP", a.semanticState());
+        }
+        Incident beforeResolve = incidentRepo.findByTenantAndId(tenantA, incAfterRecovery.incidentId()).orElseThrow();
+        Incident resolvedInc = reqNewTx.execute(s -> incidentService.resolve(
+                tenantA, beforeResolve.incidentId(), beforeResolve.version(), "alice", "recovered", false, List.of()));
+        assertNotNull(resolvedInc.resolvedAt());
+        Incident reopenedInc = reqNewTx.execute(s -> incidentService.reopen(
+                tenantA, resolvedInc.incidentId(), resolvedInc.version(), "alice", "verification reopen"));
+        assertNull(reopenedInc.resolvedAt());
+        assertNull(reopenedInc.closedAt());
+
+        // 7. Dirty-tenant queue overflow (> 1024 entries) + durable catch-up ranking
+        for (int i = 0; i < 1030; i++) {
+            pipeline.onTelemetryPersisted(UUID.randomUUID(), Instant.now());
+        }
+        assertTrue(pipeline.pendingTelemetryTenantCount() <= 1024);
+        pipelineRepo.recordTelemetryArrival(tenantB, Instant.now().plusSeconds(120), Instant.now());
+        List<UUID> prioritized = pipelineRepo.listCandidateTenants(20);
+        assertTrue(prioritized.contains(tenantB));
+    }
+}
