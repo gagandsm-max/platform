@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PageState } from '../PageState';
 import { FeatureAvailabilityNotice } from '../FeatureAvailabilityNotice';
-import type { CoreApiSession } from '../../platform/core-api-http';
+import type { CoreApiSession, CoreFailure } from '../../platform/core-api-http';
 import { codeLabel } from '../../platform/customer-labels';
 import { listCredentialProfiles, type CredentialProfileRecord } from '../../platform/credential-profile-client';
 import { fetchEntityDetail, fetchEntityPage } from '../../platform/entity-monitoring-client';
@@ -12,6 +12,16 @@ import {
   getPrimaryManagementEndpoint,
   primaryAssignmentTarget,
 } from '../../platform/management-endpoint-client';
+import {
+  getExecutionAdmission,
+  type ExecutionAdmissionRecord,
+} from '../../platform/execution-admission-client';
+import {
+  listSensors,
+  selectableSensors,
+  sensorLabel,
+  type SensorSummaryRecord,
+} from '../../platform/sensor-inventory-client';
 import {
   RECURRING_BOUNDS,
   RECURRING_SNMP_OPERATIONS,
@@ -94,6 +104,19 @@ interface RecurringAssignmentsPanelProps {
 export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps> = ({ session, tenantId }) => {
   const [sensorText, setSensorText] = useState('');
   const [sensorIssue, setSensorIssue] = useState<string | null>(null);
+  const [sensorQuery, setSensorQuery] = useState('');
+  const [inventory, setInventory] = useState<{
+    loading: boolean;
+    items: readonly SensorSummaryRecord[] | null;
+    failure: CoreFailure | null;
+    total: number;
+  }>({ loading: true, items: null, failure: null, total: 0 });
+  const [admission, setAdmission] = useState<
+    | { readonly state: 'idle' }
+    | { readonly state: 'loading'; readonly sensorId: string }
+    | { readonly state: 'ready'; readonly sensorId: string; readonly admission: ExecutionAdmissionRecord }
+    | { readonly state: 'unavailable'; readonly sensorId: string }
+  >({ state: 'idle' });
   const [profiles, setProfiles] = useState<{ loading: boolean; list: readonly CredentialProfileRecord[] | null; truncated: boolean }>(
     { loading: true, list: null, truncated: false },
   );
@@ -164,6 +187,44 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
     })();
     return () => controller.abort();
   }, [session, tenantId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setInventory({ loading: true, items: null, failure: null, total: 0 });
+    void listSensors(session, tenantId, { page: 1, limit: 50 }, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      if (result.kind !== 'ok') {
+        setInventory({ loading: false, items: null, failure: result, total: 0 });
+        return;
+      }
+      setInventory({
+        loading: false,
+        items: selectableSensors(result.page.items),
+        failure: null,
+        total: result.page.total,
+      });
+    });
+    return () => controller.abort();
+  }, [session, tenantId]);
+
+  useEffect(() => {
+    if (!loaded?.sensorId) {
+      setAdmission({ state: 'idle' });
+      return;
+    }
+    const sensorId = loaded.sensorId;
+    const controller = new AbortController();
+    setAdmission({ state: 'loading', sensorId });
+    void getExecutionAdmission(session, tenantId, sensorId, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      if (result.kind !== 'ok') {
+        setAdmission({ state: 'unavailable', sensorId });
+        return;
+      }
+      setAdmission({ state: 'ready', sensorId, admission: result.admission });
+    });
+    return () => controller.abort();
+  }, [session, tenantId, loaded?.sensorId]);
 
   useEffect(() => () => {
     readAbort.current?.abort();
@@ -488,9 +549,27 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
   const readView = read.failure ? readFailureView(read.failure) : null;
   const availability = read.failure && !readView ? availabilityFromRead('Monitoring assignments', read.failure) : null;
   const suggestions = profiles.list ? sensorIdsFromProfiles(profiles.list) : [];
+  const filteredInventory = useMemo(() => {
+    const items = inventory.items ?? [];
+    const q = sensorQuery.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter((sensor) => sensor.sensorId.toLowerCase().includes(q) || sensor.role.toLowerCase().includes(q));
+  }, [inventory.items, sensorQuery]);
   const keptCount = working.filter((row) => !row.removed).length;
   const atLimit = keptCount >= RECURRING_BOUNDS.maxAssignments;
   const noProfileReason = sensorId ? noEligibleProfileReason(profiles.loading ? [] : profiles.list, sensorId) : null;
+  const executionNotice = (() => {
+    if (admission.state === 'ready') {
+      return {
+        ...knownBoundary('recurring-execution'),
+        detail: `Core reports ${admission.admission.state} (${admission.admission.provider}). `
+          + `Unexpired leases: ${admission.admission.unexpiredLeaseRecords}; unresolved prior custody: ${admission.admission.unresolvedPriorExecutionCustody}. `
+          + 'Execution admission is not authorized, so scheduled collection is not running. No collected values are shown in its place.',
+        code: admission.admission.state,
+      };
+    }
+    return knownBoundary('recurring-execution');
+  })();
   const f = form?.form;
   const entityOptions: { id: string; label: string }[] = [];
   if (f?.entityId && !search.results?.some((e) => e.entityId.toLowerCase() === f.entityId.toLowerCase())) {
@@ -527,7 +606,7 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
       <p className="provisioning__hint">
         Assign scheduled ICMP or SNMP checks to a Sensor. Each save replaces that Sensor’s complete list of assignments.
       </p>
-      <FeatureAvailabilityNotice status={knownBoundary('recurring-execution')} />
+      <FeatureAvailabilityNotice status={executionNotice} />
       <FeatureAvailabilityNotice status={knownBoundary('provisioning-preflight')} />
 
       {outcome ? (
@@ -543,25 +622,70 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
         />
       ) : null}
 
-      {/*
-        CUR-to-CODEX-004 integration obligation: searchable Sensor selection remains blocked
-        until Codex publishes a browser-authorized Sensor inventory + BrowserApiPaths allowlist.
-        Typed Sensor ID is a temporary limitation; do not invent a Sensor list here.
-      */}
       <section className="provisioning__panel" aria-labelledby="recurring-sensor-heading">
         <h3 id="recurring-sensor-heading">Choose a Sensor</h3>
-        <p className="provisioning__note" data-testid="recurring-sensor-inventory-obligation" id="recurring-sensor-inventory-obligation">
-          Searchable Sensor selection is not available yet (CUR-to-CODEX-004). Type a Sensor ID for now; the browser will not invent a Sensor inventory.
-        </p>
+        {inventory.loading ? (
+          <p className="provisioning__hint" data-testid="recurring-sensor-inventory-loading">Reading authorized Sensors from Core…</p>
+        ) : inventory.failure ? (
+          <>
+            <FeatureAvailabilityNotice status={availabilityFromRead('Sensor inventory', inventory.failure)} />
+            <p className="provisioning__note" data-testid="recurring-sensor-inventory-obligation" id="recurring-sensor-inventory-obligation">
+              Sensor inventory could not be read for this browser session. You can still type a Sensor ID. Management-endpoint autofill remains separate and may still be unavailable until Core allowlists those GETs.
+            </p>
+          </>
+        ) : (inventory.items?.length ?? 0) === 0 ? (
+          <p className="provisioning__note" data-testid="recurring-sensor-inventory-empty" id="recurring-sensor-inventory-obligation">
+            No ACTIVE Sensors are listed for this tenant. Type a Sensor ID only if you know one that exists; the browser will not invent Sensors.
+          </p>
+        ) : (
+          <p className="provisioning__note" data-testid="recurring-sensor-inventory-ready" id="recurring-sensor-inventory-obligation">
+            Select an ACTIVE Sensor from the authorized inventory (Codex 62e93ac). Capability is shown as reported and does not mean collection is running.
+            {inventory.total > (inventory.items?.length ?? 0) ? ` Showing ${inventory.items?.length} of ${inventory.total}.` : ''}
+          </p>
+        )}
+
+        {!inventory.loading && inventory.items && inventory.items.length > 0 ? (
+          <div className="provisioning__field">
+            <label htmlFor="recurring-sensor-search">Search Sensors</label>
+            <input
+              id="recurring-sensor-search"
+              type="search"
+              value={sensorQuery}
+              autoComplete="off"
+              spellCheck={false}
+              aria-controls="recurring-sensor-results"
+              onChange={(event) => setSensorQuery(event.target.value)}
+            />
+            <ul id="recurring-sensor-results" className="provisioning__row-actions" data-testid="recurring-sensor-results">
+              {filteredInventory.length === 0 ? (
+                <li className="provisioning__hint">No Sensors match this search.</li>
+              ) : filteredInventory.map((sensor) => (
+                <li key={sensor.sensorId}>
+                  <button
+                    type="button"
+                    data-testid={`recurring-sensor-pick-${sensor.sensorId}`}
+                    aria-pressed={loaded?.sensorId === sensor.sensorId}
+                    onClick={() => { setSensorText(sensor.sensorId); setSensorIssue(null); requestLoad(sensor.sensorId); }}
+                  >
+                    {sensorLabel(sensor)}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+
         <form className="provisioning__form" noValidate onSubmit={(event) => { event.preventDefault(); requestLoad(sensorText); }}>
           <div className="provisioning__field">
-            <label htmlFor="recurring-sensor-id">Sensor ID (required)</label>
+            <label htmlFor="recurring-sensor-id">Sensor ID{inventory.items && inventory.items.length > 0 ? ' (or type an ID)' : ' (required)'}</label>
             <input id="recurring-sensor-id" ref={sensorInputRef} type="text" autoComplete="off" spellCheck={false} value={sensorText}
               maxLength={128} aria-required aria-invalid={sensorIssue ? true : undefined}
               aria-describedby={['recurring-sensor-inventory-obligation', 'recurring-sensor-id-hint', sensorIssue ? 'recurring-sensor-id-error' : null].filter(Boolean).join(' ')}
               onChange={(event) => { setSensorText(event.target.value); setSensorIssue(null); }} />
             <span id="recurring-sensor-id-hint" className="provisioning__hint">
-              Type the Sensor ID. Your Core does not offer a Sensor list to the browser yet.
+              {inventory.items && inventory.items.length > 0
+                ? 'Prefer the inventory above. Typed IDs remain available when a Sensor is known but not listed on this page.'
+                : 'Type the Sensor ID when inventory is empty or unavailable.'}
             </span>
             {sensorIssue ? <span id="recurring-sensor-id-error" className="provisioning__field-error">{sensorIssue}</span> : null}
           </div>
@@ -580,7 +704,7 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
                 : (
                   <>
                     <p className="provisioning__hint" id="recurring-suggestions-hint">
-                      These IDs come from credential profiles’ allowed Sensor lists, not from a Sensor inventory. A listed Sensor may not exist or may not be active.
+                      These IDs come from credential profiles’ allowed Sensor lists. Prefer the authorized inventory when it is available.
                       {profiles.truncated ? ' Only the first 1,000 profiles were read.' : ''}
                     </p>
                     <div className="provisioning__row-actions">

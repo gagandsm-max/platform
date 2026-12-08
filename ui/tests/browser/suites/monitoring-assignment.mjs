@@ -43,19 +43,22 @@ export default (h) => {
   return [
     ['[monitoring-assignment] Sensor suggestions come from credential profiles; sync state, names and the blocked boundary are truthful', async () => {
       await openTab();
-      await waitFor(`[...document.querySelectorAll("${PANEL} button")].some((b) => b.textContent === "fixture-sensor-2")`, 'suggestions');
-      const obligation = await evaluate('document.querySelector("[data-testid=recurring-sensor-inventory-obligation]").textContent');
-      assert.match(obligation, /CUR-to-CODEX-004/);
-      assert.match(obligation, /will not invent a Sensor inventory/);
+      await waitFor('document.querySelector("[data-testid=recurring-sensor-inventory-ready]")', 'sensor inventory ready');
+      assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sensor-results]") !== null'), true, 'authorized Sensor inventory is listed');
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-sensor-inventory-ready]").textContent'), /ACTIVE Sensor|authorized inventory|62e93ac/);
+      assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sensor-pick-fixture-sensor-1]") !== null'), true);
+      await waitFor(`[...document.querySelectorAll("${PANEL} button")].some((b) => b.textContent === "fixture-sensor-2")`, 'credential-profile suggestions');
       const hint = await evaluate('document.getElementById("recurring-suggestions-hint").textContent');
-      assert.match(hint, /credential profiles.*not from a Sensor inventory/);
+      assert.match(hint, /credential profiles/);
+      assert.match(hint, /authorized inventory/);
       const blocked = `${PANEL} .feature-availability--blocked`;
       assert.match(await evaluate(`document.querySelector("${blocked} .feature-availability__title").textContent`), /Recurring collection is not running yet/);
-      assert.match(await evaluate(`document.querySelector("${blocked} .feature-availability__code").textContent`), /SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE/);
       assert.match(await evaluate(`document.querySelector("${PANEL} .feature-availability--pending").textContent`), /PENDING_PREFLIGHT/);
-      await clickText(`${PANEL} button`, 'fixture-sensor-1');
+      await clickText('[data-testid=recurring-sensor-pick-fixture-sensor-1]', 'fixture-sensor-1');
       await waitLoaded('fixture-sensor-1');
       await waitFor('document.activeElement?.id === "recurring-assignments-heading"', 'focus on assignments heading');
+      await waitFor(`document.querySelector(${JSON.stringify(blocked + ' .feature-availability__code')})?.textContent.includes("CORE_LEASE_REQUIRED")`, 'live admission state disclosed');
+      assert.match(await evaluate(`document.querySelector(${JSON.stringify(blocked)}).innerText`), /Unexpired leases/);
       assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sync]").dataset.syncState'), 'pending-apply');
       assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sync-pill]").classList.contains("status-pill--ready")'), false);
       assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sync-pill]").classList.contains("status-pill--pending")'), true);
@@ -81,7 +84,9 @@ export default (h) => {
       assert.equal(await evaluate('document.activeElement.getAttribute("aria-invalid")'), 'true');
       assert.match(await evaluate('document.getElementById("recurring-sensor-id-error").textContent'), /letters, digits/);
       assert.match(await evaluate('document.activeElement.getAttribute("aria-describedby")'), /recurring-sensor-id-error/);
-      assert.equal(await evaluate('globalThis.__fixtureCalls.recurring'), undefined, 'no request for an invalid ID');
+      // Inventory GET may already have populated __fixtureCalls.recurring; invalid IDs must not PUT or load assignments.
+      assert.equal(await evaluate('(globalThis.__fixtureCalls.recurring?.puts ?? []).length'), 0, 'no PUT for an invalid ID');
+      assert.equal(await evaluate('document.getElementById("recurring-assignments-heading") === null'), true, 'assignments not loaded for invalid ID');
       await loadSensor('no-such-sensor');
       await waitFor('document.getElementById("recurring-sensor-id-error")?.textContent.includes("No Sensor with this ID")', 'unknown Sensor');
       await waitFor('document.activeElement?.id === "recurring-sensor-id"', 'focus back on Sensor ID');
@@ -332,7 +337,7 @@ export default (h) => {
       await openTab({ mode: 'ma-endpoint-404' });
       await loadSensor('fixture-sensor-1');
       await waitLoaded('fixture-sensor-1');
-      assert.match(await evaluate('document.querySelector("[data-testid=recurring-sensor-inventory-obligation]").textContent'), /CUR-to-CODEX-004/);
+      assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sensor-results]") !== null'), true, 'inventory remains when management endpoints 404');
       assert.equal(await evaluate(`document.querySelector("${PANEL} .feature-availability--blocked") !== null`), true);
       assert.equal(await evaluate(`document.querySelector("${PANEL} .feature-availability--pending") !== null`), true);
       await clickText(`${PANEL} button`, 'Add ICMP assignment');

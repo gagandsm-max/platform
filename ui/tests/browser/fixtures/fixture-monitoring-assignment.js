@@ -1,9 +1,11 @@
 // CONTROLLED FIXTURE for browser behaviour tests only. Not live product telemetry.
 // Sensor recurring assignments shaped exactly like Core b9ebf393 RecurringScheduleDtos.AssignmentsResponse /
 // AssignmentItem / SnmpParamsDto / IcmpParamsDto and ApiExceptionHandler error bodies.
+// Sensor inventory + execution-admission mirror Codex 62e93ac SensorInventoryController /
+// RecurringExecutionAdmissionController (executionAdmissionAuthorized always false).
 // Management-endpoint GETs mirror EntityManagementEndpointController / ManagementEndpointResponse
-// (addressType, address, state, primary, source — no secrets). BrowserApiPaths at b9ebf393 does not
-// allowlist these routes; fixture sessions exercise happy path; ma-endpoint-404 simulates live 404.
+// (addressType, address, state, primary, source — no secrets). BrowserApiPaths at 62e93ac still does
+// not allowlist management-endpoints; fixture sessions exercise happy path; ma-endpoint-404 simulates live 404.
 // Modes: ma-conflict (first PUT loses a generation race), ma-403 (PUT target not the management address),
 // ma-scope (PUT entity outside the Sensor's scope), ma-404 (routes concealed as 404 RESOURCE_NOT_FOUND),
 // ma-endpoint-404 (management-endpoints concealed as 404; recurring assignments still work),
@@ -111,6 +113,41 @@
     if (p === `/api/v1/tenants/${T}/credential-profiles` && method === 'GET') {
       const offset = Number(url.searchParams.get('offset'));
       return json(profiles(T, now).slice(offset, offset + Number(url.searchParams.get('limit'))));
+    }
+    if (p === `/api/v1/tenants/${T}/sensors` && method === 'GET') {
+      const s = init(ctx);
+      calls.recurring = s;
+      const page = Number(url.searchParams.get('page') || '1');
+      const limit = Number(url.searchParams.get('limit') || '50');
+      const siteId = '018f0e0a-0000-7000-8000-0000000000b1';
+      const items = Object.keys(s.sensors).map((sensorId, index) => ({
+        sensorId,
+        tenantId: T,
+        siteId: index === 0 ? siteId : null,
+        role: index === 0 ? 'NETWORK' : 'INFRASTRUCTURE',
+        status: 'ACTIVE',
+        capabilityState: 'NOT_REPORTED',
+      }));
+      if (mode === 'ma-sensors-404') return err(json, 'RESOURCE_NOT_FOUND', 'Resource not found', 404);
+      if (mode === 'ma-sensors-empty') {
+        return json({ items: [], page, limit, total: 0, hasMore: false });
+      }
+      return json({ items, page, limit, total: items.length, hasMore: false });
+    }
+    const admission = new RegExp(`^/api/v1/tenants/${T}/sensors/([^/]+)/recurring-assignments/execution-admission$`).exec(p);
+    if (admission) {
+      const s = init(ctx);
+      calls.recurring = s;
+      if (method !== 'GET') return err(json, 'METHOD_NOT_ALLOWED', 'HTTP method is not supported for this resource', 405);
+      const sensorId = decodeURIComponent(admission[1]);
+      if (!s.sensors[sensorId]) return err(json, 'SENSOR_NOT_FOUND', 'Sensor not found', 404);
+      return json({
+        state: 'CORE_LEASE_REQUIRED',
+        provider: 'POSTGRESQL',
+        unexpiredLeaseRecords: 0,
+        unresolvedPriorExecutionCustody: 0,
+        executionAdmissionAuthorized: false,
+      });
     }
     const ep = new RegExp(`^/api/v1/tenants/${T}/entities/([^/]+)/management-endpoints(/primary)?$`).exec(p);
     if (ep) {
