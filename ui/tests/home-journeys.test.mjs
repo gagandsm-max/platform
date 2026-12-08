@@ -19,7 +19,7 @@ const homeOverviewSource = readFileSync(join(here, '../src/components/home/HomeO
 
 test('home journeys resolve only existing primary-nav and workspace targets', () => {
   const journeys = resolveHomeJourneys();
-  assert.ok(journeys.length >= 7);
+  assert.equal(journeys.length, 8);
   for (const journey of journeys) {
     if (journey.targetKind === 'primary') {
       assert.ok(

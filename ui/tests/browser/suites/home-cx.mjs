@@ -63,6 +63,20 @@ export default (h) => {
         'reports',
       ]);
       assert.equal(await evaluate('document.querySelectorAll("[data-evidence-label=true]").length'), 1);
+      const readyStates = await evaluate('[...document.querySelectorAll(".home-overview__cards [data-source-state]")].map((el) => el.dataset.sourceState)');
+      assert.deepEqual(readyStates, ['ready', 'ready', 'ready'], 'estate cards keep independent source states');
+      assert.equal(await evaluate('document.querySelectorAll(".home-card__unavailable").length'), 0);
+
+      // Failed source must stay unavailable — never a fabricated ready zero.
+      await open({ ...FIXTURE, route: '/', mode: 'flaky' });
+      const alertCard = 'document.querySelector("section[aria-labelledby=home-alerts-title]")';
+      await waitFor(`${alertCard}?.dataset.sourceState === "unavailable"`, 'alerts card unavailable after failed read');
+      assert.match(await evaluate(`${alertCard}.innerText`), /Unavailable/);
+      assert.doesNotMatch(await evaluate(`${alertCard}.innerText`), /\b0\b|No open alerts/);
+      const states = await evaluate('[...document.querySelectorAll(".home-overview__cards [data-source-state]")].map((el) => ({ id: el.getAttribute("aria-labelledby"), state: el.dataset.sourceState }))');
+      assert.ok(states.every((row) => row.state === 'ready' || row.state === 'unavailable'), JSON.stringify(states));
+      assert.ok(states.some((row) => row.state === 'unavailable'), JSON.stringify(states));
+      assert.equal(await evaluate('document.querySelector("section[aria-labelledby=home-alerts-title] .home-card__unavailable") !== null'), true);
       await shot('home-cx-01-estate-journeys');
     }],
 
@@ -92,6 +106,15 @@ export default (h) => {
       await clickText('[data-testid=home-journey-reports]', 'Open reports');
       await waitFor('location.pathname === "/reports"', 'reports path');
       await waitFor('document.querySelector("[data-primary-nav-id=reports]")', 'reports category');
+      // Tip has reporting wired: fixture session must land on the reporting surface, labelled
+      // non-live — never an empty fabricated estate or a live "Available" claim.
+      await waitFor('document.querySelector("[data-testid=reporting-workflow], [data-testid=reporting-unavailable]")', 'reporting surface');
+      const badge = await evaluate('document.querySelector(".workspace-header__badges .status-pill")?.textContent?.trim()');
+      assert.match(badge, /Fixture — not live|Not available in this release|Sign-in required/);
+      assert.doesNotMatch(badge, /^Available$/);
+      assert.equal(await evaluate('document.querySelector(".workspace-header__badges [data-capability]")?.dataset?.capability'), 'PENDING_BACKEND');
+      assert.equal(await evaluate('document.querySelector(".page-state--empty") !== null'), false);
+      await shot('home-cx-03-reports-landing');
     }],
 
     ['[home-cx] Journey CTAs are keyboard-focusable and Home reflows at 320 CSS px', async () => {
