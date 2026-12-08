@@ -343,7 +343,10 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         assertTrue(pipelineRepo.tryClaimTenantLease(tenantA, "core-node-01:claimA", tNow, tNow.plusSeconds(60)));
         // Concurrent second claim on SAME node must fail while unexpired
         assertFalse(pipelineRepo.tryClaimTenantLease(tenantA, "core-node-01:claimB", tNow.plusSeconds(5), tNow.plusSeconds(65)));
-        // After lease expiry, another node steals lease; stale completeCycle from claimA must NOT clobber claimC!
+        // Caller clock cannot expire database authority, even far in the future.
+        assertFalse(pipelineRepo.tryClaimTenantLease(tenantA, "future-clock", tNow.plusSeconds(3600), tNow.plusSeconds(3660)));
+        jdbc.update("UPDATE platform.op_intel_schedule_state SET lease_expires_at=clock_timestamp()-interval '1 millisecond' WHERE tenant_id=?",tenantA);
+        // After actual database lease expiry, another node claims; stale completeCycle from claimA must NOT clobber claimC!
         assertTrue(pipelineRepo.tryClaimTenantLease(tenantA, "core-node-02:claimC", tNow.plusSeconds(61), tNow.plusSeconds(121)));
         pipelineRepo.completeCycle(tenantA, "core-node-01:claimA", tNow.plusSeconds(62), "FAILED", "STALE", 0, 0, 0, 0, 0);
         assertEquals("core-node-02:claimC", pipelineRepo.findByTenant(tenantA).orElseThrow().leaseOwner());
@@ -353,7 +356,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         // 3. Scheduled cycle: correlate alerts + run RCA (collector OFFLINE -> INCONCLUSIVE rev 1) + concurrent report idempotency
         ReportDefinition reportDef = reportingService.createDefinition(
                 tenantA, "Site A Exec", "OPERATIONAL_EXECUTIVE",
-                Map.of("siteId", siteA.siteId().toString()), Map.of(), "PDF", "licensed:AmrudTenant");
+                Map.of("siteId", siteA.siteId().toString()), Map.of(), "PDF", null);
         ReportObligation ob = reportingService.createObligation(
                 tenantA, reportDef.reportDefId(), "FREQ=DAILY", "UTC", List.of(), "ARTIFACT_ONLY", "alice");
 
@@ -411,7 +414,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
             rptPool.shutdownNow();
         }
         ReportArtifact art = reportingService.downloadArtifact(tenantA, reportRepo.findRunByObligationAndPlannedAt(tenantA, ob.obligationId(), hourlyBucket).orElseThrow().runId());
-        assertTrue(new String(art.payloadBytes(), StandardCharsets.US_ASCII).contains("AmrudTenant | Operational Intelligence Report"));
+        assertTrue(new String(art.payloadBytes(), StandardCharsets.US_ASCII).contains("AmrudAi | Operational Intelligence Report"));
         reportingService.revokeArtifact(tenantA, art.runId());
         DomainException revokedEx = assertThrows(DomainException.class, () -> reportingService.downloadArtifact(tenantA, art.runId()));
         assertEquals("ARTIFACT_EXPIRED", revokedEx.getCode());

@@ -120,27 +120,22 @@ public class OperationalIntelligencePipelineRepository {
     }
 
     public boolean tryClaimTenantLease(UUID tenantId, String leaseClaimId, Instant now, Instant leaseExpiresAt) {
-        int rows = jdbc.update("""
-                INSERT INTO platform.op_intel_schedule_state (
-                    tenant_id, last_status, lease_owner, lease_expires_at, version, updated_at
-                ) VALUES (
-                    :tenantId, 'RUNNING', :leaseOwner, :leaseExpiresAt, 1, :now
-                )
+        long millis=java.time.Duration.between(now,leaseExpiresAt).toMillis();
+        if(millis<=0)throw new IllegalArgumentException("Positive bounded lease duration required");
+        int rows=jdbc.update("""
+                WITH authority_clock AS (SELECT clock_timestamp() AS at)
+                INSERT INTO platform.op_intel_schedule_state
+                    (tenant_id,last_status,lease_owner,lease_expires_at,version,updated_at)
+                SELECT :tenantId,'RUNNING',:leaseOwner,at+(:leaseMillis * interval '1 millisecond'),1,at
+                FROM authority_clock
                 ON CONFLICT (tenant_id) DO UPDATE SET
-                    last_status = 'RUNNING',
-                    lease_owner = EXCLUDED.lease_owner,
-                    lease_expires_at = EXCLUDED.lease_expires_at,
-                    version = platform.op_intel_schedule_state.version + 1,
-                    updated_at = EXCLUDED.updated_at
-                 WHERE platform.op_intel_schedule_state.lease_expires_at IS NULL
-                    OR platform.op_intel_schedule_state.lease_expires_at < :now
-                """,
-                new MapSqlParameterSource()
-                        .addValue("tenantId", tenantId)
-                        .addValue("leaseOwner", leaseClaimId)
-                        .addValue("leaseExpiresAt", JdbcTime.ts(leaseExpiresAt))
-                        .addValue("now", JdbcTime.ts(now)));
-        return rows > 0;
+                    last_status='RUNNING',lease_owner=EXCLUDED.lease_owner,
+                    lease_expires_at=EXCLUDED.lease_expires_at,
+                    version=platform.op_intel_schedule_state.version+1,updated_at=EXCLUDED.updated_at
+                WHERE platform.op_intel_schedule_state.lease_expires_at IS NULL
+                   OR platform.op_intel_schedule_state.lease_expires_at <= (SELECT at FROM authority_clock)
+                """,new MapSqlParameterSource("tenantId",tenantId).addValue("leaseOwner",leaseClaimId).addValue("leaseMillis",millis));
+        return rows>0;
     }
 
     public void recordTelemetryArrival(UUID tenantId, Instant observedAt, Instant now) {
@@ -163,22 +158,17 @@ public class OperationalIntelligencePipelineRepository {
                         .addValue("now", JdbcTime.ts(now)));
     }
 
-    public boolean renewOrVerifyLease(UUID tenantId, String leaseClaimId, Instant now, Instant leaseExpiresAt) {
-        int rows = jdbc.update("""
+    public boolean renewOrVerifyLease(UUID tenantId,String leaseClaimId,Instant now,Instant leaseExpiresAt) {
+        long millis=java.time.Duration.between(now,leaseExpiresAt).toMillis();
+        if(millis<=0)throw new IllegalArgumentException("Positive bounded lease duration required");
+        return jdbc.update("""
+                WITH authority_clock AS (SELECT clock_timestamp() AS at)
                 UPDATE platform.op_intel_schedule_state
-                   SET lease_expires_at = :leaseExpiresAt,
-                       updated_at = :now
-                 WHERE tenant_id = :tenantId
-                   AND lease_owner = :leaseOwner
-                   AND lease_expires_at IS NOT NULL
-                   AND lease_expires_at >= :now
-                """,
-                new MapSqlParameterSource()
-                        .addValue("tenantId", tenantId)
-                        .addValue("leaseOwner", leaseClaimId)
-                        .addValue("leaseExpiresAt", JdbcTime.ts(leaseExpiresAt))
-                        .addValue("now", JdbcTime.ts(now)));
-        return rows > 0;
+                SET lease_expires_at=GREATEST(lease_expires_at,(SELECT at FROM authority_clock)+(:leaseMillis * interval '1 millisecond')),
+                    updated_at=(SELECT at FROM authority_clock)
+                WHERE tenant_id=:tenantId AND lease_owner=:leaseOwner
+                  AND lease_expires_at>(SELECT at FROM authority_clock)
+                """,new MapSqlParameterSource("tenantId",tenantId).addValue("leaseOwner",leaseClaimId).addValue("leaseMillis",millis))>0;
     }
 
     public int completeCycle(

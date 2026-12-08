@@ -265,14 +265,19 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             if (catchupCursor == null) {
                 catchupScanGeneration = catchupRequested.get();
             }
-            List<UUID> page = pipelineRepo.listActiveTenantsAfter(catchupCursor, maxTenantsPerTick);
-            for (UUID tenantId : page) {
-                pipelineRepo.recordTelemetryArrival(tenantId, now, now);
-                catchupCursor = tenantId; // advance only after durable acknowledgement
-            }
-            if (page.size() < maxTenantsPerTick) {
-                catchupCursor = null;
-                catchupAcknowledged = catchupScanGeneration;
+            try {
+                List<UUID> page = pipelineRepo.listActiveTenantsAfter(catchupCursor, maxTenantsPerTick);
+                for (UUID tenantId : page) {
+                    pipelineRepo.recordTelemetryArrival(tenantId, now, now);
+                    catchupCursor = tenantId; // advance only after durable acknowledgement
+                }
+                if (page.size() < maxTenantsPerTick) {
+                    catchupCursor = null;
+                    catchupAcknowledged = catchupScanGeneration;
+                }
+            } catch (RuntimeException failure) {
+                // Retain cursor/generation and keep unrelated pending work eligible this tick.
+                log.warn("Operational intelligence catch-up deferred failureClass={}",failure.getClass().getSimpleName());
             }
         }
         List<Map.Entry<UUID, Instant>> batch = new ArrayList<>();

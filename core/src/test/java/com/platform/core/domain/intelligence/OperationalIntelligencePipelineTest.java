@@ -44,6 +44,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.AbstractExecutorService;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -98,6 +99,15 @@ class OperationalIntelligencePipelineTest {
                 Clock.fixed(NOW, ZoneOffset.UTC),
                 new DirectExecutorService()
         );
+    }
+
+    @Test void catchupFailurePreservesRetryAndDoesNotBlockPendingTelemetry() {
+        when(pipelineRepo.listActiveTenantsAfter(org.mockito.ArgumentMatchers.nullable(UUID.class),anyInt())).thenThrow(new IllegalStateException("transient database outage"));
+        pipeline.onTelemetryPersisted(TENANT_A,NOW);
+        verify(pipelineRepo).recordTelemetryArrival(TENANT_A,NOW,NOW);
+        // Failed scan is not acknowledged; a later tick attempts the same bounded catch-up.
+        pipeline.drainTelemetryTriggers();
+        verify(pipelineRepo,org.mockito.Mockito.atLeast(2)).listActiveTenantsAfter(org.mockito.ArgumentMatchers.nullable(UUID.class),anyInt());
     }
 
     @Test

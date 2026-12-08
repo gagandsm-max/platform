@@ -350,7 +350,7 @@ class ReportingServiceAndRendererTest {
                         NOW.minusSeconds(10_000), NOW.minusSeconds(9_000))));
         when(rcaRepo.listInvestigations(eq(TENANT), anyInt()))
                 .thenReturn(List.of(new RcaInvestigation(UUID.randomUUID(), TENANT, UUID.randomUUID(),
-                        "CONCLUDED", NOW.minusSeconds(9_500), null, 1L, NOW.minusSeconds(9_500))));
+                        "CONCLUDED", 1, 1L, NOW.minusSeconds(9_500), NOW.minusSeconds(9_500))));
         ReportingService.ReportRunExecution emptyRcaWindow = service.executeRun(
                 TENANT, rcaDef.reportDefId(), 1, NOW.minusSeconds(3600), NOW, null, null, null, "alice");
         assertEquals(0, emptyRcaWindow.run().quality().get("rcaInvestigationCount"));
