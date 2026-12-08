@@ -12,7 +12,11 @@ import type {
   HealthOverviewRowPlaceholder,
 } from './health-overview/types.js';
 import { isDeviceDownFabrication } from './health-overview/types.js';
-import { healthGridPath, healthSummaryPath } from './health-overview-query-contract.js';
+import {
+  healthGridPath,
+  healthSummaryPath,
+  type HealthQueryScope,
+} from './health-overview-query-contract.js';
 import type { HealthBindingDataState } from './health-overview/types.js';
 import { classifyDataState } from './data-state-semantics.js';
 
@@ -264,12 +268,13 @@ async function readGrid(session: MonitoringSession, path: string): Promise<GridB
 export async function loadHealthOverviewBinding(
   session: MonitoringSession,
   domain: 'network' | 'infra',
+  scope: HealthQueryScope = { kind: 'tenant' },
 ): Promise<HealthOverviewBinding | null> {
   const tenantId = await resolveTenantId(session);
   if (!tenantId) {
     return null;
   }
-  const summaryResponse = await session.transport(healthSummaryPath(tenantId), { method: 'GET' });
+  const summaryResponse = await session.transport(healthSummaryPath(tenantId, scope), { method: 'GET' });
   if (summaryResponse.status === 401 || summaryResponse.status === 403 || summaryResponse.status === 404) {
     return null;
   }
@@ -285,7 +290,7 @@ export async function loadHealthOverviewBinding(
     return null;
   }
 
-  const grid = await readGrid(session, healthGridPath(tenantId, domain, 50));
+  const grid = await readGrid(session, healthGridPath(tenantId, domain, 50, scope));
   const rows = grid ? rowsFromGrid(grid) : [];
   const evidenceClass: EvidenceClass = session.evidenceClass;
   const coverage = typeof summary.dataQuality?.coverage === 'string'
