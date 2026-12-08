@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { CoreApiSession } from '../../platform/core-api-http';
 import { readDataState, technicalSummary } from '../../platform/provisioning-vm';
+import { listSites, type SiteRecord } from '../../platform/sites-client';
 import {
   REPORT_FORMATS,
   REPORT_TYPES,
@@ -73,6 +74,9 @@ export const ReportDefinitionsPanel: React.FC<ReportDefinitionsPanelProps> = ({ 
   const [draft, setDraft] = useState<DefinitionFormDraft>(EMPTY_DEFINITION_DRAFT);
   const [issues, setIssues] = useState<Partial<Record<DefinitionField, string>>>({});
   const [busy, setBusy] = useState(false);
+  const [sites, setSites] = useState<{ loading: boolean; items: readonly SiteRecord[] | null }>(
+    { loading: false, items: null },
+  );
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [focusOutcome, setFocusOutcome] = useState(0);
   const returnFocus = useRef<HTMLElement | null>(null);
@@ -83,6 +87,19 @@ export const ReportDefinitionsPanel: React.FC<ReportDefinitionsPanelProps> = ({ 
   useEffect(() => {
     if (mode) formHeadingRef.current?.focus();
   }, [mode]);
+  useEffect(() => {
+    if (!mode) {
+      setSites({ loading: false, items: null });
+      return undefined;
+    }
+    const controller = new AbortController();
+    setSites({ loading: true, items: null });
+    void listSites(session, tenantId, { page: 1, limit: 50 }, controller.signal).then((next) => {
+      if (controller.signal.aborted) return;
+      setSites({ loading: false, items: next.kind === 'ok' ? next.page.items : null });
+    });
+    return () => controller.abort();
+  }, [session, tenantId, mode]);
   useEffect(() => {
     if (focusOutcome > 0) outcomeRef.current?.focus();
   }, [focusOutcome]);
@@ -218,6 +235,24 @@ export const ReportDefinitionsPanel: React.FC<ReportDefinitionsPanelProps> = ({ 
                 <label htmlFor="reporting-definition-site">Site ID (optional)</label>
                 <input id="reporting-definition-site" type="text" value={draft.siteId} {...a11y('siteId', false, 'reporting-definition-scope-hint')}
                   onChange={(event) => update({ siteId: event.target.value })} />
+                {sites.loading ? <p className="provisioning__hint" role="status">Loading sites…</p> : null}
+                {sites.items && sites.items.length > 0 ? (
+                  <ul className="provisioning__row-actions" data-testid="reporting-definition-site-results">
+                    {sites.items.slice(0, 12).map((site) => (
+                      <li key={site.siteId}>
+                        <button
+                          type="button"
+                          className="provisioning__row-link"
+                          aria-pressed={draft.siteId === site.siteId}
+                          data-testid={`reporting-definition-site-pick-${site.siteId}`}
+                          onClick={() => update({ siteId: draft.siteId === site.siteId ? '' : site.siteId })}
+                        >
+                          {draft.siteId === site.siteId ? `Selected · ${site.name}` : site.name}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
                 {error('siteId')}
               </div>
               <div className="provisioning__field">
@@ -228,8 +263,8 @@ export const ReportDefinitionsPanel: React.FC<ReportDefinitionsPanelProps> = ({ 
               </div>
             </div>
             <span id="reporting-definition-scope-hint" className="provisioning__hint">
-              Leave empty to cover your whole tenant. A site or group picker is not available yet because the server does not offer one to
-              the browser.
+              Leave empty to cover your whole tenant. Choose a site from the authorized inventory when the report should be site-scoped.
+              Group pickers are not browser-allowlisted yet — paste a group UUID only when you have one.
             </span>
             <div className="provisioning__actions">
               <button type="submit" className="button button--primary" disabled={busy}>
