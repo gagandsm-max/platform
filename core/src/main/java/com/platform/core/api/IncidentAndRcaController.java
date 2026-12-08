@@ -85,7 +85,7 @@ public class IncidentAndRcaController {
             @RequestBody(required = false) VersionReasonReq req,
             Authentication auth
     ) {
-        long ver = AlertPolicyController.parseExpectedVersion(ifMatch, req == null || req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req == null ? null : req.expectedVersion());
         Incident updated = incidents.acknowledge(tenantId, incidentId, ver, actor(auth), req == null ? null : req.reason());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(updated);
     }
@@ -98,7 +98,7 @@ public class IncidentAndRcaController {
             @RequestBody AssignReq req,
             Authentication auth
     ) {
-        long ver = AlertPolicyController.parseExpectedVersion(ifMatch, req.expectedVersion());
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         Incident updated = incidents.assign(tenantId, incidentId, ver, req.assigneeRef(), actor(auth), req.reason());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(updated);
     }
@@ -111,7 +111,7 @@ public class IncidentAndRcaController {
             @RequestBody PriorityReq req,
             Authentication auth
     ) {
-        long ver = AlertPolicyController.parseExpectedVersion(ifMatch, req.expectedVersion());
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         Incident updated = incidents.setPriority(tenantId, incidentId, ver, req.priority(), actor(auth), req.reason());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(updated);
     }
@@ -124,7 +124,7 @@ public class IncidentAndRcaController {
             @RequestBody NoteReq req,
             Authentication auth
     ) {
-        long ver = AlertPolicyController.parseExpectedVersion(ifMatch, req.expectedVersion());
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         Incident updated = incidents.addNote(tenantId, incidentId, ver, req.note(), actor(auth));
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(updated);
     }
@@ -137,7 +137,7 @@ public class IncidentAndRcaController {
             @RequestBody LinkAlertReq req,
             Authentication auth
     ) {
-        long ver = AlertPolicyController.parseExpectedVersion(ifMatch, req.expectedVersion());
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         Incident updated = incidents.linkAlert(tenantId, incidentId, ver, req.alertId(), actor(auth), req.reason());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(updated);
     }
@@ -150,7 +150,7 @@ public class IncidentAndRcaController {
             @RequestBody LinkAlertReq req,
             Authentication auth
     ) {
-        long ver = AlertPolicyController.parseExpectedVersion(ifMatch, req.expectedVersion());
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         Incident updated = incidents.unlinkAlert(tenantId, incidentId, ver, req.alertId(), actor(auth), req.reason());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(updated);
     }
@@ -163,7 +163,7 @@ public class IncidentAndRcaController {
             @RequestBody ResolveReq req,
             Authentication auth
     ) {
-        long ver = AlertPolicyController.parseExpectedVersion(ifMatch, req.expectedVersion());
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         Incident updated = incidents.resolve(
                 tenantId, incidentId, ver, actor(auth), req.reason(),
                 Boolean.TRUE.equals(req.manualOverride()), req.evidenceRefs());
@@ -178,7 +178,7 @@ public class IncidentAndRcaController {
             @RequestBody VersionReasonReq req,
             Authentication auth
     ) {
-        long ver = AlertPolicyController.parseExpectedVersion(ifMatch, req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         Incident updated = incidents.close(tenantId, incidentId, ver, actor(auth), req.reason());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(updated);
     }
@@ -191,7 +191,7 @@ public class IncidentAndRcaController {
             @RequestBody VersionReasonReq req,
             Authentication auth
     ) {
-        long ver = AlertPolicyController.parseExpectedVersion(ifMatch, req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         Incident updated = incidents.reopen(tenantId, incidentId, ver, actor(auth), req.reason());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(updated);
     }
@@ -204,7 +204,7 @@ public class IncidentAndRcaController {
             @RequestBody MergeReq req,
             Authentication auth
     ) {
-        long ver = AlertPolicyController.parseExpectedVersion(ifMatch, req.expectedVersion());
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         Incident updated = incidents.merge(tenantId, incidentId, ver, req.sourceIncidentIds(), actor(auth), req.reason());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(updated);
     }
@@ -217,7 +217,7 @@ public class IncidentAndRcaController {
             @RequestBody SplitReq req,
             Authentication auth
     ) {
-        long ver = AlertPolicyController.parseExpectedVersion(ifMatch, req.expectedVersion());
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         return incidents.split(tenantId, incidentId, ver, req.alertIds(), req.newTitle(), actor(auth), req.reason());
     }
 

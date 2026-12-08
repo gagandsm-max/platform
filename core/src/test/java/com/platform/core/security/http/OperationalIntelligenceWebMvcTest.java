@@ -138,6 +138,22 @@ class OperationalIntelligenceWebMvcTest {
                 .andExpect(header().string("ETag", "\"2\""))
                 .andExpect(jsonPath("$.lifecycleState").value("ACKNOWLEDGED"))
                 .andExpect(jsonPath("$.version").value(2));
+
+        // Strict H3 If-Match validation: missing precondition or conflicting header/body fails with 400 VALIDATION_FAILED
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/alerts/" + ALERT_1 + ":acknowledge")
+                        .header("Authorization", "Bearer " + signedJwt("admin"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"note\":\"missing precondition\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/alerts/" + ALERT_1 + ":acknowledge")
+                        .header("Authorization", "Bearer " + signedJwt("admin"))
+                        .header("If-Match", "\"2\"")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedVersion\":1,\"note\":\"mismatch\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
     }
 
     @Test

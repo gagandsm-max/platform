@@ -326,8 +326,12 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
         }
 
         try {
-            return pipelineRepo.executeFencedCycle(tenantId, leaseClaimId,
-                    () -> executeClaimedCycle(tenantId, bypassPolicyCadence, now, leaseClaimId));
+            // Pre-read ClickHouse telemetry outside the PostgreSQL FOR UPDATE NOWAIT transaction.
+            AlertGenerationService.PrefetchedTenantTelemetry prefetched = alertGeneration.prefetchTenantTelemetry(
+                    tenantId, now, maxPoliciesPerTenant, !bypassPolicyCadence);
+            FencedMutationCounts counts = pipelineRepo.executeFencedCycle(tenantId, leaseClaimId,
+                    () -> executeFencedMutations(tenantId, bypassPolicyCadence, now, prefetched));
+            return finalizeCycleOutsideLock(tenantId, now, leaseClaimId, counts);
         } catch (RuntimeException failure) {
             // The fenced transaction has rolled back. Record failure separately, without
             // clearing a replacement claim or masking the original failure.
@@ -342,28 +346,35 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
         }
     }
 
-    private PipelineCycleResult executeClaimedCycle(UUID tenantId, boolean bypassPolicyCadence,
-                                                   Instant now, String leaseClaimId) {
-        int policiesEvaluated = 0;
-        int alertsTouched = 0;
-        int incidentsTouched = 0;
-        int rcaEvaluated = 0;
-        int reportsExecuted = 0;
-        boolean partial = false;
-        String errorCode = null;
-        String finalStatus = "SUCCEEDED";
+    private record FencedMutationCounts(
+            int policiesEvaluated,
+            int alertsTouched,
+            int incidentsTouched,
+            int rcaEvaluated
+    ) {
+    }
 
+    private FencedMutationCounts executeFencedMutations(
+            UUID tenantId,
+            boolean bypassPolicyCadence,
+            Instant now,
+            AlertGenerationService.PrefetchedTenantTelemetry prefetched
+    ) {
         // 1. Bounded policy evaluation -> alert_current + evidence_ref + alert_lifecycle_event
-        TenantEvaluationSummary evalSummary = alertGeneration.evaluateTenantPolicies(
-                tenantId, now, "op-intel-scheduler", maxPoliciesPerTenant, !bypassPolicyCadence);
-        policiesEvaluated = evalSummary.policiesEvaluated();
-        alertsTouched = evalSummary.alertsCreated() + evalSummary.alertsUpdated() + evalSummary.alertsResolved();
+        TenantEvaluationSummary evalSummary = prefetched != null
+                ? alertGeneration.evaluateTenantPoliciesWithPrefetched(
+                        tenantId, now, "op-intel-scheduler", maxPoliciesPerTenant, !bypassPolicyCadence, prefetched)
+                : alertGeneration.evaluateTenantPolicies(
+                        tenantId, now, "op-intel-scheduler", maxPoliciesPerTenant, !bypassPolicyCadence);
+        int policiesEvaluated = evalSummary.policiesEvaluated();
+        int alertsTouched = evalSummary.alertsCreated() + evalSummary.alertsUpdated() + evalSummary.alertsResolved();
 
         // 2. Deterministic correlation -> deduplicated incidents
         List<Incident> correlated = incidentCorrelation.correlateOpenAlerts(tenantId, "op-intel-scheduler");
-        incidentsTouched = correlated.size();
+        int incidentsTouched = correlated.size();
 
         // 3. Deterministic RCA for newly correlated or open/inconclusive incidents (idempotent on evidence hash)
+        int rcaEvaluated = 0;
         Set<UUID> rcaCandidateIncidents = new LinkedHashSet<>();
         for (Incident inc : correlated) {
             rcaCandidateIncidents.add(inc.incidentId());
@@ -382,7 +393,21 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             rcaEvaluated++;
         }
 
-        // 4. Verify live health summary quality & collector posture
+        return new FencedMutationCounts(policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated);
+    }
+
+    private PipelineCycleResult finalizeCycleOutsideLock(
+            UUID tenantId,
+            Instant now,
+            String leaseClaimId,
+            FencedMutationCounts counts
+    ) {
+        boolean partial = false;
+        String errorCode = null;
+        String finalStatus = "SUCCEEDED";
+        int reportsExecuted = 0;
+
+        // 4. Verify live health summary quality & collector posture outside DB row lock
         HealthSummaryDto health = healthQueries.summary(tenantId, null, null, null, null, null);
         if (!HealthQueryService.COVERAGE_FULL.equals(health.dataQuality().coverage())) {
             partial = true;
@@ -410,14 +435,15 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
         Instant finishedAt = Instant.now(clock);
         int updatedRows = pipelineRepo.completeCycle(
                 tenantId, leaseClaimId, finishedAt, finalStatus, errorCode,
-                policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated, reportsExecuted);
+                counts.policiesEvaluated(), counts.alertsTouched(), counts.incidentsTouched(),
+                counts.rcaEvaluated(), reportsExecuted);
         if (updatedRows == 0) {
             throw new DomainException("STALE_LEASE_LOST",
                     "Operational intelligence cycle lost lease before completion commit");
         }
         return new PipelineCycleResult(
-                tenantId, finalStatus, policiesEvaluated, alertsTouched,
-                incidentsTouched, rcaEvaluated, reportsExecuted, now);
+                tenantId, finalStatus, counts.policiesEvaluated(), counts.alertsTouched(),
+                counts.incidentsTouched(), counts.rcaEvaluated(), reportsExecuted, now);
     }
 
     public OperationalIntelligenceScheduleState getStatus(UUID tenantId) {

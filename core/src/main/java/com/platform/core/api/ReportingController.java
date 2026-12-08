@@ -89,8 +89,7 @@ public class ReportingController {
             @RequestHeader(value = "If-Match", required = false) String ifMatch,
             @RequestBody ReportDefinitionUpdateRequest req
     ) {
-        long expected = AlertPolicyController.parseExpectedVersion(
-                ifMatch, req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long expected = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         ReportDefinition def = reporting.updateDefinition(
                 tenantId, reportDefId, expected, req.name(), req.scope(), req.periodSpec(),
                 req.format(), req.brandingRef());
@@ -125,8 +124,7 @@ public class ReportingController {
             @RequestHeader(value = "If-Match", required = false) String ifMatch,
             @RequestBody ReportObligationUpdateRequest req
     ) {
-        long expected = AlertPolicyController.parseExpectedVersion(
-                ifMatch, req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long expected = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         ReportObligation ob = reporting.updateObligation(
                 tenantId, obligationId, expected, req.rrule(), req.timezone(), req.recipients(), req.delivery());
         return ResponseEntity.ok().eTag("\"" + ob.version() + "\"").body(toObDto(ob));
@@ -139,7 +137,7 @@ public class ReportingController {
             @RequestHeader(value = "If-Match", required = false) String ifMatch
     ) {
         ReportObligation ob = reporting.transitionObligation(
-                tenantId, obligationId, AlertPolicyController.parseExpectedVersion(ifMatch, 1L), "PAUSED");
+                tenantId, obligationId, AlertPolicyController.requireExpectedVersion(ifMatch, null), "PAUSED");
         return ResponseEntity.ok().eTag("\"" + ob.version() + "\"").body(toObDto(ob));
     }
 
@@ -150,7 +148,7 @@ public class ReportingController {
             @RequestHeader(value = "If-Match", required = false) String ifMatch
     ) {
         ReportObligation ob = reporting.transitionObligation(
-                tenantId, obligationId, AlertPolicyController.parseExpectedVersion(ifMatch, 1L), "ACTIVE");
+                tenantId, obligationId, AlertPolicyController.requireExpectedVersion(ifMatch, null), "ACTIVE");
         return ResponseEntity.ok().eTag("\"" + ob.version() + "\"").body(toObDto(ob));
     }
 
@@ -161,7 +159,7 @@ public class ReportingController {
             @RequestHeader(value = "If-Match", required = false) String ifMatch
     ) {
         ReportObligation ob = reporting.transitionObligation(
-                tenantId, obligationId, AlertPolicyController.parseExpectedVersion(ifMatch, 1L), "CANCELLED");
+                tenantId, obligationId, AlertPolicyController.requireExpectedVersion(ifMatch, null), "CANCELLED");
         return ResponseEntity.ok().eTag("\"" + ob.version() + "\"").body(toObDto(ob));
     }
 
@@ -230,8 +228,8 @@ public class ReportingController {
             @RequestHeader(value = "If-Match", required = false) String ifMatch,
             @RequestBody(required = false) ReportRunCancelRequest req
     ) {
-        long expected = AlertPolicyController.parseExpectedVersion(
-                ifMatch, req == null || req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long expected = AlertPolicyController.requireExpectedVersion(
+                ifMatch, req == null ? null : req.expectedVersion());
         ReportRun run = reporting.cancelRun(tenantId, runId, expected, req == null ? null : req.reason());
         return ResponseEntity.accepted().eTag("\"" + run.version() + "\"").body(toRunDto(run, null));
     }

@@ -91,7 +91,7 @@ public class MaintenanceWindowController {
             @PathVariable UUID windowId,
             @RequestHeader(value = "If-Match", required = false) String ifMatch
     ) {
-        long expected = AlertPolicyController.parseExpectedVersion(ifMatch, 1L);
+        long expected = AlertPolicyController.requireExpectedVersion(ifMatch, null);
         return toDto(lifecycle.transitionMaintenanceWindow(tenantId, windowId, expected, "CANCELLED"));
     }
 
@@ -101,7 +101,7 @@ public class MaintenanceWindowController {
             @PathVariable UUID windowId,
             @RequestHeader(value = "If-Match", required = false) String ifMatch
     ) {
-        long expected = AlertPolicyController.parseExpectedVersion(ifMatch, 1L);
+        long expected = AlertPolicyController.requireExpectedVersion(ifMatch, null);
         return toDto(lifecycle.transitionMaintenanceWindow(tenantId, windowId, expected, "ENDED"));
     }
 
@@ -112,8 +112,7 @@ public class MaintenanceWindowController {
             @RequestHeader(value = "If-Match", required = false) String ifMatch,
             @RequestBody MaintenanceUpdateRequest req
     ) {
-        long expected = AlertPolicyController.parseExpectedVersion(
-                ifMatch, req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long expected = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         Instant startsAt = req.startsAt() == null || req.startsAt().isBlank() ? null : parseTs(req.startsAt());
         Instant endsAt = req.endsAt() == null || req.endsAt().isBlank() ? null : parseTs(req.endsAt());
         MaintenanceWindow updated = lifecycle.updateMaintenanceWindow(

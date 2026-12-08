@@ -89,7 +89,7 @@ public class AlertPolicyController {
             @RequestHeader(value = "If-Match", required = false) String ifMatch,
             @RequestBody AlertPolicyVersionCreateRequest req
     ) {
-        long expected = parseExpectedVersion(ifMatch, req.expectedVersion());
+        long expected = requireExpectedVersion(ifMatch, req.expectedVersion() == 0 ? null : req.expectedVersion());
         AlertPolicyVersion v = policies.createVersion(tenantId, policyId, expected, req.definition());
         return ResponseEntity.status(201).body(toVersionDto(v));
     }
@@ -126,7 +126,7 @@ public class AlertPolicyController {
             @RequestBody AlertPolicyLifecycleRequest req,
             Authentication auth
     ) {
-        long expected = parseExpectedVersion(ifMatch, req.expectedVersion());
+        long expected = requireExpectedVersion(ifMatch, req.expectedVersion() == 0 ? null : req.expectedVersion());
         String actor = auth == null ? "system" : auth.getName();
         AlertPolicy updated = policies.advanceLifecycle(
                 tenantId, policyId, req.versionNo(), req.toState(), req.evidenceRef(), expected, actor);
@@ -191,19 +191,42 @@ public class AlertPolicyController {
         );
     }
 
-    static long parseExpectedVersion(String ifMatch, long fallbackVersion) {
+    static long requireExpectedVersion(String ifMatch, Long bodyExpectedVersion) {
+        Long headerVersion = null;
         if (ifMatch != null && !ifMatch.isBlank()) {
             String stripped = ifMatch.trim().replace("\"", "");
             if (stripped.startsWith("W/")) {
                 stripped = stripped.substring(2).replace("\"", "");
             }
+            if ("*".equals(stripped)) {
+                throw new DomainException("VALIDATION_FAILED", "If-Match wildcard is not permitted; provide an exact version");
+            }
             try {
-                return Long.parseLong(stripped);
+                headerVersion = Long.parseLong(stripped);
             } catch (NumberFormatException ex) {
-                throw new DomainException("VALIDATION_FAILED", "If-Match header must be a numeric version");
+                throw new DomainException("VALIDATION_FAILED", "If-Match header must be a positive numeric version");
+            }
+            if (headerVersion <= 0) {
+                throw new DomainException("VALIDATION_FAILED", "If-Match version must be positive");
             }
         }
-        return fallbackVersion;
+        if (bodyExpectedVersion != null && bodyExpectedVersion <= 0) {
+            throw new DomainException("VALIDATION_FAILED", "expectedVersion must be positive");
+        }
+        if (headerVersion != null && bodyExpectedVersion != null && !headerVersion.equals(bodyExpectedVersion)) {
+            throw new DomainException("VALIDATION_FAILED", "If-Match header disagrees with expectedVersion");
+        }
+        if (headerVersion != null) {
+            return headerVersion;
+        }
+        if (bodyExpectedVersion != null) {
+            return bodyExpectedVersion;
+        }
+        throw new DomainException("VALIDATION_FAILED", "If-Match header or positive expectedVersion is required");
+    }
+
+    static long parseExpectedVersion(String ifMatch, long fallbackVersion) {
+        return requireExpectedVersion(ifMatch, fallbackVersion > 0 ? fallbackVersion : null);
     }
 
     private static AlertPolicySummaryDto toSummary(AlertPolicy p) {

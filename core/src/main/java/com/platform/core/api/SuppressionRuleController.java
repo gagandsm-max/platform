@@ -96,7 +96,7 @@ public class SuppressionRuleController {
         tenants.requireExists(tenantId);
         SuppressionRule existing = repo.findByTenantAndId(tenantId, ruleId)
                 .orElseThrow(() -> new DomainException("SUPPRESSION_RULE_NOT_FOUND", "Suppression rule not found"));
-        long expected = AlertPolicyController.parseExpectedVersion(ifMatch, existing.version());
+        long expected = AlertPolicyController.requireExpectedVersion(ifMatch, null);
         int updated = repo.setEnabled(tenantId, ruleId, enabled, expected, Instant.now());
         if (updated == 0) {
             throw new DomainException("STALE_VERSION", "Suppression rule version mismatch");

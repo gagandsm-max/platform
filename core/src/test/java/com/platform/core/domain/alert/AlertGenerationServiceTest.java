@@ -124,7 +124,7 @@ class AlertGenerationServiceTest {
         verify(alertRepo).insertIfNoOpenConflict(any());
         verify(evidenceRepo).insert(any());
 
-        // 2. Repeated breach -> occurrenceCount increments to 2
+        // 2. Repeated breach with unchanged state/severity/confidence -> occurrenceCount increments to 2 without redundant evidence_ref insert
         when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, "policy:" + POLICY + "|entity:" + ENTITY))
                 .thenReturn(Optional.of(created));
         when(alertRepo.updateAlertWithExpectedVersion(any(), anyLong())).thenReturn(1);
@@ -135,6 +135,8 @@ class AlertGenerationServiceTest {
         );
         assertEquals(1, dupRes.alertsUpdated());
         assertEquals(2, dupRes.alerts().get(0).occurrenceCount());
+        assertEquals(created.evidenceRef(), dupRes.alerts().get(0).evidenceRef());
+        verify(evidenceRepo, org.mockito.Mockito.times(1)).insert(any());
 
         // 3. Recovery below clear threshold (<= 75) -> RESOLVED
         AlertCurrent twice = dupRes.alerts().get(0);
@@ -303,6 +305,39 @@ class AlertGenerationServiceTest {
                 Map.of(ENTITY, Map.of("cpu.utilization", new MetricSample("cpu.utilization", 95.0, null, 1, NOW, "%"))),
                 null, null, "system");
         assertEquals(0, res.alerts().get(0).overlayFlags().size());
+    }
+
+    @Test
+    void prefetchAndEvaluateWithPrefetchedSkipsClickHouseInsideTransaction() {
+        AlertPolicyDefinitionV1 def = cpuPolicyDef();
+        AlertPolicy active = new AlertPolicy(POLICY, TENANT, "cpu-high", "CPU", Map.of(), "ACTIVE", 1, 3L, NOW, NOW, "alice");
+        AlertPolicyVersion v1 = new AlertPolicyVersion(POLICY, TENANT, 1, def, "contract-cpu-v1",
+                new byte[]{1, 2}, "ACTIVE", "bt-1", "sh-1", NOW, "alice", NOW);
+        Entity e1 = new Entity(ENTITY, TENANT, "server", "app-01", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
+
+        when(policies.listPolicies(eq(TENANT), eq("ACTIVE"), anyInt(), anyLong())).thenReturn(List.of(active));
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(active));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(v1));
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1), 1, 500, 1, false));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), eq(List.of(ENTITY)), any(), eq(NOW)))
+                .thenReturn(new com.platform.core.domain.health.TelemetryEvidenceBatch(
+                        true,
+                        Map.of(ENTITY, new com.platform.core.domain.health.EntityTelemetrySnapshot(
+                                ENTITY, 1, NOW, 1, "agent-1", "AGENT",
+                                Map.of("cpu.utilization", 94.0), Map.of("cpu.utilization", 1), Map.of()))));
+        when(collectorPort.assessEntities(eq(TENANT), eq(List.of(ENTITY)), eq(NOW)))
+                .thenReturn(Map.of(ENTITY, new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "agent-1", NOW)));
+        when(policies.loadEvalState(TENANT, POLICY, ENTITY)).thenReturn(EvalStateSnapshot.initial());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, "policy:" + POLICY + "|entity:" + ENTITY))
+                .thenReturn(Optional.empty());
+        when(alertRepo.insertIfNoOpenConflict(any())).thenReturn(true);
+        when(eventRepo.nextSeqForAlert(eq(TENANT), any())).thenReturn(1L);
+
+        var prefetched = generationService.prefetchTenantTelemetry(TENANT, NOW, 50, false);
+        var summary = generationService.evaluateTenantPoliciesWithPrefetched(TENANT, NOW, "scheduler", 50, false, prefetched);
+        assertEquals(1, summary.alertsCreated());
+        verify(telemetryPort, org.mockito.Mockito.times(1)).readLatestForEntities(eq(TENANT), eq(List.of(ENTITY)), any(), eq(NOW));
     }
 
     private static AlertPolicyDefinitionV1 cpuPolicyDef() {
