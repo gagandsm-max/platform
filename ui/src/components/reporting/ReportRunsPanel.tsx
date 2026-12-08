@@ -14,6 +14,7 @@ import {
   isTerminalRunState,
   listReportRuns,
   pollReportRun,
+  revokeReportArtifact,
   startReportRun,
   type BareListPage,
   type ReportDefinitionRecord,
@@ -65,6 +66,7 @@ export const ReportRunsPanel: React.FC<ReportRunsPanelProps> = ({ session, tenan
   const [detailLoading, setDetailLoading] = useState(false);
   const [cancelling, setCancelling] = useState<ReportRunRecord | null>(null);
   const [cancelReason, setCancelReason] = useState('');
+  const [revoking, setRevoking] = useState<ReportRunRecord | null>(null);
   const [downloading, setDownloading] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [focusOutcome, setFocusOutcome] = useState(0);
@@ -118,8 +120,8 @@ export const ReportRunsPanel: React.FC<ReportRunsPanelProps> = ({ session, tenan
     if (focusDetail > 0) detailHeadingRef.current?.focus();
   }, [focusDetail]);
   useEffect(() => {
-    if (cancelling) confirmHeadingRef.current?.focus();
-  }, [cancelling]);
+    if (cancelling || revoking) confirmHeadingRef.current?.focus();
+  }, [cancelling, revoking]);
 
   const trackedRunId = tracked?.run.runId ?? null;
   const shouldPoll = tracked !== null && tracked.polling && !isTerminalRunState(tracked.run.state);
@@ -180,6 +182,7 @@ export const ReportRunsPanel: React.FC<ReportRunsPanelProps> = ({ session, tenan
     selectedIdRef.current = null;
     setTracked(null);
     setCancelling(null);
+    setRevoking(null);
     returnFocus.current?.focus();
   };
 
@@ -256,6 +259,35 @@ export const ReportRunsPanel: React.FC<ReportRunsPanelProps> = ({ session, tenan
   const cancelConfirm = () => {
     setCancelling(null);
     setCancelReason('');
+    returnFocus.current?.focus();
+  };
+
+  const confirmRevoke = async () => {
+    if (!revoking || busy) return;
+    const target = revoking;
+    setBusy(true);
+    const result = await revokeReportArtifact(session, tenantId, target.runId);
+    setBusy(false);
+    setRevoking(null);
+    if (result.kind === 'ok') {
+      const fresh = await getReportRun(session, tenantId, target.runId);
+      if (!isCoreFailure(fresh) && selectedIdRef.current === target.runId) track(fresh.value);
+      setListKey((k) => k + 1);
+      say({
+        tone: 'success',
+        title: 'Report file revoked',
+        message: 'The stored file was revoked. Further downloads for this run will fail until you run the report again.',
+        technical: `run ${target.runId}`,
+        testId: 'reporting-revoke-outcome',
+      });
+      return;
+    }
+    const copy = reportingFailure(result, 'revoke-artifact');
+    say({ tone: 'error', title: copy.title, message: copy.message, technical: technicalSummary(result), testId: 'reporting-revoke-outcome' });
+  };
+
+  const cancelRevoke = () => {
+    setRevoking(null);
     returnFocus.current?.focus();
   };
 
@@ -354,11 +386,28 @@ export const ReportRunsPanel: React.FC<ReportRunsPanelProps> = ({ session, tenan
         </section>
       ) : null}
 
+      {revoking ? (
+        <section className="provisioning__panel provisioning__panel--warning" role="region"
+          aria-labelledby="reporting-run-revoke-heading" aria-describedby="reporting-run-revoke-message" data-testid="reporting-revoke-confirm"
+          onKeyDown={(event) => { if (event.key === 'Escape') cancelRevoke(); }}>
+          <h3 id="reporting-run-revoke-heading" ref={confirmHeadingRef} tabIndex={-1}>Revoke the stored file for “{nameOf(revoking.reportDefId)}”?</h3>
+          <p id="reporting-run-revoke-message">
+            Requires manage-reports permission. After revoke, downloads for this run fail with an expired/revoked response until you run the report again. The run record remains.
+          </p>
+          <div className="provisioning__actions">
+            <button type="button" className="button button--primary" disabled={busy} onClick={() => void confirmRevoke()}>
+              {busy ? 'Revoking…' : 'Confirm revoke'}
+            </button>
+            <button type="button" className="button button--secondary" onClick={cancelRevoke}>Keep file</button>
+          </div>
+        </section>
+      ) : null}
+
       {detailLoading ? <p className="provisioning__hint" role="status">Loading run…</p> : null}
 
       {run ? (
         <section className="provisioning__panel" aria-labelledby="reporting-run-detail-heading" data-testid="reporting-run-detail" data-run-state={run.state}
-          onKeyDown={(event) => { if (event.key === 'Escape' && !cancelling) closeDetail(); }}>
+          onKeyDown={(event) => { if (event.key === 'Escape' && !cancelling && !revoking) closeDetail(); }}>
           <h3 id="reporting-run-detail-heading" ref={detailHeadingRef} tabIndex={-1}>
             {nameOf(run.reportDefId)}: {runStateLabel(run.state)}
           </h3>
@@ -411,6 +460,14 @@ export const ReportRunsPanel: React.FC<ReportRunsPanelProps> = ({ session, tenan
                 {downloading === run.runId ? 'Downloading…' : `Download ${run.artifact?.format ?? 'file'}`}
               </button>
             ) : null}
+            {run.artifact?.state === 'AVAILABLE' ? (
+              <button type="button" className="button button--secondary" data-testid="reporting-revoke" onClick={(event) => {
+                returnFocus.current = event.currentTarget;
+                setOutcome(null);
+                setCancelling(null);
+                setRevoking(run);
+              }}>Revoke file…</button>
+            ) : null}
             {tracked?.capReached || tracked?.pollFailure ? (
               <button type="button" className="button button--secondary"
                 onClick={() => setTracked((current) => (current ? { ...current, polling: true, capReached: false, pollFailure: null } : current))}>
@@ -421,6 +478,7 @@ export const ReportRunsPanel: React.FC<ReportRunsPanelProps> = ({ session, tenan
               <button type="button" className="button button--secondary" onClick={(event) => {
                 returnFocus.current = event.currentTarget;
                 setOutcome(null);
+                setRevoking(null);
                 setCancelling(run);
               }}>Cancel run</button>
             ) : null}

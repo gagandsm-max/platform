@@ -122,3 +122,18 @@ test('revokeReportArtifact posts artifact:revoke and treats 200 as ok', async ()
   assert.match(path, /\/artifact:revoke$/);
   assert.equal(result.kind, 'ok');
 });
+
+test('PARTIAL cycle status is distinct from SUCCEEDED in the parsed result', () => {
+  const cycle = parsePipelineCycleResult({
+    tenantId: T,
+    status: 'PARTIAL',
+    policiesEvaluated: 1,
+    alertsTouched: 0,
+    incidentsTouched: 0,
+    rcaEvaluated: 0,
+    reportsExecuted: 0,
+    completedAt: '2026-12-08T06:00:00Z',
+  }, T);
+  assert.equal(cycle.status, 'PARTIAL');
+  assert.notEqual(cycle.status, 'SUCCEEDED');
+});

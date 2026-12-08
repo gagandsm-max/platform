@@ -347,5 +347,44 @@ export default ({ assert, open, waitFor, evaluate, text, clickText, fill, pressK
       assert.match(await evaluate('document.querySelector("[data-testid=oi-status-panel]").innerText'), /disabled while a lease is held/i);
       await shot('reporting-14-pipeline-lease');
     }],
+
+    ['[reporting] pipeline PARTIAL cycle is not celebrated as unqualified success', async () => {
+      await openReports('oipartial');
+      await waitWorkflow();
+      await clickText('[role=tab]', 'Pipeline status');
+      await waitFor('document.querySelector("[data-testid=oi-status-panel]")', 'pipeline panel');
+      await clickText('button', 'Run evaluation now');
+      await clickText('button', 'Confirm run');
+      await waitFor('document.querySelector("[data-testid=oi-outcome]")', 'partial outcome');
+      const outcome = await evaluate('document.querySelector("[data-testid=oi-outcome]").innerText');
+      assert.match(outcome, /partial/i);
+      assert.match(outcome, /not an unqualified success/i);
+      assert.equal(
+        await evaluate('document.querySelector("[data-testid=oi-outcome]").classList.contains("provisioning__outcome--error")'),
+        true,
+      );
+      await shot('reporting-15-pipeline-partial');
+    }],
+
+    ['[reporting] revoke stored artifact then download reports expired and saves nothing', async () => {
+      await openReports();
+      await waitWorkflow();
+      await openRunsTab();
+      await clickText('.provisioning__row-link', 'Weekly availability (fixture)');
+      await waitFor('document.querySelector("[data-testid=reporting-revoke]")', 'revoke control');
+      await clickText('button', 'Revoke file…');
+      await waitFor('document.activeElement?.id === "reporting-run-revoke-heading"', 'revoke confirm focused');
+      await pressKey('Escape', 27);
+      await waitFor('document.activeElement?.dataset?.testid === "reporting-revoke"', 'focus back on revoke');
+      await clickText('button', 'Revoke file…');
+      await clickText('button', 'Confirm revoke');
+      await waitFor('document.querySelector("[data-testid=reporting-revoke-outcome]")', 'revoke outcome');
+      assert.match(await evaluate('document.querySelector("[data-testid=reporting-revoke-outcome]").innerText'), /revoked/i);
+      await clickText('button', 'Download');
+      await waitFor('document.querySelector("[data-testid=reporting-download-outcome]")', 'download after revoke');
+      assert.match(await evaluate('document.querySelector("[data-testid=reporting-download-outcome]").innerText'), /expired|no longer available/i);
+      assert.equal(await evaluate('(window.__saves || []).length'), 0);
+      await shot('reporting-16-artifact-revoke');
+    }],
   ];
 };

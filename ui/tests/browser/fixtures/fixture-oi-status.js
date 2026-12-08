@@ -45,9 +45,10 @@
           headers: { 'content-type': 'application/json' },
         });
       }
+      const cycleStatus = ctx.mode === 'oipartial' ? 'PARTIAL' : 'SUCCEEDED';
       const result = {
         tenantId: ctx.T,
-        status: 'SUCCEEDED',
+        status: cycleStatus,
         policiesEvaluated: 2,
         alertsTouched: 1,
         incidentsTouched: 1,
@@ -57,7 +58,7 @@
       };
       status = {
         ...status,
-        lastStatus: 'SUCCEEDED',
+        lastStatus: cycleStatus,
         lastRunAt: ctx.now,
         lastErrorCode: '',
         policiesEvaluated: result.policiesEvaluated,

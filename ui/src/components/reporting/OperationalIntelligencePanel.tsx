@@ -13,6 +13,28 @@ import {
   type PipelineCycleResult,
 } from '../../platform/operational-intelligence-client';
 import { reportingFailure } from '../../platform/reporting-vm';
+import type { CustomerFailure } from '../../platform/provisioning-vm';
+
+/** OI run-now is policy.manage, not reports.run — do not reuse reporting run copy. */
+function oiRunFailure(failure: CoreFailure): CustomerFailure {
+  if (failure.kind === 'forbidden') {
+    return {
+      state: 'permission-restricted',
+      title: 'Permission needed',
+      message: 'Your role does not allow you to manage alert policy evaluation (policy.manage). Nothing was started.',
+      action: 'none',
+    };
+  }
+  if (failure.kind === 'not-found') {
+    return {
+      state: 'not-found',
+      title: 'Not available',
+      message: 'Your Core did not accept this run. Operational intelligence may not be enabled for your browser session, or your role may not allow policy.manage. Nothing was started.',
+      action: 'reload',
+    };
+  }
+  return reportingFailure(failure, 'read');
+}
 
 interface OperationalIntelligencePanelProps {
   session: MonitoringSession;
@@ -112,7 +134,7 @@ export const OperationalIntelligencePanel: React.FC<OperationalIntelligencePanel
         reload();
         return;
       }
-      const copy = reportingFailure(result, 'start-run');
+      const copy = oiRunFailure(result);
       setOutcome({
         tone: 'error',
         title: copy.title,
@@ -122,10 +144,11 @@ export const OperationalIntelligencePanel: React.FC<OperationalIntelligencePanel
       return;
     }
     const cycle: PipelineCycleResult = result.value;
+    const partial = cycle.status === 'PARTIAL';
     setOutcome({
-      tone: 'success',
-      title: `Cycle ${cycle.status.toLowerCase()}`,
-      message: `Policies evaluated ${cycle.policiesEvaluated}, alerts touched ${cycle.alertsTouched}, incidents ${cycle.incidentsTouched}, analyses ${cycle.rcaEvaluated}, reports ${cycle.reportsExecuted}. Completed at ${formatWhen(cycle.completedAt)}.`,
+      tone: partial ? 'error' : 'success',
+      title: partial ? 'Cycle completed with partial results' : `Cycle ${cycle.status.toLowerCase()}`,
+      message: `Policies evaluated ${cycle.policiesEvaluated}, alerts touched ${cycle.alertsTouched}, incidents ${cycle.incidentsTouched}, analyses ${cycle.rcaEvaluated}, reports ${cycle.reportsExecuted}. Completed at ${formatWhen(cycle.completedAt)}.${partial ? ' Partial means some pipeline steps did not fully evaluate; it is not an unqualified success.' : ''}`,
       technical: null,
     });
     reload();

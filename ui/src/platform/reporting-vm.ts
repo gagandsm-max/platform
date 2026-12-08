@@ -236,7 +236,8 @@ export type ReportingAction =
   | 'update-schedule'
   | ObligationTransition
   | 'start-run'
-  | 'cancel-run';
+  | 'cancel-run'
+  | 'revoke-artifact';
 
 const ACTION_PERMISSION: Readonly<Record<ReportingAction, string>> = {
   read: 'view reports',
@@ -249,6 +250,7 @@ const ACTION_PERMISSION: Readonly<Record<ReportingAction, string>> = {
   cancel: 'manage reports',
   'start-run': 'run reports',
   'cancel-run': 'run reports',
+  'revoke-artifact': 'manage reports',
 };
 
 export function reportingFailure(failure: CoreFailure, action: ReportingAction): CustomerFailure {
