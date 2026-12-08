@@ -147,7 +147,16 @@
     }
     if (p === TR + '/maintenance-windows:preview' && method === 'POST') {
       const kind = body && body.scope ? body.scope.scopeKind : 'TENANT';
-      return json({ affectedCount: kind === 'TENANT' ? 3 : kind === 'ENTITY' && E.includes(body.scope.scopeId) ? 1 : 0 });
+      const scopeId = body && body.scope ? body.scope.scopeId : null;
+      return json({
+        affectedCount: kind === 'TENANT'
+          ? 3
+          : kind === 'ENTITY' && E.includes(scopeId)
+            ? 1
+            : kind === 'SITE' && scopeId === '018f0e0a-0000-7000-8000-0000000000c8'
+              ? 1
+              : 0,
+      });
     }
     const mw = /\/maintenance-windows\/([0-9a-f-]{36}):(cancel|end-early)$/.exec(p);
     if (mw && method === 'POST') {
