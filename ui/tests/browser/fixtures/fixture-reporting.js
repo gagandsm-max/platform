@@ -137,6 +137,17 @@
       if (!pending) state.artifacts[NEW_RUN] = { format: def.format, bytes: def.format === 'CSV' ? CSV : PDF };
       return reply(ctx, await withArtifact(run), 202, etag(1));
     }
+    const revokeMatch = /^\/report-runs\/([0-9a-f-]{36})\/artifact:revoke$/.exec(rest);
+    if (revokeMatch && method === 'POST') {
+      log.post.push({ path: rest });
+      const run = state.runs.find((r) => r.runId === revokeMatch[1]);
+      if (!run) return err(ctx, 404, 'REPORT_NOT_FOUND');
+      const a = state.artifacts[run.runId];
+      if (!a) return err(ctx, 404, 'REPORT_NOT_FOUND');
+      delete state.artifacts[run.runId];
+      run.version += 1;
+      return reply(ctx, { revoked: true, runId: run.runId }, 200, etag(run.version));
+    }
     const runMatch = /^\/report-runs\/([0-9a-f-]{36})(:cancel|\/artifact)?$/.exec(rest);
     if (runMatch) {
       const run = state.runs.find((r) => r.runId === runMatch[1]);
@@ -145,7 +156,7 @@
         log.artifact += 1;
         if (ctx.mode === 'expired') return err(ctx, 410, 'ARTIFACT_EXPIRED');
         const a = state.artifacts[run.runId];
-        if (!a) return err(ctx, 404, 'REPORT_NOT_FOUND');
+        if (!a) return err(ctx, 410, 'ARTIFACT_EXPIRED');
         const sum = ctx.mode === 'badsum' ? '0'.repeat(64) : await hex(a.bytes);
         const csv = a.format === 'CSV';
         return new Response(a.bytes, {

@@ -177,7 +177,11 @@ export function reportRunsPath(tenantId: string): string {
   return `${tenantRoot(tenantId)}/report-runs`;
 }
 
-export function reportRunPath(tenantId: string, runId: string, suffix: '' | ':cancel' | '/artifact' = ''): string {
+export function reportRunPath(
+  tenantId: string,
+  runId: string,
+  suffix: '' | ':cancel' | '/artifact' | '/artifact:revoke' = '',
+): string {
   requireUuid('runId', runId);
   return `${reportRunsPath(tenantId)}/${encodeURIComponent(runId)}${suffix}`;
 }
@@ -846,6 +850,29 @@ export async function sha256Hex(bytes: ArrayBuffer): Promise<string | null> {
  * Reads the artifact through the session transport. Bytes are returned only after the checksum
  * (X-Content-SHA256, else the run's artifact.sha256) matches; a mismatch returns no bytes.
  */
+/**
+ * Revokes a stored artifact (reports.manage). Subsequent downloads return 410 ARTIFACT_EXPIRED.
+ * AG 1c33f20d: POST /report-runs/{runId}/artifact:revoke
+ */
+export async function revokeReportArtifact(
+  session: CoreApiSession,
+  tenantId: string,
+  runId: string,
+  signal?: AbortSignal,
+): Promise<{ readonly kind: 'ok' } | CoreFailure> {
+  if (!isUuid(tenantId) || !isUuid(runId)) return invalidInput(['tenantId and runId must be canonical UUIDs']);
+  const outcome = await readParsed(
+    session,
+    reportRunPath(tenantId, runId, '/artifact:revoke'),
+    jsonMutationInit('POST', undefined, {}, signal),
+    200,
+    STALE_CODES,
+    () => null,
+  );
+  if (outcome.state !== 'ok') return outcome.failure;
+  return { kind: 'ok' };
+}
+
 export async function downloadReportArtifact(
   session: CoreApiSession,
   tenantId: string,

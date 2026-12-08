@@ -2153,6 +2153,26 @@ kbd {
   margin: 0;
 }
 
+/* Operational intelligence pipeline status (Reports > Pipeline status) */
+.oi-status__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: 0.75rem 1.25rem;
+  margin: 1rem 0 1.25rem;
+}
+.oi-status__grid > div {
+  min-width: 0;
+}
+.oi-status__grid dt {
+  font-size: 0.85rem;
+  color: var(--text-soft);
+  margin: 0;
+}
+.oi-status__grid dd {
+  margin: 0.15rem 0 0;
+  overflow-wrap: anywhere;
+}
+
 /* Operational reporting (shares the provisioning workflow styles) */
 .reporting .provisioning__choice {
   display: flex;

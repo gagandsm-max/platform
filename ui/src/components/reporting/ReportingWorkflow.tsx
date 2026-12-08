@@ -14,6 +14,7 @@ import {
   type ReportDefinitionRecord,
 } from '../../platform/reporting-client';
 import { reportingFailure } from '../../platform/reporting-vm';
+import { OperationalIntelligencePanel } from './OperationalIntelligencePanel';
 import { ReportDefinitionsPanel } from './ReportDefinitionsPanel';
 import { ReportRunsPanel } from './ReportRunsPanel';
 import { ReportSchedulesPanel } from './ReportSchedulesPanel';
@@ -22,6 +23,7 @@ const TABS = [
   { id: 'reports', label: 'Reports' },
   { id: 'runs', label: 'Runs and downloads' },
   { id: 'schedules', label: 'Schedules' },
+  { id: 'pipeline', label: 'Pipeline status' },
 ] as const;
 type TabId = (typeof TABS)[number]['id'];
 
@@ -210,7 +212,10 @@ export const ReportingWorkflow: React.FC<ReportingWorkflowProps> = ({ session })
                   runRequest={runRequest}
                 />
               )
-                : <ReportSchedulesPanel session={session} tenantId={tenantId} definitions={defs.page?.items ?? []} />}
+                : tab.id === 'schedules' ? (
+                  <ReportSchedulesPanel session={session} tenantId={tenantId} definitions={defs.page?.items ?? []} />
+                )
+                  : <OperationalIntelligencePanel session={session} tenantId={tenantId} />}
         </div>
       ))}
     </div>

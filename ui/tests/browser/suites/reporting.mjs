@@ -1,5 +1,5 @@
 // [reporting] PDF/CSV operational reporting against the controlled reporting fixture.
-const SHIMS = 'fixture-data,fixture-reporting,fixture-session';
+const SHIMS = 'fixture-data,fixture-reporting,fixture-oi-status,fixture-session';
 const T = '018f0e0a-0000-7000-8000-0000000000a1';
 const R1 = '018f0e0a-0000-7000-8000-000000000101';
 const NEW_RUN = '018f0e0a-0000-7000-8000-000000000199';
@@ -301,6 +301,51 @@ export default ({ assert, open, waitFor, evaluate, text, clickText, fill, pressK
         }
         await shot(`reporting-11-run-detail-${theme}`);
       }
+    }],
+
+    ['[reporting] pipeline status shows idle counters and runs a lease-fenced cycle', async () => {
+      await openReports();
+      await waitWorkflow();
+      await clickText('[role=tab]', 'Pipeline status');
+      await waitFor('document.querySelector("[data-testid=oi-status-panel]")', 'pipeline panel');
+      assert.match(await evaluate('document.querySelector("[data-testid=oi-last-status]").innerText'), /Idle/);
+      assert.match(await evaluate('document.querySelector("[data-testid=oi-lease]").innerText'), /Free/);
+      assert.match(await text(), /not success/i);
+      await clickText('button', 'Run evaluation now');
+      await waitFor('document.activeElement?.id === "oi-run-confirm-heading"', 'confirm focused');
+      await pressKey('Escape', 27);
+      await waitFor('document.activeElement?.textContent === "Run evaluation now"', 'focus back');
+      await clickText('button', 'Run evaluation now');
+      await clickText('button', 'Confirm run');
+      await waitFor('document.querySelector("[data-testid=oi-outcome]")', 'cycle outcome');
+      assert.match(await evaluate('document.querySelector("[data-testid=oi-outcome]").innerText'), /succeeded|policies evaluated 2/i);
+      assert.match(await evaluate('document.querySelector("[data-testid=oi-last-status]").innerText'), /succeeded/i);
+      const runs = await evaluate('JSON.stringify(window.__oiCalls?.runs || [])');
+      assert.match(runs, /bypass.:true/);
+      await shot('reporting-12-pipeline-status');
+    }],
+
+    ['[reporting] pipeline status 404 shows unavailable without inventing counters', async () => {
+      await openReports('oi404');
+      await waitWorkflow();
+      await clickText('[role=tab]', 'Pipeline status');
+      await waitFor('document.querySelector("[data-testid=oi-status-unavailable]")', 'unavailable');
+      assert.doesNotMatch(await text(), /Policies evaluated\s+[1-9]/);
+      await shot('reporting-13-pipeline-unavailable');
+    }],
+
+    ['[reporting] pipeline run while lease held reports nothing started', async () => {
+      await openReports('oilease');
+      await waitWorkflow();
+      await clickText('[role=tab]', 'Pipeline status');
+      await waitFor('document.querySelector("[data-testid=oi-status-panel]")', 'pipeline panel');
+      assert.match(await evaluate('document.querySelector("[data-testid=oi-lease]").innerText'), /Held/);
+      assert.equal(
+        await evaluate('document.querySelector("[data-testid=oi-status-panel] button.button--primary")?.disabled === true'),
+        true,
+      );
+      assert.match(await evaluate('document.querySelector("[data-testid=oi-status-panel]").innerText'), /disabled while a lease is held/i);
+      await shot('reporting-14-pipeline-lease');
     }],
   ];
 };
