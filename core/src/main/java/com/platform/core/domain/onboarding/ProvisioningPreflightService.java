@@ -44,8 +44,12 @@ public class ProvisioningPreflightService {
         ProvisioningAuthority.Reservation reservation=null;
         if(authority==null)blockers.add("PROVISIONING_AUTHORITY_UNAVAILABLE");
         else {
-            reservation=authority.inspect(candidate,input.selection());
-            blockers.addAll(validateReservation(candidate,input.selection(),reservation,Instant.now()));
+            try {
+                reservation=authority.inspect(candidate,input.selection());
+                blockers.addAll(validateReservation(candidate,input.selection(),reservation,Instant.now()));
+            } catch(ProvisioningAuthority.Blocked unavailable) {
+                unavailable.requirements().forEach(required->blockers.add("PREFLIGHT_"+required.name()+"_UNVERIFIED"));
+            }
         }
         UUID request=UUID.randomUUID();
         if(blockers.isEmpty()) {
