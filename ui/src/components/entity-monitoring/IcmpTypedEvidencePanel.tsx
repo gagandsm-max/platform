@@ -46,13 +46,19 @@ export const IcmpTypedEvidencePanel: React.FC<IcmpTypedEvidencePanelProps> = ({
       setState({ kind: 'idle' });
       return undefined;
     }
+    // Prefer the metric draft window when it is a valid <=24h range; otherwise use last hour.
+    const fromMs = Date.parse(from);
+    const toMs = Date.parse(to);
+    const windowOk = Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs < toMs && (toMs - fromMs) <= 24 * 60 * 60 * 1000;
+    const queryFrom = windowOk ? from : new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const queryTo = windowOk ? to : new Date().toISOString();
     const controller = new AbortController();
     setState({ kind: 'loading' });
     getTypedEvidence(
       session,
       tenantId,
       entityId,
-      { family: 'ICMP', from, to, limit: 50 },
+      { family: 'ICMP', from: queryFrom, to: queryTo, limit: 50 },
       controller.signal,
     ).then((result) => {
       if (controller.signal.aborted) return;
