@@ -20,7 +20,16 @@
   const SITE = '018f0e0a-0000-7000-8000-0000000000c8';
   const ENTITY_PROV = '018f0e0a-0000-7000-8000-0000000000e8';
   const sites = [{ siteId: SITE, tenantId: T, parentSiteId: null, name: 'Lab rack 4 (fixture)', description: null, timezone: 'UTC', createdAt: now, updatedAt: now }];
-  const sensors = [{ sensorId: 'fixture-sensor-1', tenantId: T, siteId: SITE, role: 'NETWORK', status: 'ACTIVE', capabilityState: 'NOT_REPORTED' }];
+  const sensors = [{
+    sensorId: 'fixture-sensor-1',
+    tenantId: T,
+    siteId: SITE,
+    role: 'NETWORK',
+    status: 'ACTIVE',
+    capabilityState: 'NOT_REPORTED',
+    roleCapabilities: ['DISCOVERY', 'FLOW', 'GNMI', 'ICMP', 'NETCONF', 'REST', 'SNMP', 'SNMP_TRAP', 'SSH', 'SYSLOG'],
+    executionCapabilityVerified: false,
+  }];
   const candidates = [
     { candidateId: '018f0e0a-0000-7000-8000-0000000000b1', discoveredName: 'edge-sw-9 (fixture)', lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'NONE', revision: 1 },
     { candidateId: '018f0e0a-0000-7000-8000-0000000000b2', discoveredName: 'branch-fw-2 (fixture)', lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'HOSTNAME_COLLISION', revision: 3 },
@@ -81,6 +90,8 @@
     const siteMatch = sites.find((s) => p === `${TR}/sites/${s.siteId}`);
     if (siteMatch) return json(siteMatch);
     if (p === `${TR}/sensors`) return page(sensors, url);
+    const sensorMatch = sensors.find((s) => p === `${TR}/sensors/${s.sensorId}`);
+    if (sensorMatch) return json(sensorMatch);
     const candidate = candidates.find((c) => p === `${TR}/onboarding/candidates/${c.candidateId}`);
     if (candidate) return new Response(JSON.stringify(candidate), { status: 200, headers: { 'content-type': 'application/json', etag: `"${candidate.revision}"` } });
     if (p === `${TR}/discovery/requests` && method === 'POST') {

@@ -1,8 +1,9 @@
 /**
  * Operational Intelligence pipeline status and governed run-now
- * (AG 1c33f20d OperationalIntelligenceController).
+ * (AG / Codex OperationalIntelligenceController).
  * Permissions: health.read (status), policy.manage (run).
- * Browser gateway allowlist is Codex-owned; concealed 404 → unavailable.
+ * Browser allowlist on Codex successor d94ccb9f: GET …/operational-intelligence/status
+ * and POST …/operational-intelligence:run (CSRF). Concealed 404 on older tips → unavailable.
  */
 
 import { isUuid } from './metric-observations.js';

@@ -127,6 +127,10 @@
         role: index === 0 ? 'NETWORK' : 'INFRASTRUCTURE',
         status: 'ACTIVE',
         capabilityState: 'NOT_REPORTED',
+        roleCapabilities: index === 0
+          ? ['DISCOVERY', 'FLOW', 'GNMI', 'ICMP', 'NETCONF', 'REST', 'SNMP', 'SNMP_TRAP', 'SSH', 'SYSLOG']
+          : ['AGENT_INGRESS', 'DATABASE', 'INFRA', 'KUBERNETES', 'OTEL', 'REDFISH', 'REST', 'SSH', 'VMWARE', 'WINRM'],
+        executionCapabilityVerified: false,
       }));
       if (mode === 'ma-sensors-404') return err(json, 'RESOURCE_NOT_FOUND', 'Resource not found', 404);
       if (mode === 'ma-sensors-empty') {
@@ -144,8 +148,12 @@
       return json({
         state: 'CORE_LEASE_REQUIRED',
         provider: 'POSTGRESQL',
+        observedAt: '2026-12-08T06:50:28.740716Z',
         unexpiredLeaseRecords: 0,
         unresolvedPriorExecutionCustody: 0,
+        heldLeaseRecords: [],
+        heldLeaseRecordsTruncated: false,
+        executionOutcome: 'NOT_ESTABLISHED_BY_LEASE_RECORDS',
         executionAdmissionAuthorized: false,
       });
     }
