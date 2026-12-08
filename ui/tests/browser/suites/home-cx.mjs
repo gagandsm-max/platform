@@ -169,6 +169,17 @@ export default (h) => {
       await shot('home-cx-03-reports-landing');
     }],
 
+    ['[home-cx] Operational intelligence journey deep-links /reports?tab=pipeline', async () => {
+      await open({ ...FIXTURE, route: '/' });
+      await waitFor('document.querySelector("[data-testid=home-journey-operational-intelligence]")', 'OI CTA');
+      await clickText('[data-testid=home-journey-operational-intelligence]', 'Open pipeline status');
+      await waitFor('location.pathname === "/reports"', 'reports path');
+      await waitFor('location.search.includes("tab=pipeline")', 'pipeline query');
+      await waitFor('document.querySelector("#reporting-tab-pipeline[aria-selected=\\"true\\"]")', 'pipeline tab selected');
+      await waitFor('document.querySelector("[data-testid=oi-status-panel], [data-testid=oi-status-unavailable], [data-testid=reporting-unavailable]")', 'OI or reporting surface');
+      await shot('home-cx-03b-oi-pipeline');
+    }],
+
     ['[home-cx] Device inventory journey reaches ICMP typed-evidence NO_DATA without device-down', async () => {
       await open({ ...FIXTURE, route: '/' });
       await waitFor('document.querySelector("[data-testid=home-journey-device-inventory]")', 'inventory CTA');
