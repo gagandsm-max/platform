@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { CoreApiSession } from '../../platform/core-api-http';
+import type { CoreApiSession, CoreFailure } from '../../platform/core-api-http';
 import {
   CADENCE_MODES,
   COMPARISON_OPERATORS,
@@ -33,7 +33,11 @@ import {
   type PolicyFormDraft,
   type PolicyFormField,
 } from '../../platform/alert-policy-vm';
+import { fetchEntityPage } from '../../platform/entity-monitoring-client';
+import type { EntityRecord } from '../../platform/entity-monitoring';
+import { MetricObservationClientError } from '../../platform/metric-observations';
 import { technicalSummary } from '../../platform/provisioning-vm';
+import { listSites, type SiteRecord } from '../../platform/sites-client';
 import { OutcomeNotice } from '../provisioning/ProvisioningStatus';
 
 export type PolicyFormMode =
@@ -72,6 +76,16 @@ export const AlertPolicyForm: React.FC<AlertPolicyFormProps> = ({ session, tenan
   const [issues, setIssues] = useState<Issues>({});
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sites, setSites] = useState<{
+    loading: boolean;
+    failure: CoreFailure | null;
+    items: readonly SiteRecord[] | null;
+  }>({ loading: false, failure: null, items: null });
+  const [entities, setEntities] = useState<{
+    loading: boolean;
+    failed: boolean;
+    items: readonly EntityRecord[] | null;
+  }>({ loading: false, failed: false, items: null });
   const headingRef = useRef<HTMLHeadingElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const noticeRef = useRef<HTMLDivElement>(null);
@@ -84,6 +98,42 @@ export const AlertPolicyForm: React.FC<AlertPolicyFormProps> = ({ session, tenan
   useEffect(() => {
     if (focusNotice > 0) noticeRef.current?.focus();
   }, [focusNotice]);
+
+  useEffect(() => {
+    if (draft.scopeKind !== 'SITE') {
+      setSites({ loading: false, failure: null, items: null });
+      return undefined;
+    }
+    const controller = new AbortController();
+    setSites({ loading: true, failure: null, items: null });
+    void listSites(session, tenantId, { page: 1, limit: 50 }, controller.signal).then((next) => {
+      if (controller.signal.aborted) return;
+      setSites(next.kind === 'ok'
+        ? { loading: false, failure: null, items: next.page.items }
+        : { loading: false, failure: next, items: null });
+    });
+    return () => controller.abort();
+  }, [session, tenantId, draft.scopeKind]);
+
+  useEffect(() => {
+    if (draft.scopeKind !== 'ENTITY') {
+      setEntities({ loading: false, failed: false, items: null });
+      return undefined;
+    }
+    const controller = new AbortController();
+    setEntities({ loading: true, failed: false, items: null });
+    void fetchEntityPage(session, tenantId, 1, 50, controller.signal)
+      .then((next) => {
+        if (controller.signal.aborted) return;
+        setEntities({ loading: false, failed: false, items: next.page.items });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        const failed = !(error instanceof MetricObservationClientError && error.code === 'ABORTED');
+        setEntities({ loading: false, failed, items: null });
+      });
+    return () => controller.abort();
+  }, [session, tenantId, draft.scopeKind]);
 
   const update = (patch: Partial<PolicyFormDraft>) => {
     setDraft((current) => ({ ...current, ...patch }));
@@ -198,7 +248,77 @@ export const AlertPolicyForm: React.FC<AlertPolicyFormProps> = ({ session, tenan
             {draft.scopeKind !== 'TENANT' ? (
               <div className="provisioning__field">
                 <label htmlFor={id('scopeId')}>{scopeKindLabel(draft.scopeKind)} ID (required)</label>
-                <input type="text" value={draft.scopeId} spellCheck={false} {...a11y('scopeId', true)} onChange={(e) => update({ scopeId: e.target.value })} />
+                <input
+                  type="text"
+                  value={draft.scopeId}
+                  spellCheck={false}
+                  {...a11y('scopeId', true, true)}
+                  onChange={(e) => update({ scopeId: e.target.value })}
+                />
+                {hint(
+                  'scopeId',
+                  draft.scopeKind === 'SITE'
+                    ? (sites.loading
+                      ? 'Loading authorized sites…'
+                      : sites.failure
+                        ? 'Site inventory could not be loaded. Paste the site UUID from Inventory.'
+                        : sites.items && sites.items.length > 0
+                          ? 'Choose a site below, or paste its UUID from Inventory.'
+                          : 'No sites were returned; paste the site UUID from Inventory.')
+                    : draft.scopeKind === 'ENTITY'
+                      ? (entities.loading
+                        ? 'Loading authorized entities…'
+                        : entities.failed
+                          ? 'Entity inventory could not be loaded. Paste the entity UUID from Inventory.'
+                          : entities.items && entities.items.length > 0
+                            ? 'Choose an entity below, or paste its UUID from Inventory.'
+                            : 'No entities were returned; paste the entity UUID from Inventory.')
+                      : 'Paste the UUID shown for this scope in Inventory. Region, group and service pickers are not available yet.',
+                )}
+                {draft.scopeKind === 'SITE' && sites.failure ? (
+                  <p className="provisioning__hint" role="status" data-testid="alert-policy-site-inventory-unavailable">
+                    Site inventory could not be loaded for this browser session.
+                  </p>
+                ) : null}
+                {draft.scopeKind === 'ENTITY' && entities.failed ? (
+                  <p className="provisioning__hint" role="status" data-testid="alert-policy-entity-inventory-unavailable">
+                    Entity inventory could not be loaded for this browser session.
+                  </p>
+                ) : null}
+                {draft.scopeKind === 'SITE' && sites.items && sites.items.length > 0 ? (
+                  <ul className="provisioning__row-actions" data-testid="alert-policy-site-results">
+                    {sites.items.slice(0, 12).map((site) => (
+                      <li key={site.siteId}>
+                        <button
+                          type="button"
+                          className="provisioning__row-link"
+                          aria-pressed={draft.scopeId === site.siteId}
+                          data-testid={`alert-policy-site-pick-${site.siteId}`}
+                          onClick={() => update({ scopeId: draft.scopeId === site.siteId ? '' : site.siteId })}
+                        >
+                          {draft.scopeId === site.siteId ? `Selected · ${site.name}` : site.name}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                {draft.scopeKind === 'ENTITY' && entities.items && entities.items.length > 0 ? (
+                  <ul className="provisioning__row-actions" data-testid="alert-policy-entity-results">
+                    {entities.items.slice(0, 12).map((entity) => (
+                      <li key={entity.entityId}>
+                        <button
+                          type="button"
+                          className="provisioning__row-link"
+                          aria-pressed={draft.scopeId === entity.entityId}
+                          data-testid={`alert-policy-entity-pick-${entity.entityId}`}
+                          onClick={() => update({ scopeId: draft.scopeId === entity.entityId ? '' : entity.entityId })}
+                        >
+                          {draft.scopeId === entity.entityId ? `Selected · ${entity.displayName}` : entity.displayName}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
                 {error('scopeId')}
               </div>
             ) : null}

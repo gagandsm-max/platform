@@ -442,7 +442,7 @@ export async function cancelDiscovery(
     ...validateDiscoveryCancelReason(reason),
   ];
   if (issues.length > 0) return invalidInput(issues);
-  const init = jsonMutationInit('POST', JSON.stringify({ reason: reason.trim() }), undefined, signal);
+  const init = jsonMutationInit('POST', JSON.stringify({ reason: reason.trim() }), {}, signal);
   const outcome = await readParsed(session, discoveryCancelPath(tenantId, requestId), init, 200, NO_STALE_CODES,
     (raw) => {
       const request = parseDiscoveryResponse(raw, tenantId);
