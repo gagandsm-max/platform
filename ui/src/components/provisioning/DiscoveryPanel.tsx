@@ -66,8 +66,8 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
   const [profiles, setProfiles] = useState<{ loading: boolean; profiles: readonly CredentialProfileRecord[] | null }>(
     { loading: false, profiles: null },
   );
-  const [sites, setSites] = useState<{ loading: boolean; items: readonly SiteRecord[] | null }>(
-    { loading: false, items: null },
+  const [sites, setSites] = useState<{ loading: boolean; failure: CoreFailure | null; items: readonly SiteRecord[] | null }>(
+    { loading: false, failure: null, items: null },
   );
   const [submitting, setSubmitting] = useState(false);
   const [cancelReason, setCancelReason] = useState('');
@@ -118,14 +118,16 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
     if (!formOpen) return undefined;
     const controller = new AbortController();
     setProfiles({ loading: true, profiles: null });
-    setSites({ loading: true, items: null });
+    setSites({ loading: true, failure: null, items: null });
     listCredentialProfiles(session, tenantId, { limit: 100, offset: 0 }, controller.signal).then((next) => {
       if (controller.signal.aborted) return;
       setProfiles({ loading: false, profiles: next.kind === 'ok' ? next.profiles : null });
     });
     listSites(session, tenantId, { page: 1, limit: 50 }, controller.signal).then((next) => {
       if (controller.signal.aborted) return;
-      setSites({ loading: false, items: next.kind === 'ok' ? next.page.items : null });
+      setSites(next.kind === 'ok'
+        ? { loading: false, failure: null, items: next.page.items }
+        : { loading: false, failure: next, items: null });
     });
     formHeadingRef.current?.focus();
     return () => controller.abort();
@@ -377,10 +379,17 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                 <span id="provisioning-discovery-site-hint" className="provisioning__hint">
                   {sites.loading
                     ? 'Loading sites…'
-                    : sites.items && sites.items.length > 0
-                      ? 'Select a site below, or paste a site UUID.'
-                      : 'Site inventory unavailable; paste a site UUID if required.'}
+                    : sites.failure
+                      ? 'Site inventory could not be loaded. Paste a site UUID if required.'
+                      : sites.items && sites.items.length > 0
+                        ? 'Select a site below, or paste a site UUID.'
+                        : 'No sites were returned for this tenant; paste a site UUID if required.'}
                 </span>
+                {sites.failure ? (
+                  <p className="provisioning__hint" role="status" data-testid="provisioning-discovery-site-inventory-unavailable">
+                    Site inventory could not be loaded for this browser session.
+                  </p>
+                ) : null}
                 {sites.items && sites.items.length > 0 ? (
                   <ul className="provisioning__row-actions" data-testid="provisioning-discovery-site-results">
                     {sites.items.slice(0, 12).map((site) => (

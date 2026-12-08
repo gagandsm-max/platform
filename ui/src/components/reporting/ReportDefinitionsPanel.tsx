@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import type { CoreApiSession } from '../../platform/core-api-http';
+import type { CoreApiSession, CoreFailure } from '../../platform/core-api-http';
 import { readDataState, technicalSummary } from '../../platform/provisioning-vm';
 import { listSites, type SiteRecord } from '../../platform/sites-client';
 import {
@@ -74,8 +74,8 @@ export const ReportDefinitionsPanel: React.FC<ReportDefinitionsPanelProps> = ({ 
   const [draft, setDraft] = useState<DefinitionFormDraft>(EMPTY_DEFINITION_DRAFT);
   const [issues, setIssues] = useState<Partial<Record<DefinitionField, string>>>({});
   const [busy, setBusy] = useState(false);
-  const [sites, setSites] = useState<{ loading: boolean; items: readonly SiteRecord[] | null }>(
-    { loading: false, items: null },
+  const [sites, setSites] = useState<{ loading: boolean; failure: CoreFailure | null; items: readonly SiteRecord[] | null }>(
+    { loading: false, failure: null, items: null },
   );
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [focusOutcome, setFocusOutcome] = useState(0);
@@ -89,14 +89,16 @@ export const ReportDefinitionsPanel: React.FC<ReportDefinitionsPanelProps> = ({ 
   }, [mode]);
   useEffect(() => {
     if (!mode) {
-      setSites({ loading: false, items: null });
+      setSites({ loading: false, failure: null, items: null });
       return undefined;
     }
     const controller = new AbortController();
-    setSites({ loading: true, items: null });
+    setSites({ loading: true, failure: null, items: null });
     void listSites(session, tenantId, { page: 1, limit: 50 }, controller.signal).then((next) => {
       if (controller.signal.aborted) return;
-      setSites({ loading: false, items: next.kind === 'ok' ? next.page.items : null });
+      setSites(next.kind === 'ok'
+        ? { loading: false, failure: null, items: next.page.items }
+        : { loading: false, failure: next, items: null });
     });
     return () => controller.abort();
   }, [session, tenantId, mode]);
@@ -236,6 +238,11 @@ export const ReportDefinitionsPanel: React.FC<ReportDefinitionsPanelProps> = ({ 
                 <input id="reporting-definition-site" type="text" value={draft.siteId} {...a11y('siteId', false, 'reporting-definition-scope-hint')}
                   onChange={(event) => update({ siteId: event.target.value })} />
                 {sites.loading ? <p className="provisioning__hint" role="status">Loading sites…</p> : null}
+                {sites.failure ? (
+                  <p className="provisioning__hint" role="status" data-testid="reporting-definition-site-inventory-unavailable">
+                    Site inventory could not be loaded. Paste a site UUID if the report must be site-scoped.
+                  </p>
+                ) : null}
                 {sites.items && sites.items.length > 0 ? (
                   <ul className="provisioning__row-actions" data-testid="reporting-definition-site-results">
                     {sites.items.slice(0, 12).map((site) => (
@@ -263,8 +270,15 @@ export const ReportDefinitionsPanel: React.FC<ReportDefinitionsPanelProps> = ({ 
               </div>
             </div>
             <span id="reporting-definition-scope-hint" className="provisioning__hint">
-              Leave empty to cover your whole tenant. Choose a site from the authorized inventory when the report should be site-scoped.
-              Group pickers are not browser-allowlisted yet — paste a group UUID only when you have one.
+              Leave empty to cover your whole tenant.
+              {sites.loading
+                ? ' Loading authorized sites…'
+                : sites.failure
+                  ? ' Site inventory is unavailable for this session; paste a site UUID only if required.'
+                  : sites.items && sites.items.length > 0
+                    ? ' Choose a site from the authorized inventory when the report should be site-scoped.'
+                    : ' No sites were returned for this tenant; paste a site UUID only if required.'}
+              {' '}Group pickers are not browser-allowlisted yet — paste a group UUID only when you have one.
             </span>
             <div className="provisioning__actions">
               <button type="submit" className="button button--primary" disabled={busy}>

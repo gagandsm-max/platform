@@ -165,6 +165,8 @@ export default (h) => {
       const copy = await evaluate('document.querySelector("[data-testid=icmp-typed-evidence-state]").innerText');
       assert.match(copy, /not device down/i);
       assert.doesNotMatch(copy, /DEVICE_DOWN/);
+      assert.equal(await evaluate('document.querySelector("[data-testid=icmp-typed-evidence]").getAttribute("data-state")'), 'ok');
+      assert.equal(await evaluate('document.querySelector("[data-testid=icmp-typed-evidence-state]").getAttribute("data-evidence-state")'), 'NO_DATA');
       await shot('home-cx-04-inventory-icmp-typed-evidence');
     }],
 
