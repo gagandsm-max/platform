@@ -399,6 +399,21 @@ const tests = [
     assert.equal(await evaluate('!!document.querySelector("[data-testid=provisioning-discovery-cancel]")'), false);
     await shot('p04b-discovery-cancelled');
   }],
+  ['inventory: ICMP typed evidence NO_DATA is never device down', async () => {
+    await open({ ...FIXTURE, route: '/inventory' });
+    await waitFor('document.body.innerText.includes("Fixture tenant")', 'tenant list');
+    await clickText('button', 'Fixture tenant');
+    await waitFor('document.body.innerText.includes("edge-sw-1 (fixture)")', 'entity list');
+    await clickText('button', 'edge-sw-1 (fixture)');
+    await waitFor('document.querySelector("[data-testid=icmp-typed-evidence-state]")', 'typed evidence state');
+    const copy = await evaluate('document.querySelector("[data-testid=icmp-typed-evidence-state]").innerText');
+    assert.match(copy, /No ICMP typed evidence/);
+    assert.match(copy, /not device down/i);
+    assert.doesNotMatch(copy, /DEVICE_DOWN/);
+    assert.equal(await evaluate('document.querySelector("[data-testid=icmp-typed-evidence]").getAttribute("data-state")'), 'ok');
+    assert.equal(await evaluate('document.querySelector("[data-testid=icmp-typed-evidence-state]").getAttribute("data-evidence-state")'), 'NO_DATA');
+    await shot('inv01-icmp-typed-evidence-no-data');
+  }],
   ['provisioning credential profile create sends secrets once and never shows them again', async () => {
     await open({ ...FIXTURE, route: '/provisioning' });
     await waitFor('document.querySelector("[role=tab]")', 'tabs');

@@ -12,6 +12,7 @@ import {
   EntityMonitoringController,
   EntityMonitoringView,
 } from '../../platform/entity-monitoring-state';
+import { IcmpTypedEvidencePanel } from './IcmpTypedEvidencePanel';
 
 interface EntityMonitoringWorkflowProps {
   session: MonitoringSession;
@@ -413,6 +414,14 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
           </tbody>
         </table>
       ) : null}
+
+      <IcmpTypedEvidencePanel
+        session={session}
+        tenantId={view.selectedTenantId}
+        entityId={view.selectedEntityId}
+        from={view.draft.from}
+        to={view.draft.to}
+      />
     </section>
   );
 };

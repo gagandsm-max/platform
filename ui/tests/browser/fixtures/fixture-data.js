@@ -156,6 +156,21 @@
     }
     for (let i = 0; i < 3; i++) {
       if (p === `/api/v1/tenants/${T}/entities/${E[i]}`) return json(entity(i));
+      if (p === `/api/v1/tenants/${T}/entities/${E[i]}/typed-evidence`) {
+        const family = url.searchParams.get('family');
+        if (family !== 'ICMP') return json({ code: 'SCOPE_NOT_AUTHORIZED' }, 403);
+        // CONTROLLED FIXTURE: empty ICMP history is NO_DATA, never DEVICE_DOWN.
+        return json({
+          tenantId: T,
+          entityId: E[i],
+          family: 'ICMP',
+          from: url.searchParams.get('from'),
+          to: url.searchParams.get('to'),
+          limit: Number(url.searchParams.get('limit') || 50),
+          state: 'NO_DATA',
+          observations: [],
+        });
+      }
     }
     if (p === `/api/v1/tenants/${T}/alerts`) {
       if (mode === 'flaky' && calls.byPath[p] === 1) return json({ code: 'INTERNAL' }, 500);
