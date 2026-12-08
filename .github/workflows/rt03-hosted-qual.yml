@@ -13,12 +13,14 @@ on:
         type: boolean
         required: false
         default: false
+  pull_request:
+    types: [labeled]
 
 permissions:
   contents: read
 
 concurrency:
-  group: rt03-hosted-qual-${{ github.ref }}
+  group: rt03-hosted-qual-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: false
 
 env:
@@ -27,6 +29,14 @@ env:
 jobs:
   rt03-agent-runtime-e2e:
     name: RT03 isolated Agent-Sensor-Core-Kafka E2E
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       github.event.action == 'labeled' &&
+       github.event.label.name == 'rt03-hosted-qual' &&
+       github.event.pull_request.state == 'open' &&
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       !github.event.pull_request.head.repo.fork)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -47,33 +57,56 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Verify exact source provenance
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
+          CI_EVENT_ACTION: ${{ github.event.action }}
+          CI_PR_LABEL: ${{ github.event.label.name }}
+          CI_PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CI_REPO: ${{ github.repository }}
+          CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CI_EVENT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [[ "$CI_EVENT_NAME" != "workflow_dispatch" ]]; then
-            echo "::error::Unsupported trigger event for RT03 hosted qualification: $CI_EVENT_NAME"
-            exit 1
-          fi
-          if [[ ! "$CI_EVENT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Missing or malformed source SHA: $CI_EVENT_SHA"
+          case "$CI_EVENT_NAME" in
+            workflow_dispatch)
+              expected_sha="$CI_EVENT_SHA"
+              qualification="rt03-hosted-workflow-dispatch"
+              ;;
+            pull_request)
+              if [[ "$CI_EVENT_ACTION" != "labeled" || "$CI_PR_LABEL" != "rt03-hosted-qual" ]]; then
+                echo "::error::PR RT03 qualification requires explicit 'rt03-hosted-qual' label action (got action=$CI_EVENT_ACTION label=$CI_PR_LABEL)"
+                exit 1
+              fi
+              if [[ "$CI_PR_HEAD_REPO" != "$CI_REPO" ]]; then
+                echo "::error::Refusing cross-repository/fork PR RT03 qualification ($CI_PR_HEAD_REPO != $CI_REPO)"
+                exit 1
+              fi
+              expected_sha="$CI_PR_HEAD_SHA"
+              qualification="rt03-hosted-pull-request-labeled"
+              ;;
+            *)
+              echo "::error::Unsupported trigger event for RT03 hosted qualification: $CI_EVENT_NAME"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$expected_sha" =~ ^[0-9a-f]{40}$ || ! "$CI_EVENT_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Missing or malformed source SHA: expected=$expected_sha event=$CI_EVENT_SHA"
             exit 1
           fi
           actual_sha=$(git rev-parse --verify 'HEAD^{commit}')
-          if [[ "$actual_sha" != "$CI_EVENT_SHA" ]]; then
-            echo "::error::Checked-out source ($actual_sha) does not match event SHA ($CI_EVENT_SHA)"
+          if [[ "$actual_sha" != "$expected_sha" ]]; then
+            echo "::error::Checked-out source ($actual_sha) does not match event SHA ($expected_sha)"
             exit 1
           fi
           source_tree=$(git rev-parse --verify 'HEAD^{tree}')
           source_parents=$(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p' | paste -sd ' ' -)
-          printf 'Qualification=rt03-hosted-workflow-dispatch event_sha=%s source_commit=%s source_tree=%s parents=%s\n' \
-            "$CI_EVENT_SHA" "$actual_sha" "$source_tree" "$source_parents" \
+          printf 'Qualification=%s event_sha=%s source_commit=%s source_tree=%s parents=%s\n' \
+            "$qualification" "$expected_sha" "$actual_sha" "$source_tree" "$source_parents" \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Install and verify job-local Docker Compose 5.5.0
@@ -104,14 +137,18 @@ jobs:
         env:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           INCLUDE_OBSERVER_QUALIFY: ${{ inputs.include_observer_qualify }}
           INCLUDE_IDENTITY_PROFILE: ${{ inputs.include_identity_profile }}
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/rt03-export"
           args=(
             run
             --repo-root "$GITHUB_WORKSPACE"
             --work-dir "$RUNNER_TEMP/rt03-qual"
+            --export-dir "$RUNNER_TEMP/rt03-export"
+            --source-sha "$SOURCE_SHA"
             --run-id "$RUN_ID"
             --run-attempt "$RUN_ATTEMPT"
           )
@@ -134,3 +171,12 @@ jobs:
             --run-id "$RUN_ID" \
             --run-attempt "$RUN_ATTEMPT"
           df -h
+
+      - name: Upload bounded non-secret RT03 operational evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rt03-hosted-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rt03-export
+          retention-days: 7
+          if-no-files-found: error

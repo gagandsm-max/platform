@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import json
 from pathlib import Path
 import re
@@ -16,7 +15,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests/agent-runtime-e2e"))
 
 import hosted_rt03  # noqa: E402
-import isolation  # noqa: E402
 import runtime_owner  # noqa: E402
 
 WORKFLOW_PATH = ROOT / ".github/workflows/rt03-hosted-qual.yml"
@@ -86,47 +84,172 @@ class HostedRt03ContractTests(unittest.TestCase):
                 {"KafkaCommittedRange.class", "KafkaCommittedRangeFixture.class"},
             )
 
-    def test_residual_checker_fails_closed_when_resources_remain(self) -> None:
+    def test_helper_containers_are_attributed_bounded_and_fail_closed_on_rm_failure(self) -> None:
+        project = "agent-e2e-gh-48000001-1"
+        with tempfile.TemporaryDirectory() as tmp:
+            obs_dir = Path(tmp) / "obs"
+            seen_cmds = []
+
+            def fake_runner(cmd, **kwargs):
+                seen_cmds.append((cmd, kwargs.get("timeout")))
+                if cmd[:2] == ["docker", "create"]:
+                    self.assertIn(f"amrudai.rt03.project={project}", cmd)
+                    self.assertIn(f"com.docker.compose.project={project}", cmd)
+                    self.assertIn(f"{project}-helper-kafka-jar", cmd)
+                    return subprocess.CompletedProcess(cmd, 0)
+                if cmd[:2] == ["docker", "cp"]:
+                    dst = Path(cmd[3])
+                    dst.write_bytes(b"PK-jar")
+                    return subprocess.CompletedProcess(cmd, 0)
+                if cmd[:2] == ["docker", "run"]:
+                    self.assertIn(f"{project}-helper-observer-javac", cmd)
+                    self.assertIn(f"amrudai.rt03.project={project}", cmd)
+                    self.assertNotIn("--rm", cmd)
+                    (obs_dir / "classes" / "KafkaCommittedRange.class").write_bytes(b"\xca\xfe\xba\xbe")
+                    return subprocess.CompletedProcess(cmd, 0)
+                if cmd[:3] == ["docker", "rm", "-f"] and f"{project}-helper-kafka-jar" in cmd:
+                    return subprocess.CompletedProcess(cmd, 1)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with self.assertRaises(RuntimeError):
+                hosted_rt03.stage_kafka_observer(
+                    ROOT, obs_dir, project=project, timeout_seconds=180, runner=fake_runner
+                )
+            lifecycle = json.loads((obs_dir / "observer-lifecycle.json").read_text(encoding="utf-8"))
+            self.assertFalse(lifecycle["cleanup_verified"])
+            self.assertEqual(lifecycle["helpers"][0]["rm_rc"], 1)
+            self.assertEqual(lifecycle["helpers"][1]["rm_rc"], 0)
+            self.assertTrue(all(t is not None and t > 0 for _, t in seen_cmds))
+
+    def test_residual_checker_inspects_helper_labels_and_names(self) -> None:
         project = "agent-e2e-gh-48000001-1"
 
         def fake_runner(cmd, **kwargs):
+            if cmd[:3] == ["docker", "ps", "-a"] and f"label=amrudai.rt03.project={project}" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"abc {project}-helper-kafka-jar Created\n", stderr="")
             if cmd[:2] == ["docker", "volume"]:
                 return subprocess.CompletedProcess(cmd, 0, stdout=f"{project}-platform_kafka_data\n", stderr="")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         residuals = hosted_rt03.check_project_residuals(project, runner=fake_runner)
-        self.assertEqual(residuals, [f"volumes: {project}-platform_kafka_data"])
+        self.assertIn(f"containers-helper-label: abc {project}-helper-kafka-jar Created", residuals)
+        self.assertIn(f"volumes-compose: {project}-platform_kafka_data", residuals)
 
-    def test_summary_strictly_excludes_pki_and_key_files(self) -> None:
+    def test_job_deadline_enforces_teardown_reserve_and_refuses_exhausted_budget(self) -> None:
+        # 500s left to deadline with 360s teardown reserve -> only 140s work budget (admitted, bounded timeouts).
+        ok = hosted_rt03.compute_remaining_budgets(1000 + 140, 1000 + 500, now_epoch=1000)
+        self.assertTrue(ok["admitted"])
+        self.assertLessEqual(ok["session_timeout"], 140)
+        self.assertGreaterEqual(ok["cleanup_timeout"], 300)
+
+        # Only 100s left to work cutoff -> refused before lock/workload!
+        denied = hosted_rt03.compute_remaining_budgets(1100, 1460, now_epoch=1000)
+        self.assertFalse(denied["admitted"])
+
         with tempfile.TemporaryDirectory() as tmp:
-            run_dir = Path(tmp) / "run"
-            ev_dir = run_dir / "evidence"
-            (ev_dir / "pki").mkdir(parents=True)
-            (ev_dir / "pki" / "ca.key").write_text("SECRET_KEY_MATERIAL", encoding="utf-8")
-            (ev_dir / "agent.key").write_text("SECRET_KEY_MATERIAL", encoding="utf-8")
-            (ev_dir / "results.txt").write_text("PASS", encoding="utf-8")
-            (run_dir / "exits.txt").write_text("workload_exit=0\n", encoding="utf-8")
+            export_dir = Path(tmp) / "export"
+            called = []
 
-            summary = hosted_rt03.format_non_secret_summary(run_dir, "agent-e2e-gh-12345678-1", [])
-            self.assertNotIn("ca.key", summary)
-            self.assertNotIn("agent.key", summary)
-            self.assertIn("results.txt", summary)
-            self.assertIn("workload_exit=0", summary)
+            def should_not_run(*args, **kwargs):
+                called.append(args)
+                return subprocess.CompletedProcess(args[0], 0, stdout="", stderr="")
 
-    def test_workflow_file_pins_sha_and_preserves_canonical_ci(self) -> None:
+            rc = hosted_rt03.run_hosted_rt03(
+                ROOT,
+                Path(tmp) / "work",
+                run_id="48000002",
+                run_attempt="1",
+                export_dir=export_dir,
+                source_sha="a" * 40,
+                work_cutoff_epoch=1050,
+                job_deadline_epoch=1410,
+                now_epoch=1000,
+                runner=should_not_run,
+            )
+            self.assertEqual(rc, 75)
+            # Only residual check docker queries may run; scripts/platform.sh must not be launched.
+            self.assertFalse(any("platform.sh" in str(c) for c in called))
+            receipt = json.loads((export_dir / "qualification-receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["exit_code"], 75)
+            self.assertEqual(receipt["source_sha"], "a" * 40)
+
+    def test_run_hosted_rt03_executes_staging_and_workload_inside_runtime_owner_and_exports_non_secret_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            work_dir = t / "work"
+            export_dir = t / "export"
+            captured = {}
+
+            def fake_runner(cmd, **kwargs):
+                if cmd[:2] == ["bash", str(ROOT / "scripts/platform.sh")]:
+                    captured["cmd"] = cmd
+                    captured["stdin"] = kwargs.get("input", "")
+                    owner_ev = work_dir / "runtime-owner-evidence"
+                    (owner_ev / "cleanup-result.json").write_text('{"cleanup_verified": true}\n', encoding="utf-8")
+                    (owner_ev / "command-ledger.json").write_text('[{"label":"stage-kafka-observer","exit":0}]\n', encoding="utf-8")
+                    run_dir = work_dir / "e2e-run"
+                    (run_dir / "evidence" / "pki").mkdir(parents=True)
+                    (run_dir / "evidence" / "pki" / "ca.key").write_text("SECRET_KEY", encoding="utf-8")
+                    (run_dir / "evidence" / "results.txt").write_text("PASS\nAuthorization: Bearer secret_tok\n", encoding="utf-8")
+                    (run_dir / "compose.json").write_text(
+                        json.dumps({"name": "p", "services": {"core": {"image": "core:1", "environment": {"DB_PASSWORD": "pw", "LOG": "info"}}}}),
+                        encoding="utf-8",
+                    )
+                    (run_dir / "exits.txt").write_text("workload_exit=0\n", encoding="utf-8")
+                    obs_dir = work_dir / "kafka-observer"
+                    (obs_dir / "classes").mkdir(parents=True)
+                    (obs_dir / "classes" / "build.json").write_text('{"classes":{"KafkaCommittedRange.class":"aa"}}\n', encoding="utf-8")
+                    (obs_dir / "observer-lifecycle.json").write_text('{"cleanup_verified":true}\n', encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            rc = hosted_rt03.run_hosted_rt03(
+                ROOT,
+                work_dir,
+                run_id="48000003",
+                run_attempt="1",
+                export_dir=export_dir,
+                source_sha="b" * 40,
+                work_cutoff_epoch=4240,
+                job_deadline_epoch=4600,
+                now_epoch=1000,
+                runner=fake_runner,
+            )
+            self.assertEqual(rc, 0)
+            self.assertNotIn("--execute", captured["cmd"])
+            stdin_lines = [json.loads(line) for line in captured["stdin"].strip().splitlines()]
+            self.assertEqual([x.get("label") or x.get("action") for x in stdin_lines], ["stage-kafka-observer", "workload", "release"])
+
+            self.assertFalse((export_dir / "e2e-run" / "evidence" / "pki" / "ca.key").exists())
+            results = (export_dir / "e2e-run" / "evidence" / "results.txt").read_text(encoding="utf-8")
+            self.assertNotIn("secret_tok", results)
+            self.assertIn("[REDACTED]", results)
+            graph = json.loads((export_dir / "e2e-run" / "compose-sanitized.json").read_text(encoding="utf-8"))
+            self.assertEqual(graph["services"]["core"]["environment"]["DB_PASSWORD"], "[REDACTED]")
+            self.assertEqual(graph["services"]["core"]["environment"]["LOG"], "info")
+            receipt = json.loads((export_dir / "qualification-receipt.json").read_text(encoding="utf-8"))
+            self.assertTrue(receipt["cleanup_verified"])
+            self.assertEqual(receipt["run_id"], "48000003")
+
+    def test_workflow_file_routes_artifacts_and_preserves_canonical_ci(self) -> None:
         self.assertTrue(WORKFLOW_PATH.is_file())
         self.assertTrue(CANONICAL_CI_PATH.is_file())
         wf = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", wf)
+        self.assertIn("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02", wf)
+        self.assertIn("pull_request:", wf)
+        self.assertIn("types: [labeled]", wf)
+        self.assertIn("rt03-hosted-qual", wf)
         self.assertIn("persist-credentials: false", wf)
         self.assertIn("permissions:\n  contents: read", wf)
         self.assertIn("runs-on: ubuntu-24.04", wf)
         self.assertIn("timeout-minutes: 60", wf)
+        self.assertIn("retention-days: 7", wf)
+        self.assertIn("if-no-files-found: error", wf)
         self.assertIn("c57ab918abd5b05ca7e7d0f275875dd1330a695074f309dc9eab1b49efafcd4b", wf)
         self.assertIn("if: always()", wf)
         self.assertNotIn("/home/gagan", wf)
         self.assertNotRegex(wf, r"docker\s+(?:system|volume)\s+prune")
-        # Ensure every `uses:` is pinned to a 40-hex commit SHA.
         for m in re.finditer(r"uses:\s*(\S+)", wf):
             self.assertRegex(m.group(1), r"@[0-9a-f]{40}$")
 
