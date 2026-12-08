@@ -8,7 +8,7 @@
   const names = ['edge-sw-1 (fixture)', 'core-rtr-1 (fixture)', 'linux-app-01 (fixture)'];
   const calls = (globalThis.__fixtureCalls = { total: 0, byPath: {} });
   const json = (b, s = 200) => new Response(JSON.stringify(b), { status: s, headers: { 'content-type': 'application/json' } });
-  const entity = (i) => ({ entityId: E[i], tenantId: T, entityType: i === 2 ? 'HOST' : 'NETWORK_DEVICE', displayName: names[i], description: null, lifecycleState: 'ACTIVE', siteId: null, criticality: i === 1 ? 'HIGH' : null });
+  const entity = (i) => ({ entityId: E[i], tenantId: T, entityType: i === 2 ? 'HOST' : 'NETWORK_DEVICE', displayName: names[i], description: null, lifecycleState: 'ACTIVE', siteId: i === 0 ? SITE : null, criticality: i === 1 ? 'HIGH' : null });
   const alert = (n, i, sev, conf, sem) => ({ alertId: '018f0e0a-0000-7000-8000-0000000000c' + n, alertKey: 'fixture-alert-' + n, entityId: E[i], policyId: 'fixture-policy-' + n, semanticState: sem, severity: sev, confidence: conf, lifecycleState: 'NEW', assigneeRef: null, overlayFlags: [], firstFiredAt: '2026-12-07T08:00:00Z', lastEvaluatedAt: '2026-12-07T08:05:00Z', evidenceRef: 'fixture://evidence/' + n, incidentId: null, sourceKind: 'ALERT_CURRENT', version: 1 });
   const alerts = [alert(1, 1, 'CRITICAL', 'HIGH', 'REDUNDANCY_LOST'), alert(2, 0, 'MAJOR', 'MEDIUM', 'SLA_DEGRADED'), alert(3, 2, 'WARNING', 'LOW', 'MONITORING_DEGRADED')];
   const alertQuality = { coverage: 'UNEVALUATED', reason: 'STORAGE_ONLY_NO_EVALUATION', evaluatedAt: '2026-12-07T08:05:00Z', freshness: 'FRESH', correlationAvailable: false, sourceEventStoreAvailable: false, storeAvailable: true };
@@ -152,7 +152,9 @@
     if (p === '/api/v1/tenants') return json({ items: [{ tenantId: T, name: 'Fixture tenant', mode: 'SINGLE', status: 'ACTIVE', timezone: 'UTC' }], page: 1, limit: Number(url.searchParams.get('limit')), total: 1, hasMore: false });
     if (p === `/api/v1/tenants/${T}/entities`) {
       const limit = Number(url.searchParams.get('limit'));
-      return json({ items: [0, 1, 2].slice(0, limit).map(entity), page: 1, limit, total: 3, hasMore: limit < 3 });
+      const siteFilter = url.searchParams.get('siteId');
+      const all = [0, 1, 2].map(entity).filter((row) => !siteFilter || row.siteId === siteFilter);
+      return json({ items: all.slice(0, limit), page: 1, limit, total: all.length, hasMore: limit < all.length });
     }
     for (let i = 0; i < 3; i++) {
       if (p === `/api/v1/tenants/${T}/entities/${E[i]}`) return json(entity(i));

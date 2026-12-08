@@ -156,6 +156,10 @@ export default (h) => {
       await waitFor('document.body.innerText.includes("Fixture tenant")', 'tenant list');
       await clickText('button', 'Fixture tenant');
       await waitFor('document.body.innerText.includes("edge-sw-1 (fixture)")', 'entity list');
+      await waitFor('document.querySelector("[data-testid=entity-site-filter] option[value=\\"018f0e0a-0000-7000-8000-0000000000c8\\"]")', 'site filter options');
+      await evaluate('(() => { const s = document.querySelector("[data-testid=entity-site-filter]"); s.value = "018f0e0a-0000-7000-8000-0000000000c8"; s.dispatchEvent(new Event("change", { bubbles: true })); return s.value; })()');
+      await clickText('button', 'Apply filters');
+      await waitFor('document.body.innerText.includes("edge-sw-1 (fixture)") && !document.body.innerText.includes("core-rtr-1 (fixture)")', 'site-filtered entity list');
       await clickText('button', 'edge-sw-1 (fixture)');
       await waitFor('document.querySelector("[data-testid=icmp-typed-evidence-state]")', 'typed evidence');
       const copy = await evaluate('document.querySelector("[data-testid=icmp-typed-evidence-state]").innerText');
