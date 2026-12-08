@@ -108,10 +108,20 @@ class HostedRt03ContractTests(unittest.TestCase):
                     (obs_dir / "classes" / "KafkaCommittedRange.class").write_bytes(b"\xca\xfe\xba\xbe")
                     return subprocess.CompletedProcess(cmd, 0)
                 if cmd[:3] == ["docker", "rm", "-f"] and f"{project}-helper-kafka-jar" in cmd:
-                    return subprocess.CompletedProcess(cmd, 1)
-                if cmd[:3] == ["docker", "ps", "-aq"]:
-                    return subprocess.CompletedProcess(cmd, 0, stdout=f"abc {project}-helper-kafka-jar\n", stderr="")
-                return subprocess.CompletedProcess(cmd, 0)
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="rm failed")
+                if cmd[:2] == ["docker", "ps"]:
+                    for arg in cmd:
+                        if arg.startswith("name=") and "^" in arg:
+                            raise AssertionError(f"Docker name filter must not use regex: {arg}")
+                    if f"name={project}-helper-kafka-jar" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=f"abc {project}-helper-kafka-jar\n", stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:3] == ["docker", "container", "inspect"]:
+                    target = cmd[-1]
+                    if target == f"{project}-helper-kafka-jar":
+                        return subprocess.CompletedProcess(cmd, 0, stdout=f"abc /{target}\n", stderr="")
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=f"Error response from daemon: No such container: {target}")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
             with self.assertRaises(RuntimeError):
                 hosted_rt03.stage_kafka_observer(
@@ -123,18 +133,64 @@ class HostedRt03ContractTests(unittest.TestCase):
             self.assertEqual(lifecycle["helpers"][1]["rm_rc"], 0)
             self.assertTrue(all(t is not None and t > 0 for _, t in seen_cmds))
 
-    def test_residual_checker_inspects_helper_labels_and_names(self) -> None:
+    def test_timeout_before_create_rc_with_failed_rm_and_present_or_unproven_helper_fails_closed(self) -> None:
+        project = "agent-e2e-gh-48000001-2"
+        extract_cid = f"{project}-helper-kafka-jar"
+        with tempfile.TemporaryDirectory() as tmp:
+            obs_dir = Path(tmp) / "obs"
+            seen_filters = []
+
+            def timeout_runner(cmd, **kwargs):
+                for arg in cmd:
+                    if isinstance(arg, str) and arg.startswith("name="):
+                        seen_filters.append(arg)
+                        self.assertNotIn("^", arg)
+                if cmd[:2] == ["docker", "create"]:
+                    raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 30))
+                if cmd[:3] == ["docker", "rm", "-f"]:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="daemon error")
+                if cmd[:2] == ["docker", "ps"]:
+                    # Even if ps returns empty, inspect failing without "No such container" must NOT prove absence.
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:3] == ["docker", "container", "inspect"]:
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Cannot connect to the Docker daemon")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with self.assertRaises(subprocess.TimeoutExpired):
+                hosted_rt03.stage_kafka_observer(
+                    ROOT, obs_dir, project=project, timeout_seconds=180, runner=timeout_runner
+                )
+            lifecycle = json.loads((obs_dir / "observer-lifecycle.json").read_text(encoding="utf-8"))
+            self.assertFalse(lifecycle["cleanup_verified"])
+            self.assertIsNone(lifecycle["helpers"][0]["create_rc"])
+            self.assertEqual(lifecycle["helpers"][0]["rm_rc"], 1)
+            self.assertIn("unverified_inspect_rc=1", lifecycle["helpers"][0]["absence_check"])
+            self.assertIn(f"name={extract_cid}", seen_filters)
+
+    def test_residual_checker_inspects_helper_labels_and_exact_non_regex_names(self) -> None:
         project = "agent-e2e-gh-48000001-1"
 
         def fake_runner(cmd, **kwargs):
+            for arg in cmd:
+                if isinstance(arg, str) and arg.startswith("name="):
+                    self.assertNotIn("^", arg)
             if cmd[:3] == ["docker", "ps", "-a"] and f"label=amrudai.rt03.project={project}" in cmd:
                 return subprocess.CompletedProcess(cmd, 0, stdout=f"abc {project}-helper-kafka-jar Created\n", stderr="")
+            if cmd[:3] == ["docker", "ps", "-a"] and f"name={project}-" in cmd:
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=f"111 unrelated-{project}-helper Up\n222 {project}-helper-observer-javac Exited\n",
+                    stderr="",
+                )
             if cmd[:2] == ["docker", "volume"]:
                 return subprocess.CompletedProcess(cmd, 0, stdout=f"{project}-platform_kafka_data\n", stderr="")
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
         residuals = hosted_rt03.check_project_residuals(project, runner=fake_runner)
         self.assertIn(f"containers-helper-label: abc {project}-helper-kafka-jar Created", residuals)
+        self.assertIn(f"containers-name: 222 {project}-helper-observer-javac Exited", residuals)
+        self.assertFalse(any("unrelated-" in item for item in residuals))
         self.assertIn(f"volumes-compose: {project}-platform_kafka_data", residuals)
 
     def test_job_deadline_enforces_teardown_reserve_and_refuses_exhausted_budget(self) -> None:

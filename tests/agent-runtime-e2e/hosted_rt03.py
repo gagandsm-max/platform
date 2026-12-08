@@ -214,6 +214,37 @@ def _remaining_step_timeout(deadline_monotonic: float | None, work_cutoff_epoch:
     return rem
 
 
+def _container_absence_verified(cid: str, runner=subprocess.run) -> tuple[bool, str]:
+    """Positively prove a helper container does not exist using non-regex Docker checks."""
+    ps_proc = runner(
+        ["docker", "ps", "-a", "--filter", f"name={cid}", "--format", "{{.ID}} {{.Names}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    if ps_proc.returncode != 0:
+        return False, f"ps_rc={ps_proc.returncode}"
+    for raw_line in (ps_proc.stdout or "").splitlines():
+        parts = raw_line.strip().split()
+        if len(parts) >= 2 and parts[1].lstrip("/") == cid:
+            return False, f"present_in_ps:{raw_line.strip()}"
+
+    inspect_proc = runner(
+        ["docker", "container", "inspect", "--format", "{{.Id}} {{.Name}}", cid],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    if inspect_proc.returncode == 0:
+        return False, f"present_in_inspect:{(inspect_proc.stdout or '').strip()}"
+    err_text = ((inspect_proc.stderr or "") + " " + (inspect_proc.stdout or "")).lower()
+    if "no such container" in err_text or "no such object" in err_text:
+        return True, "confirmed_absent"
+    return False, f"unverified_inspect_rc={inspect_proc.returncode}"
+
+
 def stage_kafka_observer(
     repo_root: Path,
     observer_dir: Path,
@@ -334,20 +365,16 @@ def stage_kafka_observer(
         for info, cid in ((compile_info, compile_cid), (extract_info, extract_cid)):
             if info["created"]:
                 try:
-                    rm_proc = runner(["docker", "rm", "-f", cid], check=False, timeout=30)
+                    rm_proc = runner(["docker", "rm", "-f", cid], capture_output=True, text=True, check=False, timeout=30)
                     info["rm_rc"] = int(rm_proc.returncode)
+                    absent, absence_detail = _container_absence_verified(cid, runner=runner)
+                    info["absence_check"] = absence_detail
                     if rm_proc.returncode != 0:
-                        # If create/run was interrupted before daemon created the container, verify absence explicitly.
-                        ps_proc = runner(
-                            ["docker", "ps", "-aq", "--filter", f"name=^/?{cid}$"],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                            timeout=15,
-                        )
-                        still_exists = (ps_proc.returncode != 0) or bool((ps_proc.stdout or "").strip())
-                        if info.get("create_rc") == 0 or info.get("run_rc") == 0 or still_exists:
+                        # Any failed docker rm fails closed unless creation never completed AND absence is positively proven.
+                        if info.get("create_rc") == 0 or info.get("run_rc") == 0 or not absent:
                             cleanup_ok = False
+                    elif not absent:
+                        cleanup_ok = False
                 except BaseException as rm_exc:
                     info["rm_rc"] = -1
                     info["rm_error"] = f"{type(rm_exc).__name__}: {rm_exc}"
@@ -459,17 +486,30 @@ def check_project_residuals(project: str, runner=subprocess.run) -> list[str]:
     if not PROJECT_RE.fullmatch(project):
         raise ValueError(f"Refusing ambiguous project residual check for {project!r}")
     residuals: list[str] = []
+    # Docker Engine --filter name= is a substring match, not regex; match exact prefixes in Python.
     checks = [
-        ("containers-compose", ["docker", "ps", "-a", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.ID}} {{.Names}} {{.Status}}"]),
-        ("containers-helper-label", ["docker", "ps", "-a", "--filter", f"label=amrudai.rt03.project={project}", "--format", "{{.ID}} {{.Names}} {{.Status}}"]),
-        ("containers-name", ["docker", "ps", "-a", "--filter", f"name=^/?{project}-", "--format", "{{.ID}} {{.Names}} {{.Status}}"]),
-        ("networks-compose", ["docker", "network", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"]),
-        ("networks-name", ["docker", "network", "ls", "--filter", f"name=^{project}-", "--format", "{{.Name}}"]),
-        ("volumes-compose", ["docker", "volume", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"]),
-        ("volumes-name", ["docker", "volume", "ls", "--filter", f"name=^{project}-", "--format", "{{.Name}}"]),
+        ("containers-compose", ["docker", "ps", "-a", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.ID}} {{.Names}} {{.Status}}"], None),
+        ("containers-helper-label", ["docker", "ps", "-a", "--filter", f"label=amrudai.rt03.project={project}", "--format", "{{.ID}} {{.Names}} {{.Status}}"], None),
+        (
+            "containers-name",
+            ["docker", "ps", "-a", "--filter", f"name={project}-", "--format", "{{.ID}} {{.Names}} {{.Status}}"],
+            lambda line: len(line.split()) >= 2 and line.split()[1].lstrip("/").startswith(f"{project}-"),
+        ),
+        ("networks-compose", ["docker", "network", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"], None),
+        (
+            "networks-name",
+            ["docker", "network", "ls", "--filter", f"name={project}-", "--format", "{{.Name}}"],
+            lambda line: line.startswith((f"{project}-", f"{project}_")),
+        ),
+        ("volumes-compose", ["docker", "volume", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"], None),
+        (
+            "volumes-name",
+            ["docker", "volume", "ls", "--filter", f"name={project}-", "--format", "{{.Name}}"],
+            lambda line: line.startswith((f"{project}-", f"{project}_")),
+        ),
     ]
     seen: set[str] = set()
-    for kind, cmd in checks:
+    for kind, cmd, matcher in checks:
         proc = runner(cmd, capture_output=True, text=True, check=False, timeout=30)
         if proc.returncode != 0:
             item = f"{kind}: docker query failed rc={proc.returncode}"
@@ -479,7 +519,7 @@ def check_project_residuals(project: str, runner=subprocess.run) -> list[str]:
             continue
         for line in proc.stdout.splitlines():
             stripped = line.strip()
-            if stripped:
+            if stripped and (matcher is None or matcher(stripped)):
                 item = f"{kind}: {stripped}"
                 if item not in seen:
                     seen.add(item)
