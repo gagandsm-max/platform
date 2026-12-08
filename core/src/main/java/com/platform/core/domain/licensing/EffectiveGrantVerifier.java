@@ -34,7 +34,7 @@ public final class EffectiveGrantVerifier {
     public EffectiveGrantVerifier(){this(false);}
     // Package-private, tests only. Ordinary production construction always rejects synthetic roots.
     EffectiveGrantVerifier(boolean engineering){this.engineering=engineering;}
-    public String keyId(String compact){return text(header(segments(compact)[0]),"kid");}
+    public String keyId(String compact){try{return text(header(segments(compact)[0]),"kid");}catch(DomainException ex){throw ex;}catch(Exception ex){throw denied("LICENCE_FORMAT_INVALID");}}
     public Grant verify(String compact,Installation installation,TrustedKey key,Instant now){
         try {
             if(installation==null||!PROFILE.equals(installation.wireProfile())||!now.isBefore(installation.clockVerifiedUntil()))throw denied("LICENCE_TRUST_UNAVAILABLE");
