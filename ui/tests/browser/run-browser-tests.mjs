@@ -423,7 +423,9 @@ const tests = [
     await clickText('button', 'New credential profile');
     await waitFor('document.activeElement?.id === "provisioning-credential-form-heading"', 'focus on form heading');
     await fill('#provisioning-credential-name', 'Branch SNMPv3');
-    await fill('#provisioning-credential-sensors', 'fixture-sensor-1');
+    await waitFor('document.querySelector("[data-testid=provisioning-credential-sensor-pick-fixture-sensor-1]")', 'sensor inventory pick');
+    await evaluate('document.querySelector("[data-testid=provisioning-credential-sensor-pick-fixture-sensor-1]").click()');
+    await waitFor('document.querySelector("#provisioning-credential-sensors")?.value.includes("fixture-sensor-1")', 'sensor id filled from inventory');
     await fill('#provisioning-credential-username', 'branch-ops');
     await fill('#provisioning-credential-auth-secret', 'fixture-auth-pass');
     await fill('#provisioning-credential-privacy-secret', 'fixture-priv-pass');

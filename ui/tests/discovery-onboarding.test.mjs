@@ -340,6 +340,7 @@ test('discovery path builders are exact, tenant-scoped and reject non-UUID ident
   assert.deepEqual([...DISCOVERY_METHODS], ['ICMP', 'SNMP']);
   assert.equal(discoveryCancelable('PENDING'), true);
   assert.equal(discoveryCancelable('RUNNING'), true);
+  assert.equal(discoveryCancelable('CANCELLED'), false);
   assert.equal(discoveryCancelable('COMPLETED'), false);
   assert.equal(discoveryCancelable('FAILED'), false);
 });

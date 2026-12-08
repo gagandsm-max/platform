@@ -195,7 +195,6 @@ export const DISCOVERY_CANCELABLE_STATUSES: readonly DiscoveryStatus[] = [
   'PENDING',
   'ASSIGNED',
   'RUNNING',
-  'CANCELLED',
 ];
 
 export function discoveryCancelable(status: string): boolean {

@@ -451,7 +451,7 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
               </dl>
               <TechnicalDetails summary={`request ${detail.request.requestId} · status ${detail.request.status}${detail.request.failureReason ? ` · ${detail.request.failureReason}` : ''}${detail.request.assignedSensorId ? ` · sensor ${detail.request.assignedSensorId}` : ''}${detail.request.correlationId ? ` · correlation ${detail.request.correlationId}` : ''}`} />
 
-              {discoveryCancelable(detail.request.status) && detail.request.status !== 'CANCELLED' ? (
+              {discoveryCancelable(detail.request.status) ? (
                 <div className="provisioning__cancel" data-testid="provisioning-discovery-cancel">
                   <h3 id="provisioning-discovery-cancel-heading">Cancel discovery</h3>
                   <p className="provisioning__hint">Stops further placement and probes for this request. Completed or failed discoveries cannot be cancelled.</p>
