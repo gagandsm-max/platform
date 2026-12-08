@@ -20,6 +20,10 @@ class BrowserOperationalRoutesContractTest {
         assertNotNull(BrowserApiPaths.target("DELETE",ROOT+"/alerts/"+ID+"/mute",null));
     }
     @Test void provisioningAndSiteReadsUseExactRoutes() {
+        assertNotNull(BrowserApiPaths.target("GET",ROOT+"/entities/"+ID+"/typed-evidence", "family=ICMP&limit=10"));
+        assertNull(BrowserApiPaths.target("POST",ROOT+"/entities/"+ID+"/typed-evidence",null));
+        assertNotNull(BrowserApiPaths.target("GET",ROOT+"/sensors/sensor-1/recurring-assignments/execution-admission",null));
+        assertNull(BrowserApiPaths.target("PUT",ROOT+"/sensors/sensor-1/recurring-assignments/execution-admission",null));
         assertNotNull(BrowserApiPaths.target("GET",ROOT+"/sensors",null));
         assertNull(BrowserApiPaths.target("POST",ROOT+"/sensors",null));
         assertNotNull(BrowserApiPaths.target("POST",ROOT+"/discovery/"+ID+"/cancel",null));

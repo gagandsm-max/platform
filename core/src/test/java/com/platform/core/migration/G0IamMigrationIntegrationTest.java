@@ -26,7 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("postgres")
 class G0IamMigrationIntegrationTest {
 
-    static final int FULL_CATALOGUE_MIGRATION_COUNT = 30;
+    static final int FULL_CATALOGUE_MIGRATION_COUNT = 32;
 
     private static final String[] COMBINED_PLATFORM_TABLES = {
             "tenant", "site", "entity_group", "tag", "entity", "entity_identifier",

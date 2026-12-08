@@ -3,7 +3,7 @@ package com.platform.core.security.http;
 /** Method-specific operational workflow surface shared by bearer authorization and browser routing. */
 final class OperationalApiPaths {
     private static final String ID="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
-    private static final String VERSION="[1-9][0-9]{0,8}";
+    private static final String VERSION="[1-9][0-9]{0,9}";
     private static final String ROOT="/api/v1/tenants/"+ID;
     private OperationalApiPaths() {}
     static boolean matches(String method,String path) {

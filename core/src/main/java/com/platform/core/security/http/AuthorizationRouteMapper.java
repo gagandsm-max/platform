@@ -108,6 +108,7 @@ public class AuthorizationRouteMapper {
             return PlatformPermissions.ONBOARDING_REVIEW;
         }
         if (remainder.equals("/sensors")) return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ : null;
+        if (remainder.matches("/sensors/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/recurring-assignments/execution-admission")) return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ : null;
         if (JOURNEY_RECURRING.matcher(remainder).matches()) {
             return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ
                     : isPut ? PlatformPermissions.MONITORING_SCHEDULE_ASSIGN : null;

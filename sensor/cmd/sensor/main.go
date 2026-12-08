@@ -52,6 +52,11 @@ func coreClientConfigFromRuntime(rt config.RuntimeConfig, logger *slog.Logger) c
 	}
 }
 
+// Discovery results have their own stream and ACK watermark; telemetry/Agent records are never consumed as results.
+func openDiscoveryResultSpool(rt config.RuntimeConfig, logger *slog.Logger) (*spool.DiskSpool, error) {
+	return spool.Open(spool.Config{Dir: filepath.Join(rt.SpoolPath, "discovery-results"), MaxRecordBytes: 1024 * 1024, Kind: spool.KindTelemetry, Logger: logger})
+}
+
 func uploaderConfigFromRuntime(rt config.RuntimeConfig, streamID string) uploader.Config {
 	return uploader.Config{
 		SensorID:             rt.SensorID,
@@ -113,6 +118,17 @@ func main() {
 			"safe_context", map[string]any{"reason_class": "initialization_failed"})
 		os.Exit(1)
 	}
+
+	discoveryResults, err := openDiscoveryResultSpool(rt, logger)
+	if err != nil {
+		logger.Error("Discovery result spool initialization refused", "error_code", "SENSOR_DISCOVERY_RESULT_SPOOL_INIT_FAILED")
+		os.Exit(1)
+	}
+	defer func() {
+		if err := discoveryResults.Close(); err != nil {
+			logger.Warn("Discovery result spool close failed", "error_code", "SENSOR_DISCOVERY_RESULT_SPOOL_CLOSE_FAILED")
+		}
+	}()
 
 	controlStorePath, err := prepareControlStorePath(rt.SpoolPath)
 	if err != nil {
@@ -207,7 +223,13 @@ func main() {
 
 	discoveryExecutor := discovery.NewExecutor(rt.SensorID, discovery.DefaultMaxConcurrent, logger)
 	discoveryExecutor.SetCredentialResolver(discovery.NewCoreCredentialResolver(client))
-	discoveryService := discovery.NewService(rt.SensorID, client, discoveryExecutor, cfg.PollInterval, logger)
+	discoveryService, err := discovery.NewDurableService(rt.SensorID, client, discoveryExecutor, cfg.PollInterval, logger, discoveryResults)
+	if err != nil {
+		logger.Error("Durable discovery initialization refused", "error_code", "SENSOR_DISCOVERY_INIT_FAILED")
+		cancel()
+		_ = shutdownBootstrap(bootstrap, rt.Scheduler.ShutdownGracePeriod)
+		os.Exit(1)
+	}
 	discoveryService.Start(ctx)
 	recurringRuntime, err := startRecurringRuntime(ctx, rt, cfg.PollInterval, bootstrap, client, logger)
 	if err != nil {
