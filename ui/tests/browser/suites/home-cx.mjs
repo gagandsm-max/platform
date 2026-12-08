@@ -49,6 +49,7 @@ export default (h) => {
       assert.match(body, /Device inventory/);
       assert.match(body, /Alert console/);
       assert.match(body, /False-alert policies/);
+      assert.match(body, /Maintenance and suppression/);
       assert.match(body, /Network health/);
       assert.match(body, /Infrastructure health/);
       assert.match(body, /Reports/);
@@ -60,6 +61,7 @@ export default (h) => {
         'device-inventory',
         'alert-console',
         'false-alert-policies',
+        'maintenance-suppression',
         'network-health',
         'infrastructure-health',
         'reports',
@@ -119,7 +121,7 @@ export default (h) => {
       assert.equal(await evaluate('document.getElementById("provisioning-tab-recurring")?.getAttribute("aria-selected")'), 'false');
     }],
 
-    ['[home-cx] Alert console and false-alert journey CTAs reach existing workspace paths', async () => {
+    ['[home-cx] Alert console, false-alert and maintenance journey CTAs reach existing workspace paths', async () => {
       await open({ ...FIXTURE, route: '/' });
       await waitFor('document.querySelector("[data-testid=home-journey-alert-console]")', 'alert CTA');
       await clickText('[data-testid=home-journey-alert-console]', 'Open alert console');
@@ -129,6 +131,11 @@ export default (h) => {
       await waitFor('document.querySelector("[data-testid=home-journey-false-alert-policies]")', 'policy CTA');
       await clickText('[data-testid=home-journey-false-alert-policies]', 'Open false-alert policies');
       await waitFor('location.pathname === "/false-alert-qualification"', 'false-alert path');
+
+      await open({ ...FIXTURE, route: '/' });
+      await waitFor('document.querySelector("[data-testid=home-journey-maintenance-suppression]")', 'maintenance CTA');
+      await clickText('[data-testid=home-journey-maintenance-suppression]', 'Open maintenance');
+      await waitFor('location.pathname === "/maintenance-suppression"', 'maintenance path');
     }],
 
     ['[home-cx] Reports journey opens the primary /reports category landing', async () => {

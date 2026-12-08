@@ -114,6 +114,14 @@ export const HOME_JOURNEY_SPECS: readonly HomeJourneySpec[] = [
     targetId: 'ui-059',
   },
   {
+    id: 'maintenance-suppression',
+    title: 'Maintenance and suppression',
+    description: 'Schedule maintenance windows and manage alert suppression rules.',
+    cta: 'Open maintenance',
+    targetKind: 'workspace',
+    targetId: 'ui-060',
+  },
+  {
     id: 'network-health',
     title: 'Network health',
     description: 'Network estate health evidence and coverage.',
