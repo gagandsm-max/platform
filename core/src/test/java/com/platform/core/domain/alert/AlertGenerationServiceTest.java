@@ -6,6 +6,7 @@ import com.platform.core.domain.DomainException;
 import com.platform.core.domain.health.CollectorHealthAssessment;
 import com.platform.core.domain.health.CollectorHealthPort;
 import com.platform.core.domain.health.TelemetryHealthEvidencePort;
+import com.platform.core.domain.incident.ServiceMember;
 import com.platform.core.domain.inventory.Entity;
 import com.platform.core.domain.inventory.EntityService;
 import com.platform.core.domain.inventory.LifecycleState;
@@ -335,9 +336,98 @@ class AlertGenerationServiceTest {
         when(eventRepo.nextSeqForAlert(eq(TENANT), any())).thenReturn(1L);
 
         var prefetched = generationService.prefetchTenantTelemetry(TENANT, NOW, 50, false);
-        var summary = generationService.evaluateTenantPoliciesWithPrefetched(TENANT, NOW, "scheduler", 50, false, prefetched);
-        assertEquals(1, summary.alertsCreated());
+        var evalResult = generationService.evaluateTenantPoliciesWithPrefetched(TENANT, NOW, "scheduler", 50, false, prefetched);
+        assertEquals(1, evalResult.summary().alertsCreated());
+        assertEquals(List.of(), evalResult.deferredPolicyIds());
         verify(telemetryPort, org.mockito.Mockito.times(1)).readLatestForEntities(eq(TENANT), eq(List.of(ENTITY)), any(), eq(NOW));
+    }
+
+    @Test
+    void prefetchMissAndTargetDriftDeferWithoutCallingClickHouseInsideFence() {
+        AlertPolicyDefinitionV1 def = cpuPolicyDef();
+        AlertPolicy active = new AlertPolicy(POLICY, TENANT, "cpu-high", "CPU", Map.of(), "ACTIVE", 1, 3L, NOW, NOW, "alice");
+        AlertPolicyVersion v1 = new AlertPolicyVersion(POLICY, TENANT, 1, def, "contract-cpu-v1",
+                new byte[]{1, 2}, "ACTIVE", "bt-1", "sh-1", NOW, "alice", NOW);
+        Entity e1 = new Entity(ENTITY, TENANT, "server", "app-01", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
+        Entity e2 = new Entity(UUID.fromString("018f0e0a-0000-7000-8000-000000000e02"), TENANT, "server", "app-02",
+                null, null, LifecycleState.ACTIVE, null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
+
+        when(policies.listPolicies(eq(TENANT), eq("ACTIVE"), anyInt(), anyLong())).thenReturn(List.of(active));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(v1));
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1, e2), 1, 500, 2, false));
+
+        // S1: Prefetch miss (policy absent from snapshot) -> deferred, zero ClickHouse calls inside fence
+        var missResult = generationService.evaluateTenantPoliciesWithPrefetched(
+                TENANT, NOW, "scheduler", 50, false, new AlertGenerationService.PrefetchedTenantTelemetry(Map.of()));
+        assertEquals(0, missResult.summary().policiesEvaluated());
+        assertEquals(List.of(POLICY), missResult.deferredPolicyIds());
+
+        // S2: Target-set expansion (prefetched only ENTITY, now e1+e2 exist) -> deferred, zero ClickHouse calls
+        var staleSnapshot = new AlertGenerationService.PrefetchedTenantTelemetry(Map.of(
+                POLICY, new AlertGenerationService.PrefetchedPolicySnapshot(NOW, java.util.Set.of(ENTITY), Map.of())));
+        var driftResult = generationService.evaluateTenantPoliciesWithPrefetched(
+                TENANT, NOW, "scheduler", 50, false, staleSnapshot);
+        assertEquals(0, driftResult.summary().policiesEvaluated());
+        assertEquals(List.of(POLICY), driftResult.deferredPolicyIds());
+        verify(telemetryPort, org.mockito.Mockito.never()).readLatestForEntities(any(), any(), any(), any());
+    }
+
+    @Test
+    void serviceScopedPolicyFiltersToServiceMembersAndFailsClosedWithoutTopology() {
+        UUID serviceId = UUID.fromString("018f0e0a-0000-7000-8000-000000005101");
+        UUID otherEntity = UUID.fromString("018f0e0a-0000-7000-8000-000000000e02");
+        AlertPolicyDefinitionV1 serviceDef = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("SERVICE", serviceId, "cpu.utilization", null, false),
+                "CPU",
+                ThresholdExprV1.staticExpr("cpu-static", "cpu.utilization",
+                        ComparisonV1.simple("GT", 90.0, "%"),
+                        ComparisonV1.simple("LE", 75.0, "%")),
+                null,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
+                new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300),
+                "contract-cpu-v1",
+                Map.of());
+        AlertPolicy active = new AlertPolicy(POLICY, TENANT, "svc-cpu", "CPU", Map.of(), "ACTIVE", 1, 3L, NOW, NOW, "alice");
+        AlertPolicyVersion v1 = new AlertPolicyVersion(POLICY, TENANT, 1, serviceDef, "contract-cpu-v1",
+                new byte[]{1, 2}, "ACTIVE", "bt-1", "sh-1", NOW, "alice", NOW);
+        Entity member = new Entity(ENTITY, TENANT, "server", "svc-node-1", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
+        Entity nonMember = new Entity(otherEntity, TENANT, "server", "other-node-2", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
+
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(active));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(v1));
+        when(entities.list(eq(TENANT), eq(1), anyInt()))
+                .thenReturn(new PageResult<>(List.of(member, nonMember), 1, 500, 2, false));
+
+        // S3: Without TopologyDependencyRepository -> fails closed with VALIDATION_FAILED
+        DomainException noTopoEx = assertThrows(DomainException.class, () -> generationService.evaluatePolicy(
+                TENANT, POLICY, NOW, Map.of(), null, null, "system"));
+        assertEquals("VALIDATION_FAILED", noTopoEx.getCode());
+
+        // With TopologyDependencyRepository -> evaluates only service member ENTITY, ignoring otherEntity
+        TopologyDependencyRepository topologyRepo = org.mockito.Mockito.mock(TopologyDependencyRepository.class);
+        AlertGenerationService wired = new AlertGenerationService(
+                tenants, entities, policies, alertRepo, eventRepo, evidenceRepo,
+                telemetryPort, collectorPort, memberships, null, null, null, topologyRepo, Clock.fixed(NOW, ZoneOffset.UTC));
+        when(topologyRepo.listServiceMembers(TENANT, serviceId))
+                .thenReturn(List.of(new ServiceMember(serviceId, TENANT, ENTITY, "PRIMARY", 1, NOW)));
+        when(collectorPort.assessEntities(eq(TENANT), eq(List.of(ENTITY)), eq(NOW)))
+                .thenReturn(Map.of(ENTITY, new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "agent-1", NOW)));
+        when(policies.loadEvalState(TENANT, POLICY, ENTITY)).thenReturn(EvalStateSnapshot.initial());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, "policy:" + POLICY + "|entity:" + ENTITY))
+                .thenReturn(Optional.empty());
+        when(alertRepo.insertIfNoOpenConflict(any())).thenReturn(true);
+        when(eventRepo.nextSeqForAlert(eq(TENANT), any())).thenReturn(1L);
+
+        var res = wired.evaluatePolicy(
+                TENANT, POLICY, NOW,
+                Map.of(ENTITY, Map.of("cpu.utilization", new MetricSample("cpu.utilization", 95.0, null, 1, NOW, "%"))),
+                null, null, "system");
+        assertEquals(1, res.evaluatedEntities());
+        assertEquals(1, res.alertsCreated());
     }
 
     private static AlertPolicyDefinitionV1 cpuPolicyDef() {

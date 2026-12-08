@@ -331,6 +331,19 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
                     tenantId, now, maxPoliciesPerTenant, !bypassPolicyCadence);
             FencedMutationCounts counts = pipelineRepo.executeFencedCycle(tenantId, leaseClaimId,
                     () -> executeFencedMutations(tenantId, bypassPolicyCadence, now, prefetched));
+            if (!counts.deferredPolicyIds().isEmpty()) {
+                // At most one bounded re-prefetch outside the lock if policy/target drift occurred.
+                AlertGenerationService.PrefetchedTenantTelemetry reprefetched = alertGeneration.prefetchTenantTelemetry(
+                        tenantId, now, maxPoliciesPerTenant, !bypassPolicyCadence);
+                FencedMutationCounts retryCounts = pipelineRepo.executeFencedCycle(tenantId, leaseClaimId,
+                        () -> executeFencedMutations(tenantId, bypassPolicyCadence, now, reprefetched));
+                counts = new FencedMutationCounts(
+                        counts.policiesEvaluated() + retryCounts.policiesEvaluated(),
+                        counts.alertsTouched() + retryCounts.alertsTouched(),
+                        counts.incidentsTouched() + retryCounts.incidentsTouched(),
+                        counts.rcaEvaluated() + retryCounts.rcaEvaluated(),
+                        retryCounts.deferredPolicyIds());
+            }
             return finalizeCycleOutsideLock(tenantId, now, leaseClaimId, counts);
         } catch (RuntimeException failure) {
             // The fenced transaction has rolled back. Record failure separately, without
@@ -350,7 +363,8 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             int policiesEvaluated,
             int alertsTouched,
             int incidentsTouched,
-            int rcaEvaluated
+            int rcaEvaluated,
+            List<UUID> deferredPolicyIds
     ) {
     }
 
@@ -361,11 +375,17 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             AlertGenerationService.PrefetchedTenantTelemetry prefetched
     ) {
         // 1. Bounded policy evaluation -> alert_current + evidence_ref + alert_lifecycle_event
-        TenantEvaluationSummary evalSummary = prefetched != null
-                ? alertGeneration.evaluateTenantPoliciesWithPrefetched(
-                        tenantId, now, "op-intel-scheduler", maxPoliciesPerTenant, !bypassPolicyCadence, prefetched)
-                : alertGeneration.evaluateTenantPolicies(
-                        tenantId, now, "op-intel-scheduler", maxPoliciesPerTenant, !bypassPolicyCadence);
+        TenantEvaluationSummary evalSummary;
+        List<UUID> deferredPolicyIds = List.of();
+        if (prefetched != null) {
+            AlertGenerationService.PrefetchedEvaluationResult res = alertGeneration.evaluateTenantPoliciesWithPrefetched(
+                    tenantId, now, "op-intel-scheduler", maxPoliciesPerTenant, !bypassPolicyCadence, prefetched);
+            evalSummary = res.summary();
+            deferredPolicyIds = res.deferredPolicyIds();
+        } else {
+            evalSummary = alertGeneration.evaluateTenantPolicies(
+                    tenantId, now, "op-intel-scheduler", maxPoliciesPerTenant, !bypassPolicyCadence);
+        }
         int policiesEvaluated = evalSummary.policiesEvaluated();
         int alertsTouched = evalSummary.alertsCreated() + evalSummary.alertsUpdated() + evalSummary.alertsResolved();
 
@@ -393,7 +413,7 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             rcaEvaluated++;
         }
 
-        return new FencedMutationCounts(policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated);
+        return new FencedMutationCounts(policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated, deferredPolicyIds);
     }
 
     private PipelineCycleResult finalizeCycleOutsideLock(

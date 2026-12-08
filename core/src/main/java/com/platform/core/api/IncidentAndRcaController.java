@@ -283,25 +283,25 @@ public class IncidentAndRcaController {
     public record VersionReasonReq(Long expectedVersion, String reason) {
     }
 
-    public record AssignReq(long expectedVersion, String assigneeRef, String reason) {
+    public record AssignReq(Long expectedVersion, String assigneeRef, String reason) {
     }
 
-    public record PriorityReq(long expectedVersion, String priority, String reason) {
+    public record PriorityReq(Long expectedVersion, String priority, String reason) {
     }
 
-    public record NoteReq(long expectedVersion, String note) {
+    public record NoteReq(Long expectedVersion, String note) {
     }
 
-    public record LinkAlertReq(long expectedVersion, UUID alertId, String reason) {
+    public record LinkAlertReq(Long expectedVersion, UUID alertId, String reason) {
     }
 
-    public record ResolveReq(long expectedVersion, String reason, Boolean manualOverride, List<String> evidenceRefs) {
+    public record ResolveReq(Long expectedVersion, String reason, Boolean manualOverride, List<String> evidenceRefs) {
     }
 
-    public record MergeReq(long expectedVersion, List<UUID> sourceIncidentIds, String reason) {
+    public record MergeReq(Long expectedVersion, List<UUID> sourceIncidentIds, String reason) {
     }
 
-    public record SplitReq(long expectedVersion, List<UUID> alertIds, String newTitle, String reason) {
+    public record SplitReq(Long expectedVersion, List<UUID> alertIds, String newTitle, String reason) {
     }
 
     public record FeedbackReq(String verdict, String reasonCode, String note) {

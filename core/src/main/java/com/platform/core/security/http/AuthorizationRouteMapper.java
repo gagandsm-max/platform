@@ -313,7 +313,7 @@ public class AuthorizationRouteMapper {
                     return PlatformPermissions.INCIDENTS_REOPEN;
                 }
                 if (remainder.endsWith("/rca:evaluate")) {
-                    return PlatformPermissions.RCA_VIEW;
+                    return PlatformPermissions.RCA_FEEDBACK;
                 }
                 return PlatformPermissions.INCIDENTS_MANAGE;
             }
@@ -383,6 +383,9 @@ public class AuthorizationRouteMapper {
                     PlatformPermissions.ALERTS_CLOSE,
                     PlatformPermissions.ALERTS_MUTE
             );
+        }
+        if (isPost && remainder.startsWith("/incidents/") && remainder.endsWith("/rca:evaluate")) {
+            return List.of(PlatformPermissions.RCA_FEEDBACK, PlatformPermissions.INCIDENTS_MANAGE);
         }
         if (isGet && (remainder.equals("/report-definitions") || remainder.startsWith("/report-definitions/")
                 || remainder.equals("/report-obligations") || remainder.startsWith("/report-obligations/"))) {

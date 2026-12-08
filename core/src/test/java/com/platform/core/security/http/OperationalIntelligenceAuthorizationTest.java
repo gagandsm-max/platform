@@ -79,7 +79,9 @@ class OperationalIntelligenceAuthorizationTest {
         PrincipalContext rcaViewer = principal(TENANT, PlatformPermissions.RCA_VIEW);
         PrincipalContext rcaFeedback = principal(TENANT, PlatformPermissions.RCA_FEEDBACK);
         assertAllowed(rcaViewer, "GET", root + "/incidents/" + ID_1 + "/rca");
-        assertAllowed(rcaViewer, "POST", root + "/incidents/" + ID_1 + "/rca:evaluate");
+        assertDenied(rcaViewer, "POST", root + "/incidents/" + ID_1 + "/rca:evaluate");
+        assertAllowed(rcaFeedback, "POST", root + "/incidents/" + ID_1 + "/rca:evaluate");
+        assertAllowed(incMgr, "POST", root + "/incidents/" + ID_1 + "/rca:evaluate");
         assertDenied(rcaViewer, "POST", root + "/rca/" + ID_1 + ":rerun");
         assertAllowed(rcaFeedback, "POST", root + "/rca/" + ID_1 + ":rerun");
         assertAllowed(rcaFeedback, "POST", root + "/rca/" + ID_1 + "/revisions/1:feedback");

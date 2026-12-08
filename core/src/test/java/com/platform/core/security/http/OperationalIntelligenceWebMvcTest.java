@@ -11,6 +11,7 @@ import com.platform.core.api.IncidentAndRcaController;
 import com.platform.core.api.MaintenanceWindowController;
 import com.platform.core.api.OperationalIntelligenceController;
 import com.platform.core.api.ReportingController;
+import com.platform.core.api.SuppressionRuleController;
 import com.platform.core.api.error.ApiExceptionHandler;
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.alert.AlertCurrent;
@@ -18,6 +19,7 @@ import com.platform.core.domain.alert.AlertGenerationService;
 import com.platform.core.domain.alert.AlertLifecycleService;
 import com.platform.core.domain.alert.AlertPolicyService;
 import com.platform.core.domain.alert.AlertQueryService;
+import com.platform.core.domain.alert.SuppressionRule;
 import com.platform.core.domain.incident.Incident;
 import com.platform.core.domain.incident.IncidentCorrelationService;
 import com.platform.core.domain.incident.RcaEngineService;
@@ -28,7 +30,9 @@ import com.platform.core.domain.reporting.ReportDefinition;
 import com.platform.core.domain.reporting.ReportRenderer;
 import com.platform.core.domain.reporting.ReportRun;
 import com.platform.core.domain.reporting.ReportingService;
+import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.logging.CorrelationIdFilter;
+import com.platform.core.persistence.SuppressionRuleRepository;
 import com.platform.core.security.authorization.Permission;
 import com.platform.core.security.authorization.PermissionGrant;
 import com.platform.core.security.authorization.PermissionGrantDirectory;
@@ -112,6 +116,8 @@ class OperationalIntelligenceWebMvcTest {
     @MockBean private RcaEngineService rcaService;
     @MockBean private ReportingService reportingService;
     @MockBean private OperationalIntelligencePipelineService pipelineService;
+    @MockBean private TenantService tenantService;
+    @MockBean private SuppressionRuleRepository suppressionRuleRepository;
 
     @Test
     void alertAcknowledgeHonorsIfMatchEtagAndRejectsUnauthorizedReader() throws Exception {
@@ -152,6 +158,45 @@ class OperationalIntelligenceWebMvcTest {
                         .header("If-Match", "\"2\"")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"expectedVersion\":1,\"note\":\"mismatch\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/alerts/" + ALERT_1 + ":acknowledge")
+                        .header("Authorization", "Bearer " + signedJwt("admin"))
+                        .header("If-Match", "*")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"note\":\"wildcard\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+
+        // B1: Header-only If-Match succeeds on incident AssignReq when JSON expectedVersion is omitted
+        Incident assigned = new Incident(
+                INC_1, TENANT_A, "root:1", "Incident", "OPEN", "P1", "noc-1",
+                Map.of(), "PENDING", "NONE", NOW, null, null, null, 2L, NOW, NOW);
+        when(incidentService.assign(eq(TENANT_A), eq(INC_1), eq(1L), eq("noc-1"), eq(SUBJECT_ADMIN.toString()), eq("triage")))
+                .thenReturn(assigned);
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + ":assign")
+                        .header("Authorization", "Bearer " + signedJwt("admin"))
+                        .header("If-Match", "\"1\"")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"assigneeRef\":\"noc-1\",\"reason\":\"triage\"}"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("ETag", "\"2\""))
+                .andExpect(jsonPath("$.version").value(2));
+
+        // S4: Missing precondition on incident NoteReq or suppression-rules:enable fails closed
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + ":note")
+                        .header("Authorization", "Bearer " + signedJwt("admin"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"note\":\"no version\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+
+        UUID ruleId = UUID.fromString("018f0e0a-0000-7000-8000-000000009901");
+        when(suppressionRuleRepository.findByTenantAndId(TENANT_A, ruleId))
+                .thenReturn(Optional.of(new SuppressionRule(ruleId, TENANT_A, "dep", "DEPENDENCY", Map.of(), Map.of(), false, 1L, NOW, NOW)));
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/suppression-rules/" + ruleId + ":enable")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
     }
@@ -316,6 +361,7 @@ class OperationalIntelligenceWebMvcTest {
             AlertController.class,
             AlertPolicyController.class,
             MaintenanceWindowController.class,
+            SuppressionRuleController.class,
             IncidentAndRcaController.class,
             ReportingController.class,
             OperationalIntelligenceController.class,

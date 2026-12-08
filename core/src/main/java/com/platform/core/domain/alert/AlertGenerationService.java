@@ -163,7 +163,7 @@ public class AlertGenerationService {
         Instant now = evaluatedAtOverride == null ? Instant.now(clock) : evaluatedAtOverride;
         int limit = Math.max(1, Math.min(maxPoliciesPerCycle, PageResult.MAX_LIMIT));
         List<AlertPolicy> activePolicies = policies.listPolicies(tenantId, "ACTIVE", limit, 0);
-        Map<UUID, Map<UUID, Map<String, MetricSample>>> byPolicy = new HashMap<>();
+        Map<UUID, PrefetchedPolicySnapshot> byPolicy = new HashMap<>();
         for (AlertPolicy policy : activePolicies) {
             if (respectCadence && !isPolicyDue(tenantId, policy, now)) {
                 continue;
@@ -175,7 +175,7 @@ public class AlertGenerationService {
             }
             List<Entity> targets = resolveScopedEntities(tenantId, version.definition().subjectSelector());
             if (targets.isEmpty()) {
-                byPolicy.put(policy.policyId(), Map.of());
+                byPolicy.put(policy.policyId(), new PrefetchedPolicySnapshot(now, Set.of(), Map.of()));
                 continue;
             }
             List<UUID> targetIds = targets.stream().map(Entity::entityId).toList();
@@ -184,17 +184,19 @@ public class AlertGenerationService {
             if (!batch.storeAvailable()) {
                 throw new DomainException("ALERT_STORE_UNAVAILABLE", "Telemetry store unavailable for policy evaluation");
             }
-            byPolicy.put(policy.policyId(), toSamplesMap(batch.snapshotsByEntity()));
+            byPolicy.put(policy.policyId(), new PrefetchedPolicySnapshot(
+                    now, Set.copyOf(targetIds), toSamplesMap(batch.snapshotsByEntity())));
         }
         return new PrefetchedTenantTelemetry(Map.copyOf(byPolicy));
     }
 
     /**
      * Evaluates due ACTIVE policies inside an existing PostgreSQL transaction using pre-fetched
-     * ClickHouse telemetry snapshots.
+     * ClickHouse telemetry snapshots without ever invoking ClickHouse inside the transaction.
+     * Policies missing from prefetch or whose scoped target set expanded are deferred cleanly.
      */
     @Transactional("transactionManager")
-    public TenantEvaluationSummary evaluateTenantPoliciesWithPrefetched(
+    public PrefetchedEvaluationResult evaluateTenantPoliciesWithPrefetched(
             UUID tenantId,
             Instant evaluatedAtOverride,
             String actorId,
@@ -210,21 +212,39 @@ public class AlertGenerationService {
         int updated = 0;
         int resolved = 0;
         List<PolicyEvaluationSummary> summaries = new ArrayList<>();
+        List<UUID> deferredPolicyIds = new ArrayList<>();
         for (AlertPolicy policy : activePolicies) {
             if (respectCadence && !isPolicyDue(tenantId, policy, now)) {
                 continue;
             }
-            Map<UUID, Map<String, MetricSample>> supplied = prefetched == null
-                    ? null
-                    : prefetched.byPolicy().get(policy.policyId());
-            PolicyEvaluationSummary summary = evaluatePolicy(
-                    tenantId, policy.policyId(), now, supplied, null, null, actorId);
+            PrefetchedPolicySnapshot snap = prefetched == null ? null : prefetched.byPolicy().get(policy.policyId());
+            if (snap == null) {
+                deferredPolicyIds.add(policy.policyId());
+                continue;
+            }
+            int verNo = policy.currentVersionNo() == null ? 1 : policy.currentVersionNo();
+            AlertPolicyVersion version = policies.findVersion(tenantId, policy.policyId(), verNo).orElse(null);
+            if (version == null || version.definition() == null) {
+                continue;
+            }
+            List<Entity> currentTargets = resolveScopedEntities(tenantId, version.definition().subjectSelector());
+            boolean targetExpanded = currentTargets.stream()
+                    .anyMatch(e -> !snap.targetEntityIds().contains(e.entityId()));
+            if (targetExpanded) {
+                deferredPolicyIds.add(policy.policyId());
+                continue;
+            }
+            PolicyEvaluationSummary summary = evaluatePolicyInternal(
+                    tenantId, policy.policyId(), now, snap.samplesByEntity(),
+                    null, null, actorId, false);
             summaries.add(summary);
             created += summary.alertsCreated();
             updated += summary.alertsUpdated();
             resolved += summary.alertsResolved();
         }
-        return new TenantEvaluationSummary(tenantId, summaries.size(), created, updated, resolved, summaries);
+        return new PrefetchedEvaluationResult(
+                new TenantEvaluationSummary(tenantId, summaries.size(), created, updated, resolved, summaries),
+                List.copyOf(deferredPolicyIds));
     }
 
     /**
@@ -293,6 +313,21 @@ public class AlertGenerationService {
             Set<UUID> suppressedMaintenanceEntities,
             String actorId
     ) {
+        return evaluatePolicyInternal(
+                tenantId, policyId, evaluatedAtOverride, suppliedSamplesByEntity,
+                expectedMaintenanceEntities, suppressedMaintenanceEntities, actorId, true);
+    }
+
+    private PolicyEvaluationSummary evaluatePolicyInternal(
+            UUID tenantId,
+            UUID policyId,
+            Instant evaluatedAtOverride,
+            Map<UUID, Map<String, MetricSample>> suppliedSamplesByEntity,
+            Set<UUID> expectedMaintenanceEntities,
+            Set<UUID> suppressedMaintenanceEntities,
+            String actorId,
+            boolean allowLiveTelemetryFetch
+    ) {
         tenants.requireExists(tenantId);
         AlertPolicy policy = policies.findPolicy(tenantId, policyId)
                 .orElseThrow(() -> new DomainException("POLICY_NOT_FOUND", "Alert policy not found"));
@@ -319,6 +354,9 @@ public class AlertGenerationService {
         if (suppliedSamplesByEntity != null) {
             samplesMap = suppliedSamplesByEntity;
         } else {
+            if (!allowLiveTelemetryFetch) {
+                throw new DomainException("ALERT_STORE_UNAVAILABLE", "Telemetry prefetch missing for fenced evaluation");
+            }
             TelemetryEvidenceBatch batch = telemetryPort.readLatestForEntities(
                     tenantId, targetIds, now.minus(TELEMETRY_LOOKBACK), now);
             storeAvailable = batch.storeAvailable();
@@ -696,7 +734,10 @@ public class AlertGenerationService {
             return allItems.stream().filter(e -> groupMembers.contains(e.entityId())).toList();
         }
         if ("SERVICE".equals(selector.scopeKind())) {
-            if (topologyRepo == null || selector.scopeId() == null) {
+            if (topologyRepo == null) {
+                throw new DomainException("VALIDATION_FAILED", "SERVICE scope evaluation requires topology repository");
+            }
+            if (selector.scopeId() == null) {
                 return List.of();
             }
             Set<UUID> serviceMembers = topologyRepo.listServiceMembers(tenantId, selector.scopeId()).stream()
@@ -883,12 +924,27 @@ public class AlertGenerationService {
             case "SITE" -> entity.siteId() != null && entity.siteId().toString().equals(idStr);
             case "GROUP" -> memberships != null && memberships.listEntityIdsInGroup(tenantId, UUID.fromString(idStr))
                     .contains(entity.entityId());
+            case "SERVICE" -> topologyRepo != null && topologyRepo.listServiceMembers(tenantId, UUID.fromString(idStr)).stream()
+                    .anyMatch(m -> entity.entityId().equals(m.entityId()));
             default -> false;
         };
     }
 
+    public record PrefetchedPolicySnapshot(
+            Instant fetchedAt,
+            Set<UUID> targetEntityIds,
+            Map<UUID, Map<String, MetricSample>> samplesByEntity
+    ) {
+    }
+
     public record PrefetchedTenantTelemetry(
-            Map<UUID, Map<UUID, Map<String, MetricSample>>> byPolicy
+            Map<UUID, PrefetchedPolicySnapshot> byPolicy
+    ) {
+    }
+
+    public record PrefetchedEvaluationResult(
+            TenantEvaluationSummary summary,
+            List<UUID> deferredPolicyIds
     ) {
     }
 
