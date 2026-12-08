@@ -179,6 +179,34 @@ export function sensorSupportsProtocol(
   return sensor.roleCapabilities.includes(protocol);
 }
 
+/**
+ * Enrolled capability token check (e.g. DISCOVERY for activation Sensor pick).
+ * Empty roleCapabilities → null (unknown — do not block or reorder authoritatively).
+ */
+export function sensorSupportsCapability(
+  sensor: SensorSummaryRecord,
+  capability: string,
+): boolean | null {
+  if (sensor.roleCapabilities.length === 0) {
+    return null;
+  }
+  return sensor.roleCapabilities.includes(capability);
+}
+
+/** Prefer Sensors that enroll the named capability; unknown matrix order is preserved. */
+export function preferSensorsWithCapability(
+  items: readonly SensorSummaryRecord[],
+  capability: string,
+): readonly SensorSummaryRecord[] {
+  const preferred: SensorSummaryRecord[] = [];
+  const other: SensorSummaryRecord[] = [];
+  for (const sensor of items) {
+    if (sensorSupportsCapability(sensor, capability) === true) preferred.push(sensor);
+    else other.push(sensor);
+  }
+  return preferred.length === 0 ? items : [...preferred, ...other];
+}
+
 export function sensorLabel(sensor: SensorSummaryRecord): string {
   const base = `${sensor.sensorId} · ${sensor.role} · ${sensor.status}`;
   if (sensor.roleCapabilities.length === 0) {

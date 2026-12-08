@@ -10,7 +10,9 @@ import {
   listSensorsQuery,
   selectableSensors,
   sensorDetailPath,
+  preferSensorsWithCapability,
   sensorLabel,
+  sensorSupportsCapability,
   sensorSupportsProtocol,
   sensorsPath,
 } from '../.test-dist/platform/sensor-inventory-client.js';
@@ -160,6 +162,26 @@ test('selectableSensors keeps only ACTIVE rows and never invents', () => {
     { sensorId: 'c', tenantId: T, siteId: null, role: 'NETWORK', status: 'REVOKED', capabilityState: 'NOT_REPORTED', roleCapabilities: ['ICMP'], executionCapabilityVerified: false },
   ]);
   assert.deepEqual(rows.map((r) => r.sensorId), ['a']);
+});
+
+test('preferSensorsWithCapability ranks DISCOVERY-capable Sensors first without inventing', () => {
+  const infra = {
+    sensorId: 'infra-1', tenantId: T, siteId: null, role: 'INFRASTRUCTURE', status: 'ACTIVE',
+    capabilityState: 'NOT_REPORTED', roleCapabilities: ['SSH', 'WINRM'], executionCapabilityVerified: false,
+  };
+  const network = {
+    sensorId: 'net-1', tenantId: T, siteId: null, role: 'NETWORK', status: 'ACTIVE',
+    capabilityState: 'NOT_REPORTED', roleCapabilities: ['DISCOVERY', 'ICMP', 'SNMP'], executionCapabilityVerified: false,
+  };
+  const ranked = preferSensorsWithCapability([infra, network], 'DISCOVERY');
+  assert.deepEqual(ranked.map((r) => r.sensorId), ['net-1', 'infra-1']);
+  assert.equal(sensorSupportsCapability(network, 'DISCOVERY'), true);
+  assert.equal(sensorSupportsCapability(infra, 'DISCOVERY'), false);
+  const unknown = preferSensorsWithCapability([
+    { ...infra, roleCapabilities: [] },
+    { ...network, roleCapabilities: [] },
+  ], 'DISCOVERY');
+  assert.deepEqual(unknown.map((r) => r.sensorId), ['infra-1', 'net-1']);
 });
 
 test('execution admission path and additive custody observations', async () => {

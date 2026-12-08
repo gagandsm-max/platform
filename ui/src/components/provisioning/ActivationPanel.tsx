@@ -24,8 +24,10 @@ import {
 } from '../../platform/credential-profile-client';
 import {
   listSensors,
+  preferSensorsWithCapability,
   selectableSensors,
   sensorLabel,
+  sensorSupportsCapability,
   type SensorSummaryRecord,
 } from '../../platform/sensor-inventory-client';
 import { OutcomeNotice, TechnicalDetails } from './ProvisioningStatus';
@@ -77,7 +79,11 @@ export const ActivationPanel: React.FC<ActivationPanelProps> = ({
     void listSensors(session, tenantId, { page: 1, limit: 50 }, controller.signal).then((next) => {
       if (controller.signal.aborted) return;
       setSensors(next.kind === 'ok'
-        ? { loading: false, failure: null, items: selectableSensors(next.page.items) }
+        ? {
+          loading: false,
+          failure: null,
+          items: preferSensorsWithCapability(selectableSensors(next.page.items), 'DISCOVERY'),
+        }
         : { loading: false, failure: next, items: null });
     });
     return () => controller.abort();
@@ -245,20 +251,30 @@ export const ActivationPanel: React.FC<ActivationPanelProps> = ({
             </p>
           ) : null}
           {sensors.items && sensors.items.length > 0 ? (
-            <ul className="provisioning__row-actions" data-testid="provisioning-activate-sensor-results">
-              {sensors.items.slice(0, 8).map((sensor) => (
-                <li key={sensor.sensorId}>
-                  <button
-                    type="button"
-                    className="provisioning__row-link"
-                    data-testid={`provisioning-activate-sensor-pick-${sensor.sensorId}`}
-                    onClick={() => updateDraft({ sensorId: sensor.sensorId })}
-                  >
-                    {sensorLabel(sensor)}
-                  </button>
-                </li>
-              ))}
-            </ul>
+            <>
+              <p className="provisioning__hint" data-testid="provisioning-activate-sensor-compat-hint">
+                Sensors with enrolled DISCOVERY compatibility are listed first when Core reports role capabilities.
+                Capability is enrolled compatibility only and does not prove collection is running.
+              </p>
+              <ul className="provisioning__row-actions" data-testid="provisioning-activate-sensor-results">
+                {sensors.items.slice(0, 8).map((sensor) => {
+                  const discovery = sensorSupportsCapability(sensor, 'DISCOVERY');
+                  return (
+                    <li key={sensor.sensorId}>
+                      <button
+                        type="button"
+                        className="provisioning__row-link"
+                        data-testid={`provisioning-activate-sensor-pick-${sensor.sensorId}`}
+                        onClick={() => updateDraft({ sensorId: sensor.sensorId })}
+                      >
+                        {sensorLabel(sensor)}
+                        {discovery === false ? ' · no DISCOVERY enrollment' : ''}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
           ) : null}
           <input
             id="provisioning-activate-sensor-id"
