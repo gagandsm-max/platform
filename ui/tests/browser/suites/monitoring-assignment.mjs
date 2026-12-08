@@ -54,6 +54,8 @@ export default (h) => {
       await waitLoaded('fixture-sensor-1');
       await waitFor('document.activeElement?.id === "recurring-assignments-heading"', 'focus on assignments heading');
       assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sync]").dataset.syncState'), 'pending-apply');
+      assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sync-pill]").classList.contains("status-pill--ready")'), false);
+      assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sync-pill]").classList.contains("status-pill--pending")'), true);
       const sync = await evaluate('document.querySelector("[data-testid=recurring-sync]").innerText');
       assert.match(sync, /Waiting for the Sensor to apply/);
       assert.match(sync, /Version 3 is saved\. The Sensor last applied version 2/);

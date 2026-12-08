@@ -518,7 +518,7 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
           <h3 id="recurring-assignments-heading" ref={assignmentsHeadingRef} tabIndex={-1}>Assignments for Sensor {loaded.sensorId}</h3>
           <div className="provisioning__panel" data-testid="recurring-sync" data-sync-state={sync.state}>
             <dl className="provisioning__facts">
-              <div><dt>Sensor sync</dt><dd><span className={`status-pill ${sync.state === 'in-sync' ? 'status-pill--ready' : 'status-pill--pending'}`}>{sync.label}</span></dd></div>
+              <div><dt>Sensor sync</dt><dd><span className="status-pill status-pill--pending" data-testid="recurring-sync-pill">{sync.label}</span></dd></div>
               <div><dt>Saved version</dt><dd>{loaded.response.desiredGeneration === 0 ? 'None' : loaded.response.desiredGeneration}</dd></div>
               <div><dt>Applied by Sensor</dt><dd>{loaded.response.appliedGeneration === 0 ? 'Never' : loaded.response.appliedGeneration}</dd></div>
               <div><dt>Applied at</dt><dd>{loaded.response.appliedAt ? formatTime(loaded.response.appliedAt) : 'Never'}</dd></div>

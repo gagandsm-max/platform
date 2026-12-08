@@ -255,6 +255,9 @@ test('recurring monitoring shows saved assignments as blocked from collection, c
   assert.match(boundary.detail, /Sensor/);
   assert.match(boundary.detail, /No collected values are shown/);
   assert.equal(boundary.code, 'SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE');
+  const preflight = knownBoundary('provisioning-preflight');
+  assert.equal(preflight.availability, 'pending');
+  assert.equal(preflight.code, 'PENDING_PREFLIGHT');
 });
 
 test('credential issues attach to the field they describe, never to a secret value', () => {

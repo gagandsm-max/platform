@@ -28,4 +28,5 @@ test('known delivered-backend boundaries keep their stable codes', () => {
   assert.equal(knownBoundary('recurring-execution').availability, 'blocked');
   assert.equal(knownBoundary('recurring-execution').code, 'SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE');
   assert.equal(knownBoundary('provisioning-preflight').availability, 'pending');
+  assert.equal(knownBoundary('provisioning-preflight').code, 'PENDING_PREFLIGHT');
 });
