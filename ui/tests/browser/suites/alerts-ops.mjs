@@ -259,6 +259,13 @@ export default (h) => {
       await clickText('[role=tab]', 'Scheduled');
       await waitFor('document.querySelector(".maintenance-ops__windows tbody")?.innerText.includes("Branch router swap (fixture)")', 'scheduled tab shows new window');
       await shot('alerts-ops-09-maintenance');
+      await clickText('.maintenance-ops__windows button', 'New maintenance window');
+      await waitFor('document.activeElement?.id === "mw-scopeKind"', 'entity form focused');
+      await fill('#mw-scopeKind', 'ENTITY');
+      await waitFor('document.querySelector("[data-testid=mw-entity-pick-018f0e0a-0000-7000-8000-0000000000e1]")', 'entity inventory pick');
+      await evaluate('document.querySelector("[data-testid=mw-entity-pick-018f0e0a-0000-7000-8000-0000000000e1]").click()');
+      await waitFor('document.querySelector("#mw-scopeId")?.value === "018f0e0a-0000-7000-8000-0000000000e1"', 'entity id filled');
+      await clickText('.maintenance-ops__windows form button', 'Cancel');
       await clickText('[role=tab]', 'Recurring');
       await waitFor('document.querySelector(".maintenance-ops [data-availability=blocked]")', 'recurring blocked notice');
     }],

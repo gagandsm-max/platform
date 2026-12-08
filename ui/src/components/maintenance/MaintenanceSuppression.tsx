@@ -39,6 +39,8 @@ import {
   windowStateLabel,
   type OperationKind,
 } from '../../platform/alert-operations-vm';
+import { fetchEntityPage } from '../../platform/entity-monitoring-client';
+import type { EntityRecord } from '../../platform/entity-monitoring';
 import { listSites, type SiteRecord } from '../../platform/sites-client';
 import { FeatureAvailabilityNotice } from '../FeatureAvailabilityNotice';
 import { PageState } from '../PageState';
@@ -241,6 +243,9 @@ const MaintenanceWindowsSection: React.FC<WindowsSectionProps> = ({
   const [sites, setSites] = useState<{ loading: boolean; failure: CoreFailure | null; items: readonly SiteRecord[] | null }>(
     { loading: false, failure: null, items: null },
   );
+  const [entities, setEntities] = useState<{ loading: boolean; failed: boolean; items: readonly EntityRecord[] | null }>(
+    { loading: false, failed: false, items: null },
+  );
   const [preview, setPreview] = useState<{ busy: boolean; count: number | null; failure: Outcome | null; forScope: string }>({ busy: false, count: null, failure: null, forScope: '' });
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [confirm, setConfirm] = useState<{ window: MaintenanceWindowRecord; transition: WindowTransition } | null>(null);
@@ -264,16 +269,27 @@ const MaintenanceWindowsSection: React.FC<WindowsSectionProps> = ({
   useEffect(() => {
     if (!formOpen) {
       setSites({ loading: false, failure: null, items: null });
+      setEntities({ loading: false, failed: false, items: null });
       return undefined;
     }
     const controller = new AbortController();
     setSites({ loading: true, failure: null, items: null });
+    setEntities({ loading: true, failed: false, items: null });
     void listSites(session, tenantId, { page: 1, limit: 50 }, controller.signal).then((next) => {
       if (controller.signal.aborted) return;
       setSites(next.kind === 'ok'
         ? { loading: false, failure: null, items: next.page.items }
         : { loading: false, failure: next, items: null });
     });
+    void fetchEntityPage(session, tenantId, 1, 50, controller.signal)
+      .then((next) => {
+        if (controller.signal.aborted) return;
+        setEntities({ loading: false, failed: false, items: next.page.items });
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setEntities({ loading: false, failed: true, items: null });
+      });
     return () => controller.abort();
   }, [session, tenantId, formOpen]);
   useLayoutEffect(() => {
@@ -446,11 +462,24 @@ const MaintenanceWindowsSection: React.FC<WindowsSectionProps> = ({
                             : sites.items && sites.items.length > 0
                               ? 'Choose a site below, or paste its UUID from Inventory.'
                               : 'No sites were returned; paste the site UUID from Inventory.')
-                        : 'The UUID shown for it in Inventory.'}
+                        : draft.scopeKind === 'ENTITY'
+                          ? (entities.loading
+                            ? 'Loading authorized entities…'
+                            : entities.failed
+                              ? 'Entity inventory could not be loaded. Paste the entity UUID from Inventory.'
+                              : entities.items && entities.items.length > 0
+                                ? 'Choose an entity below, or paste its UUID from Inventory.'
+                                : 'No entities were returned; paste the entity UUID from Inventory.')
+                          : 'The UUID shown for it in Inventory.'}
                     </span>
                     {draft.scopeKind === 'SITE' && sites.failure ? (
                       <p className="provisioning__hint" role="status" data-testid="mw-site-inventory-unavailable">
                         Site inventory could not be loaded for this browser session.
+                      </p>
+                    ) : null}
+                    {draft.scopeKind === 'ENTITY' && entities.failed ? (
+                      <p className="provisioning__hint" role="status" data-testid="mw-entity-inventory-unavailable">
+                        Entity inventory could not be loaded for this browser session.
                       </p>
                     ) : null}
                     {draft.scopeKind === 'SITE' && sites.items && sites.items.length > 0 ? (
@@ -465,6 +494,23 @@ const MaintenanceWindowsSection: React.FC<WindowsSectionProps> = ({
                               onClick={() => setDraft((d) => ({ ...d, scopeId: d.scopeId === site.siteId ? '' : site.siteId }))}
                             >
                               {draft.scopeId === site.siteId ? `Selected · ${site.name}` : site.name}
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                    {draft.scopeKind === 'ENTITY' && entities.items && entities.items.length > 0 ? (
+                      <ul className="provisioning__row-actions" data-testid="mw-entity-results">
+                        {entities.items.slice(0, 12).map((entity) => (
+                          <li key={entity.entityId}>
+                            <button
+                              type="button"
+                              className="provisioning__row-link"
+                              aria-pressed={draft.scopeId === entity.entityId}
+                              data-testid={`mw-entity-pick-${entity.entityId}`}
+                              onClick={() => setDraft((d) => ({ ...d, scopeId: d.scopeId === entity.entityId ? '' : entity.entityId }))}
+                            >
+                              {draft.scopeId === entity.entityId ? `Selected · ${entity.displayName}` : entity.displayName}
                             </button>
                           </li>
                         ))}
