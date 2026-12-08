@@ -25,6 +25,22 @@ public class ClickHouseTelemetryConsumer {
 
     private final ClickHouseClient clickHouseClient;
     private final ObjectMapper objectMapper;
+    @Value("${platform.ingestion.kafka.event-topic:telemetry.event.v1}")
+    private String eventTopic = "telemetry.event.v1";
+    @Value("${platform.ingestion.kafka.flow-topic:telemetry.flow.v1}")
+    private String flowTopic = "telemetry.flow.v1";
+    @Value("${platform.ingestion.kafka.log-topic:telemetry.log.v1}")
+    private String logTopic = "telemetry.log.v1";
+
+    private String typedTopic(com.platform.core.ingestion.typed.CanonicalTypedObservation obs) {
+        return switch(obs.topic()) {
+            case "telemetry.event.v1" -> eventTopic;
+            case "telemetry.flow.v1" -> flowTopic;
+            case "telemetry.log.v1" -> logTopic;
+            default -> throw new IllegalArgumentException("Unsupported typed destination");
+        };
+    }
+
     private final IngestionMetrics metrics;
     private final int maxRetries;
     private final long backoffMs;
@@ -53,7 +69,7 @@ public class ClickHouseTelemetryConsumer {
     }
 
     @KafkaListener(
-            topics = "${platform.ingestion.kafka.topic:telemetry.numeric.v1}",
+            topics = {"${platform.ingestion.kafka.topic:telemetry.numeric.v1}", "${platform.ingestion.kafka.event-topic:telemetry.event.v1}", "${platform.ingestion.kafka.flow-topic:telemetry.flow.v1}", "${platform.ingestion.kafka.log-topic:telemetry.log.v1}"},
             groupId = "${spring.kafka.consumer.group-id:platform-core-group}",
             autoStartup = "${platform.telemetry.consumer.enabled:false}",
             containerFactory = "telemetryKafkaListenerContainerFactory"
@@ -61,7 +77,7 @@ public class ClickHouseTelemetryConsumer {
     public void consume(ConsumerRecord<String, String> record, Acknowledgment acknowledgment) {
         final Runnable insert;
         try {
-            insert = resolveInsert(record.value());
+            insert = resolveInsert(record.topic(), record.key(), record.value());
         } catch (Exception e) {
             String failureClass = e.getClass().getSimpleName();
             int payloadBytes = record.value() == null
@@ -141,13 +157,29 @@ public class ClickHouseTelemetryConsumer {
         );
     }
 
-    private Runnable resolveInsert(String payload) throws Exception {
+    private Runnable resolveInsert(String topic, String key, String payload) throws Exception {
         JsonNode root = objectMapper.readTree(payload);
         if (root == null || !root.isObject()) {
             throw new IllegalArgumentException("telemetry payload is not a JSON object");
         }
 
         String kind = root.path("observationKind").asText("").trim();
+        if (com.platform.core.ingestion.typed.CanonicalTypedObservation.KIND.equals(kind)) {
+            try (var parser = objectMapper.copy().enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION).createParser(payload)) {
+                root=objectMapper.readTree(parser);
+                if(parser.nextToken()!=null)throw new IllegalArgumentException("Trailing typed Kafka data");
+            }
+            var typedFields = java.util.Set.of("observationKind","schemaVersion","tenantId","sensorId","entityId","sequenceId","timestamp","recordType","sourceProtocol","quality","status","payloadJson");
+            root.fieldNames().forEachRemaining(field -> {if(!typedFields.contains(field))throw new IllegalArgumentException("Unknown canonical typed field");});
+            if(!root.path("schemaVersion").isIntegralNumber() || !root.path("schemaVersion").canConvertToInt() || root.path("schemaVersion").intValue()!=1)
+                throw new IllegalArgumentException("Invalid canonical typed version");
+            var typed = objectMapper.treeToValue(root,com.platform.core.ingestion.typed.CanonicalTypedObservation.class);
+            new com.platform.core.ingestion.typed.TypedEvidenceDecoder(objectMapper).validateStored(typed);
+            if (!typed.sequenceId().equals(key)) throw new IllegalArgumentException("Typed evidence sequence key mismatch");
+            if (!typedTopic(typed).equals(topic)) throw new IllegalArgumentException("Typed evidence topic mismatch");
+            return () -> {try {clickHouseClient.insertTypedBatch(List.of(typed));} catch(Exception e) {throw new RuntimeException(e);}};
+        }
+        if (eventTopic.equals(topic) || flowTopic.equals(topic) || logTopic.equals(topic)) throw new IllegalArgumentException("Non-typed payload on typed evidence topic");
         if (CanonicalCounterObservation.KIND.equals(kind) || root.hasNonNull("counterValue")) {
             CanonicalCounterObservation counter = objectMapper.treeToValue(root, CanonicalCounterObservation.class);
             if (counter.counterValue() == null || counter.counterValue().isBlank()) {

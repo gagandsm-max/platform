@@ -128,7 +128,7 @@ def mock_docker(args):
             if migration == "/migrations/V003__metric_counter_exact_uint64.sh":
                 schema["counter_ready"] = True
             elif migration == "/migrations/run-all.sh":
-                schema.update(counter_ready=True, counter_labels=True, numeric_labels=True)
+                schema.update(counter_ready=True, counter_labels=True, numeric_labels=True, typed_ready=True)
             elif migration == "/migrations/V004__metric_labels_map.sh":
                 if database == "platform_v004_empty":
                     schema["empty_database"] = mode != "v004_database_error"
@@ -181,6 +181,32 @@ def mock_docker(args):
         if action == "start":
             return 0
         sql = option("--query")
+        if sql.startswith("SELECT count() FROM system.tables") and "icmp_observation" in sql:
+            assert schema.get("typed_ready"), "typed schema checked before V006"
+            if "_raw'" in sql:
+                assert "engine='ReplacingMergeTree'" in sql and "sorting_key=" in sql
+            else:
+                assert "engine='View'" in sql and "concat(name,'_raw FINAL')" in sql
+            print(3)
+            return 0
+        if sql.startswith("INSERT INTO icmp_observation_raw") and "typed-v006-" in sql:
+            assert "--multiquery" in rest, "typed seed requires explicit multiquery"
+            for family in ("icmp_observation", "flow_evidence", "syslog_event"):
+                assert sql.count("INSERT INTO "+family+"_raw VALUES") == 3
+            schema["typed_seeded"] = True
+            record(["typed_seed", sql])
+            return 0
+        if sql.startswith("SELECT count() FROM (SELECT 'icmp_observation'"):
+            assert schema.get("typed_seeded"), "typed readback before seed"
+            for family in ("icmp_observation", "flow_evidence", "syslog_event"):
+                assert "SELECT '"+family+"' AS family" in sql
+                for expression in ("count()", "JSONExtractString(payload_json,'rawCounter')", "toString(ts)"):
+                    assert expression in sql
+            assert "replay_count=1 AND distinct_count=2" in sql
+            assert "exact_counter='18446744073709551615'" in sql
+            assert "exact_ts='2026-12-07 00:00:00.123456789'" in sql
+            print(3)
+            return 0
         if "must.fail" in sql:
             return 1
         if sql.startswith("INSERT INTO"):
@@ -221,6 +247,25 @@ def mock_docker(args):
             return 0
         if sql.startswith("SELECT count()") and "'v004-labelled-counter'" in sql:
             print(int(schema["labelled_counter"] and schema["counter_labels"]))
+            return 0
+        if any(f"name='{family}_raw'" in sql or f"name='{family}'" in sql
+               for family in ("icmp_observation", "flow_evidence", "syslog_event")):
+            if not schema.get("typed_ready"):
+                raise AssertionError("typed schema checked before V006 migration")
+            if sql.startswith("SELECT sorting_key"):
+                print("tenant_id, entity_id, sensor_id, ts, sequence_id")
+            elif sql.startswith("SELECT engine"):
+                print("ReplacingMergeTree")
+            elif sql.startswith("SELECT create_table_query"):
+                print("icmp_observation_raw FINAL flow_evidence_raw FINAL syslog_event_raw FINAL")
+            return 0
+        if "typed-v006-" in sql:
+            if sql.startswith("SELECT count()"):
+                print(2 if " IN (" in sql else 1)
+            elif sql.startswith("SELECT JSONExtractString"):
+                print("18446744073709551615")
+            elif sql.startswith("SELECT toString(ts)"):
+                print("2026-12-07 00:00:00.123456789")
             return 0
         if sql.startswith("SELECT engine"):
             print("View" if "name='metric_numeric'" in sql or "name='metric_counter'" in sql else "ReplacingMergeTree")

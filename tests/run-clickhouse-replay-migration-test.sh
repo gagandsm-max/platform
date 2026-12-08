@@ -562,3 +562,25 @@ grep -Fxq '[ch-migrate-v004] ERROR: pre-V004 state missing platform_v004_empty.m
 [[ "$(ch_raw "SELECT count() FROM system.tables WHERE database='platform_v004_empty' AND name IN ('metric_numeric_raw','metric_counter_raw','metric_numeric','metric_counter')")" == "0" ]] \
   || fail "V004-alone manufactured tables or views on empty prerequisites"
 log "V004 data, labels, idempotence and prerequisite checks complete; cleanup pending"
+
+
+log "verify V006 typed stores preserve evidence and replay identity"
+# Batch equivalent assertions so the existing complete-operation deadline also
+# covers cleanup; each family remains independently counted by the query.
+[[ "$(ch "SELECT count() FROM system.tables WHERE database='platform' AND name IN ('icmp_observation_raw','flow_evidence_raw','syslog_event_raw') AND engine='ReplacingMergeTree' AND sorting_key='tenant_id, entity_id, sensor_id, ts, sequence_id'")" == 3 ]] || fail "typed raw replay engine or identity mismatch"
+[[ "$(ch "SELECT count() FROM system.tables WHERE database='platform' AND name IN ('icmp_observation','flow_evidence','syslog_event') AND engine='View' AND position(create_table_query,concat(name,'_raw FINAL'))>0")" == 3 ]] || fail "typed canonical view missing FINAL"
+typed_seed_sql=""
+typed_verify_sql=""
+for family in icmp_observation flow_evidence syslog_event; do
+  for sequence in typed-v006-replay typed-v006-replay typed-v006-distinct; do
+    typed_seed_sql+="INSERT INTO ${family}_raw VALUES ('11111111-1111-1111-1111-111111111111','22222222-2222-2222-2222-222222222222','sensor-typed','${sequence}','2026-12-07 00:00:00.123456789','source-fixture','SOURCE','PARTIAL','EVIDENCE_RECEIVED','{\"rawCounter\":\"18446744073709551615\",\"missingSamples\":1}');"
+  done
+  [[ -z "$typed_verify_sql" ]] || typed_verify_sql+=" UNION ALL "
+  typed_verify_sql+="SELECT '${family}' AS family, (SELECT count() FROM ${family} WHERE sequence_id='typed-v006-replay') AS replay_count, (SELECT count() FROM ${family} WHERE sequence_id IN ('typed-v006-replay','typed-v006-distinct')) AS distinct_count, (SELECT any(JSONExtractString(payload_json,'rawCounter')) FROM ${family} WHERE sequence_id='typed-v006-replay') AS exact_counter, (SELECT any(toString(ts)) FROM ${family} WHERE sequence_id='typed-v006-replay') AS exact_ts"
+done
+docker exec "$SERVER" clickhouse-client --user "$USER" --password "$PASSWORD" --multiquery --query "$typed_seed_sql"
+run_migration
+docker restart "$SERVER" >/dev/null
+wait_ch
+[[ "$(ch "SELECT count() FROM (${typed_verify_sql}) WHERE replay_count=1 AND distinct_count=2 AND exact_counter='18446744073709551615' AND exact_ts='2026-12-07 00:00:00.123456789'")" == 3 ]] || fail "typed replay, distinct evidence, exact raw counter or nanosecond timestamp lost after repeat/restart"
+log "V006 typed raw evidence, canonical replay, repeat and restart checks complete; cleanup pending"
