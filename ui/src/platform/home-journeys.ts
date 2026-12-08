@@ -106,6 +106,14 @@ export const HOME_JOURNEY_SPECS: readonly HomeJourneySpec[] = [
     targetId: 'ui-055',
   },
   {
+    id: 'incident-console',
+    title: 'Incident console',
+    description: 'Investigate open incidents with impact, RCA and evidence.',
+    cta: 'Open incidents',
+    targetKind: 'workspace',
+    targetId: 'ui-056',
+  },
+  {
     id: 'false-alert-policies',
     title: 'False-alert policies',
     description: 'Govern alert qualification policies and false or noise prevention.',

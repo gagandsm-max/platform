@@ -21,7 +21,7 @@ const homeOverviewSource = readFileSync(join(here, '../src/components/home/HomeO
 
 test('home journeys resolve only existing primary-nav and workspace targets', () => {
   const journeys = resolveHomeJourneys();
-  assert.equal(journeys.length, 10);
+  assert.equal(journeys.length, 11);
   for (const journey of journeys) {
     if (journey.targetKind === 'primary') {
       const destination = PRIMARY_NAV_DESTINATIONS.find((d) => d.id === journey.targetId);
@@ -44,6 +44,8 @@ test('home journeys cover discovery, monitoring, credentials, inventory, alerts,
   assert.equal(byId['credential-profiles']?.path, '/provisioning?tab=credentials');
   assert.equal(byId['device-inventory']?.targetId, 'inventory');
   assert.equal(byId['alert-console']?.targetId, 'ui-055');
+  assert.equal(byId['incident-console']?.targetId, 'ui-056');
+  assert.equal(byId['incident-console']?.path, '/incident-console');
   assert.equal(byId['false-alert-policies']?.targetId, 'ui-059');
   assert.equal(byId['maintenance-suppression']?.targetId, 'ui-060');
   assert.equal(byId['maintenance-suppression']?.path, '/maintenance-suppression');
