@@ -4,9 +4,9 @@
 // WebSocket (Node >= 22). No extra dependencies. The CI UI job (node:20-alpine) does not run this suite.
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, writeFileSync, rmSync, readdirSync } from 'node:fs';
 import { join, dirname, extname, normalize } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -285,7 +285,34 @@ const tests = [
     const column = await evaluate('document.querySelector("section[aria-labelledby=provisioning-candidate-heading]").innerText');
     assert.doesNotMatch(column, /\bActive\b/);
     assert.match(column, /not yet actively monitored/);
+    assert.equal(await evaluate('document.querySelector("[data-testid=provisioning-activation]")'), null);
     await shot('p02-review-approved-awaiting-preflight');
+  }],
+  ['provisioning activate: PROVISIONING candidate surfaces site name and durable PREFLIGHT blockers, never ACTIVE', async () => {
+    await open({ ...FIXTURE, route: '/provisioning' });
+    await waitFor('document.querySelector("#provisioning-queue-state")', 'state filter');
+    await evaluate('(() => { const s = document.querySelector("#provisioning-queue-state"); s.value = "PROVISIONING"; s.dispatchEvent(new Event("change", { bubbles: true })); return s.value; })()');
+    await waitFor('document.body.innerText.includes("core-rtr-awaiting")', 'provisioning candidate row');
+    await clickText('.provisioning__row-link', 'core-rtr-awaiting');
+    await waitFor('document.querySelector("[data-testid=provisioning-activation]")', 'activation panel');
+    await waitFor('document.querySelector("[data-testid=provisioning-proposed-site]")?.innerText.includes("Lab rack 4")', 'site name resolved');
+    assert.match(await evaluate('document.querySelector("[data-testid=provisioning-decision-note]").innerText'), /Request activation below/);
+    await waitFor('document.querySelector("[data-testid=provisioning-activate-sensor-pick-fixture-sensor-1]")', 'sensor pick');
+    await evaluate('document.querySelector("[data-testid=provisioning-activate-sensor-pick-fixture-sensor-1]").click()');
+    await fill('#provisioning-activate-profile-id', '018f0e0a-0000-7000-8000-0000000000f9');
+    await fill('#provisioning-activate-profile-version', '1');
+    await fill('#provisioning-activate-reason', 'Enable monitoring for lab core router');
+    await clickText('#provisioning-activate-submit', 'Request activation');
+    await waitFor('document.querySelector("[data-testid=provisioning-activate-result]")', 'activate result');
+    const resultText = await evaluate('document.querySelector("[data-testid=provisioning-activate-result]").innerText');
+    assert.match(resultText, /PREFLIGHT/);
+    assert.doesNotMatch(resultText, /now actively monitored/);
+    assert.match(await evaluate('document.querySelector("[data-testid=provisioning-activate-blockers]").innerText'), /Provisioning authority is not available/);
+    const [sent] = await evaluate('globalThis.__fixtureCalls.provisioning.activate');
+    assert.equal(sent.ifMatch, '"4"');
+    assert.equal(sent.body.selection.sensorId, 'fixture-sensor-1');
+    assert.equal(sent.body.selection.profileVersion, 1);
+    await shot('p02b-activate-preflight-blockers');
   }],
   ['provisioning review: a decision outcome never attaches to a different selected candidate', async () => {
     await open({ ...FIXTURE, route: '/provisioning', mode: 'slowdecide' });
@@ -376,20 +403,26 @@ const tests = [
     await waitFor('document.body.innerText.includes("Branch SNMPv3")', 'list refreshed');
     await shot('p07-credential-created');
   }],
-  ['provisioning recurring monitoring is source-unavailable, not empty, and tabs follow the keyboard', async () => {
+  ['provisioning recurring monitoring shows execution as blocked, never empty or active, and tabs follow the keyboard', async () => {
     await open({ ...FIXTURE, route: '/provisioning' });
     await waitFor('document.querySelector("[role=tab][aria-selected=true]")', 'tabs');
     await evaluate('document.getElementById("provisioning-tab-review").focus()');
     await pressKey('ArrowLeft', 37);
     await waitFor('document.activeElement?.id === "provisioning-tab-recurring"', 'keyboard moved to last tab');
     assert.equal(await evaluate('document.getElementById("provisioning-tab-recurring").getAttribute("aria-selected")'), 'true');
-    await waitFor('document.querySelector("[data-testid=provisioning-recurring] .page-state--source-unavailable")', 'source-unavailable');
+    await waitFor('document.querySelector("[data-testid=provisioning-recurring] .feature-availability--blocked")', 'execution boundary');
     assert.equal(await evaluate('document.querySelectorAll("#provisioning-panel-recurring .page-state--empty").length'), 0);
     const panel = await evaluate('document.getElementById("provisioning-panel-recurring").innerText');
-    assert.match(panel, /not available yet/);
-    assert.doesNotMatch(panel.split('Technical details')[0], /SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE/);
-    assert.equal(await evaluate('document.querySelectorAll("#provisioning-panel-recurring form, #provisioning-panel-recurring input").length'), 0);
-    await shot('p05-recurring-source-unavailable');
+    assert.doesNotMatch(panel, /\bActive\b|(?<!not actively )\bmonitored\b/);
+    const codeOutsideLabel = await evaluate(`(() => {
+      const root = document.getElementById("provisioning-panel-recurring").cloneNode(true);
+      root.querySelectorAll(".feature-availability__code, details").forEach((n) => n.remove());
+      return root.textContent.includes("SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE");
+    })()`);
+    assert.equal(codeOutsideLabel, false, 'raw boundary code appears only in its labelled code line');
+    assert.equal(await evaluate('Boolean(document.getElementById("recurring-sensor-id"))'), true);
+    assert.equal(await evaluate('document.querySelectorAll("#provisioning-panel-recurring [data-testid=recurring-table], #provisioning-panel-recurring [data-testid=recurring-sync]").length'), 0);
+    await shot('p05-recurring-blocked-before-sensor');
   }],
   ['status pills and primary buttons meet 4.5:1 text contrast in both themes', async () => {
     for (const theme of ['dark', 'light']) {
@@ -492,8 +525,20 @@ const tests = [
   }],
 ];
 
+// Feature suites: tests/browser/suites/*.mjs default-export (helpers) => [[name, run], ...].
+const suitesDir = join(here, 'suites');
+const helpers = { assert, open, waitFor, evaluate, text, clickText, fill, pressKey, shot, send, sleep, contrastOf, consoleErrors, FIXTURE, BFF, UUID };
+if (existsSync(suitesDir)) {
+  for (const file of readdirSync(suitesDir).filter((f) => f.endsWith('.mjs')).sort()) {
+    tests.push(...(await import(pathToFileURL(join(suitesDir, file)).href)).default(helpers));
+  }
+}
+
+// BROWSER_TEST_FILTER=<regex> runs a subset (lane development only; gates run the full suite).
+const only = process.env.BROWSER_TEST_FILTER ? new RegExp(process.env.BROWSER_TEST_FILTER) : null;
 const results = [];
 for (const [name, run] of tests) {
+  if (only && !only.test(name)) continue;
   const started = Date.now();
   try {
     await run();

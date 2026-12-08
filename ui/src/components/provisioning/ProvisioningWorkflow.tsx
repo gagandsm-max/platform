@@ -1,11 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { PageState } from '../PageState';
 import { evidenceLabel, type MonitoringSession } from '../../platform/entity-monitoring';
+import { provisioningTabFromSearch, type ProvisioningTabId } from '../../platform/home-journeys';
 import { readTenantScopes } from '../../platform/home-overview-client';
-import { RECURRING_UNAVAILABLE } from '../../platform/provisioning-vm';
 import { CredentialProfilesPanel } from './CredentialProfilesPanel';
 import { DiscoveryPanel } from './DiscoveryPanel';
-import { TechnicalDetails } from './ProvisioningStatus';
+import { RecurringAssignmentsPanel } from './RecurringAssignmentsPanel';
 import { ReviewQueuePanel } from './ReviewQueuePanel';
 
 const TABS = [
@@ -13,19 +13,29 @@ const TABS = [
   { id: 'discovery', label: 'Discovery' },
   { id: 'credentials', label: 'Credential profiles' },
   { id: 'recurring', label: 'Recurring monitoring' },
-] as const;
-type TabId = (typeof TABS)[number]['id'];
+] as const satisfies readonly { readonly id: ProvisioningTabId; readonly label: string }[];
+type TabId = ProvisioningTabId;
+
+const initialTab = (): TabId => provisioningTabFromSearch(window.location.search) ?? 'review';
 
 interface ProvisioningWorkflowProps {
   session: MonitoringSession;
+  /** App-owned `location.search` so same-pathname query navigations re-sync the tab. */
+  locationSearch?: string;
+  onLocationSearchChange?: (search: string) => void;
 }
 
-export const ProvisioningWorkflow: React.FC<ProvisioningWorkflowProps> = ({ session }) => {
+export const ProvisioningWorkflow: React.FC<ProvisioningWorkflowProps> = ({
+  session,
+  locationSearch,
+  onLocationSearchChange,
+}) => {
   const [tenant, setTenant] = useState<{ loading: boolean; tenantId: string | null; count: number }>({ loading: true, tenantId: null, count: 0 });
   const [tenantKey, setTenantKey] = useState(0);
-  const [active, setActive] = useState<TabId>('review');
-  const [visited, setVisited] = useState<ReadonlySet<TabId>>(() => new Set<TabId>(['review']));
+  const [active, setActive] = useState<TabId>(initialTab);
+  const [visited, setVisited] = useState<ReadonlySet<TabId>>(() => new Set<TabId>([initialTab()]));
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
+  const searchSignal = locationSearch ?? window.location.search;
 
   useEffect(() => {
     let cancelled = false;
@@ -38,9 +48,24 @@ export const ProvisioningWorkflow: React.FC<ProvisioningWorkflowProps> = ({ sess
     };
   }, [session, tenantKey]);
 
+  useEffect(() => {
+    const tab = provisioningTabFromSearch(searchSignal) ?? 'review';
+    setActive(tab);
+    setVisited((current) => (current.has(tab) ? current : new Set([...current, tab])));
+  }, [searchSignal]);
+
   const selectTab = (id: TabId, focus: boolean) => {
     setActive(id);
     setVisited((current) => (current.has(id) ? current : new Set([...current, id])));
+    const url = new URL(window.location.href);
+    if (id === 'review') url.searchParams.delete('tab');
+    else url.searchParams.set('tab', id);
+    const nextSearch = url.search || '';
+    const href = `${url.pathname}${nextSearch}${url.hash}`;
+    if (href !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
+      window.history.replaceState(window.history.state, '', href);
+    }
+    onLocationSearchChange?.(nextSearch);
     if (focus) tabRefs.current[id]?.focus();
   };
 
@@ -112,17 +137,7 @@ export const ProvisioningWorkflow: React.FC<ProvisioningWorkflowProps> = ({ sess
             : tab.id === 'review' ? <ReviewQueuePanel session={session} tenantId={tenantId} />
               : tab.id === 'discovery' ? <DiscoveryPanel session={session} tenantId={tenantId} />
                 : tab.id === 'credentials' ? <CredentialProfilesPanel session={session} tenantId={tenantId} />
-                  : (
-                    <div data-testid="provisioning-recurring">
-                      <PageState
-                        kind="source-unavailable"
-                        title={RECURRING_UNAVAILABLE.title}
-                        message={RECURRING_UNAVAILABLE.message}
-                        evidence={RECURRING_UNAVAILABLE.evidence}
-                      />
-                      <TechnicalDetails summary={`Scheduled collection status: ${RECURRING_UNAVAILABLE.technicalCode}. No browser Sensor list route is available.`} />
-                    </div>
-                  )}
+                  : <RecurringAssignmentsPanel session={session} tenantId={tenantId} />}
         </div>
       ))}
     </div>

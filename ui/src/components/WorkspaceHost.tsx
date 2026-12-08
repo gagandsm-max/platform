@@ -2,6 +2,10 @@ import { DATA_STATE_COPY, CUSTOMER_DATA_STATES, type CustomerDataState } from '.
 import React, { useEffect, useMemo, useState } from 'react';
 import { PageState } from './PageState';
 import { AlertConsole } from './alert-console/AlertConsole';
+import { AlertPolicyWorkflow, type PolicySurfaceAvailability } from './alert-policy/AlertPolicyWorkflow';
+import { MaintenanceSuppression, type MaintenanceAvailability } from './maintenance/MaintenanceSuppression';
+import { INCIDENTS_RCA_WORKSPACE_IDS, IncidentsRcaWorkspace } from './incidents-rca/IncidentsRcaWorkspace';
+import type { FeatureAvailability } from '../platform/feature-availability';
 import { EntityMonitoringWorkflow } from './entity-monitoring/EntityMonitoringWorkflow';
 import { InfrastructureHealthOverview } from './health-overview/InfrastructureHealthOverview';
 import { NetworkHealthOverview } from './health-overview/NetworkHealthOverview';
@@ -86,6 +90,11 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
   const capabilityPending = workspace.backendCapability === 'PENDING_BACKEND';
   const isHealthOverview = workspace.id === 'ui-009' || workspace.id === 'ui-029';
   const isAlertConsole = workspace.id === 'ui-055';
+  // Platform_09 UI-059: Alert Policy authoring lives on the Policies tab of False Alert Qualification.
+  const isPolicyTab = workspace.id === 'ui-059' && activeTabLabel === 'Policies';
+  const [policyAvailability, setPolicyAvailability] = useState<PolicySurfaceAvailability>('loading');
+  const isIncidentsRca = INCIDENTS_RCA_WORKSPACE_IDS.has(workspace.id);
+  const [incidentsRcaAvailability, setIncidentsRcaAvailability] = useState<FeatureAvailability | null>(null);
   const [liveHealthBinding, setLiveHealthBinding] = useState<HealthOverviewBinding | null>(null);
   const [healthLoadState, setHealthLoadState] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
   const [alertModel, setAlertModel] = useState<AlertConsoleVm | null>(null);
@@ -94,6 +103,9 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     state: '',
     severity: '',
   });
+  const [alertReloadKey, setAlertReloadKey] = useState(0);
+  const isMaintenance = workspace.id === 'ui-060' && monitoringSession !== null;
+  const [maintenanceAvailability, setMaintenanceAvailability] = useState<MaintenanceAvailability>('loading');
 
   useEffect(() => {
     let cancelled = false;
@@ -154,7 +166,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isAlertConsole, monitoringSession, alertFilters.state, alertFilters.severity]);
+  }, [isAlertConsole, monitoringSession, alertFilters.state, alertFilters.severity, alertReloadKey]);
 
   const injectedBinding = isHealthOverview ? readHealthOverviewBinding() : null;
   const healthBinding = liveHealthBinding ?? injectedBinding;
@@ -174,18 +186,32 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
       ? (alertLoading
         ? 'loading'
         : (alertModel?.presentationState ?? (dataState ?? foundationDataStateForCapability(workspace.backendCapability))))
-      : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
+      : isMaintenance
+        ? (maintenanceAvailability === 'loading' ? 'loading' : maintenanceAvailability === 'live' ? 'normal' : 'source-unavailable')
+        : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
   const availability = workspaceAvailability({
-    liveSurface: isHealthOverview || isAlertConsole || workspace.id === 'ui-010',
+    liveSurface: isHealthOverview || isAlertConsole || isMaintenance || isIncidentsRca || workspace.id === 'ui-010' || isPolicyTab,
     capabilityPending,
     evidenceClass: monitoringSession?.evidenceClass ?? null,
     displayedEvidenceClass: isHealthOverview ? (healthBinding?.evidenceClass ?? null) : undefined,
     sourceUnavailable: isHealthOverview
       ? healthLoadState === 'failed' && !healthBinding
-      : isAlertConsole && alertModel !== null && !(alertModel.dataBound && alertModel.storeAvailable),
+      : isPolicyTab
+        ? policyAvailability === 'unavailable'
+        : isMaintenance
+          ? maintenanceAvailability === 'unavailable'
+          : isIncidentsRca
+            ? incidentsRcaAvailability === 'unavailable'
+            : isAlertConsole && alertModel !== null && !(alertModel.dataBound && alertModel.storeAvailable),
     displayLoading: isHealthOverview
       ? (healthLoadState === 'idle' || healthLoadState === 'loading') && !healthBinding
-      : isAlertConsole && alertLoading && alertModel === null,
+      : isPolicyTab
+        ? policyAvailability === 'loading'
+        : isMaintenance
+          ? maintenanceAvailability === 'loading'
+          : isIncidentsRca
+            ? incidentsRcaAvailability === null
+            : isAlertConsole && alertLoading && alertModel === null,
   });
 
   return (
@@ -338,12 +364,28 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
           && monitoringSession
           && (activeTabLabel === 'Overview' || activeTabLabel === 'Monitoring') ? (
           <EntityMonitoringWorkflow session={monitoringSession} />
+        ) : isIncidentsRca ? (
+          <IncidentsRcaWorkspace
+            workspaceId={workspace.id}
+            activeTab={activeTabLabel}
+            session={monitoringSession}
+            onAvailability={setIncidentsRcaAvailability}
+          />
         ) : workspace.id === 'ui-055' ? (
           <AlertConsole
             workspace={workspace}
             model={alertModel}
             onApplyFilters={(next) => setAlertFilters(next)}
+            onReload={() => setAlertReloadKey((key) => key + 1)}
             session={monitoringSession}
+          />
+        ) : isPolicyTab ? (
+          <AlertPolicyWorkflow session={monitoringSession} onAvailability={setPolicyAvailability} />
+        ) : isMaintenance && monitoringSession ? (
+          <MaintenanceSuppression
+            session={monitoringSession}
+            activeTab={activeTabLabel}
+            onAvailability={setMaintenanceAvailability}
           />
         ) : (
           <PageState

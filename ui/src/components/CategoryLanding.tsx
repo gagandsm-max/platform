@@ -3,6 +3,7 @@ import { PageState } from './PageState';
 import { EntityMonitoringWorkflow } from './entity-monitoring/EntityMonitoringWorkflow';
 import { HomeOverview } from './home/HomeOverview';
 import { ProvisioningWorkflow } from './provisioning/ProvisioningWorkflow';
+import { ReportingWorkflow } from './reporting/ReportingWorkflow';
 import {
   AccessContext,
   PrimaryNavDestination,
@@ -17,6 +18,10 @@ interface CategoryLandingProps {
   access: AccessContext;
   onNavigateWorkspace: (workspace: WorkspaceDefinition) => void;
   onNavigatePrimary: (destination: PrimaryNavDestination) => void;
+  onNavigatePath?: (path: string) => void;
+  /** Current `location.search` from App so same-pathname query changes remount/sync tabs. */
+  locationSearch?: string;
+  onLocationSearchChange?: (search: string) => void;
   studioChildren?: readonly PrimaryNavDestination[];
   /**
    * Authenticated transport for Inventory entity binding.
@@ -36,6 +41,9 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   access,
   onNavigateWorkspace,
   onNavigatePrimary,
+  onNavigatePath,
+  locationSearch = '',
+  onLocationSearchChange,
   studioChildren = [],
   monitoringSession = null,
 }) => {
@@ -45,10 +53,15 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   const bindInventory = inventorySession != null;
   const homeSession = destination.id === 'home' ? monitoringSession : null;
   const provisioningSession = destination.id === 'provisioning' ? monitoringSession : null;
-  const sessionBound = destination.id === 'home' || destination.id === 'inventory' || destination.id === 'provisioning';
+  const reportsSession = destination.id === 'reports' ? monitoringSession : null;
+  const workflowSession = provisioningSession ?? reportsSession;
+  const sessionBound = destination.id === 'home' || destination.id === 'inventory' || destination.id === 'provisioning'
+    || destination.id === 'reports';
   const needsSignIn = sessionBound && monitoringSession == null;
   const capabilityPending = destination.backendCapability === 'PENDING_BACKEND'
-    && homeSession == null && provisioningSession == null && !needsSignIn;
+    && homeSession == null && workflowSession == null && !needsSignIn;
+  const boundSession = homeSession ?? inventorySession ?? workflowSession;
+  const fixtureBound = boundSession?.evidenceClass === 'CONTROLLED_FIXTURE';
 
   return (
     <div
@@ -67,16 +80,16 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
         </div>
         <div className="workspace-header__badges">
           <span
-            className={capabilityPending || needsSignIn || provisioningSession ? 'status-pill status-pill--pending' : 'status-pill status-pill--ready'}
+            className={capabilityPending || needsSignIn || workflowSession || fixtureBound ? 'status-pill status-pill--pending' : 'status-pill status-pill--ready'}
             data-capability={destination.backendCapability}
           >
             {needsSignIn
               ? 'Sign-in required'
               : capabilityPending
                 ? 'Not available in this release'
-                : provisioningSession?.evidenceClass === 'CONTROLLED_FIXTURE'
+                : fixtureBound
                   ? 'Fixture — not live'
-                  : provisioningSession
+                  : workflowSession
                   ? 'Partially available'
                   : 'Available'}
           </span>
@@ -135,21 +148,32 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
             session={homeSession}
             onNavigateWorkspace={onNavigateWorkspace}
             onNavigatePrimary={onNavigatePrimary}
+            onNavigatePath={onNavigatePath}
           />
         ) : provisioningSession ? (
-          <ProvisioningWorkflow session={provisioningSession} />
+          <ProvisioningWorkflow
+            session={provisioningSession}
+            locationSearch={locationSearch}
+            onLocationSearchChange={onLocationSearchChange}
+          />
+        ) : reportsSession ? (
+          <ReportingWorkflow session={reportsSession} />
         ) : (
           <PageState
             kind="source-unavailable"
             title={
-              destination.id === 'provisioning'
+              destination.id === 'reports'
+                ? 'Sign in to create and download reports'
+                : destination.id === 'provisioning'
                 ? 'Sign in to review and discover devices'
                 : destination.id === 'inventory' || destination.id === 'home'
                   ? 'Sign in to see your estate'
                   : `${destination.label} is not available in this release`
             }
             message={
-              destination.id === 'provisioning'
+              destination.id === 'reports'
+                ? 'Report definitions, runs and PDF/CSV files are read live for your tenant after you sign in. Nothing is shown in their place.'
+                : destination.id === 'provisioning'
                 ? 'Onboarding candidates, discovery requests and credential profiles are read live for your tenant after you sign in. Nothing is shown in their place.'
                 : destination.id === 'inventory' || destination.id === 'home'
                   ? 'Monitored entities, alerts and health are read live for your tenant after you sign in. Nothing is shown in their place.'

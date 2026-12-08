@@ -97,6 +97,7 @@ const applyTheme = (mode: ThemeMode): (() => void) => {
 
 export const App: React.FC = () => {
   const [currentPath, setCurrentPath] = useState(window.location.pathname || '/');
+  const [currentSearch, setCurrentSearch] = useState(window.location.search || '');
   const [theme, setTheme] = useState<ThemeMode>(readThemePreference);
   const [density, setDensity] = useState<DensityMode>(readDensityPreference);
   const [browserSession, setBrowserSession] = useState<BrowserSessionState>({ status: 'unavailable' });
@@ -187,7 +188,10 @@ export const App: React.FC = () => {
       : undefined;
 
   useEffect(() => {
-    const onPopState = () => setCurrentPath(window.location.pathname || '/');
+    const onPopState = () => {
+      setCurrentPath(window.location.pathname || '/');
+      setCurrentSearch(window.location.search || '');
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -218,11 +222,28 @@ export const App: React.FC = () => {
   };
 
   const navigateTo = (path: string) => {
-    if (path !== window.location.pathname) {
-      window.history.pushState({}, '', path);
+    const url = new URL(path, window.location.origin);
+    const nextPath = url.pathname || '/';
+    const nextSearch = url.search || '';
+    const href = `${nextPath}${nextSearch}${url.hash}`;
+    const currentHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (href !== currentHref) {
+      window.history.pushState({}, '', href);
     }
-    setCurrentPath(path);
+    setCurrentPath(nextPath);
+    setCurrentSearch(nextSearch);
   };
+
+  // Browser-harness seam: call App-owned navigation (pushState, no popstate) to lock same-path query sync.
+  useEffect(() => {
+    const host = window as Window & { __platformNavigateTo?: (path: string) => void };
+    host.__platformNavigateTo = navigateTo;
+    return () => {
+      if (host.__platformNavigateTo === navigateTo) {
+        delete host.__platformNavigateTo;
+      }
+    };
+  });
 
   const fallbackAction = fallbackPrimary
     ? () => navigateTo(fallbackPrimary.path)
@@ -282,6 +303,9 @@ export const App: React.FC = () => {
             access={FOUNDATION_ACCESS}
             onNavigateWorkspace={(workspace) => navigateTo(workspace.path)}
             onNavigatePrimary={(destination) => navigateTo(destination.path)}
+            onNavigatePath={navigateTo}
+            locationSearch={currentSearch}
+            onLocationSearchChange={setCurrentSearch}
             studioChildren={
               routeResolution.destination.id === 'studios' ? studioChildren : []
             }

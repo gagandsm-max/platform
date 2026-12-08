@@ -52,7 +52,7 @@ export const PRIMARY_NAV_DESTINATIONS: readonly PrimaryNavDestination[] = [
     path: '/',
     group: 'operate',
     kind: 'category',
-    description: 'Your monitored estate at a glance: inventory, active alerts and health evidence.',
+    description: 'Your monitored estate at a glance: status evidence and clear next steps into operations.',
     presentationPermission: 'nav.home.view',
     sidebar: true,
     relatedWorkspaceIds: ['ui-001', 'ui-002', 'ui-003'],

@@ -7,15 +7,12 @@ import { coverageLabel, freshnessLabel, qualityReasonLabel } from './customer-la
 import type { PageStateKind } from './screen-state.js';
 
 export type AlertConsoleUnsupported =
-  | 'Alert acknowledgement mutations'
-  | 'Bulk alert actions'
   | 'Incident correlation / merge'
   | 'Source-event store reads'
   | 'Alert policy lifecycle (BACKTEST/SHADOW)';
 
+/** Alert lifecycle actions are attempted against the Core and report their own availability. */
 export const ALERT_CONSOLE_UNSUPPORTED: readonly AlertConsoleUnsupported[] = [
-  'Alert acknowledgement mutations',
-  'Bulk alert actions',
   'Incident correlation / merge',
   'Source-event store reads',
   'Alert policy lifecycle (BACKTEST/SHADOW)',
@@ -34,6 +31,8 @@ export type AlertConsoleRow = {
   readonly incidentId: string | null;
   readonly sourceKind: string;
   readonly version: number;
+  /** Overlay flags such as MUTED, as reported by the Core; absent when not reported. */
+  readonly overlayFlags?: readonly string[];
   /** Display name from the authorized entity read; null when unresolved. */
   readonly entityName?: string | null;
 };

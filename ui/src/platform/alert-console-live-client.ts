@@ -36,6 +36,7 @@ interface AlertItemBody {
   incidentId?: unknown;
   sourceKind?: unknown;
   version?: unknown;
+  overlayFlags?: unknown;
 }
 
 interface AlertListBody {
@@ -111,6 +112,9 @@ function mapRow(raw: unknown): AlertConsoleRow | null {
     incidentId: typeof item.incidentId === 'string' ? item.incidentId : null,
     sourceKind,
     version: item.version,
+    overlayFlags: Array.isArray(item.overlayFlags)
+      ? item.overlayFlags.filter((flag): flag is string => typeof flag === 'string')
+      : [],
   };
 }
 

@@ -4,13 +4,13 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { knownBoundary } from '../.test-dist/platform/feature-availability.js';
 
 import {
   APPROVED_AWAITING_PREFLIGHT_MESSAGE,
   DECISION_LABELS,
   EMPTY_CREDENTIAL_DRAFT,
   EMPTY_DISCOVERY_DRAFT,
-  RECURRING_UNAVAILABLE,
   STALE_CANDIDATE_MESSAGE,
   clearCredentialSecrets,
   credentialFailure,
@@ -248,11 +248,16 @@ test('credential failures explain revision conflicts and discarded unsafe respon
   assert.doesNotMatch(secret.message, /SECRET_FIELD_PRESENT/);
 });
 
-test('recurring monitoring is presented as not available, citing sensor selection and blocked execution', () => {
-  assert.match(RECURRING_UNAVAILABLE.title, /not available yet/);
-  assert.match(RECURRING_UNAVAILABLE.message, /Sensor/);
-  assert.match(RECURRING_UNAVAILABLE.message, /blocked/);
-  assert.equal(RECURRING_UNAVAILABLE.technicalCode, 'SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE');
+test('recurring monitoring shows saved assignments as blocked from collection, citing Sensors and the execution boundary', () => {
+  const boundary = knownBoundary('recurring-execution');
+  assert.equal(boundary.availability, 'blocked');
+  assert.match(boundary.title, /not running/);
+  assert.match(boundary.detail, /Sensor/);
+  assert.match(boundary.detail, /No collected values are shown/);
+  assert.equal(boundary.code, 'SENSOR_POLL_EXECUTION_ADMISSION_UNAVAILABLE');
+  const preflight = knownBoundary('provisioning-preflight');
+  assert.equal(preflight.availability, 'pending');
+  assert.equal(preflight.code, 'PENDING_PREFLIGHT');
 });
 
 test('credential issues attach to the field they describe, never to a secret value', () => {
