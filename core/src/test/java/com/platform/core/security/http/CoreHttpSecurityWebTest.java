@@ -93,6 +93,9 @@ class CoreHttpSecurityWebTest {
     private DiscoveryService discoveryService;
 
     @MockBean
+    private com.platform.core.domain.discovery.DiscoveryExecutionService discoveryExecutionService;
+
+    @MockBean
     private SensorAuthorityResolver sensorAuthorityResolver;
 
     @MockBean

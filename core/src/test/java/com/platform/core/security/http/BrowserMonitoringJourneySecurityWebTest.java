@@ -56,6 +56,7 @@ class BrowserMonitoringJourneySecurityWebTest {
     @MockBean JwtDecoder decoder;
     @MockBean TenantService tenants;
     @MockBean SensorRecurringAssignmentService recurring;
+    @MockBean com.platform.core.domain.alert.AlertQueryService alertQueries;
     @MockBean ProbeWrites probes;
 
     @BeforeEach void authenticateCurrentBrowser() {
