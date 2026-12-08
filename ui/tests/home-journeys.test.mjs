@@ -11,6 +11,7 @@ import {
   categoryLandingSupportsReports,
   normalizeJourneySearch,
   provisioningTabFromSearch,
+  reportingTabFromSearch,
   resolveHomeJourneys,
 } from '../.test-dist/platform/home-journeys.js';
 import { PRIMARY_NAV_DESTINATIONS } from '../.test-dist/platform/primary-navigation.js';
@@ -21,7 +22,7 @@ const homeOverviewSource = readFileSync(join(here, '../src/components/home/HomeO
 
 test('home journeys resolve only existing primary-nav and workspace targets', () => {
   const journeys = resolveHomeJourneys();
-  assert.equal(journeys.length, 12);
+  assert.equal(journeys.length, 13);
   for (const journey of journeys) {
     if (journey.targetKind === 'primary') {
       const destination = PRIMARY_NAV_DESTINATIONS.find((d) => d.id === journey.targetId);
@@ -56,6 +57,8 @@ test('home journeys cover discovery, monitoring, credentials, inventory, alerts,
   assert.equal(categoryLandingSupportsReports(), true);
   assert.equal(byId.reports?.targetId, 'reports');
   assert.equal(byId.reports?.path, '/reports');
+  assert.equal(byId['operational-intelligence']?.targetId, 'reports');
+  assert.equal(byId['operational-intelligence']?.path, '/reports?tab=pipeline');
 });
 
 test('reports journey is omitted when CategoryLanding does not support /reports', () => {
@@ -63,6 +66,7 @@ test('reports journey is omitted when CategoryLanding does not support /reports'
   assert.equal(categoryLandingSupportsReports(withoutReports), false);
   const journeys = resolveHomeJourneys({ destinations: withoutReports, includeReports: false });
   assert.equal(journeys.some((journey) => journey.id === 'reports'), false);
+  assert.equal(journeys.some((journey) => journey.id === 'operational-intelligence'), false);
   assert.ok(journeys.some((journey) => journey.id === 'discovery-onboarding'));
 });
 
@@ -95,4 +99,14 @@ test('provisioningTabFromSearch allowlists tabs and defaults unknown values', ()
   assert.equal(normalizeJourneySearch('?tab=recurring'), '?tab=recurring');
   assert.throws(() => normalizeJourneySearch('tab=recurring'));
   assert.throws(() => normalizeJourneySearch('?tab=recurring#x'));
+});
+
+test('reportingTabFromSearch allowlists reporting tabs only', () => {
+  assert.equal(reportingTabFromSearch('?tab=pipeline'), 'pipeline');
+  assert.equal(reportingTabFromSearch('?tab=runs'), 'runs');
+  assert.equal(reportingTabFromSearch('?tab=schedules'), 'schedules');
+  assert.equal(reportingTabFromSearch('?tab=reports'), 'reports');
+  assert.equal(reportingTabFromSearch(''), null);
+  assert.equal(reportingTabFromSearch('?tab=recurring'), null);
+  assert.equal(reportingTabFromSearch('?tab=evil'), null);
 });
