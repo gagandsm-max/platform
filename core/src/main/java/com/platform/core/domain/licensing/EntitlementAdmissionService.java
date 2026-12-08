@@ -4,6 +4,8 @@ import com.platform.core.domain.DomainException;
 import org.springframework.jdbc.core.namedparam.*;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.*;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import java.security.*;
 import java.security.interfaces.ECPublicKey;
 import java.security.spec.X509EncodedKeySpec;
@@ -25,11 +27,13 @@ public class EntitlementAdmissionService {
     private record Current(EffectiveGrantVerifier.Installation installation,Instant now) {}
     private record Stored(UUID id,String compact,String hash,long revision,UUID scope,UUID lineage,UUID tenant) {}
 
+    @Transactional(value="transactionManager",propagation=Propagation.MANDATORY,noRollbackFor=DomainException.class)
     public Admission inspectForProfile(UUID tenant,UUID entity,UUID profile,long version){
         var bindings=jdbc.query("SELECT module_id,meter_key FROM platform.licence_profile_binding WHERE tenant_id=:tenant AND profile_id=:profile AND profile_version=:version FOR SHARE",new MapSqlParameterSource("tenant",tenant).addValue("profile",profile).addValue("version",version),(r,n)->new String[]{r.getString(1),r.getString(2)});
         if(bindings.size()!=1)throw deny("LICENCE_PROFILE_UNBOUND");
         return inspect(tenant,entity,bindings.getFirst()[0],bindings.getFirst()[1]);
     }
+    @Transactional(value="transactionManager",propagation=Propagation.MANDATORY,noRollbackFor=DomainException.class)
     public Admission inspect(UUID tenant,UUID entity,String module,String meter){
         requireIdentifier(module);requireIdentifier(meter);Objects.requireNonNull(tenant);Objects.requireNonNull(entity);
         Current current=lockDeployment();var p=params(current.installation().deploymentId(),tenant,entity,module,meter);
@@ -52,7 +56,7 @@ public class EntitlementAdmissionService {
     public Reservation reserve(Admission expected,String key,String actor){
         requireActor(actor);if(key==null||key.isBlank()||key.length()>128)throw deny("LICENCE_IDEMPOTENCY_INVALID");
         Admission actual=inspect(expected.tenantId(),expected.entityId(),expected.moduleId(),expected.meterKey());requireSameGrant(expected,actual);
-        String digest=requestHash(actual);var p=params(actual.deploymentId(),actual.tenantId(),actual.entityId(),actual.moduleId(),actual.meterKey()).addValue("key",key).addValue("request",digest);
+        guardBeforeCommit(actual);String digest=requestHash(actual);var p=params(actual.deploymentId(),actual.tenantId(),actual.entityId(),actual.moduleId(),actual.meterKey()).addValue("key",key).addValue("request",digest);
         var replay=jdbc.query("SELECT reservation_id,request_hash,state FROM platform.licence_usage_reservation WHERE tenant_id=:tenant AND idempotency_key=:key FOR UPDATE",p,(r,n)->new String[]{r.getString(1),r.getString(2),r.getString(3)});
         if(!replay.isEmpty()){var row=replay.getFirst();if(!digest.equals(row[1])||"RELEASED".equals(row[2]))throw deny("LICENCE_IDEMPOTENCY_CONFLICT");reconcile(UUID.fromString(row[0]),actual,actor);return new Reservation(UUID.fromString(row[0]),actual,"ACTIVE".equals(row[2]));}
         var canonical=jdbc.query("SELECT reservation_id,module_id,state FROM platform.licence_usage_reservation WHERE deployment_id=:deployment AND tenant_id=:tenant AND entity_id=:entity AND meter_key=:meter AND state IN('RESERVED','ACTIVE') FOR UPDATE",p,(r,n)->new String[]{r.getString(1),r.getString(2),r.getString(3)});
@@ -62,7 +66,7 @@ public class EntitlementAdmissionService {
         audit(actual,"RESERVED",actor,id.toString());return new Reservation(id,actual,false);
     }
     public void activate(Reservation reservation,String actor){
-        requireActor(actor);Admission a=reservation.admission();Admission current=inspect(a.tenantId(),a.entityId(),a.moduleId(),a.meterKey());requireSameGrant(a,current);
+        requireActor(actor);Admission a=reservation.admission();Admission current=inspect(a.tenantId(),a.entityId(),a.moduleId(),a.meterKey());requireSameGrant(a,current);guardBeforeCommit(current);
         var p=reservationParams(reservation).addValue("actor",actor);
         int changed=jdbc.update("UPDATE platform.licence_usage_reservation SET state='ACTIVE',actor_id=:actor,updated_at=CURRENT_TIMESTAMP WHERE reservation_id=:id AND deployment_id=:deployment AND tenant_id=:tenant AND entity_id=:entity AND module_id=:module AND meter_key=:meter AND deployment_hash=:dh AND tenant_hash=:th AND state IN('RESERVED','ACTIVE')",p);
         if(changed!=1)throw deny("LICENCE_RESERVATION_STALE");
@@ -94,12 +98,21 @@ public class EntitlementAdmissionService {
         jdbc.update("INSERT INTO platform.licence_entitlement(licence_id,deployment_id,scope_id,scope_type,tenant_id,lineage_id,accepted_revision,artifact_hash,compact_jws,signature_state,issued_at,valid_from,expires_at,entitlements,trust_revision) VALUES(:id,:deployment,:scope,:kind,:tenant,:lineage,:revision,:hash,:jws,'VALID',:issued,:from,:expiry,CAST(:payload AS jsonb),:trust) ON CONFLICT(licence_id) DO UPDATE SET accepted_revision=EXCLUDED.accepted_revision,artifact_hash=EXCLUDED.artifact_hash,compact_jws=EXCLUDED.compact_jws,issued_at=EXCLUDED.issued_at,valid_from=EXCLUDED.valid_from,expires_at=EXCLUDED.expires_at,entitlements=EXCLUDED.entitlements,trust_revision=EXCLUDED.trust_revision",p);
         jdbc.update("INSERT INTO platform.licence_state_history(event_id,deployment_id,tenant_id,scope_id,action,artifact_hash,actor_id,occurred_at,evidence) VALUES(:event,:deployment,:tenant,:scope,'EFFECTIVE',:hash,:actor,CURRENT_TIMESTAMP,jsonb_build_object('revision',CAST(:revision AS bigint)))",p.addValue("event",UUID.randomUUID()).addValue("actor",actor));
     }
+    private void guardBeforeCommit(Admission expected){
+        if(!TransactionSynchronizationManager.isActualTransactionActive()||!TransactionSynchronizationManager.isSynchronizationActive())throw deny("LICENCE_TRANSACTION_REQUIRED");
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){
+            @Override public void beforeCommit(boolean readOnly){
+                Admission current=inspect(expected.tenantId(),expected.entityId(),expected.moduleId(),expected.meterKey());
+                requireSameGrant(expected,current);
+            }
+        });
+    }
     private void reconcile(UUID id,Admission a,String actor){
         int changed=jdbc.update("UPDATE platform.licence_usage_reservation SET deployment_hash=:dh,tenant_hash=:th,actor_id=:actor,updated_at=CURRENT_TIMESTAMP WHERE reservation_id=:id AND deployment_id=:deployment AND tenant_id=:tenant AND entity_id=:entity AND module_id=:module AND meter_key=:meter AND state IN('RESERVED','ACTIVE') AND (deployment_hash<>:dh OR tenant_hash<>:th)",params(a.deploymentId(),a.tenantId(),a.entityId(),a.moduleId(),a.meterKey()).addValue("id",id).addValue("dh",a.deploymentHash()).addValue("th",a.tenantHash()).addValue("actor",actor));
         if(changed==1)audit(a,"RECONCILED",actor,id.toString());
     }
     private Current lockDeployment(){
-        var rows=jdbc.query("SELECT deployment_id,epoch,proof_key_sha256,product_version,wire_profile,trust_revision,clock_verified_until,CURRENT_TIMESTAMP FROM platform.licence_deployment WHERE active FOR UPDATE",Map.of(),(r,n)->new Current(new EffectiveGrantVerifier.Installation(r.getObject(1,UUID.class),r.getLong(2),r.getString(3),r.getString(4),r.getString(5),r.getLong(6),r.getTimestamp(7).toInstant()),r.getTimestamp(8).toInstant()));
+        var rows=jdbc.query("SELECT deployment_id,epoch,proof_key_sha256,product_version,wire_profile,trust_revision,clock_verified_until,clock_timestamp() FROM platform.licence_deployment WHERE active FOR UPDATE",Map.of(),(r,n)->new Current(new EffectiveGrantVerifier.Installation(r.getObject(1,UUID.class),r.getLong(2),r.getString(3),r.getString(4),r.getString(5),r.getLong(6),r.getTimestamp(7).toInstant()),r.getTimestamp(8).toInstant()));
         if(rows.size()!=1||!rows.getFirst().now().isBefore(rows.getFirst().installation().clockVerifiedUntil()))throw deny("LICENCE_TRUST_UNAVAILABLE");return rows.getFirst();
     }
     private EffectiveGrantVerifier.Grant verifiedStored(Stored s,Current c){var g=verify(s.compact(),c);if(!g.artifactHash().equals(s.hash())||g.revision()!=s.revision()||!g.scopeId().equals(s.scope())||!g.lineageId().equals(s.lineage())||!Objects.equals(g.tenantId(),s.tenant()))throw deny("LICENCE_STATE_INCONSISTENT");return g;}
