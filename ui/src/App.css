@@ -2151,6 +2151,7 @@ kbd {
 
 .incident-rca__dialog p {
   margin: 0;
+}
 
 /* Operational reporting (shares the provisioning workflow styles) */
 .reporting .provisioning__choice {
