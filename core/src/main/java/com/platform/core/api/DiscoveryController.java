@@ -59,8 +59,10 @@ public class DiscoveryController {
             @PathVariable UUID tenantId, @RequestBody CreateDiscoveryRequest request,
             @RequestHeader("Idempotency-Key") String idempotencyKey,
             @RequestHeader(value="X-Correlation-ID", required=false) String correlationId) {
-        if (idempotencyKey.isBlank()) throw new DomainException("VALIDATION_FAILED", "Idempotency-Key is required");
         String actor = com.platform.core.security.http.PlatformSecurityContext.requirePrincipal().subjectId();
+        if(request==null||request.requestedMethods()==null||request.requestedMethods().isEmpty())
+            throw new DomainException("VALIDATION_FAILED","Explicit discovery requestedMethods are required");
+        if (idempotencyKey.isBlank()) throw new DomainException("VALIDATION_FAILED", "Idempotency-Key is required");
         var authoritative = new CreateDiscoveryRequest(request.name(), request.targets(), request.requestedMethods(),
             request.credentialProfileRef(), request.siteId(), request.sensorPoolId(), request.snmpPort(),
             request.timeoutMs(), request.maxRetries(), idempotencyKey, actor);
@@ -156,9 +158,15 @@ public class DiscoveryController {
         );
     }
 
+    /** Retained direct Java caller compatibility; machine authorization remains at HTTP boundary. */
+    public DiscoveryResponse cancel(UUID tenantId,UUID requestId){return toResponse(discoveryService.cancelRequest(tenantId,requestId));}
+    public record CancelDiscoveryRequest(String reason) {}
     @PostMapping("/{requestId}/cancel")
-    public DiscoveryResponse cancel(@PathVariable UUID tenantId, @PathVariable UUID requestId) {
-        return toResponse(discoveryService.cancelRequest(tenantId, requestId));
+    public DiscoveryResponse cancel(@PathVariable UUID tenantId, @PathVariable UUID requestId,
+            @RequestBody(required=false) CancelDiscoveryRequest input) {
+        if(input==null)return toResponse(discoveryService.cancelRequest(tenantId,requestId)); // retained legacy contract
+        return toResponse(discoveryService.cancelRequest(tenantId,requestId,input.reason(),
+            com.platform.core.security.http.PlatformSecurityContext.requirePrincipal().subjectId()));
     }
 
     @GetMapping({"/{requestId}/candidates", "/requests/{requestId}/candidates"})

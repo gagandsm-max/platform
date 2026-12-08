@@ -40,14 +40,14 @@ class DiscoveryJourneyApiTest {
         when(service.recordPlacementDeferred(tenant,id,"ERR_NO_ELIGIBLE_SENSOR")).thenReturn(
             new DiscoveryRequest(id,tenant,"scan",DiscoveryStatus.PENDING,"corr","key",null,null,null,List.of(DiscoveryMethod.ICMP),null,161,1000,0,"authenticated-operator",Instant.now(),null,null,Map.of(),"ERR_NO_ELIGIBLE_SENSOR"));
         mvc.perform(post("/api/v1/tenants/"+tenant+"/discovery/requests").contentType("application/json")
-            .header("Idempotency-Key","key").content("{\"name\":\"scan\",\"targets\":[\"192.0.2.1\"]}"))
+            .header("Idempotency-Key","key").content("{\"name\":\"scan\",\"targets\":[\"192.0.2.1\"],\"requestedMethods\":[\"ICMP\"]}"))
             .andExpect(status().isAccepted()).andExpect(jsonPath("$.status").value("PENDING"))
             .andExpect(jsonPath("$.failureReason").value("ERR_NO_ELIGIBLE_SENSOR"));
     }
     @Test void canonicalRequestWithoutPlatformPrincipalDoesNotCreateOrPlace() throws Exception {
         SecurityContextHolder.clearContext();
         mvc.perform(post("/api/v1/tenants/"+tenant+"/discovery/requests").contentType("application/json")
-            .header("Idempotency-Key","key").content("{\"name\":\"scan\",\"targets\":[\"192.0.2.1\"]}"))
+            .header("Idempotency-Key","key").content("{\"name\":\"scan\",\"targets\":[\"192.0.2.1\"],\"requestedMethods\":[\"ICMP\"]}"))
             .andExpect(status().isUnauthorized());
         verifyNoInteractions(service,placement);
     }
@@ -55,13 +55,25 @@ class DiscoveryJourneyApiTest {
         when(placement.placePendingRequest(tenant,id)).thenThrow(new com.platform.core.sensorcontrol.SensorControlException("ERR_DISCOVERY_PLACEMENT_CONFLICT","concurrent placement"));
         when(service.getRequest(tenant,id)).thenReturn(new DiscoveryRequest(id,tenant,"scan",DiscoveryStatus.ASSIGNED,"corr","key",null,null,"sensor-b",List.of(DiscoveryMethod.ICMP),null,161,1000,0,"authenticated-operator",Instant.now(),null,null,Map.of(),null));
         mvc.perform(post("/api/v1/tenants/"+tenant+"/discovery/requests").contentType("application/json")
-            .header("Idempotency-Key","key").content("{\"name\":\"scan\",\"targets\":[\"192.0.2.1\"]}"))
+            .header("Idempotency-Key","key").content("{\"name\":\"scan\",\"targets\":[\"192.0.2.1\"],\"requestedMethods\":[\"ICMP\"]}"))
             .andExpect(status().isAccepted()).andExpect(jsonPath("$.assignedSensorId").value("sensor-b"));
     }
     @Test void canonicalRequestRequiresIdempotencyHeader() throws Exception {
         mvc.perform(post("/api/v1/tenants/"+tenant+"/discovery/requests").contentType("application/json")
-            .content("{\"name\":\"scan\",\"targets\":[\"192.0.2.1\"]}"))
+            .content("{\"name\":\"scan\",\"targets\":[\"192.0.2.1\"],\"requestedMethods\":[\"ICMP\"]}"))
             .andExpect(status().isBadRequest());
         verifyNoInteractions(service);
+    }
+    @Test void canonicalRequestRequiresExplicitProtocolsBeforeWrite() throws Exception {
+        mvc.perform(post("/api/v1/tenants/"+tenant+"/discovery/requests").contentType("application/json").header("Idempotency-Key","key")
+            .content("{\"name\":\"scan\",\"targets\":[\"192.0.2.1\"]}"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+        verifyNoInteractions(service,placement);
+    }
+    @Test void reasonBearingCancelUsesAuthenticatedActor() throws Exception {
+        when(service.cancelRequest(tenant,id,"Stop scan","authenticated-operator")).thenReturn(new DiscoveryRequest(id,tenant,"scan",DiscoveryStatus.CANCELLED,"corr","key",null,null,null,List.of(DiscoveryMethod.ICMP),null,161,1000,0,"authenticated-operator",Instant.now(),null,Instant.now(),Map.of(),"Stop scan"));
+        mvc.perform(post("/api/v1/tenants/"+tenant+"/discovery/"+id+"/cancel").contentType("application/json").content("{\"reason\":\"Stop scan\"}"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.failureReason").value("Stop scan"));
+        verify(service).cancelRequest(tenant,id,"Stop scan","authenticated-operator");
     }
 }

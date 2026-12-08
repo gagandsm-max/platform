@@ -36,8 +36,9 @@ public class SensorCredentialResolutionService {
         var credential=sensors.lockCredentialForShare(authority.credentialId());
         if(!tenant.equals(credential.tenantId())||!sensor.equals(credential.sensorId())
                 ||!authority.fingerprintSha256().equals(credential.fingerprintSha256())||!credential.isValidAt(Instant.now())) throw CredentialProfileService.denied();
-        var assigned=discovery.findAssignedForUpdate(sensor,input.requestId()).orElseThrow(CredentialProfileService::denied);
+        var assigned=discovery.findAssignedForUpdate(tenant,sensor,input.requestId()).orElseThrow(CredentialProfileService::denied);
         var task=assigned.request();
+        com.platform.core.domain.discovery.DiscoveryService.requireLiveLease(assigned,Instant.now());
         if(!tenant.equals(task.tenantId())||!sensor.equals(task.assignedSensorId())||task.status()!=DiscoveryStatus.RUNNING
                 ||assigned.assignmentVersion()!=input.assignmentVersion()||!task.requestedMethods().contains(DiscoveryMethod.SNMP)
                 ||task.timeoutMs()<1||!discovery.listTargets(tenant,input.requestId()).stream().anyMatch(t->input.target().equals(t.targetAddress()))) throw CredentialProfileService.denied();
@@ -45,6 +46,7 @@ public class SensorCredentialResolutionService {
         var snapshot=profiles.activeSnapshot(tenant,profileId,CredentialProfileRepository.Lock.SHARE);
         if(!snapshot.profile().allowedSensorIds().contains(sensor)) throw CredentialProfileService.denied();
         Instant now=Instant.now();Instant expiry=now.plusMillis(task.timeoutMs());
+        if(assigned.leaseExpiresAt().isBefore(expiry))expiry=assigned.leaseExpiresAt();
         if(credential.notAfter().isBefore(expiry)) expiry=credential.notAfter();
         if(!credential.isValidAt(now)||!expiry.isAfter(now)) throw CredentialProfileService.denied();
         var material=profiles.unseal(snapshot);
