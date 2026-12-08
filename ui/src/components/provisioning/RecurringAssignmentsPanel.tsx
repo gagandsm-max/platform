@@ -17,6 +17,7 @@ import {
   type ExecutionAdmissionRecord,
 } from '../../platform/execution-admission-client';
 import {
+  getSensor,
   listSensors,
   selectableSensors,
   sensorLabel,
@@ -118,6 +119,12 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
     | { readonly state: 'ready'; readonly sensorId: string; readonly admission: ExecutionAdmissionRecord }
     | { readonly state: 'unavailable'; readonly sensorId: string }
   >({ state: 'idle' });
+  const [sensorDetail, setSensorDetail] = useState<
+    | { readonly state: 'idle' }
+    | { readonly state: 'loading'; readonly sensorId: string }
+    | { readonly state: 'ready'; readonly sensorId: string; readonly sensor: SensorSummaryRecord }
+    | { readonly state: 'unavailable'; readonly sensorId: string }
+  >({ state: 'idle' });
   const [profiles, setProfiles] = useState<{ loading: boolean; list: readonly CredentialProfileRecord[] | null; truncated: boolean }>(
     { loading: true, list: null, truncated: false },
   );
@@ -211,11 +218,26 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
   useEffect(() => {
     if (!loaded?.sensorId) {
       setAdmission({ state: 'idle' });
+      setSensorDetail({ state: 'idle' });
       return;
     }
     const sensorId = loaded.sensorId;
+    const fromInventory = inventory.items?.find((sensor) => sensor.sensorId === sensorId) ?? null;
     const controller = new AbortController();
     setAdmission({ state: 'loading', sensorId });
+    if (fromInventory) {
+      setSensorDetail({ state: 'ready', sensorId, sensor: fromInventory });
+    } else {
+      setSensorDetail({ state: 'loading', sensorId });
+      void getSensor(session, tenantId, sensorId, controller.signal).then((result) => {
+        if (controller.signal.aborted) return;
+        if (result.kind !== 'ok') {
+          setSensorDetail({ state: 'unavailable', sensorId });
+          return;
+        }
+        setSensorDetail({ state: 'ready', sensorId, sensor: result.sensor });
+      });
+    }
     void getExecutionAdmission(session, tenantId, sensorId, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       if (result.kind !== 'ok') {
@@ -225,7 +247,7 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
       setAdmission({ state: 'ready', sensorId, admission: result.admission });
     });
     return () => controller.abort();
-  }, [session, tenantId, loaded?.sensorId]);
+  }, [session, tenantId, loaded?.sensorId, inventory.items]);
 
   useEffect(() => () => {
     readAbort.current?.abort();
@@ -578,11 +600,11 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
     return knownBoundary('recurring-execution');
   })();
   const f = form?.form;
-  const selectedInventorySensor = loaded && inventory.items
-    ? inventory.items.find((sensor) => sensor.sensorId === loaded.sensorId) ?? null
+  const selectedSensor = sensorDetail.state === 'ready' && loaded && sensorDetail.sensorId === loaded.sensorId
+    ? sensorDetail.sensor
     : null;
-  const protocolCompat = f && selectedInventorySensor
-    ? sensorSupportsProtocol(selectedInventorySensor, f.protocol)
+  const protocolCompat = f && selectedSensor
+    ? sensorSupportsProtocol(selectedSensor, f.protocol)
     : null;
   const entityOptions: { id: string; label: string }[] = [];
   if (f?.entityId && !search.results?.some((e) => e.entityId.toLowerCase() === f.entityId.toLowerCase())) {
@@ -767,6 +789,17 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
       {loaded && sync ? (
         <section aria-labelledby="recurring-assignments-heading" className="provisioning__stack">
           <h3 id="recurring-assignments-heading" ref={assignmentsHeadingRef} tabIndex={-1}>Assignments for Sensor {loaded.sensorId}</h3>
+          {selectedSensor ? (
+            <p className="provisioning__hint" data-testid="recurring-sensor-compat">
+              Enrolled compatibility: {selectedSensor.roleCapabilities.length > 0
+                ? selectedSensor.roleCapabilities.join(', ')
+                : 'not reported on this Core tip'}.
+              Runtime capability remains {selectedSensor.capabilityState}
+              {selectedSensor.executionCapabilityVerified ? ' (verified)' : ' (unverified)'}.
+            </p>
+          ) : sensorDetail.state === 'loading' ? (
+            <p className="provisioning__hint" data-testid="recurring-sensor-compat-loading">Reading Sensor compatibility from Core…</p>
+          ) : null}
           <div className="provisioning__panel" data-testid="recurring-sync" data-sync-state={sync.state}>
             <dl className="provisioning__facts">
               <div><dt>Sensor sync</dt><dd><span className="status-pill status-pill--pending" data-testid="recurring-sync-pill">{sync.label}</span></dd></div>
