@@ -55,3 +55,22 @@ func TestStorageObservationHonorsAlreadyCancelledContext(t *testing.T) {
     if err:=newTestClient(t,server.URL,pki,4096).RecordStorageObservation(ctx,storageObservationFixture());err==nil {t.Fatal("cancelled report accepted")}
     if called.Load() {t.Fatal("cancelled report reached server")}
 }
+
+func schedulerObservationFixture() SchedulerCapacityObservation {
+    now:=time.Now().UTC()
+    return SchedulerCapacityObservation{Kind:"SENSOR_CAPACITY",ModelVersion:"qualified-model-v1",RecurringGeneration:3,RecurringChecksum:strings.Repeat("a",64),ControlGeneration:2,ControlChecksum:strings.Repeat("b",64),Scheduler:SchedulerObservation{State:"RUNNING",ActiveWorkers:1,QueueDepth:1,TrackedAssignments:2,TrackedJobs:2,ConfiguredWorkers:2,QueueCapacity:8},ObservedAt:now,ValidUntil:now.Add(time.Minute)}
+}
+func TestSchedulerObservationSendsActualCountsAndExactAppliedFencesWithoutCallerUnits(t *testing.T){
+    pki:=makeTestPKI(t);server:=startMTLSServer(t,pki,http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+        var body map[string]json.RawMessage;if err:=json.NewDecoder(r.Body).Decode(&body);err!=nil{t.Error(err);return}
+        for _,key:=range []string{"usedUnits","totalBytes","capacity","coefficients","tenantId","sensorId"}{if _,ok:=body[key];ok{t.Errorf("forbidden field %s",key)}}
+        for _,key:=range []string{"modelVersion","scheduler","recurringGeneration","recurringChecksum","controlGeneration","controlChecksum"}{if _,ok:=body[key];!ok{t.Errorf("missing binding %s",key)}}
+        w.WriteHeader(204)
+    }))
+    if err:=newTestClient(t,server.URL,pki,4096).RecordSchedulerObservation(context.Background(),schedulerObservationFixture());err!=nil{t.Fatal(err)}
+}
+func TestSchedulerObservationRejectsMissingOrImpossibleAppliedFencesAndMeasurements(t *testing.T){
+    for _,change:=range []func(*SchedulerCapacityObservation){func(v *SchedulerCapacityObservation){v.ControlGeneration=0},func(v *SchedulerCapacityObservation){v.ControlChecksum=""},func(v *SchedulerCapacityObservation){v.RecurringGeneration=0},func(v *SchedulerCapacityObservation){v.Scheduler.ActiveWorkers=3},func(v *SchedulerCapacityObservation){v.Scheduler.TrackedJobs=0},func(v *SchedulerCapacityObservation){v.ModelVersion=""}}{
+        value:=schedulerObservationFixture();change(&value);if err:=(*Client)(nil).RecordSchedulerObservation(context.Background(),value);!IsCode(err,CodeInvalidConfig){t.Fatalf("bad measured state accepted: %v",err)}
+    }
+}

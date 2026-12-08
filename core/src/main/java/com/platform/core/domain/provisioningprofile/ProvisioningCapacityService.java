@@ -19,7 +19,10 @@ public class ProvisioningCapacityService {
     private record Budget(String key,String kind,BigDecimal capacity,BigDecimal used,Instant until) {}
     private record Requested(String key,BigDecimal demand) {}
     private final NamedParameterJdbcTemplate jdbc;
-    public ProvisioningCapacityService(NamedParameterJdbcTemplate jdbc){this.jdbc=jdbc;}
+    private final QualifiedWorkloadModelService workload;
+    @org.springframework.beans.factory.annotation.Autowired
+    public ProvisioningCapacityService(NamedParameterJdbcTemplate jdbc){this(jdbc,new QualifiedWorkloadModelService(jdbc,new com.fasterxml.jackson.databind.ObjectMapper()));}
+    ProvisioningCapacityService(NamedParameterJdbcTemplate jdbc,QualifiedWorkloadModelService workload){this.jdbc=jdbc;this.workload=workload;}
 
     /** Called after parent tenant/candidate and Sensor locks, before any assignment installation.
      * ALL budget rows lock in lexical order; a shared Core volume serializes admission across tenants.
@@ -36,6 +39,7 @@ public class ProvisioningCapacityService {
         MonitoringProfileService.text(actor);MonitoringProfileService.validate(profile.definition());
         if(!tenant.equals(profile.tenantId()))throw invalid("Profile tenant mismatch");
         lockTenant(tenant);
+        var qualified=workload.require(profile.definition());
         var demand=profile.definition().demand();
         var requested=List.of(
                 new Requested(ProvisioningResourceBudgetService.key("CORE_STORAGE",null,null,demand.coreResourceId()),BigDecimal.valueOf(demand.coreBytes())),
@@ -49,7 +53,9 @@ public class ProvisioningCapacityService {
             if(!r.key().startsWith(rows.get(0).kind()+":"))throw new DomainException("CAPACITY_IDENTITY_CONFLICT","Resource kind contradicts physical allocation identity");
             budgets.add(rows.get(0));
         }
+        workload.requireCurrentCapacityBinding(tenant,sensor,qualified);
         Instant until=budgets.stream().map(Budget::until).min(Comparator.naturalOrder()).orElseThrow();
+        if(qualified.calibration().validUntil().isBefore(until))until=qualified.calibration().validUntil();
         // A profile change/reassignment must release its old reservations through the governed deactivation path.
         var identity=new MapSqlParameterSource("tenant",tenant).addValue("entity",entity).addValue("sensor",sensor).addValue("profile",profile.profileId()).addValue("version",profile.version()).addValue("digest",profile.digest());
         Integer incompatible=jdbc.queryForObject("SELECT count(*) FROM platform.provisioning_capacity_reservation WHERE tenant_id=:tenant AND entity_id=:entity AND state<>'RELEASED' AND (sensor_id<>:sensor OR profile_id<>:profile OR profile_version<>:version OR profile_sha256<>:digest)",identity,Integer.class);

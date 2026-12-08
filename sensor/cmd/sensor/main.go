@@ -329,7 +329,11 @@ func main() {
         logger.Info("Provisioning storage observation unavailable: no physical resource binding",
             "event_code", "SENSOR_PROVISIONING_STORAGE_UNCONFIGURED")
     }
-    go runControlReconcileLoop(ctx, controlReconciler, controlStatus, cfg.ControlReconcileInterval, logger, controlLoopDone, storageObservation)
+    var schedulerObservation func(context.Context)
+    if recurringRuntime != nil {
+        schedulerObservation = schedulerObservationIteration(cfg.ProvisioningWorkloadModelVersion,prodScheduler,recurringRuntime.syncer,controlStore,runtimeState,client,logger)
+    }
+    go runControlReconcileLoop(ctx, controlReconciler, controlStatus, cfg.ControlReconcileInterval, logger, controlLoopDone, storageObservation,schedulerObservation)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)

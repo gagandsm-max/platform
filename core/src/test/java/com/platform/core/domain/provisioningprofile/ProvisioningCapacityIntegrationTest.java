@@ -19,21 +19,25 @@ class ProvisioningCapacityIntegrationTest {
     @BeforeAll static void start() throws Exception {postgres=new PostgresTestSupport();postgres.start();postgres.migrate();}
     @AfterAll static void stop(){if(postgres!=null)postgres.stop();}
     @BeforeEach void setup(){
-        profiles=new MonitoringProfileService(postgres.namedJdbc(),new ObjectMapper());capacities=new ProvisioningCapacityService(postgres.namedJdbc());coreResource="core-"+UUID.randomUUID();
+        profiles=QualifiedWorkloadFixtures.profiles(postgres.namedJdbc(),new ObjectMapper());capacities=QualifiedWorkloadFixtures.capacities(postgres.namedJdbc(),new ObjectMapper());coreResource="core-"+UUID.randomUUID();
         postgres.jdbc().update("INSERT INTO platform.provisioning_resource_budget(resource_key,resource_id,kind,capacity,used,model_version,source_reference,observed_at,valid_until) VALUES(?,?,'CORE_STORAGE',1000,100,'BYTES','controlled-core-volume-fixture',clock_timestamp(),clock_timestamp()+interval '5 minutes')",ProvisioningResourceBudgetService.key("CORE_STORAGE",null,null,coreResource),coreResource);
     }
     Fixture fixture(){
-        UUID tenant=UUID.randomUUID(),entity=UUID.randomUUID(),id=UUID.randomUUID();String sensor="sensor-"+UUID.randomUUID();
+        UUID tenant=UUID.randomUUID(),entity=UUID.randomUUID(),id=UUID.randomUUID();String sensor="sensor-"+UUID.randomUUID();String modelVersion="model-"+UUID.randomUUID();
         postgres.jdbc().update("INSERT INTO platform.tenant VALUES (?,'Capacity fixture','SINGLE','ACTIVE','UTC',now(),now())",tenant);
         postgres.jdbc().update("INSERT INTO platform.entity(entity_id,tenant_id,entity_type,display_name,lifecycle_state,first_seen_at,last_seen_at,created_at,updated_at) VALUES(?,?,'DEVICE','fixture','DISCOVERED',now(),now(),now(),now())",entity,tenant);
         postgres.jdbc().update("INSERT INTO platform.sensor(sensor_id,tenant_id,role,status,allow_all_tenant_entities,created_at,updated_at) VALUES(?,?,'NETWORK','ACTIVE',true,now(),now())",sensor,tenant);
         for(String kind:List.of("SENSOR_STORAGE","SENSOR_CAPACITY")){
-            String resource="SENSOR_STORAGE".equals(kind)?"spool":"model-v1";
-            postgres.jdbc().update("INSERT INTO platform.provisioning_resource_budget(resource_key,tenant_id,sensor_id,resource_id,kind,capacity,used,model_version,source_reference,observed_at,valid_until) VALUES(?,?,?,?,?,1000,0,?,'controlled-authenticated-fixture',clock_timestamp(),clock_timestamp()+interval '5 minutes')",ProvisioningResourceBudgetService.key(kind,tenant,sensor,resource),tenant,sensor,resource,kind,"SENSOR_STORAGE".equals(kind)?"BYTES":"model-v1");
+            String resource="SENSOR_STORAGE".equals(kind)?"spool":modelVersion;
+            postgres.jdbc().update("INSERT INTO platform.provisioning_resource_budget(resource_key,tenant_id,sensor_id,resource_id,kind,capacity,used,model_version,source_reference,observed_at,valid_until) VALUES(?,?,?,?,?,1000,0,?,'controlled-authenticated-fixture',clock_timestamp(),clock_timestamp()+interval '5 minutes')",ProvisioningResourceBudgetService.key(kind,tenant,sensor,resource),tenant,sensor,resource,kind,"SENSOR_STORAGE".equals(kind)?"BYTES":modelVersion);
         }
         var monitor=new MonitoringProfileService.MonitorTemplate("icmp","LIVENESS","NETWORK_POLL",60_000,120_000,1,1000,"ICMP",null,new MonitoringProfileService.IcmpTemplate(4,1,1000));
-        var definition=new MonitoringProfileService.ProfileDefinition(List.of(monitor),new MonitoringProfileService.Demand(coreResource,300,"spool",100,new BigDecimal("1"),"model-v1",new BigDecimal("1.20")),60_000);
-        var profile=postgres.tx().execute(tx->profiles.publish(tenant,id,1,definition,"fixture-reviewer","Explicit controlled fixture"));
+        var definition=new MonitoringProfileService.ProfileDefinition(List.of(monitor),new MonitoringProfileService.Demand(coreResource,300,"spool",100,new BigDecimal("1"),modelVersion,new BigDecimal("1.20")),60_000);
+        var profile=postgres.tx().execute(tx->{
+            var qualified=QualifiedWorkloadFixtures.seed(postgres.namedJdbc(),new ObjectMapper(),definition);
+            QualifiedWorkloadFixtures.bindSensorObservation(postgres.namedJdbc(),tenant,sensor,qualified);
+            return profiles.publish(tenant,id,1,definition,"fixture-reviewer","Explicit controlled fixture");
+        });
         return new Fixture(tenant,entity,sensor,profile);
     }
     void reserve(Fixture f){capacities.reserve(f.tenant(),f.entity(),f.sensor(),f.profile(),"fixture-reviewer");}

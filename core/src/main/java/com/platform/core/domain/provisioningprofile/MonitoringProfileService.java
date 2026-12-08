@@ -44,14 +44,17 @@ public class MonitoringProfileService {
     }
     private final NamedParameterJdbcTemplate jdbc;
     private final ObjectMapper json;
-    public MonitoringProfileService(NamedParameterJdbcTemplate jdbc,ObjectMapper json){this.jdbc=jdbc;this.json=json.copy().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);}
+    private final QualifiedWorkloadModelService workload;
+    @org.springframework.beans.factory.annotation.Autowired
+    public MonitoringProfileService(NamedParameterJdbcTemplate jdbc,ObjectMapper json){this(jdbc,json,new QualifiedWorkloadModelService(jdbc,json));}
+    MonitoringProfileService(NamedParameterJdbcTemplate jdbc,ObjectMapper json,QualifiedWorkloadModelService workload){this.jdbc=jdbc;this.json=json.copy().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);this.workload=workload;}
 
     /** Caller enforces existing profile-management authorization; immutable duplicate content is idempotent. */
     @Transactional(value="transactionManager",propagation=Propagation.MANDATORY)
     public ProfileSnapshot publish(UUID tenant,UUID id,long version,ProfileDefinition definition,String actor,String reason) {
         Objects.requireNonNull(tenant);Objects.requireNonNull(id);text(actor);text(reason);
         if(version<1)throw invalid("Positive profile version required");
-        validate(definition);
+        validate(definition);workload.require(definition);
         if(jdbc.query("SELECT tenant_id FROM platform.tenant WHERE tenant_id=:tenant AND status='ACTIVE' FOR UPDATE",Map.of("tenant",tenant),(rs,n)->rs.getObject(1)).isEmpty())throw invalid("Active tenant required");
         String encoded=encode(definition),digest=digest(encoded);
         var p=new MapSqlParameterSource("tenant",tenant).addValue("profile",id).addValue("version",version).addValue("definition",encoded).addValue("digest",digest).addValue("actor",actor).addValue("reason",reason);
@@ -65,6 +68,7 @@ public class MonitoringProfileService {
     public ProfileSnapshot lockedProfile(UUID tenant,UUID id,long version) {
         var rows=jdbc.query("SELECT definition,content_sha256 FROM platform.monitoring_profile_revision WHERE tenant_id=:tenant AND profile_id=:profile AND version=:version FOR SHARE",Map.of("tenant",tenant,"profile",id,"version",version),(rs,n)->{
             try {var definition=json.readValue(rs.getString("definition"),ProfileDefinition.class);validate(definition);
+                workload.require(definition);
                 String expected=rs.getString("content_sha256");
                 if(!expected.equals(digest(encode(definition))))throw new DomainException("PROFILE_INTEGRITY_FAILED","Immutable profile content digest mismatch");
                 return new ProfileSnapshot(tenant,id,version,expected,definition);

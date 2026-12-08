@@ -48,6 +48,7 @@ type Config struct {
 
 	// Explicit physical volume identity for provisioning observations; empty means unavailable.
 	ProvisioningStorageResourceID string
+    ProvisioningWorkloadModelVersion string
 }
 
 // legacySharedRuntimeEnvKeys are former shared-runtime authorities that must not
@@ -156,6 +157,7 @@ func LoadConfig() (*Config, error) {
 
 		CapabilityPackDir: getEnv("SENSOR_CAPABILITY_PACK_DIR", ""),
 		ProvisioningStorageResourceID: strings.TrimSpace(os.Getenv("SENSOR_PROVISIONING_STORAGE_RESOURCE_ID")),
+        ProvisioningWorkloadModelVersion: strings.TrimSpace(os.Getenv("SENSOR_PROVISIONING_WORKLOAD_MODEL_VERSION")),
 	}
 	interval, err := parseControlReconcileIntervalSeconds()
 	if err != nil {
@@ -277,16 +279,22 @@ func (e *agentConfigError) Error() string {
 func ValidateProvisioningStorageObservationConfig(cfg *Config) error {
     if cfg == nil { return fmt.Errorf("SENSOR_CONFIG_INVALID: process configuration required") }
     id := cfg.ProvisioningStorageResourceID
-    if id == "" { return nil }
-    valid := len(id) <= 256
+    model := cfg.ProvisioningWorkloadModelVersion
+    if id == "" && model == "" { return nil }
+    if id == "" { id = model }
+    valid := len(id) <= 256 && len(model)<=256
+    for i,c := range []byte(model) {
+        alnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !alnum && (i == 0 || !strings.ContainsRune("._:/-", rune(c))) { valid = false }
+    }
     for i, c := range []byte(id) {
         alnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
         if !alnum && (i == 0 || !strings.ContainsRune("._:/-", rune(c))) { valid = false }
     }
     // Existing reconciliation performs a desired fetch and at most one applied ACK.
-    // Preserve bounded time for both calls plus the five-second observation request.
+    // Preserve bounded time for both calls plus two five-second observation requests.
     if !valid || cfg.ControlReconcileInterval <= 0 || cfg.ControlReconcileInterval > 30*time.Second ||
-        cfg.Runtime.Transport.RequestTimeout <= 0 || cfg.Runtime.Transport.RequestTimeout > (55*time.Second-cfg.ControlReconcileInterval)/2 {
+        cfg.Runtime.Transport.RequestTimeout <= 0 || cfg.Runtime.Transport.RequestTimeout > (50*time.Second-cfg.ControlReconcileInterval)/2 {
         return fmt.Errorf("SENSOR_CONFIG_INVALID: provisioning resource ID and bounded reconciliation/transport cadence required")
     }
     return nil

@@ -16,10 +16,11 @@ import java.util.*;
 public class ProvisioningResourceBudgetService {
     private final NamedParameterJdbcTemplate jdbc;
     private final SensorControlRepository sensors;
+    private final QualifiedWorkloadModelService workload;
     private final java.time.Duration maximumObservationAge;
     public ProvisioningResourceBudgetService(NamedParameterJdbcTemplate jdbc,SensorControlRepository sensors,
             @org.springframework.beans.factory.annotation.Value("${platform.provisioning.resource-observation-max-age:PT1M}") java.time.Duration maximumObservationAge){
-        this.jdbc=jdbc;this.sensors=sensors;
+        this.jdbc=jdbc;this.sensors=sensors;this.workload=new QualifiedWorkloadModelService(jdbc,new com.fasterxml.jackson.databind.ObjectMapper());
         if(maximumObservationAge==null||maximumObservationAge.isNegative()||maximumObservationAge.isZero()||maximumObservationAge.compareTo(java.time.Duration.ofHours(1))>0)throw invalid("Resource observation age must be bounded between zero and one hour");
         this.maximumObservationAge=maximumObservationAge;
     }
@@ -39,19 +40,50 @@ public class ProvisioningResourceBudgetService {
         MonitoringProfileService.text(modelVersion);MonitoringProfileService.text(certifiedReference);numbers(capacity,BigDecimal.ZERO);
         lockTenant(tenant);sensors.lockPrincipalForShare(tenant,sensor);
         if(validUntil==null||!validUntil.isAfter(now()))throw invalid("Current certified envelope required");
+        var qualified=workload.locked(modelVersion);
+        if(capacity.compareTo(qualified.calibration().executionCapacity())!=0||!certifiedReference.equals("sha256:"+qualified.artifactSha256())||validUntil.isAfter(qualified.calibration().validUntil()))throw QualifiedWorkloadModelService.deny("WORKLOAD_ENVELOPE_MISMATCH");
         var p=new MapSqlParameterSource("tenant",tenant).addValue("sensor",sensor).addValue("model",modelVersion).addValue("capacity",capacity).addValue("reference",certifiedReference).addValue("until",validUntil);
         jdbc.update("INSERT INTO platform.provisioning_sensor_envelope(tenant_id,sensor_id,model_version,capacity,certification_reference,valid_until) VALUES(:tenant,:sensor,:model,:capacity,:reference,:until) ON CONFLICT DO NOTHING",p);
         var exact=jdbc.queryForObject("SELECT count(*) FROM platform.provisioning_sensor_envelope WHERE tenant_id=:tenant AND sensor_id=:sensor AND model_version=:model AND capacity=:capacity AND certification_reference=:reference AND valid_until=:until",p,Integer.class);
         if(exact==null||exact!=1)throw new DomainException("CAPACITY_MODEL_CONFLICT","Certified capacity model revision is immutable");
     }
     /** Sensor may report measured occupancy only; total capacity comes from governed Core envelope. */
+    @Deprecated
     public void recordSensorCapacity(ResolvedSensorAuthority authority,String modelVersion,BigDecimal usedUnits,Instant observedAt,Instant validUntil) {
-        var identity=lockIdentity(authority);MonitoringProfileService.text(modelVersion);
-        var p=new MapSqlParameterSource("tenant",identity.tenantId()).addValue("sensor",identity.sensorId()).addValue("model",modelVersion);
-        var rows=jdbc.query("SELECT capacity,valid_until,certification_reference FROM platform.provisioning_sensor_envelope WHERE tenant_id=:tenant AND sensor_id=:sensor AND model_version=:model AND valid_until>clock_timestamp() FOR SHARE",p,(rs,n)->new Envelope(rs.getBigDecimal(1),rs.getTimestamp(2).toInstant(),rs.getString(3)));
-        if(rows.isEmpty())throw new DomainException("CAPACITY_ENVELOPE_UNAVAILABLE","No current certified Sensor execution envelope");
-        var envelope=rows.get(0);numbers(envelope.capacity(),usedUnits);
-        save(key("SENSOR_CAPACITY",identity.tenantId(),identity.sensorId(),modelVersion),identity.tenantId(),identity.sensorId(),modelVersion,"SENSOR_CAPACITY",envelope.capacity(),usedUnits,modelVersion,authority.credentialId()+":"+authority.fingerprintSha256(),observedAt,min(validUntil,min(envelope.until(),sensors.lockCredentialForShare(authority.credentialId()).notAfter())));
+        throw QualifiedWorkloadModelService.deny("WORKLOAD_MEASUREMENT_REQUIRED");
+    }
+    /** Measures actual scheduler counts; calibrated coefficients and execution capacity are Core-owned.
+     * Both control and recurring desired/applied states must exactly match, including idle generation zero.
+     */
+    public void recordMeasuredSensorCapacity(ResolvedSensorAuthority authority,String modelVersion,long recurringGeneration,
+            String recurringChecksum,long controlGeneration,String controlChecksum,
+            QualifiedWorkloadModelService.SchedulerObservation scheduler,Instant observedAt,Instant validUntil){
+        var identity=lockIdentity(authority);var qualified=workload.locked(modelVersion);
+        if(recurringGeneration<0||recurringGeneration>9007199254740991L||controlGeneration<1||controlGeneration>9007199254740991L||!QualifiedWorkloadModelService.controlChecksum(qualified).equals(controlChecksum))throw QualifiedWorkloadModelService.deny("WORKLOAD_MEASUREMENT_STALE");
+        var p=new MapSqlParameterSource("tenant",identity.tenantId()).addValue("sensor",identity.sensorId()).addValue("rg",recurringGeneration).addValue("rc",recurringChecksum).addValue("cg",controlGeneration).addValue("cc",controlChecksum);
+        var configs=jdbc.query("""
+            SELECT c.desired_config_json::text FROM platform.sensor_control_state c
+            LEFT JOIN platform.sensor_recurring_state r ON r.tenant_id=c.tenant_id AND r.sensor_id=c.sensor_id
+            WHERE c.tenant_id=:tenant AND c.sensor_id=:sensor AND c.desired_generation=:cg
+              AND c.applied_generation=:cg AND c.desired_checksum=:cc AND c.applied_checksum=:cc
+              AND COALESCE(r.desired_generation,0)=:rg AND COALESCE(r.applied_generation,0)=:rg
+              AND COALESCE(r.desired_checksum,'')=:rc AND COALESCE(r.applied_checksum,'')=:rc
+            FOR SHARE OF c
+            """,p,(rs,n)->rs.getString(1));
+        if(configs.size()!=1)throw QualifiedWorkloadModelService.deny("WORKLOAD_MEASUREMENT_STALE");
+        var actual=com.platform.core.sensorcontrol.desiredstate.SensorControlDesiredConfigJson.fromJson(configs.get(0));
+        if(!qualified.calibration().controlConfiguration().equals(actual))throw QualifiedWorkloadModelService.deny("WORKLOAD_CONTROL_UNQUALIFIED");
+        workload.requireCurrentPlanQualification(identity.tenantId(),identity.sensorId(),qualified);
+        BigDecimal measured=workload.measuredUnits(qualified,scheduler);
+        var ep=new MapSqlParameterSource("tenant",identity.tenantId()).addValue("sensor",identity.sensorId()).addValue("model",modelVersion).addValue("capacity",qualified.calibration().executionCapacity()).addValue("reference","sha256:"+qualified.artifactSha256());
+        var expiry=jdbc.query("SELECT valid_until FROM platform.provisioning_sensor_envelope WHERE tenant_id=:tenant AND sensor_id=:sensor AND model_version=:model AND capacity=:capacity AND certification_reference=:reference AND valid_until>clock_timestamp() FOR SHARE",ep,(rs,n)->rs.getTimestamp(1).toInstant());
+        if(expiry.size()!=1)throw QualifiedWorkloadModelService.deny("WORKLOAD_ENVELOPE_MISMATCH");
+        // Preserve actual calibrated overload; admission arithmetic rejects it without clamping.
+        if(measured.signum()<0||measured.precision()>30||measured.scale()>9)throw QualifiedWorkloadModelService.deny("WORKLOAD_MEASUREMENT_INVALID");
+        String key=key("SENSOR_CAPACITY",identity.tenantId(),identity.sensorId(),modelVersion);
+        save(key,identity.tenantId(),identity.sensorId(),modelVersion,"SENSOR_CAPACITY",qualified.calibration().executionCapacity(),measured,modelVersion,authority.credentialId()+":"+authority.fingerprintSha256(),observedAt,min(validUntil,min(expiry.get(0),min(qualified.calibration().validUntil(),sensors.lockCredentialForShare(authority.credentialId()).notAfter()))));
+        p.addValue("key",key).addValue("qualification",qualified.artifactSha256());
+        jdbc.update("UPDATE platform.provisioning_resource_budget SET recurring_generation=:rg,recurring_checksum=:rc,control_generation=:cg,control_checksum=:cc,qualification_sha256=:qualification WHERE resource_key=:key AND tenant_id=:tenant AND sensor_id=:sensor",p);
     }
     private SensorPrincipal lockIdentity(ResolvedSensorAuthority authority) {
         if(authority==null)throw invalid("Resolved authenticated Sensor authority required");
@@ -78,5 +110,4 @@ public class ProvisioningResourceBudgetService {
     private static void numbers(BigDecimal capacity,BigDecimal used){if(capacity==null||used==null||capacity.signum()<=0||used.signum()<0||used.compareTo(capacity)>0||capacity.precision()>30||used.precision()>30||capacity.scale()>9||used.scale()>9)throw invalid("Measured capacity and occupancy out of bounds");}
     private static Instant min(Instant a,Instant b){if(a==null||b==null)throw invalid("Bounded validity required");return a.isBefore(b)?a:b;}
     private static DomainException invalid(String message){return MonitoringProfileService.invalid(message);}
-    private record Envelope(BigDecimal capacity,Instant until,String reference) {}
 }
