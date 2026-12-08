@@ -49,6 +49,7 @@ export default (h) => {
       assert.match(body, /Device inventory/);
       assert.match(body, /Alert console/);
       assert.match(body, /Incident console/);
+      assert.match(body, /Business service health/);
       assert.match(body, /False-alert policies/);
       assert.match(body, /Maintenance and suppression/);
       assert.match(body, /Network health/);
@@ -62,6 +63,7 @@ export default (h) => {
         'device-inventory',
         'alert-console',
         'incident-console',
+        'business-service-health',
         'false-alert-policies',
         'maintenance-suppression',
         'network-health',
@@ -123,7 +125,7 @@ export default (h) => {
       assert.equal(await evaluate('document.getElementById("provisioning-tab-recurring")?.getAttribute("aria-selected")'), 'false');
     }],
 
-    ['[home-cx] Alert, incident, false-alert and maintenance journey CTAs reach existing workspace paths', async () => {
+    ['[home-cx] Alert, incident, service-health, false-alert and maintenance journey CTAs reach existing workspace paths', async () => {
       await open({ ...FIXTURE, route: '/' });
       await waitFor('document.querySelector("[data-testid=home-journey-alert-console]")', 'alert CTA');
       await clickText('[data-testid=home-journey-alert-console]', 'Open alert console');
@@ -133,6 +135,11 @@ export default (h) => {
       await waitFor('document.querySelector("[data-testid=home-journey-incident-console]")', 'incident CTA');
       await clickText('[data-testid=home-journey-incident-console]', 'Open incidents');
       await waitFor('location.pathname === "/incident-console"', 'incident console path');
+
+      await open({ ...FIXTURE, route: '/' });
+      await waitFor('document.querySelector("[data-testid=home-journey-business-service-health]")', 'service health CTA');
+      await clickText('[data-testid=home-journey-business-service-health]', 'Open service health');
+      await waitFor('location.pathname === "/business-service-health"', 'service health path');
 
       await open({ ...FIXTURE, route: '/' });
       await waitFor('document.querySelector("[data-testid=home-journey-false-alert-policies]")', 'policy CTA');

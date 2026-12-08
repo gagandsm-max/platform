@@ -114,6 +114,14 @@ export const HOME_JOURNEY_SPECS: readonly HomeJourneySpec[] = [
     targetId: 'ui-056',
   },
   {
+    id: 'business-service-health',
+    title: 'Business service health',
+    description: 'Service dependencies, topology and impact for critical services.',
+    cta: 'Open service health',
+    targetKind: 'workspace',
+    targetId: 'ui-005',
+  },
+  {
     id: 'false-alert-policies',
     title: 'False-alert policies',
     description: 'Govern alert qualification policies and false or noise prevention.',
