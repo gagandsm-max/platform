@@ -285,7 +285,34 @@ const tests = [
     const column = await evaluate('document.querySelector("section[aria-labelledby=provisioning-candidate-heading]").innerText');
     assert.doesNotMatch(column, /\bActive\b/);
     assert.match(column, /not yet actively monitored/);
+    assert.equal(await evaluate('document.querySelector("[data-testid=provisioning-activation]")'), null);
     await shot('p02-review-approved-awaiting-preflight');
+  }],
+  ['provisioning activate: PROVISIONING candidate surfaces site name and durable PREFLIGHT blockers, never ACTIVE', async () => {
+    await open({ ...FIXTURE, route: '/provisioning' });
+    await waitFor('document.querySelector("#provisioning-queue-state")', 'state filter');
+    await evaluate('(() => { const s = document.querySelector("#provisioning-queue-state"); s.value = "PROVISIONING"; s.dispatchEvent(new Event("change", { bubbles: true })); return s.value; })()');
+    await waitFor('document.body.innerText.includes("core-rtr-awaiting")', 'provisioning candidate row');
+    await clickText('.provisioning__row-link', 'core-rtr-awaiting');
+    await waitFor('document.querySelector("[data-testid=provisioning-activation]")', 'activation panel');
+    await waitFor('document.querySelector("[data-testid=provisioning-proposed-site]")?.innerText.includes("Lab rack 4")', 'site name resolved');
+    assert.match(await evaluate('document.querySelector("[data-testid=provisioning-decision-note]").innerText'), /Request activation below/);
+    await waitFor('document.querySelector("[data-testid=provisioning-activate-sensor-pick-fixture-sensor-1]")', 'sensor pick');
+    await evaluate('document.querySelector("[data-testid=provisioning-activate-sensor-pick-fixture-sensor-1]").click()');
+    await fill('#provisioning-activate-profile-id', '018f0e0a-0000-7000-8000-0000000000f9');
+    await fill('#provisioning-activate-profile-version', '1');
+    await fill('#provisioning-activate-reason', 'Enable monitoring for lab core router');
+    await clickText('#provisioning-activate-submit', 'Request activation');
+    await waitFor('document.querySelector("[data-testid=provisioning-activate-result]")', 'activate result');
+    const resultText = await evaluate('document.querySelector("[data-testid=provisioning-activate-result]").innerText');
+    assert.match(resultText, /PREFLIGHT/);
+    assert.doesNotMatch(resultText, /now actively monitored/);
+    assert.match(await evaluate('document.querySelector("[data-testid=provisioning-activate-blockers]").innerText'), /Provisioning authority is not available/);
+    const [sent] = await evaluate('globalThis.__fixtureCalls.provisioning.activate');
+    assert.equal(sent.ifMatch, '"4"');
+    assert.equal(sent.body.selection.sensorId, 'fixture-sensor-1');
+    assert.equal(sent.body.selection.profileVersion, 1);
+    await shot('p02b-activate-preflight-blockers');
   }],
   ['provisioning review: a decision outcome never attaches to a different selected candidate', async () => {
     await open({ ...FIXTURE, route: '/provisioning', mode: 'slowdecide' });

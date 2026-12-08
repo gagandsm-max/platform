@@ -10,6 +10,7 @@ import {
   type DecisionResultRecord,
   type OnboardingCandidateRecord,
 } from '../../platform/onboarding-client';
+import { getSite } from '../../platform/sites-client';
 import {
   DECISION_LABELS,
   decisionFailure,
@@ -24,6 +25,7 @@ import {
   type DecisionFormDraft,
   type DecisionFormIssues,
 } from '../../platform/provisioning-vm';
+import { ActivationPanel } from './ActivationPanel';
 import { OutcomeNotice, ReadStatus, TechnicalDetails } from './ProvisioningStatus';
 
 const PAGE_SIZE = 25;
@@ -59,6 +61,8 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
   const [submitting, setSubmitting] = useState(false);
   const [result, setResult] = useState<DecisionResultRecord | null>(null);
   const [failure, setFailure] = useState<{ failure: CoreFailure; decision: string } | null>(null);
+  const [siteName, setSiteName] = useState<string | null>(null);
+  const [siteLookup, setSiteLookup] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle');
   const idempotency = useRef<{ fingerprint: string; key: string } | null>(null);
   const outcomeRef = useRef<HTMLDivElement>(null);
   const detailHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -79,6 +83,8 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
     if (!selectedId) return undefined;
     const controller = new AbortController();
     setDetail((current) => ({ ...current, loading: true, failure: null }));
+    setSiteName(null);
+    setSiteLookup('idle');
     getOnboardingCandidate(session, tenantId, selectedId, controller.signal).then((next) => {
       if (controller.signal.aborted) return;
       setDetail(next.kind === 'ok'
@@ -87,6 +93,29 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
     });
     return () => controller.abort();
   }, [session, tenantId, selectedId, detailKey]);
+
+  useEffect(() => {
+    const siteId = detail.candidate?.proposedSiteId ?? null;
+    if (!siteId || detail.loading) {
+      setSiteName(null);
+      setSiteLookup(siteId ? 'loading' : 'idle');
+      return undefined;
+    }
+    const controller = new AbortController();
+    setSiteLookup('loading');
+    setSiteName(null);
+    void getSite(session, tenantId, siteId, controller.signal).then((next) => {
+      if (controller.signal.aborted) return;
+      if (next.kind === 'ok') {
+        setSiteName(next.site.name);
+        setSiteLookup('ready');
+      } else {
+        setSiteName(null);
+        setSiteLookup('unavailable');
+      }
+    });
+    return () => controller.abort();
+  }, [session, tenantId, detail.candidate?.proposedSiteId, detail.loading, detail.candidate?.candidateId]);
 
   useEffect(() => {
     if (focusOutcome > 0) outcomeRef.current?.focus();
@@ -300,13 +329,31 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
               <div><dt>Discovered name</dt><dd>{candidate.discoveredName ?? 'Not reported'}</dd></div>
               <div><dt>First seen</dt><dd>{when(candidate.firstSeenAt)}</dd></div>
               <div><dt>Last seen</dt><dd>{when(candidate.lastSeenAt)}</dd></div>
-              <div><dt>Proposed site</dt><dd>{candidate.proposedSiteId ? 'Set (site names are not available yet)' : 'Not set'}</dd></div>
+              <div>
+                <dt>Proposed site</dt>
+                <dd data-testid="provisioning-proposed-site">
+                  {!candidate.proposedSiteId
+                    ? 'Not set'
+                    : siteLookup === 'ready' && siteName
+                      ? siteName
+                      : siteLookup === 'unavailable'
+                        ? 'Site set (name unavailable)'
+                        : 'Loading site name…'}
+                </dd>
+              </div>
             </dl>
             <TechnicalDetails
               summary={`candidate ${candidate.candidateId} · revision ${candidate.revision} · source ${candidate.sourceType}${candidate.sourceRef ? ` ${candidate.sourceRef}` : ''}${candidate.entityId ? ` · entity ${candidate.entityId}` : ''}${candidate.proposedSiteId ? ` · site ${candidate.proposedSiteId}` : ''} · identity ${candidate.identityConflictState}`}
             />
 
             {panel.note ? <p className="provisioning__note" data-testid="provisioning-decision-note">{panel.note}</p> : null}
+
+            <ActivationPanel
+              session={session}
+              tenantId={tenantId}
+              candidate={candidate}
+              onActivated={reloadCandidate}
+            />
 
             {panel.decisions.length > 0 ? (
               <form className="provisioning__form" onSubmit={submit} noValidate aria-labelledby="provisioning-decision-legend">

@@ -12,11 +12,15 @@ import { isUuid } from './metric-observations.js';
 import {
   DECISION_REASON_MAX,
   DISPLAY_NAME_MAX,
+  activationEligible,
   allowedDecisions,
+  type ActivationInput,
+  type ActivationResultRecord,
   type DecisionInput,
   type DecisionResultRecord,
   type OnboardingDecision,
 } from './onboarding-client.js';
+import { SENSOR_ID_PATTERN } from './recurring-assignment-client.js';
 import {
   DISCOVERY_INPUT_BOUNDS,
   DISCOVERY_PLACEMENT_DEFERRAL_REASONS,
@@ -129,7 +133,11 @@ export interface DecisionPanelModel {
   readonly note: string | null;
 }
 
-export function decisionPanelModel(candidate: { readonly lifecycleState: string; readonly identityConflictState: string }): DecisionPanelModel {
+export function decisionPanelModel(candidate: {
+  readonly lifecycleState: string;
+  readonly identityConflictState: string;
+  readonly entityId?: string | null;
+}): DecisionPanelModel {
   const decisions = allowedDecisions(candidate.lifecycleState, candidate.identityConflictState);
   const approveBlockedByConflict = candidate.lifecycleState === 'PENDING_APPROVAL' && candidate.identityConflictState !== 'NONE';
   const reopenRequiresPermission = decisions.includes('REOPEN');
@@ -140,7 +148,13 @@ export function decisionPanelModel(candidate: { readonly lifecycleState: string;
     note = 'Reopening returns this candidate to the review queue. It needs the administrative exclusion-reopen permission; the server checks this when you submit.';
   } else if (decisions.length === 0) {
     note = candidate.lifecycleState === 'PROVISIONING'
-      ? 'This candidate is approved. Monitoring setup is waiting for pre-activation checks, and it is not yet actively monitored. No review decision is available.'
+      ? activationEligible({
+        lifecycleState: candidate.lifecycleState,
+        identityConflictState: candidate.identityConflictState,
+        entityId: candidate.entityId ?? null,
+      })
+        ? 'This candidate is approved. Request activation below; Core runs durable pre-activation checks and may return PREFLIGHT blockers. It is not actively monitored until state becomes ACTIVE.'
+        : 'This candidate is approved. Monitoring setup is waiting for pre-activation checks, and it is not yet actively monitored. No review decision is available.'
       : candidate.lifecycleState === 'ACTIVE'
         ? 'This candidate is monitored. No review decision is available.'
         : 'No review decision is available for this candidate in its current state.';
@@ -195,6 +209,146 @@ export function decisionResultMessage(result: DecisionResultRecord): string {
       return 'Reopened. The candidate is back in the review queue.';
     default:
       return `Decision recorded. Current state: ${lifecycleLabel(result.lifecycleState)}.`;
+  }
+}
+
+export interface ActivationFormDraft {
+  readonly profileId: string;
+  readonly profileVersion: string;
+  readonly sensorId: string;
+  readonly credentialProfileRef: string;
+  readonly reason: string;
+}
+
+export type ActivationFormIssues = Partial<Record<
+  'profileId' | 'profileVersion' | 'sensorId' | 'credentialProfileRef' | 'reason',
+  string
+>>;
+
+export const EMPTY_ACTIVATION_DRAFT: ActivationFormDraft = {
+  profileId: '',
+  profileVersion: '1',
+  sensorId: '',
+  credentialProfileRef: '',
+  reason: '',
+};
+
+const ACTIVATION_BLOCKER_LABELS: Readonly<Record<string, string>> = {
+  PROVISIONING_AUTHORITY_UNAVAILABLE:
+    'Provisioning authority is not available on Core. Activation stays in PREFLIGHT; the device is not monitored.',
+  PROVISIONING_AUTHORITY_INCONSISTENT:
+    'Provisioning authority returned inconsistent evidence. Activation stays in PREFLIGHT.',
+  PREFLIGHT_ENTITLEMENT_UNVERIFIED: 'Licence entitlement could not be verified.',
+  PREFLIGHT_MONITORING_PROFILE_UNVERIFIED: 'Monitoring profile could not be verified.',
+  PREFLIGHT_CORE_STORAGE_UNVERIFIED: 'Core storage capacity could not be verified.',
+  PREFLIGHT_SENSOR_STORAGE_UNVERIFIED: 'Sensor storage capacity could not be verified.',
+  PREFLIGHT_SENSOR_CAPACITY_UNVERIFIED: 'Sensor capacity could not be verified.',
+  PREFLIGHT_CREDENTIAL_UNVERIFIED: 'Credential authority could not be verified.',
+  PREFLIGHT_SENSOR_ASSIGNMENT_UNVERIFIED: 'Sensor assignment could not be verified.',
+  PREFLIGHT_DEVICE_PREFLIGHT_UNVERIFIED: 'Device preflight checks could not be verified.',
+};
+
+export function activationBlockerLabel(code: string): string {
+  return Object.prototype.hasOwnProperty.call(ACTIVATION_BLOCKER_LABELS, code)
+    ? ACTIVATION_BLOCKER_LABELS[code]
+    : `Preflight blocked: ${codeLabel(code)}.`;
+}
+
+export function activationFormIssues(draft: ActivationFormDraft): ActivationFormIssues {
+  const issues: ActivationFormIssues = {};
+  if (!isUuid(draft.profileId.trim())) {
+    issues.profileId = 'Enter the monitoring profile UUID Core should use.';
+  }
+  const version = Number(draft.profileVersion.trim());
+  if (!Number.isInteger(version) || version < 1) {
+    issues.profileVersion = 'Profile version must be a positive whole number.';
+  }
+  if (!SENSOR_ID_PATTERN.test(draft.sensorId.trim())) {
+    issues.sensorId = 'Choose or enter a valid Sensor identity.';
+  }
+  if (draft.credentialProfileRef.trim().length > 0 && !isUuid(draft.credentialProfileRef.trim())) {
+    issues.credentialProfileRef = 'Credential profile must be a UUID when provided.';
+  }
+  if (draft.reason.trim().length === 0) {
+    issues.reason = 'Enter a reason for activation. It is recorded in the audit history.';
+  } else if (draft.reason.trim().length > DECISION_REASON_MAX) {
+    issues.reason = `Reason must be at most ${DECISION_REASON_MAX} characters.`;
+  }
+  return issues;
+}
+
+export function activationInputFromDraft(draft: ActivationFormDraft, expectedRevision: number): ActivationInput {
+  const credential = draft.credentialProfileRef.trim();
+  return {
+    expectedRevision,
+    reason: draft.reason.trim(),
+    selection: {
+      profileId: draft.profileId.trim(),
+      profileVersion: Number(draft.profileVersion.trim()),
+      sensorId: draft.sensorId.trim(),
+      credentialProfileRef: credential.length > 0 ? credential : null,
+    },
+  };
+}
+
+export function activationResultMessage(result: ActivationResultRecord): string {
+  if (result.state === 'ACTIVE') {
+    return 'Activation completed. This device is now actively monitored.';
+  }
+  return 'Activation stayed in PREFLIGHT. Core recorded durable blockers; this device is not actively monitored.';
+}
+
+export function activationFailure(failure: CoreFailure): CustomerFailure {
+  switch (failure.kind) {
+    case 'stale':
+      return { state: 'stale', title: 'Candidate changed', message: STALE_CANDIDATE_MESSAGE, action: 'reload' };
+    case 'forbidden':
+    case 'not-found':
+      return {
+        state: 'permission-restricted',
+        title: 'Activation not allowed',
+        message: 'Your role does not allow activation, or the candidate no longer exists for your tenant. Nothing was changed.',
+        action: 'none',
+      };
+    case 'unauthenticated':
+      return sessionExpired();
+    case 'unavailable':
+      return {
+        state: 'source-unavailable',
+        title: 'Server not reachable',
+        message: 'The server could not be reached, so activation may not have been recorded. Try again without changing the request; an unchanged retry is recognised and not applied twice.',
+        action: 'retry',
+      };
+    case 'conflict':
+      return {
+        state: 'error',
+        title: 'Activation conflict',
+        message: failure.code === 'IDEMPOTENCY_CONFLICT'
+          ? 'This activation key was already used with different input. Reload and submit a new request.'
+          : 'The activation request conflicted with current Core state. Reload before trying again.',
+        action: 'reload',
+      };
+    case 'validation':
+    case 'rejected':
+      return {
+        state: 'error',
+        title: 'Activation rejected',
+        message: failure.code === 'INVALID_STATE_TRANSITION'
+          ? 'Core requires an approved, conflict-free candidate with provisioned inventory before activation.'
+          : failure.code === 'PROVISIONING_AUTHORITY_UNAVAILABLE'
+            ? 'Provisioning authority is unavailable on Core. Nothing was activated.'
+            : 'Core rejected the activation request. Check the selection and try again.',
+        action: 'none',
+      };
+    case 'invalid-response':
+      return unverifiedOutcome('candidate');
+    default:
+      return {
+        state: 'error',
+        title: 'Activation failed',
+        message: 'Activation could not be completed. Reload the candidate before trying again.',
+        action: 'reload',
+      };
   }
 }
 

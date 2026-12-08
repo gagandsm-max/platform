@@ -33,8 +33,10 @@ import {
   requireSameId,
   requireSameTenant,
   requireUuid,
+  stringArray,
   tenantRoot,
 } from './core-api-http.js';
+import { SENSOR_ID_PATTERN } from './recurring-assignment-client.js';
 
 export const ONBOARDING_STATES = ['PENDING_APPROVAL', 'PROVISIONING', 'ACTIVE', 'UNMANAGED', 'REJECTED', 'EXCLUDED'] as const;
 export type OnboardingState = (typeof ONBOARDING_STATES)[number];
@@ -100,6 +102,34 @@ export type OnboardingCandidateResult =
   | CoreFailure;
 export type DecideResult = { readonly kind: 'decided'; readonly result: DecisionResultRecord } | CoreFailure;
 
+/** Durable preflight / activation outcome from ProvisioningPreflightService.Result. */
+export const ACTIVATION_STATES = ['ACTIVE', 'PREFLIGHT'] as const;
+export type ActivationState = (typeof ACTIVATION_STATES)[number];
+
+export interface ActivationSelection {
+  readonly profileId: string;
+  readonly profileVersion: number;
+  readonly sensorId: string;
+  /** Credential profile UUID reference; omitted when not required. */
+  readonly credentialProfileRef?: string | null;
+}
+
+export interface ActivationInput {
+  readonly expectedRevision: number;
+  readonly reason: string;
+  readonly selection: ActivationSelection;
+}
+
+export interface ActivationResultRecord {
+  readonly requestId: string;
+  readonly candidateId: string;
+  readonly candidateRevision: number;
+  readonly state: ActivationState;
+  readonly blockers: readonly string[];
+}
+
+export type ActivateResult = { readonly kind: 'activated'; readonly result: ActivationResultRecord } | CoreFailure;
+
 function isOnboardingState(value: unknown): value is OnboardingState {
   return typeof value === 'string' && (ONBOARDING_STATES as readonly string[]).includes(value);
 }
@@ -129,6 +159,10 @@ export function onboardingCandidatePath(tenantId: string, candidateId: string): 
 
 export function onboardingDecidePath(tenantId: string, candidateId: string): string {
   return `${onboardingCandidatePath(tenantId, candidateId)}:decide`;
+}
+
+export function onboardingActivatePath(tenantId: string, candidateId: string): string {
+  return `${onboardingCandidatePath(tenantId, candidateId)}:activate`;
 }
 
 export function allowedDecisions(lifecycleState: string, identityConflictState?: string | null): readonly OnboardingDecision[] {
@@ -277,4 +311,92 @@ export async function decideCandidate(
   const outcome = await readParsed(session, onboardingDecidePath(tenantId, candidateId), init, 200, STALE_CODES,
     (raw) => parseDecisionResult(raw, candidateId, input.decision));
   return outcome.state === 'ok' ? { kind: 'decided', result: outcome.value } : outcome.failure;
+}
+
+/** Eligible for POST :activate — approved, conflict-free, with provisioned inventory entity. */
+export function activationEligible(candidate: {
+  readonly lifecycleState: string;
+  readonly identityConflictState: string;
+  readonly entityId: string | null;
+}): boolean {
+  return candidate.lifecycleState === 'PROVISIONING'
+    && candidate.identityConflictState === 'NONE'
+    && candidate.entityId != null;
+}
+
+export function validateActivationInput(input: ActivationInput): string[] {
+  const issues: string[] = [];
+  if (!isPositiveSafeInteger(input.expectedRevision)) {
+    issues.push('expectedRevision must be a positive integer');
+  }
+  if (typeof input.reason !== 'string' || input.reason.trim().length === 0 || input.reason.length > DECISION_REASON_MAX) {
+    issues.push(`reason must contain 1..${DECISION_REASON_MAX} characters`);
+  }
+  if (!isUuid(input.selection.profileId)) {
+    issues.push('selection.profileId must be a canonical UUID');
+  }
+  if (!isPositiveSafeInteger(input.selection.profileVersion)) {
+    issues.push('selection.profileVersion must be a positive integer');
+  }
+  if (typeof input.selection.sensorId !== 'string' || !SENSOR_ID_PATTERN.test(input.selection.sensorId)) {
+    issues.push('selection.sensorId must match the Sensor identity pattern');
+  }
+  if (input.selection.credentialProfileRef != null
+    && (typeof input.selection.credentialProfileRef !== 'string'
+      || !isUuid(input.selection.credentialProfileRef))) {
+    issues.push('selection.credentialProfileRef must be a canonical UUID when provided');
+  }
+  return issues;
+}
+
+export function parseActivationResult(raw: unknown, expectedCandidateId: string): ActivationResultRecord {
+  const r = asRecord(raw, 'activation result');
+  const candidateId = reqUuid(r, 'candidateId');
+  requireSameId(candidateId, expectedCandidateId, 'activation candidate');
+  const state = reqEnum(r, 'state', ACTIVATION_STATES);
+  const blockers = stringArray(r, 'blockers');
+  if (state === 'ACTIVE' && blockers.length > 0) {
+    contextMismatch('ACTIVE activation result cannot carry blockers');
+  }
+  if (state === 'PREFLIGHT' && blockers.length === 0) {
+    contextMismatch('PREFLIGHT activation result must list blockers');
+  }
+  return {
+    requestId: reqUuid(r, 'requestId'),
+    candidateId,
+    candidateRevision: reqInteger(r, 'candidateRevision', 1),
+    state,
+    blockers,
+  };
+}
+
+export async function activateCandidate(
+  session: CoreApiSession,
+  tenantId: string,
+  candidateId: string,
+  input: ActivationInput,
+  idempotencyKey: string,
+  signal?: AbortSignal,
+): Promise<ActivateResult> {
+  const issues = [...validateActivationInput(input), ...idempotencyKeyIssues(idempotencyKey)];
+  if (!isUuid(tenantId) || !isUuid(candidateId)) issues.push('tenantId and candidateId must be canonical UUIDs');
+  if (issues.length > 0) return invalidInput(issues);
+  const selection: Record<string, unknown> = {
+    profileId: input.selection.profileId,
+    profileVersion: input.selection.profileVersion,
+    sensorId: input.selection.sensorId,
+    credentialProfileRef: input.selection.credentialProfileRef ?? null,
+  };
+  const body = {
+    expectedRevision: input.expectedRevision,
+    reason: input.reason.trim(),
+    selection,
+  };
+  const init = jsonMutationInit('POST', JSON.stringify(body), {
+    'Idempotency-Key': idempotencyKey,
+    'If-Match': quoteRevision(input.expectedRevision),
+  }, signal);
+  const outcome = await readParsed(session, onboardingActivatePath(tenantId, candidateId), init, 200, STALE_CODES,
+    (raw) => parseActivationResult(raw, candidateId));
+  return outcome.state === 'ok' ? { kind: 'activated', result: outcome.value } : outcome.failure;
 }
