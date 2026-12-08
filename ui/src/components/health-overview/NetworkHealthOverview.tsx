@@ -2,7 +2,9 @@ import React, { useMemo } from 'react';
 import {
   buildNetworkHealthOverviewVm,
   resolveHealthOverviewProviderBinding,
+  type HealthOverviewPanelDescriptor,
   type HealthOverviewPresentationState,
+  type HealthOverviewRowPlaceholder,
 } from '../../platform/health-overview';
 import type { ScreenDataState } from '../../platform/screen-state';
 import type { WorkspaceDefinition } from '../../platform/navigation';
@@ -16,6 +18,13 @@ interface NetworkHealthOverviewProps {
   /** Explicit presentation override for controlled demos/tests only. */
   readonly presentationState?: HealthOverviewPresentationState;
   readonly dataBound?: boolean;
+  readonly panels?: readonly HealthOverviewPanelDescriptor[];
+  readonly rows?: readonly HealthOverviewRowPlaceholder[];
+  readonly evidenceLabel?: string;
+  readonly qualityReason?: string;
+  readonly coverage?: string;
+  readonly freshness?: string;
+  readonly semanticState?: string;
 }
 
 export const NetworkHealthOverview: React.FC<NetworkHealthOverviewProps> = ({
@@ -24,6 +33,13 @@ export const NetworkHealthOverview: React.FC<NetworkHealthOverviewProps> = ({
   dataState,
   presentationState,
   dataBound = false,
+  panels,
+  rows,
+  evidenceLabel,
+  qualityReason,
+  coverage,
+  freshness,
+  semanticState,
 }) => {
   const model = useMemo(() => {
     const binding = resolveHealthOverviewProviderBinding({
@@ -36,15 +52,28 @@ export const NetworkHealthOverview: React.FC<NetworkHealthOverviewProps> = ({
       capabilityStatus: workspace.backendCapability,
       dataBound: binding.dataBound,
       presentationState: binding.presentationState,
+      panels,
+      rows,
     });
   }, [
     activeTab,
     dataBound,
     dataState,
+    panels,
     presentationState,
+    rows,
     workspace.backendCapability,
     workspace.tabs,
   ]);
 
-  return <HealthOverviewLayout model={model} />;
+  return (
+    <HealthOverviewLayout
+      model={model}
+      evidenceLabel={evidenceLabel}
+      qualityReason={qualityReason}
+      coverage={coverage}
+      freshness={freshness}
+      semanticState={semanticState}
+    />
+  );
 };
