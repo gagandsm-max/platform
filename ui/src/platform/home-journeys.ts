@@ -183,6 +183,22 @@ export const HOME_JOURNEY_SPECS: readonly HomeJourneySpec[] = [
     targetId: 'reports',
     search: '?tab=pipeline',
   },
+  {
+    id: 'ncm-overview',
+    title: 'Network configuration (NCM)',
+    description: 'Backup coverage, compliance and change jobs for network devices.',
+    cta: 'Open NCM overview',
+    targetKind: 'workspace',
+    targetId: 'ui-062',
+  },
+  {
+    id: 'usage-licensing',
+    title: 'Usage and licensing',
+    description: 'Entitlement, consumption and expiry state for your tenant.',
+    cta: 'Open usage & licensing',
+    targetKind: 'workspace',
+    targetId: 'ui-094',
+  },
 ] as const;
 
 export function resolveHomeJourneys(options?: {

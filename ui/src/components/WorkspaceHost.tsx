@@ -24,11 +24,15 @@ import {
   type HealthOverviewBinding,
 } from '../platform/health-overview-binding';
 import { loadHealthOverviewBinding } from '../platform/health-overview-live-client';
+import { parseHealthQueryScope } from '../platform/health-overview-query-contract';
 import { resolveHealthOverviewHostDataState } from '../platform/health-overview';
 import { loadAlertConsoleBinding } from '../platform/alert-console-live-client';
 import type { AlertConsoleVm } from '../platform/alert-console-vm';
 import { SCREEN_STATE_LABELS, type PageStateKind, type ScreenDataState } from '../platform/screen-state';
 import { workspaceAvailability } from '../platform/workspace-host-state';
+import { pendingBackendWorkspaceContract } from '../platform/pending-backend-workspace-contracts';
+import { buildPendingBackendWorkspaceVm } from '../platform/pending-backend-workspace-vm';
+import { PendingBackendWorkspacePanel } from './workspace/PendingBackendWorkspacePanel';
 
 interface WorkspaceHostProps {
   workspace: WorkspaceDefinition;
@@ -88,6 +92,10 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
   };
 
   const capabilityPending = workspace.backendCapability === 'PENDING_BACKEND';
+  const pendingBackendContract = pendingBackendWorkspaceContract(workspace.id);
+  const pendingBackendVm = pendingBackendContract
+    ? buildPendingBackendWorkspaceVm(pendingBackendContract.workspaceId, activeTabLabel)
+    : null;
   const isHealthOverview = workspace.id === 'ui-009' || workspace.id === 'ui-029';
   const isAlertConsole = workspace.id === 'ui-055';
   // Platform_09 UI-059: Alert Policy authoring lives on the Policies tab of False Alert Qualification.
@@ -119,7 +127,20 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     const domain = workspace.id === 'ui-009' ? 'network' as const : 'infra' as const;
     setHealthLoadState('loading');
     setLiveHealthBinding(null);
-    loadHealthOverviewBinding(monitoringSession, domain).then((binding) => {
+    let scope;
+    try {
+      scope = typeof window !== 'undefined'
+        ? parseHealthQueryScope(new URLSearchParams(window.location.search))
+        : { kind: 'tenant' as const };
+    } catch {
+      // Invalid exclusive scope or region_id — fail closed without inventing tenant-wide aggregates.
+      setLiveHealthBinding(null);
+      setHealthLoadState('failed');
+      return () => {
+        cancelled = true;
+      };
+    }
+    loadHealthOverviewBinding(monitoringSession, domain, scope).then((binding) => {
       if (cancelled) {
         return;
       }
@@ -190,7 +211,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
         ? (maintenanceAvailability === 'loading' ? 'loading' : maintenanceAvailability === 'live' ? 'normal' : 'source-unavailable')
         : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
   const availability = workspaceAvailability({
-    liveSurface: isHealthOverview || isAlertConsole || isMaintenance || isIncidentsRca || workspace.id === 'ui-010' || isPolicyTab,
+    liveSurface: isHealthOverview || isAlertConsole || isMaintenance || isIncidentsRca || workspace.id === 'ui-010' || isPolicyTab || Boolean(pendingBackendVm),
     capabilityPending,
     evidenceClass: monitoringSession?.evidenceClass ?? null,
     displayedEvidenceClass: isHealthOverview ? (healthBinding?.evidenceClass ?? null) : undefined,
@@ -387,6 +408,8 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             activeTab={activeTabLabel}
             onAvailability={setMaintenanceAvailability}
           />
+        ) : pendingBackendVm ? (
+          <PendingBackendWorkspacePanel model={pendingBackendVm} />
         ) : (
           <PageState
             kind={dataState ? resolvedDataState : 'source-unavailable'}

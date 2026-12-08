@@ -22,7 +22,7 @@ const homeOverviewSource = readFileSync(join(here, '../src/components/home/HomeO
 
 test('home journeys resolve only existing primary-nav and workspace targets', () => {
   const journeys = resolveHomeJourneys();
-  assert.equal(journeys.length, 13);
+  assert.equal(journeys.length, 15);
   for (const journey of journeys) {
     if (journey.targetKind === 'primary') {
       const destination = PRIMARY_NAV_DESTINATIONS.find((d) => d.id === journey.targetId);
@@ -59,6 +59,10 @@ test('home journeys cover discovery, monitoring, credentials, inventory, alerts,
   assert.equal(byId.reports?.path, '/reports');
   assert.equal(byId['operational-intelligence']?.targetId, 'reports');
   assert.equal(byId['operational-intelligence']?.path, '/reports?tab=pipeline');
+  assert.equal(byId['ncm-overview']?.targetId, 'ui-062');
+  assert.equal(byId['ncm-overview']?.path, '/ncm-overview');
+  assert.equal(byId['usage-licensing']?.targetId, 'ui-094');
+  assert.equal(byId['usage-licensing']?.path, '/usage-licensing');
 });
 
 test('reports journey is omitted when CategoryLanding does not support /reports', () => {

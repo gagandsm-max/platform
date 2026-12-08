@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import {
   healthGridPath,
   healthSummaryPath,
+  parseHealthQueryScope,
   probeHealthQueryReadiness,
 } from '../.test-dist/platform/health-overview-query-contract.js';
 
@@ -54,4 +55,12 @@ test('unauthorized health probe does not fabricate aggregates', async () => {
     tenant,
   );
   assert.equal(readiness.status, 'unauthorized');
+});
+
+test('parseHealthQueryScope is exclusive and rejects region_id', () => {
+  assert.deepEqual(parseHealthQueryScope({}), { kind: 'tenant' });
+  assert.deepEqual(parseHealthQueryScope({ site_id: SITE }), { kind: 'site', siteId: SITE });
+  assert.deepEqual(parseHealthQueryScope({ service_id: SERVICE }), { kind: 'service', serviceId: SERVICE });
+  assert.throws(() => parseHealthQueryScope({ region_id: SITE }));
+  assert.throws(() => parseHealthQueryScope({ site_id: SITE, service_id: SERVICE }));
 });

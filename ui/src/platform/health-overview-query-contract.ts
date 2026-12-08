@@ -107,3 +107,44 @@ export async function probeHealthQueryReadiness(
     return { status: 'unavailable' };
   }
 }
+
+/**
+ * Parse exclusive H9 scope from browser/search params.
+ * - At most one of site_id | group_id | service_id.
+ * - region_id is never accepted (Core VALIDATION_FAILED).
+ * - Multiple exclusive params → throw (fail closed; do not guess).
+ */
+export function parseHealthQueryScope(
+  params: URLSearchParams | Record<string, string | null | undefined>,
+): HealthQueryScope {
+  const get = (key: string): string | null => {
+    if (params instanceof URLSearchParams) {
+      const value = params.get(key);
+      return value && value.trim() ? value.trim() : null;
+    }
+    const value = params[key];
+    return typeof value === 'string' && value.trim() ? value.trim() : null;
+  };
+
+  if (get('region_id')) {
+    throw new Error('region_id is not a supported health query scope');
+  }
+
+  const siteId = get('site_id');
+  const groupId = get('group_id');
+  const serviceId = get('service_id');
+  const present = [siteId, groupId, serviceId].filter((v) => v != null);
+  if (present.length > 1) {
+    throw new Error('health query scope must be exclusive: site_id | group_id | service_id');
+  }
+  if (siteId) {
+    return { kind: 'site', siteId: requireUuid(siteId, 'site_id') };
+  }
+  if (groupId) {
+    return { kind: 'group', groupId: requireUuid(groupId, 'group_id') };
+  }
+  if (serviceId) {
+    return { kind: 'service', serviceId: requireUuid(serviceId, 'service_id') };
+  }
+  return { kind: 'tenant' };
+}

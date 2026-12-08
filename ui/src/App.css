@@ -2027,6 +2027,44 @@ kbd {
 .feature-availability__detail { margin: 0; color: var(--text-muted); }
 .feature-availability__code { margin: 0; font-size: 0.8rem; color: var(--text-muted); overflow-wrap: anywhere; }
 
+.pending-backend-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.pending-backend-workspace__lede {
+  margin: 0 0 0.5rem;
+  color: var(--text-muted);
+}
+
+.pending-backend-workspace__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.pending-backend-workspace__table th,
+.pending-backend-workspace__table td {
+  border: 1px solid var(--border);
+  padding: 0.45rem 0.55rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.pending-backend-workspace__note {
+  margin: 0.35rem 0 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.pending-backend-workspace__gaps ul {
+  margin: 0;
+  padding-left: 1.1rem;
+  color: var(--text-muted);
+}
+
 /* Incidents, RCA, topology and service impact (UI-005/056/057/058) */
 .incident-rca,
 .incident-rca__root,
