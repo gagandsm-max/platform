@@ -71,6 +71,14 @@ class ReportingServiceAndRendererTest {
 
     private ReportingService service;
 
+    @Test
+    void missingMandatoryLogoFailsInsteadOfInventingBranding() {
+        DomainException missing = assertThrows(DomainException.class,
+                () -> ReportRenderer.requireGovernedLogo(null));
+        assertEquals("REPORT_BRANDING_UNAVAILABLE", missing.getCode());
+        assertThrows(DomainException.class, () -> ReportRenderer.requireGovernedLogo(new byte[0]));
+    }
+
     @BeforeEach
     void setUp() {
         doNothing().when(tenants).requireExists(TENANT);

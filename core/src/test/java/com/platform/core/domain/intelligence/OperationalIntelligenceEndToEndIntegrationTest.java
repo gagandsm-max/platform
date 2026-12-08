@@ -176,7 +176,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         topologyRepo = new TopologyDependencyRepository(namedJdbc);
         rcaRepo = new RcaRepository(namedJdbc, mapper);
         reportRepo = new ReportRepository(namedJdbc, mapper);
-        pipelineRepo = new OperationalIntelligencePipelineRepository(namedJdbc);
+        pipelineRepo = new OperationalIntelligencePipelineRepository(namedJdbc, new TransactionTemplate(txManager));
 
         TelemetryHealthEvidencePort telemetryPort = (tenantId, entityIds, windowStart, windowEnd) -> {
             Instant now = Instant.now();
@@ -441,4 +441,78 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         List<UUID> prioritized = pipelineRepo.listCandidateTenants(20);
         assertTrue(prioritized.contains(tenantB));
     }
+    @Test
+    void expiredCycleRollsBackMutationsBeforeReplacementClaimCanCommit() throws Exception {
+        UUID tenant = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO platform.tenant (tenant_id, name, mode, status, timezone, created_at, updated_at)
+                VALUES (?, 'lease-before', 'SINGLE', 'ACTIVE', 'UTC', NOW(), NOW())
+                """, tenant);
+        Instant now = Instant.now();
+        assertTrue(pipelineRepo.tryClaimTenantLease(tenant, "claim-a", now, now.plusSeconds(10)));
+        jdbc.update("UPDATE platform.op_intel_schedule_state SET lease_expires_at = clock_timestamp() + interval '1 second' WHERE tenant_id = ?", tenant);
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.ExecutorService workers = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try {
+            var original = workers.submit(() -> pipelineRepo.executeFencedCycle(tenant, "claim-a", () -> {
+                jdbc.update("UPDATE platform.tenant SET name = 'stale-write' WHERE tenant_id = ?", tenant);
+                entered.countDown();
+                try {
+                    if (!release.await(5, java.util.concurrent.TimeUnit.SECONDS)) throw new IllegalStateException("fixture timeout");
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(ex);
+                }
+                // Even a prepared SUCCEEDED disposition must roll back on expiry.
+                assertEquals(1, pipelineRepo.completeCycle(tenant, "claim-a", Instant.now(),
+                        "SUCCEEDED", null, 0, 0, 0, 0, 0));
+                return true;
+            }));
+            assertTrue(entered.await(3, java.util.concurrent.TimeUnit.SECONDS));
+            // Wall-clock expiry while the old transaction owns the row lock.
+            jdbc.execute("SELECT pg_sleep(1.1)");
+            var replacement = workers.submit(() -> pipelineRepo.tryClaimTenantLease(
+                    tenant, "claim-b", Instant.now(), Instant.now().plusSeconds(30)));
+            assertFalse(replacement.isDone());
+            release.countDown();
+            var failure = assertThrows(java.util.concurrent.ExecutionException.class,
+                    () -> original.get(3, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals("STALE_LEASE_LOST", ((DomainException) failure.getCause()).getCode());
+            assertTrue(replacement.get(3, java.util.concurrent.TimeUnit.SECONDS));
+            assertEquals("lease-before", jdbc.queryForObject(
+                    "SELECT name FROM platform.tenant WHERE tenant_id = ?", String.class, tenant));
+            assertEquals("claim-b", pipelineRepo.findByTenant(tenant).orElseThrow().leaseOwner());
+        } finally {
+            release.countDown();
+            workers.shutdownNow();
+            assertTrue(workers.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void unexpiredExactClaimCommitsAndStaleClaimCannotMutate() {
+        UUID tenant = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO platform.tenant (tenant_id, name, mode, status, timezone, created_at, updated_at)
+                VALUES (?, 'normal-before', 'SINGLE', 'ACTIVE', 'UTC', NOW(), NOW())
+                """, tenant);
+        Instant now = Instant.now();
+        assertTrue(pipelineRepo.tryClaimTenantLease(tenant, "normal-claim", now, now.plusSeconds(30)));
+        DomainException stale = assertThrows(DomainException.class,
+                () -> pipelineRepo.executeFencedCycle(tenant, "different-claim", () -> {
+                    jdbc.update("UPDATE platform.tenant SET name = 'forbidden' WHERE tenant_id = ?", tenant);
+                    return true;
+                }));
+        assertEquals("STALE_LEASE_LOST", stale.getCode());
+        assertTrue(pipelineRepo.executeFencedCycle(tenant, "normal-claim", () -> {
+            jdbc.update("UPDATE platform.tenant SET name = 'normal-after' WHERE tenant_id = ?", tenant);
+            return pipelineRepo.completeCycle(tenant, "normal-claim", Instant.now(),
+                    "SUCCEEDED", null, 0, 0, 0, 0, 0) == 1;
+        }));
+        assertEquals("normal-after", jdbc.queryForObject(
+                "SELECT name FROM platform.tenant WHERE tenant_id = ?", String.class, tenant));
+        assertNull(pipelineRepo.findByTenant(tenant).orElseThrow().leaseOwner());
+    }
+
 }

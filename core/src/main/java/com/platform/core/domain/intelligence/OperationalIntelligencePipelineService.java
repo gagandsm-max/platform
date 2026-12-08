@@ -83,6 +83,10 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
     private final ConcurrentHashMap<UUID, Instant> overflowTelemetryTenants = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<UUID, Instant> lastTelemetryRunByTenant = new ConcurrentHashMap<>();
     private final AtomicBoolean asyncDrainScheduled = new AtomicBoolean(false);
+    private final AtomicLong catchupRequested = new AtomicLong(1);
+    private long catchupAcknowledged;
+    private long catchupScanGeneration;
+    private volatile UUID catchupCursor;
     private final AtomicLong droppedOverflowEvents = new AtomicLong(0);
     private final ExecutorService asyncExecutor;
 
@@ -174,16 +178,19 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             return;
         }
         Instant ts = observedAt == null ? Instant.now(clock) : observedAt;
-        if (pendingTelemetryTenants.size() < MAX_PENDING_DIRTY_TENANTS
-                || pendingTelemetryTenants.containsKey(tenantId)) {
-            pendingTelemetryTenants.merge(tenantId, ts, (a, b) -> a.isAfter(b) ? a : b);
-        } else if (overflowTelemetryTenants.size() < MAX_OVERFLOW_TENANTS
-                || overflowTelemetryTenants.containsKey(tenantId)) {
-            overflowTelemetryTenants.merge(tenantId, ts, (a, b) -> a.isAfter(b) ? a : b);
-        } else {
-            long dropped = droppedOverflowEvents.incrementAndGet();
-            if (dropped == 1 || dropped % 100 == 0) {
-                log.warn("Operational intelligence bounded telemetry buffer saturated droppedOverflowEvents={}", dropped);
+        synchronized (pendingTelemetryTenants) {
+            if (pendingTelemetryTenants.size() < MAX_PENDING_DIRTY_TENANTS
+                    || pendingTelemetryTenants.containsKey(tenantId)) {
+                pendingTelemetryTenants.merge(tenantId, ts, (a, b) -> a.isAfter(b) ? a : b);
+            } else if (overflowTelemetryTenants.size() < MAX_OVERFLOW_TENANTS
+                    || overflowTelemetryTenants.containsKey(tenantId)) {
+                overflowTelemetryTenants.merge(tenantId, ts, (a, b) -> a.isAfter(b) ? a : b);
+            } else {
+                catchupRequested.incrementAndGet();
+                long dropped = droppedOverflowEvents.incrementAndGet();
+                if (dropped == 1 || dropped % 100 == 0) {
+                    log.warn("Operational intelligence bounded telemetry buffer saturated droppedOverflowEvents={}", dropped);
+                }
             }
         }
         if (asyncExecutor != null && asyncDrainScheduled.compareAndSet(false, true)) {
@@ -233,7 +240,7 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
         return results;
     }
 
-    public List<PipelineCycleResult> drainTelemetryTriggers() {
+    public synchronized List<PipelineCycleResult> drainTelemetryTriggers() {
         List<PipelineCycleResult> results = new ArrayList<>();
         Instant now = Instant.now(clock);
         int overflowRecorded = 0;
@@ -242,14 +249,30 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
                 break;
             }
             UUID tenantId = entry.getKey();
-            if (overflowTelemetryTenants.remove(tenantId, entry.getValue())) {
+            if (overflowTelemetryTenants.containsKey(tenantId)) {
                 try {
                     pipelineRepo.recordTelemetryArrival(tenantId, entry.getValue(), now);
+                    overflowTelemetryTenants.remove(tenantId, entry.getValue());
                     overflowRecorded++;
                 } catch (RuntimeException ex) {
                     log.warn("Overflow telemetry durable mark failed tenant={} failureClass={}",
                             tenantId, ex.getClass().getSimpleName());
                 }
+            }
+        }
+        // Saturation coalesces to a bounded active-tenant scan; no unbounded per-tenant queue.
+        if (catchupRequested.get() != catchupAcknowledged) {
+            if (catchupCursor == null) {
+                catchupScanGeneration = catchupRequested.get();
+            }
+            List<UUID> page = pipelineRepo.listActiveTenantsAfter(catchupCursor, maxTenantsPerTick);
+            for (UUID tenantId : page) {
+                pipelineRepo.recordTelemetryArrival(tenantId, now, now);
+                catchupCursor = tenantId; // advance only after durable acknowledgement
+            }
+            if (page.size() < maxTenantsPerTick) {
+                catchupCursor = null;
+                catchupAcknowledged = catchupScanGeneration;
             }
         }
         List<Map.Entry<UUID, Instant>> batch = new ArrayList<>();
@@ -262,7 +285,7 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             if (lastTrigger != null && Duration.between(lastTrigger, now).compareTo(telemetryCooldown) < 0) {
                 continue;
             }
-            if (pendingTelemetryTenants.remove(tenantId, entry.getValue())) {
+            if (pendingTelemetryTenants.containsKey(tenantId)) {
                 batch.add(entry);
             }
         }
@@ -271,6 +294,7 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             UUID tenantId = entry.getKey();
             try {
                 pipelineRepo.recordTelemetryArrival(tenantId, entry.getValue(), now);
+                pendingTelemetryTenants.remove(tenantId, entry.getValue());
                 lastTelemetryRunByTenant.put(tenantId, now);
                 PipelineCycleResult res = runTenantCycle(tenantId, true);
                 if (res != null) {
@@ -296,6 +320,25 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             return null;
         }
 
+        try {
+            return pipelineRepo.executeFencedCycle(tenantId, leaseClaimId,
+                    () -> executeClaimedCycle(tenantId, bypassPolicyCadence, now, leaseClaimId));
+        } catch (RuntimeException failure) {
+            // The fenced transaction has rolled back. Record failure separately, without
+            // clearing a replacement claim or masking the original failure.
+            try {
+                pipelineRepo.completeCycle(tenantId, leaseClaimId, Instant.now(clock), "FAILED",
+                        failure instanceof DomainException dex ? dex.getCode() : failure.getClass().getSimpleName(),
+                        0, 0, 0, 0, 0);
+            } catch (RuntimeException accountingFailure) {
+                failure.addSuppressed(accountingFailure);
+            }
+            throw failure;
+        }
+    }
+
+    private PipelineCycleResult executeClaimedCycle(UUID tenantId, boolean bypassPolicyCadence,
+                                                   Instant now, String leaseClaimId) {
         int policiesEvaluated = 0;
         int alertsTouched = 0;
         int incidentsTouched = 0;
@@ -304,104 +347,72 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
         boolean partial = false;
         String errorCode = null;
         String finalStatus = "SUCCEEDED";
-        boolean finalized = false;
 
-        try {
-            // 1. Bounded policy evaluation -> alert_current + evidence_ref + alert_lifecycle_event
-            TenantEvaluationSummary evalSummary = alertGeneration.evaluateTenantPolicies(
-                    tenantId, now, "op-intel-scheduler", maxPoliciesPerTenant, !bypassPolicyCadence);
-            policiesEvaluated = evalSummary.policiesEvaluated();
-            alertsTouched = evalSummary.alertsCreated() + evalSummary.alertsUpdated() + evalSummary.alertsResolved();
+        // 1. Bounded policy evaluation -> alert_current + evidence_ref + alert_lifecycle_event
+        TenantEvaluationSummary evalSummary = alertGeneration.evaluateTenantPolicies(
+                tenantId, now, "op-intel-scheduler", maxPoliciesPerTenant, !bypassPolicyCadence);
+        policiesEvaluated = evalSummary.policiesEvaluated();
+        alertsTouched = evalSummary.alertsCreated() + evalSummary.alertsUpdated() + evalSummary.alertsResolved();
 
-            verifyActiveLeaseOrFail(tenantId, leaseClaimId, "correlation");
+        // 2. Deterministic correlation -> deduplicated incidents
+        List<Incident> correlated = incidentCorrelation.correlateOpenAlerts(tenantId, "op-intel-scheduler");
+        incidentsTouched = correlated.size();
 
-            // 2. Deterministic correlation -> deduplicated incidents
-            List<Incident> correlated = incidentCorrelation.correlateOpenAlerts(tenantId, "op-intel-scheduler");
-            incidentsTouched = correlated.size();
-
-            verifyActiveLeaseOrFail(tenantId, leaseClaimId, "rca");
-
-            // 3. Deterministic RCA for newly correlated or open/inconclusive incidents (idempotent on evidence hash)
-            Set<UUID> rcaCandidateIncidents = new LinkedHashSet<>();
-            for (Incident inc : correlated) {
-                rcaCandidateIncidents.add(inc.incidentId());
-            }
-            for (Incident openInc : incidentRepo.listByTenant(tenantId, null, null, null, maxRcaPerTick, 0L)) {
-                if (!"CLOSED".equals(openInc.state())
-                        && ("PENDING".equals(openInc.rcaStatus()) || "INCONCLUSIVE".equals(openInc.rcaStatus()))) {
-                    rcaCandidateIncidents.add(openInc.incidentId());
-                }
-            }
-            for (UUID incidentId : rcaCandidateIncidents) {
-                if (rcaEvaluated >= maxRcaPerTick) {
-                    break;
-                }
-                rcaEngine.evaluateIncidentRca(tenantId, incidentId, "op-intel-scheduler");
-                rcaEvaluated++;
-            }
-
-            // 4. Verify live health summary quality & collector posture
-            HealthSummaryDto health = healthQueries.summary(tenantId, null, null, null, null, null);
-            if (!HealthQueryService.COVERAGE_FULL.equals(health.dataQuality().coverage())) {
-                partial = true;
-            }
-
-            verifyActiveLeaseOrFail(tenantId, leaseClaimId, "reporting");
-
-            // 5. Execute due scheduled report obligations idempotently
-            for (ReportObligation ob : reportRepo.listObligations(tenantId, PageResult.MAX_LIMIT, 0L)) {
-                if (!"ACTIVE".equals(ob.state())) {
-                    continue;
-                }
-                Instant plannedBucket = computeCurrentPlannedBucket(ob, now);
-                if (reportRepo.findRunByObligationAndPlannedAt(tenantId, ob.obligationId(), plannedBucket).isEmpty()) {
-                    var exec = reportingService.executeScheduledOccurrence(
-                            tenantId, ob, plannedBucket, "op-intel-scheduler");
-                    if (exec.isPresent()) {
-                        reportsExecuted++;
-                    }
-                }
-            }
-
-            if (partial) {
-                finalStatus = "PARTIAL";
-                errorCode = health.dataQuality().reason();
-            }
-            Instant finishedAt = Instant.now(clock);
-            int updatedRows = pipelineRepo.completeCycle(
-                    tenantId, leaseClaimId, finishedAt, finalStatus, errorCode,
-                    policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated, reportsExecuted);
-            finalized = true;
-            if (updatedRows == 0) {
-                throw new DomainException("STALE_LEASE_LOST",
-                        "Operational intelligence cycle lost lease before completion commit");
-            }
-            return new PipelineCycleResult(
-                    tenantId, finalStatus, policiesEvaluated, alertsTouched,
-                    incidentsTouched, rcaEvaluated, reportsExecuted, now);
-        } catch (DomainException dex) {
-            finalStatus = "FAILED";
-            errorCode = dex.getCode();
-            throw dex;
-        } catch (RuntimeException ex) {
-            finalStatus = "FAILED";
-            errorCode = ex.getClass().getSimpleName();
-            throw ex;
-        } finally {
-            if (!finalized) {
-                pipelineRepo.completeCycle(
-                        tenantId, leaseClaimId, Instant.now(clock), finalStatus, errorCode,
-                        policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated, reportsExecuted);
+        // 3. Deterministic RCA for newly correlated or open/inconclusive incidents (idempotent on evidence hash)
+        Set<UUID> rcaCandidateIncidents = new LinkedHashSet<>();
+        for (Incident inc : correlated) {
+            rcaCandidateIncidents.add(inc.incidentId());
+        }
+        for (Incident openInc : incidentRepo.listByTenant(tenantId, null, null, null, maxRcaPerTick, 0L)) {
+            if (!"CLOSED".equals(openInc.state())
+                    && ("PENDING".equals(openInc.rcaStatus()) || "INCONCLUSIVE".equals(openInc.rcaStatus()))) {
+                rcaCandidateIncidents.add(openInc.incidentId());
             }
         }
-    }
+        for (UUID incidentId : rcaCandidateIncidents) {
+            if (rcaEvaluated >= maxRcaPerTick) {
+                break;
+            }
+            rcaEngine.evaluateIncidentRca(tenantId, incidentId, "op-intel-scheduler");
+            rcaEvaluated++;
+        }
 
-    private void verifyActiveLeaseOrFail(UUID tenantId, String leaseClaimId, String stage) {
-        Instant checkNow = Instant.now(clock);
-        if (!pipelineRepo.renewOrVerifyLease(tenantId, leaseClaimId, checkNow, checkNow.plus(leaseDuration))) {
+        // 4. Verify live health summary quality & collector posture
+        HealthSummaryDto health = healthQueries.summary(tenantId, null, null, null, null, null);
+        if (!HealthQueryService.COVERAGE_FULL.equals(health.dataQuality().coverage())) {
+            partial = true;
+        }
+
+        // 5. Execute due scheduled report obligations idempotently
+        for (ReportObligation ob : reportRepo.listObligations(tenantId, PageResult.MAX_LIMIT, 0L)) {
+            if (!"ACTIVE".equals(ob.state())) {
+                continue;
+            }
+            Instant plannedBucket = computeCurrentPlannedBucket(ob, now);
+            if (reportRepo.findRunByObligationAndPlannedAt(tenantId, ob.obligationId(), plannedBucket).isEmpty()) {
+                var exec = reportingService.executeScheduledOccurrence(
+                        tenantId, ob, plannedBucket, "op-intel-scheduler");
+                if (exec.isPresent()) {
+                    reportsExecuted++;
+                }
+            }
+        }
+
+        if (partial) {
+            finalStatus = "PARTIAL";
+            errorCode = health.dataQuality().reason();
+        }
+        Instant finishedAt = Instant.now(clock);
+        int updatedRows = pipelineRepo.completeCycle(
+                tenantId, leaseClaimId, finishedAt, finalStatus, errorCode,
+                policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated, reportsExecuted);
+        if (updatedRows == 0) {
             throw new DomainException("STALE_LEASE_LOST",
-                    "Operational intelligence cycle lost active lease before stage " + stage);
+                    "Operational intelligence cycle lost lease before completion commit");
         }
+        return new PipelineCycleResult(
+                tenantId, finalStatus, policiesEvaluated, alertsTouched,
+                incidentsTouched, rcaEvaluated, reportsExecuted, now);
     }
 
     public OperationalIntelligenceScheduleState getStatus(UUID tenantId) {

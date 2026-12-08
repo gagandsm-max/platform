@@ -656,7 +656,7 @@ public class ReportingService {
             String availPct = measured == 0
                     ? "UNEVALUATED"
                     : String.format(Locale.ROOT, "%.2f%%", (available * 100.0) / measured);
-            boolean requestedHistoricalWindow = periodStart != null || periodEnd != null;
+            boolean requestedHistoricalWindow = from != null || to != null;
             if (measured == 0 || unevaluated > 0 || requestedHistoricalWindow) {
                 partial = true;
             }

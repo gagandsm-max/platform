@@ -89,6 +89,8 @@ class OperationalIntelligencePipelineTest {
 
     @BeforeEach
     void setUp() {
+        org.mockito.Mockito.lenient().when(pipelineRepo.executeFencedCycle(any(), any(), any()))
+                .thenAnswer(invocation -> ((java.util.function.Supplier<?>) invocation.getArgument(2)).get());
         pipeline = new OperationalIntelligencePipelineService(
                 tenants, pipelineRepo, alertGeneration, incidentCorrelation, incidentRepo,
                 rcaEngine, healthQueries, reportRepo, reportingService,
@@ -102,7 +104,6 @@ class OperationalIntelligencePipelineTest {
     void telemetryArrivalDrivesEndToEndEvaluationCorrelationRcaAndScheduledReporting() throws Exception {
         doNothing().when(tenants).requireExists(TENANT_A);
         when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
-        when(pipelineRepo.renewOrVerifyLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
         when(pipelineRepo.completeCycle(
                 eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"),
                 eq(NOW), eq("SUCCEEDED"), eq(null), eq(1), eq(1), eq(1), eq(1), eq(1))).thenReturn(1);
@@ -195,10 +196,6 @@ class OperationalIntelligencePipelineTest {
     void failedCycleStillReleasesLeaseWithFailureCode() {
         doNothing().when(tenants).requireExists(TENANT_A);
         when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
-        when(pipelineRepo.renewOrVerifyLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
-        when(pipelineRepo.completeCycle(
-                eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"),
-                eq(NOW), eq("SUCCEEDED"), eq(null), eq(1), eq(1), eq(1), eq(1), eq(1))).thenReturn(1);
         doThrow(new DomainException("ALERT_STORE_UNAVAILABLE", "ClickHouse down"))
                 .when(alertGeneration).evaluateTenantPolicies(TENANT_A, NOW, "op-intel-scheduler", 50, true);
 
@@ -217,9 +214,8 @@ class OperationalIntelligencePipelineTest {
     void lostLeaseBeforeCorrelationFailsClosedWithoutExecutingRcaOrReporting() {
         doNothing().when(tenants).requireExists(TENANT_A);
         when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(true);
-        when(alertGeneration.evaluateTenantPolicies(TENANT_A, NOW, "op-intel-scheduler", 50, false))
-                .thenReturn(new TenantEvaluationSummary(TENANT_A, 1, 0, 0, 0, List.of()));
-        when(pipelineRepo.renewOrVerifyLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any())).thenReturn(false);
+        org.mockito.Mockito.doThrow(new DomainException("STALE_LEASE_LOST", "expired"))
+                .when(pipelineRepo).executeFencedCycle(any(), any(), any());
 
         DomainException ex = assertThrows(DomainException.class, () -> pipeline.runTenantCycle(TENANT_A, true));
         assertEquals("STALE_LEASE_LOST", ex.getCode());
@@ -249,6 +245,52 @@ class OperationalIntelligencePipelineTest {
         }
         assertEquals(1, submitted.size());
         assertEquals(220L, bounded.getDroppedOverflowEvents());
+    }
+
+    @Test
+    void failedDurableMarkIsRetriedWithoutAnotherTelemetryArrival() {
+        // No executor: drain is driven explicitly, not by a second arrival.
+        OperationalIntelligencePipelineService delayed = new OperationalIntelligencePipelineService(
+                tenants, pipelineRepo, alertGeneration, incidentCorrelation, incidentRepo,
+                rcaEngine, healthQueries, reportRepo, reportingService,
+                "core-node-01", 20, 50, 25, Duration.ofSeconds(90), Duration.ZERO,
+                Clock.fixed(NOW, ZoneOffset.UTC), null);
+        org.mockito.Mockito.doThrow(new IllegalStateException("database unavailable"))
+                .doNothing().when(pipelineRepo).recordTelemetryArrival(TENANT_A, NOW, NOW);
+        delayed.onTelemetryPersisted(TENANT_A, NOW);
+        delayed.drainTelemetryTriggers();
+        assertEquals(1, delayed.pendingTelemetryTenantCount());
+        delayed.drainTelemetryTriggers();
+        assertEquals(0, delayed.pendingTelemetryTenantCount());
+        verify(pipelineRepo, org.mockito.Mockito.times(2)).recordTelemetryArrival(TENANT_A, NOW, NOW);
+    }
+
+    @Test
+    void failedOverflowMarkIsRetainedUntilPersistenceRecovers() {
+        OperationalIntelligencePipelineService delayed = new OperationalIntelligencePipelineService(
+                tenants, pipelineRepo, alertGeneration, incidentCorrelation, incidentRepo,
+                rcaEngine, healthQueries, reportRepo, reportingService,
+                "core-node-01", 20, 50, 25, Duration.ofSeconds(90), Duration.ZERO,
+                Clock.fixed(NOW, ZoneOffset.UTC), null);
+        for (int i = 0; i < 1024; i++) delayed.onTelemetryPersisted(UUID.randomUUID(), NOW);
+        delayed.onTelemetryPersisted(TENANT_A, NOW);
+        org.mockito.Mockito.doThrow(new IllegalStateException("database unavailable"))
+                .doNothing().when(pipelineRepo).recordTelemetryArrival(TENANT_A, NOW, NOW);
+        delayed.drainTelemetryTriggers();
+        delayed.drainTelemetryTriggers();
+        verify(pipelineRepo, org.mockito.Mockito.times(2)).recordTelemetryArrival(TENANT_A, NOW, NOW);
+    }
+
+    @Test
+    void startupCatchupScanResumesFailedPageBeforeAdvancing() {
+        when(pipelineRepo.listActiveTenantsAfter(null, 20)).thenReturn(List.of(TENANT_A, TENANT_B));
+        org.mockito.Mockito.doThrow(new IllegalStateException("database unavailable"))
+                .doNothing().when(pipelineRepo).recordTelemetryArrival(TENANT_A, NOW, NOW);
+        assertThrows(IllegalStateException.class, () -> pipeline.drainTelemetryTriggers());
+        pipeline.drainTelemetryTriggers();
+        verify(pipelineRepo, org.mockito.Mockito.times(2)).recordTelemetryArrival(TENANT_A, NOW, NOW);
+        verify(pipelineRepo).recordTelemetryArrival(TENANT_B, NOW, NOW);
+        verify(pipelineRepo, org.mockito.Mockito.times(2)).listActiveTenantsAfter(null, 20);
     }
 
     private static final class DirectExecutorService extends AbstractExecutorService {

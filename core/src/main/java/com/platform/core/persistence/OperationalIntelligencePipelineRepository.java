@@ -11,6 +11,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Supplier;
+import com.platform.core.domain.DomainException;
+import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Repository
 public class OperationalIntelligencePipelineRepository {
@@ -35,8 +40,54 @@ public class OperationalIntelligencePipelineRepository {
 
     private final NamedParameterJdbcTemplate jdbc;
 
-    public OperationalIntelligencePipelineRepository(NamedParameterJdbcTemplate jdbc) {
+    private final TransactionTemplate transactions;
+
+    public OperationalIntelligencePipelineRepository(NamedParameterJdbcTemplate jdbc,
+                                                     TransactionTemplate transactions) {
         this.jdbc = jdbc;
+        this.transactions = transactions;
+    }
+
+    /** Lock the exact claim through all REQUIRED mutations and PostgreSQL commit.
+     * A replacement claimant cannot pass this row lock, including after wall-clock expiry.
+     * Expiry before the final commit callback rolls back every mutation in this cycle.
+     */
+    public <T> T executeFencedCycle(UUID tenantId, String claimId, Supplier<T> cycle) {
+        return transactions.execute(status -> {
+            List<Instant> expiries = jdbc.query("""
+                    SELECT lease_expires_at FROM platform.op_intel_schedule_state
+                     WHERE tenant_id = :tenant AND lease_owner = :owner
+                       AND lease_expires_at > clock_timestamp()
+                     FOR UPDATE NOWAIT
+                    """, Map.of("tenant", tenantId, "owner", claimId),
+                    (rs, n) -> JdbcTime.instant(rs.getTimestamp("lease_expires_at")));
+            if (expiries.size() != 1) {
+                throw staleLease();
+            }
+            Instant expiry = expiries.getFirst();
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override public void beforeCommit(boolean readOnly) {
+                    Boolean active = jdbc.queryForObject(
+                            "SELECT clock_timestamp() < :expiry", Map.of("expiry", JdbcTime.ts(expiry)), Boolean.class);
+                    if (!Boolean.TRUE.equals(active)) {
+                        throw staleLease();
+                    }
+                }
+            });
+            return cycle.get();
+        });
+    }
+
+    private static DomainException staleLease() {
+        return new DomainException("STALE_LEASE_LOST", "Operational intelligence claim expired or was replaced");
+    }
+
+    public List<UUID> listActiveTenantsAfter(UUID cursor, int limit) {
+        return jdbc.queryForList("""
+                SELECT tenant_id FROM platform.tenant
+                 WHERE status = 'ACTIVE' AND (CAST(:cursor AS uuid) IS NULL OR tenant_id > CAST(:cursor AS uuid))
+                 ORDER BY tenant_id LIMIT :limit
+                """, new MapSqlParameterSource("cursor", cursor).addValue("limit", Math.max(1, limit)), UUID.class);
     }
 
     public List<UUID> listCandidateTenants(int limit) {

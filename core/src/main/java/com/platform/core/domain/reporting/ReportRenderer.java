@@ -35,6 +35,13 @@ public final class ReportRenderer {
     private ReportRenderer() {
     }
 
+    static void requireGovernedLogo(byte[] logo) {
+        if (logo == null || logo.length == 0) {
+            throw new com.platform.core.domain.DomainException("REPORT_BRANDING_UNAVAILABLE",
+                    "The mandatory governed report logo is unavailable");
+        }
+    }
+
     private static byte[] loadDeflatedLogoRgb() {
         try (InputStream in = ReportRenderer.class.getClassLoader().getResourceAsStream(DEFAULT_LOGO_RESOURCE)) {
             if (in == null) {
@@ -192,7 +199,8 @@ public final class ReportRenderer {
         int rowsPerPage = 28;
         int totalPages = Math.max(1, (int) Math.ceil(safeRows.size() / (double) rowsPerPage));
 
-        boolean hasLogoImage = LOGO_IMAGE_RGB_FLATE != null;
+        requireGovernedLogo(LOGO_IMAGE_RGB_FLATE);
+        boolean hasLogoImage = true;
         List<String> pageStreams = new ArrayList<>(totalPages);
         for (int p = 0; p < totalPages; p++) {
             int start = p * rowsPerPage;
@@ -292,11 +300,6 @@ public final class ReportRenderer {
             sb.append("q\n");
             sb.append("36 0 0 28 36 732 cm\n");
             sb.append("/Im1 Do\n");
-            sb.append("Q\n");
-        } else {
-            sb.append("q\n");
-            sb.append("0.07 0.16 0.30 rg 36 732 28 28 re f\n");
-            sb.append("0.14 0.72 0.56 RG 2 w 42 740 m 47 752 l 53 744 l 59 755 l S\n");
             sb.append("Q\n");
         }
 
