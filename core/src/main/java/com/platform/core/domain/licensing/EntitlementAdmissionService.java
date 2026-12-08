@@ -110,9 +110,29 @@ public class EntitlementAdmissionService {
     }
     /** Explicit deactivation/cancel only. A failed surrounding transaction rolls reservation back itself. */
     public void release(Reservation reservation,String actor){
-        requireActor(actor);lockDeployment();var p=reservationParams(reservation).addValue("actor",actor);
-        int changed=jdbc.update("UPDATE platform.licence_usage_reservation SET state='RELEASED',actor_id=:actor,updated_at=CURRENT_TIMESTAMP WHERE reservation_id=:id AND deployment_id=:deployment AND tenant_id=:tenant AND entity_id=:entity AND module_id=:module AND meter_key=:meter AND state IN('RESERVED','ACTIVE')",p);
-        if(changed==1)audit(reservation.admission(),"RELEASED",actor,reservation.id().toString());
+        requireActor(actor);var p=reservationParams(reservation).addValue("actor",actor);
+        // Disposal grants no execution or commercial authority. Lock the exact retained deployment,
+        // even when inactive, trust-expired or clock-unqualified; do not manufacture clean state.
+        if(jdbc.query("SELECT deployment_id FROM platform.licence_deployment WHERE deployment_id=:deployment FOR UPDATE",p,(r,n)->r.getObject(1,UUID.class)).size()!=1)throw deny("LICENCE_RESERVATION_STALE");
+        if(jdbc.query("SELECT tenant_id FROM platform.tenant WHERE tenant_id=:tenant FOR UPDATE",p,(r,n)->r.getObject(1,UUID.class)).size()!=1
+            ||jdbc.query("SELECT entity_id FROM platform.entity WHERE tenant_id=:tenant AND entity_id=:entity FOR UPDATE",p,(r,n)->r.getObject(1,UUID.class)).size()!=1)throw deny("LICENCE_RESERVATION_STALE");
+        var states=jdbc.query("SELECT state FROM platform.licence_usage_reservation WHERE reservation_id=:id AND deployment_id=:deployment AND tenant_id=:tenant AND entity_id=:entity AND module_id=:module AND meter_key=:meter AND deployment_hash=:dh AND tenant_hash=:th FOR UPDATE",p,(r,n)->r.getString(1));
+        if(states.size()!=1)throw deny("LICENCE_RESERVATION_STALE");
+        if("RELEASED".equals(states.getFirst()))return;
+        // Tenant+entity locks remain held through commit; assignment/lease writers use this same
+        // authority ordering. Expired HELD is unresolved executor custody, never proven completion.
+        requireNoExecution(p);
+        int changed=jdbc.update("UPDATE platform.licence_usage_reservation SET state='RELEASED',actor_id=:actor,updated_at=CURRENT_TIMESTAMP WHERE reservation_id=:id AND deployment_id=:deployment AND tenant_id=:tenant AND entity_id=:entity AND module_id=:module AND meter_key=:meter AND deployment_hash=:dh AND tenant_hash=:th AND state IN('RESERVED','ACTIVE')",p);
+        if(changed!=1)throw deny("LICENCE_RESERVATION_STALE");
+        audit(reservation.admission(),"RELEASED",actor,reservation.id().toString());
+        if(!TransactionSynchronizationManager.isActualTransactionActive()||!TransactionSynchronizationManager.isSynchronizationActive())throw deny("LICENCE_TRANSACTION_REQUIRED");
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){
+            @Override public void beforeCommit(boolean readOnly){requireNoExecution(p);}
+        });
+    }
+    private void requireNoExecution(MapSqlParameterSource p){
+        if(!jdbc.query("SELECT assignment_id FROM platform.sensor_recurring_assignment WHERE tenant_id=:tenant AND entity_id=CAST(:entity AS text) FOR SHARE",p,(r,n)->r.getString(1)).isEmpty()
+            ||!jdbc.query("SELECT lease_id FROM platform.sensor_poll_execution_lease WHERE tenant_id=:tenant AND entity_id=:entity AND status='HELD' FOR SHARE",p,(r,n)->r.getObject(1,UUID.class)).isEmpty())throw deny("LICENCE_RELEASE_EXECUTION_RETAINED");
     }
     /** Called only by an authenticated licence-import authority. Immediate effective snapshots only;
      * staged renewal/bridge/identity transitions cannot bypass this strict sequential CAS boundary. */
