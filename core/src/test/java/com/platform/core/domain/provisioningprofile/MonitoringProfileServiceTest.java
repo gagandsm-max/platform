@@ -18,7 +18,7 @@ class MonitoringProfileServiceTest {
         var p=new MonitoringProfileService.ProfileSnapshot(UUID.randomUUID(),UUID.randomUUID(),3,"a".repeat(64),new MonitoringProfileService.ProfileDefinition(List.of(icmp()),demand("1.20"),60_000));
         UUID entity=UUID.randomUUID();
         var first=p.bind(entity,"192.0.2.10",null).get(0);var second=p.bind(entity,"192.0.2.10",null).get(0);
-        assertEquals(first.assignmentId(),second.assignmentId());assertEquals("192.0.2.10",first.icmp().target());assertEquals("none",first.credentialProfileRef());
+        assertEquals(first.assignmentId(),second.assignmentId());assertEquals("192.0.2.10",first.icmp().target());assertEquals("",first.credentialProfileRef());
         assertNotEquals(first.assignmentId(),p.bind(UUID.randomUUID(),"192.0.2.10",null).get(0).assignmentId());
     }
     @Test void invalidEndpointCannotBeBound(){

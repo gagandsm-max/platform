@@ -50,4 +50,35 @@ class ProvisioningCapacityIntegrationTest {
             var left=pool.submit(first);var right=pool.submit(second);assertNotEquals(left.get(20,TimeUnit.SECONDS),right.get(20,TimeUnit.SECONDS));
         }finally{pool.shutdownNow();}
     }
+    @Test void successfulPreviewCommitsWithoutReservationsAuditOrBudgetChanges(){
+        var f=fixture();
+        var before=postgres.jdbc().queryForList("SELECT resource_key,capacity,used,observed_at,valid_until,received_at FROM platform.provisioning_resource_budget WHERE tenant_id=? OR resource_id=? ORDER BY resource_key",f.tenant(),coreResource);
+        var preview=postgres.tx().execute(tx->capacities.preview(f.tenant(),f.entity(),f.sensor(),f.profile(),"reviewer"));
+        assertNotNull(preview);assertNotNull(preview.validUntil());assertTrue(preview.reference().contains(f.profile().digest()));
+        assertEquals(0,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_reservation WHERE tenant_id=?",Integer.class,f.tenant()));
+        assertEquals(0,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_audit WHERE tenant_id=?",Integer.class,f.tenant()));
+        assertEquals(before,postgres.jdbc().queryForList("SELECT resource_key,capacity,used,observed_at,valid_until,received_at FROM platform.provisioning_resource_budget WHERE tenant_id=? OR resource_id=? ORDER BY resource_key",f.tenant(),coreResource));
+    }
+    @Test void previewDoesNotConsumeCapacityNeededByLaterAdmission(){
+        var a=fixture();var b=fixture();
+        postgres.tx().executeWithoutResult(tx->capacities.preview(a.tenant(),a.entity(),a.sensor(),a.profile(),"reviewer"));
+        postgres.tx().executeWithoutResult(tx->reserve(b));
+        assertEquals(0,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_reservation WHERE tenant_id=?",Integer.class,a.tenant()));
+        assertEquals(3,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_reservation WHERE tenant_id=? AND state='RESERVED'",Integer.class,b.tenant()));
+    }
+    @Test void failedPreviewPreservesExistingReservationsAndAudit(){
+        var a=fixture();var b=fixture();postgres.tx().executeWithoutResult(tx->reserve(a));
+        var before=postgres.jdbc().queryForList("SELECT * FROM platform.provisioning_capacity_reservation WHERE tenant_id=? ORDER BY resource_key",a.tenant());
+        assertEquals("CAPACITY_EXHAUSTED",assertThrows(DomainException.class,()->postgres.tx().executeWithoutResult(tx->capacities.preview(b.tenant(),b.entity(),b.sensor(),b.profile(),"reviewer"))).getCode());
+        assertEquals(before,postgres.jdbc().queryForList("SELECT * FROM platform.provisioning_capacity_reservation WHERE tenant_id=? ORDER BY resource_key",a.tenant()));
+        assertEquals(0,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_audit WHERE tenant_id=?",Integer.class,b.tenant()));
+    }
+    @Test void retainedRecurringAssignmentPreventsCapacityReleaseWithoutPartialAudit(){
+        var f=fixture();postgres.tx().executeWithoutResult(tx->reserve(f));
+        postgres.jdbc().update("INSERT INTO platform.sensor_recurring_assignment(tenant_id,sensor_id,assignment_id,entity_id,monitor_definition_id,scheduling_class,execution_class,cadence_ms,freshness_ms,phase_version,execution_timeout_ms,credential_profile_ref,protocol,protocol_params_json,assigned_by,assigned_at) VALUES(?,?,'icmp',?,'icmp','LIVENESS','NETWORK_POLL',60000,120000,1,1000,'','ICMP','{}','fixture',clock_timestamp())",f.tenant(),f.sensor(),f.entity().toString());
+        assertEquals("CAPACITY_RELEASE_UNSAFE",assertThrows(DomainException.class,()->postgres.tx().executeWithoutResult(tx->capacities.release(f.tenant(),f.entity(),"reviewer","Deactivate"))).getCode());
+        assertEquals(3,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_reservation WHERE tenant_id=? AND state='RESERVED'",Integer.class,f.tenant()));
+        assertEquals(0,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_audit WHERE tenant_id=? AND action='RELEASE'",Integer.class,f.tenant()));
+    }
+
 }
