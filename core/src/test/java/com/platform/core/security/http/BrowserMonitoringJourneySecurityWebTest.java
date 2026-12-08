@@ -130,6 +130,7 @@ class BrowserMonitoringJourneySecurityWebTest {
             return subject -> SUBJECT.equals(subject.subjectId())
                     ? new PermissionGrantDirectory.PrincipalAuthorization(Set.of(TENANT),Set.of(
                         new PermissionGrant(TENANT,PlatformPermissions.DISCOVERY_RUN,ResourceScope.tenantWide(ResourceType.TENANT)),
+                        new PermissionGrant(TENANT,PlatformPermissions.PROFILE_ASSIGN,ResourceScope.tenantWide(ResourceType.TENANT)),
                         new PermissionGrant(TENANT,PlatformPermissions.ONBOARDING_REVIEW,ResourceScope.tenantWide(ResourceType.TENANT)),
                         new PermissionGrant(TENANT,PlatformPermissions.MONITORING_SCHEDULE_ASSIGN,ResourceScope.tenantWide(ResourceType.TENANT))))
                     : new PermissionGrantDirectory.PrincipalAuthorization(Set.of(),Set.of());

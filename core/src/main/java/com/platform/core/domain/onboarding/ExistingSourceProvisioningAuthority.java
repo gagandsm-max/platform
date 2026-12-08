@@ -15,7 +15,6 @@ import java.util.*;
  * A complete provider must replace this adapter under separately reviewed integration;
  * multiple providers keep the existing getIfUnique() admission fail-closed.
  */
-@Service
 public class ExistingSourceProvisioningAuthority implements ProvisioningAuthority {
     private final SensorControlRepository sensors;
     private final CredentialProfileRepository credentials;

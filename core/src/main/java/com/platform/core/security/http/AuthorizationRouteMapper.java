@@ -109,6 +109,8 @@ public class AuthorizationRouteMapper {
         boolean isPut = HttpMethod.PUT.matches(method);
 
         String profileUuid="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+        if(remainder.matches("/monitoring-profiles/"+profileUuid+"/versions/[1-9][0-9]{0,9}"))
+            return isGet ? PlatformPermissions.PROFILE_READ : isPut ? PlatformPermissions.PROFILE_MANAGE : null;
         if(remainder.matches("/credential-profiles(?:/"+profileUuid+")?"))
             return isGet ? PlatformPermissions.CREDENTIAL_USE : isPost && remainder.equals("/credential-profiles") ? PlatformPermissions.CREDENTIAL_EDIT : null;
         if(remainder.matches("/credential-profiles/"+profileUuid+":(?:rotate|revoke)"))

@@ -16,6 +16,7 @@ class SensorPollExecutionServiceTest {
  final String checksum="a".repeat(64),fingerprint="b".repeat(64),sensor="sensor-1";
  final Instant now=Instant.parse("2026-12-07T12:00:00Z");
  SensorPollLeaseRepository leases=mock(SensorPollLeaseRepository.class);SensorPollGrantBindingRepository bindings=mock(SensorPollGrantBindingRepository.class);SensorControlRepository sensors=mock(SensorControlRepository.class);SensorExecutionIncarnationRepository incarnations=mock(SensorExecutionIncarnationRepository.class);EntityManagementEndpointRepository endpoints=mock(EntityManagementEndpointRepository.class);SensorPollGrantIssuer issuer=mock(SensorPollGrantIssuer.class);SensorBoundPollGrantService bound=mock(SensorBoundPollGrantService.class);
+ com.platform.core.domain.licensing.EntitlementAdmissionService licensing=mock(com.platform.core.domain.licensing.EntitlementAdmissionService.class);
  ResolvedSensorAuthority authority;RecurringAssignment assignment;SensorPollGrant grant;SensorExecutionIncarnation incarnation;SensorPollExecutionService service;SensorPollLease row;
  @BeforeEach void setup(){
   authority=new ResolvedSensorAuthority(new SensorScope(sensor,tenant,null,Set.of(entity),false),credentialId,fingerprint);
@@ -23,7 +24,8 @@ class SensorPollExecutionServiceTest {
   incarnation=new SensorExecutionIncarnation(incarnationId,tenant,sensor,1,SensorExecutionIncarnation.Status.ACTIVE,now.minusSeconds(60),null,now.minusSeconds(60),now.minusSeconds(60));
   grant=new SensorPollGrant(grantId,tenant,sensor,entity,endpointId,1,2,SensorPollGrant.Protocol.ICMP,SensorPollGrant.AddressType.IPV4,"192.0.2.1","icmp-live",checksum,now,now.minusSeconds(1),now.plusSeconds(60),"core",SensorPollGrant.Status.ISSUED,null,null,null,null,now);
   row=new SensorPollLease(leaseId,tenant,sensor,entity,"icmp-live","ICMP",grantId,owner,token,1,SensorPollExecutionService.currentDue(assignment,now),now.plusSeconds(3),"HELD");
-  service=new SensorPollExecutionService(leases,bindings,sensors,incarnations,endpoints,issuer,bound);
+  service=new SensorPollExecutionService(leases,bindings,sensors,incarnations,endpoints,issuer,bound,licensing);
+  org.mockito.Mockito.lenient().when(licensing.requirePolling(tenant,entity)).thenReturn(now.plusSeconds(3600));
   when(leases.now()).thenReturn(now);when(leases.latest(any(),any(),any(),any())).thenReturn(Optional.empty());when(leases.find(tenant,sensor,leaseId)).thenReturn(Optional.of(row));
   when(sensors.lockPrincipalForUpdate(tenant,sensor)).thenReturn(new SensorPrincipal(sensor,tenant,null,SensorRole.NETWORK,SensorLifecycleStatus.ACTIVE,false,now,now));
   when(sensors.lockPrincipalForShare(tenant,sensor)).thenReturn(new SensorPrincipal(sensor,tenant,null,SensorRole.NETWORK,SensorLifecycleStatus.ACTIVE,false,now,now));
@@ -54,4 +56,12 @@ class SensorPollExecutionServiceTest {
  @Test void explicitClaimCreatesOnlyMissingInitialIncarnation(){when(incarnations.findActiveForShare(tenant,sensor)).thenReturn(Optional.empty());service.claim(authority,input());verify(incarnations).issueInitial(tenant,sensor);}
  @Test void phaseMatchesExistingSensorIndependentNanosecondVector(){var a=new RecurringAssignment(UUID.fromString("018f0e0a-0000-7000-8000-0000000000a1"),sensor,"assign-icmp","018f0e0a-0000-7000-8000-0000000000e1","icmp-availability","LIVENESS","NETWORK_POLL",60000,90000,1,3000,"","ICMP",assignment.protocolParamsJson(),"core",now);assertEquals(Instant.ofEpochSecond(1796644762L,615733000),SensorPollExecutionService.currentDue(a,now));}
  @Test void leaseProofDiagnosticsRedacted(){assertFalse(proof().toString().contains(token.toString()));}
+ @Test void commercialDenialCannotIssueOrBindExecution(){
+  when(licensing.requirePolling(tenant,entity)).thenThrow(new com.platform.core.domain.DomainException("LICENCE_EXPIRED","expired"));
+  assertThrows(com.platform.core.domain.DomainException.class,()->service.claim(authority,input()));verifyNoInteractions(issuer);verify(leases,never()).insert(any());
+ }
+ @Test void cancellationStillReleasesCustodyAfterCommercialDenial(){
+  org.mockito.Mockito.lenient().doThrow(new com.platform.core.domain.DomainException("LICENCE_TRUST_UNAVAILABLE","missing")).when(licensing).lockAuthority();
+  assertEquals("CANCELLED",service.cancel(authority,leaseId,proof()).status());verifyNoInteractions(licensing);
+ }
 }

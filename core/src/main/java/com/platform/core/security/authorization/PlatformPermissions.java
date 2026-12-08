@@ -77,6 +77,10 @@ public final class PlatformPermissions {
     public static final Permission MONITORING_SCHEDULE_READ = Permission.of("monitoring.schedule.read");
     public static final Permission MONITORING_SCHEDULE_ASSIGN = Permission.of("monitoring.schedule.assign");
 
+    public static final Permission PROFILE_READ=Permission.of("profile.read");
+    public static final Permission PROFILE_MANAGE=Permission.of("profile.manage");
+    public static final Permission PROFILE_ASSIGN=Permission.of("profile.assign");
+
     private PlatformPermissions() {
     }
 }

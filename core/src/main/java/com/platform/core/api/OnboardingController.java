@@ -53,6 +53,8 @@ public class OnboardingController {
         var principal=PlatformSecurityContext.requirePrincipal();
         if(!new AuthorizationEvaluator().authorize(principal,new AuthorizationRequest(tenantId,PlatformPermissions.ONBOARDING_REVIEW,ResourceType.TENANT,tenantId)).allowed())
             throw new DomainException("SCOPE_NOT_AUTHORIZED","Onboarding review permission is required");
+        if(!new AuthorizationEvaluator().authorize(principal,new AuthorizationRequest(tenantId,PlatformPermissions.PROFILE_ASSIGN,ResourceType.TENANT,tenantId)).allowed())
+            throw new DomainException("SCOPE_NOT_AUTHORIZED","Monitoring profile assignment permission is required");
         if(provisioning==null)throw new DomainException("PROVISIONING_AUTHORITY_UNAVAILABLE","Provisioning service unavailable");
         if(input.selection()!=null&&input.selection().credentialProfileRef()!=null) {
             if(credentials==null)throw new DomainException("CREDENTIAL_ACCESS_DENIED","Credential authority unavailable");

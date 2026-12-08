@@ -13,6 +13,8 @@ class MonitoringJourneyAuthorizationTest {
         var mapper = new AuthorizationRouteMapper();
         var operations = Map.of(
             "POST /discovery/requests", PlatformPermissions.DISCOVERY_RUN,
+            "GET /monitoring-profiles/"+id+"/versions/1", PlatformPermissions.PROFILE_READ,
+            "PUT /monitoring-profiles/"+id+"/versions/1", PlatformPermissions.PROFILE_MANAGE,
             "GET /onboarding/candidates", PlatformPermissions.ONBOARDING_REVIEW,
             "POST /onboarding/candidates/" + id + ":decide", PlatformPermissions.ONBOARDING_REVIEW,
             "GET /sensors/" + id + "/recurring-assignments", PlatformPermissions.MONITORING_SCHEDULE_READ,
@@ -35,4 +37,14 @@ class MonitoringJourneyAuthorizationTest {
         assertNull(BrowserApiPaths.target("POST",root+"/entities",null));
         assertFalse(BrowserApiPaths.coreRead("POST",root.substring(8)+"/discovery/requests",null));
     }
+    @Test void immutableProfilesUseExactBrowserMethodsAndNoQueryOverrides() {
+        String path="/browser/api/v1/tenants/"+tenant+"/monitoring-profiles/"+id+"/versions/1";
+        assertNotNull(BrowserApiPaths.target("GET",path,null));
+        assertNotNull(BrowserApiPaths.target("PUT",path,null));
+        for(String method:List.of("POST","PATCH","DELETE"))assertNull(BrowserApiPaths.target(method,path,null));
+        assertNull(BrowserApiPaths.target("PUT",path,"force=true"));
+        assertNull(BrowserApiPaths.target("PUT",path+"/unexpected",null));
+        assertNull(BrowserApiPaths.target("PUT",path.substring(0,path.length()-1)+"0",null));
+    }
+
 }

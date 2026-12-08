@@ -26,6 +26,13 @@ public class ProvisioningCapacityService {
      * No reservation expiry implicitly releases active monitoring consumption.
      */
     public CapacityReservation reserve(UUID tenant,UUID entity,String sensor,MonitoringProfileService.ProfileSnapshot profile,String actor) {
+        return admit(tenant,entity,sensor,profile,actor,true);
+    }
+    @Transactional(value="transactionManager",propagation=Propagation.MANDATORY,noRollbackFor=DomainException.class)
+    public CapacityReservation preview(UUID tenant,UUID entity,String sensor,MonitoringProfileService.ProfileSnapshot profile,String actor) {
+        return admit(tenant,entity,sensor,profile,actor,false);
+    }
+    private CapacityReservation admit(UUID tenant,UUID entity,String sensor,MonitoringProfileService.ProfileSnapshot profile,String actor,boolean write) {
         MonitoringProfileService.text(actor);MonitoringProfileService.validate(profile.definition());
         if(!tenant.equals(profile.tenantId()))throw invalid("Profile tenant mismatch");
         lockTenant(tenant);
@@ -59,6 +66,7 @@ public class ProvisioningCapacityService {
             if(!fits(budget.kind(),budget.capacity(),budget.used(),others,own,volumeUncertainty))
                 throw new DomainException("CAPACITY_EXHAUSTED","Projected physical resource demand exceeds safe admission for "+r.key());
         }
+        if(!write)return new CapacityReservation("profile:"+profile.profileId()+":"+profile.version()+":"+profile.digest(),until);
         for(var r:requested){
             var p=new MapSqlParameterSource("tenant",tenant).addValue("entity",entity).addValue("sensor",sensor).addValue("profile",profile.profileId()).addValue("version",profile.version()).addValue("digest",profile.digest()).addValue("key",r.key()).addValue("demand",r.demand()).addValue("uncertainty",demand.uncertaintyMultiplier());
             jdbc.update("INSERT INTO platform.provisioning_capacity_reservation(tenant_id,entity_id,sensor_id,profile_id,profile_version,profile_sha256,resource_key,demand,uncertainty,state) VALUES(:tenant,:entity,:sensor,:profile,:version,:digest,:key,:demand,:uncertainty,'RESERVED') ON CONFLICT(tenant_id,entity_id,resource_key) DO UPDATE SET sensor_id=EXCLUDED.sensor_id,profile_id=EXCLUDED.profile_id,profile_version=EXCLUDED.profile_version,profile_sha256=EXCLUDED.profile_sha256,demand=EXCLUDED.demand,uncertainty=EXCLUDED.uncertainty,state=CASE WHEN platform.provisioning_capacity_reservation.state='ACTIVE' THEN 'ACTIVE' ELSE 'RESERVED' END,updated_at=clock_timestamp()",p);
@@ -90,10 +98,19 @@ public class ProvisioningCapacityService {
         lockTenant(tenant);MonitoringProfileService.text(actor);MonitoringProfileService.text(reason);
         var p=Map.of("tenant",tenant,"entity",entity);
         if(Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM platform.sensor_recurring_assignment WHERE tenant_id=:tenant AND entity_id=CAST(:entity AS text))",p,Boolean.class)))throw new DomainException("CAPACITY_RELEASE_UNSAFE","Remove monitoring assignments before releasing capacity");
+        if(Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM platform.sensor_poll_execution_lease WHERE tenant_id=:tenant AND entity_id=:entity AND status='HELD')",p,Boolean.class)))
+            throw new DomainException("CAPACITY_RELEASE_UNSAFE","Authenticated execution completion required before releasing capacity");
         // Acquire budget locks in the same order as admission before changing sums observed by other tenants.
         jdbc.query("SELECT b.resource_key FROM platform.provisioning_resource_budget b WHERE EXISTS(SELECT 1 FROM platform.provisioning_capacity_reservation r WHERE r.resource_key=b.resource_key AND r.tenant_id=:tenant AND r.entity_id=:entity AND r.state<>'RELEASED') ORDER BY b.resource_key FOR UPDATE",p,(rs,n)->rs.getString(1));
         int changed=jdbc.update("UPDATE platform.provisioning_capacity_reservation SET state='RELEASED',updated_at=clock_timestamp() WHERE tenant_id=:tenant AND entity_id=:entity AND state<>'RELEASED'",p);
         if(changed>0)audit(tenant,entity,"RELEASE",actor,reason);
+        if(org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive())
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(new org.springframework.transaction.support.TransactionSynchronization(){
+                @Override public void beforeCommit(boolean readOnly){
+                    if(Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM platform.sensor_recurring_assignment WHERE tenant_id=:tenant AND entity_id=CAST(:entity AS text)) OR EXISTS(SELECT 1 FROM platform.sensor_poll_execution_lease WHERE tenant_id=:tenant AND entity_id=:entity AND status='HELD')",p,Boolean.class)))
+                        throw new DomainException("CAPACITY_RELEASE_UNSAFE","Execution added after capacity disposal");
+                }
+            });
     }
     private void audit(UUID tenant,UUID entity,String action,String actor,String reason){jdbc.update("INSERT INTO platform.provisioning_capacity_audit(audit_id,tenant_id,entity_id,action,actor_id,reason) VALUES(:id,:tenant,:entity,:action,:actor,:reason)",new MapSqlParameterSource("id",UUID.randomUUID()).addValue("tenant",tenant).addValue("entity",entity).addValue("action",action).addValue("actor",actor).addValue("reason",reason));}
     private void lockTenant(UUID tenant){if(jdbc.query("SELECT tenant_id FROM platform.tenant WHERE tenant_id=:tenant AND status='ACTIVE' FOR UPDATE",Map.of("tenant",tenant),(rs,n)->rs.getObject(1)).isEmpty())throw invalid("Active tenant required");}

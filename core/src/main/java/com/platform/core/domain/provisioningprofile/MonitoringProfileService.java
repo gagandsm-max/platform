@@ -38,7 +38,7 @@ public class MonitoringProfileService {
                 String assignment=UUID.nameUUIDFromBytes((profileId+":"+version+":"+entity+":"+m.monitorDefinitionId()).getBytes(StandardCharsets.UTF_8)).toString();
                 var snmp=m.snmp()==null?null:m.snmp().bind(target);
                 var icmp=m.icmp()==null?null:m.icmp().bind(target);
-                return new SensorRecurringAssignmentService.AssignmentInput(assignment,entity.toString(),m.monitorDefinitionId(),m.schedulingClass(),m.executionClass(),m.cadenceMs(),m.freshnessMs(),m.phaseVersion(),m.executionTimeoutMs(),"ICMP".equals(m.protocol())?"none":credentialRef,m.protocol(),snmp,null,icmp);
+                return new SensorRecurringAssignmentService.AssignmentInput(assignment,entity.toString(),m.monitorDefinitionId(),m.schedulingClass(),m.executionClass(),m.cadenceMs(),m.freshnessMs(),m.phaseVersion(),m.executionTimeoutMs(),"ICMP".equals(m.protocol())?"":credentialRef,m.protocol(),snmp,null,icmp);
             }).toList();
         }
     }
@@ -61,7 +61,7 @@ public class MonitoringProfileService {
         return existing;
     }
 
-    @Transactional(value="transactionManager",propagation=Propagation.MANDATORY)
+    @Transactional(value="transactionManager",propagation=Propagation.MANDATORY,noRollbackFor=DomainException.class)
     public ProfileSnapshot lockedProfile(UUID tenant,UUID id,long version) {
         var rows=jdbc.query("SELECT definition,content_sha256 FROM platform.monitoring_profile_revision WHERE tenant_id=:tenant AND profile_id=:profile AND version=:version FOR SHARE",Map.of("tenant",tenant,"profile",id,"version",version),(rs,n)->{
             try {var definition=json.readValue(rs.getString("definition"),ProfileDefinition.class);validate(definition);

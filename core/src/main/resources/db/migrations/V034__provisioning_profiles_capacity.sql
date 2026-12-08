@@ -11,6 +11,19 @@ CREATE TABLE platform.monitoring_profile_revision (
     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY(tenant_id,profile_id,version)
 );
+-- Canonical explicit profile binding is committed with monitoring activation.
+CREATE TABLE platform.monitoring_profile_assignment (
+    tenant_id UUID NOT NULL,
+    entity_id UUID NOT NULL,
+    profile_id UUID NOT NULL,
+    profile_version_no BIGINT NOT NULL,
+    assignment_mode VARCHAR(24) NOT NULL CHECK(assignment_mode='EXPLICIT_PROFILE'),
+    assigned_by VARCHAR(256) NOT NULL,
+    effective_from TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY(tenant_id,entity_id),
+    FOREIGN KEY(tenant_id,entity_id) REFERENCES platform.entity(tenant_id,entity_id),
+    FOREIGN KEY(tenant_id,profile_id,profile_version_no) REFERENCES platform.monitoring_profile_revision(tenant_id,profile_id,version)
+);
 -- resource_key identifies a physical allocation once, including shared Core volumes across tenants.
 -- Owner tenant is NULL only for actual Core storage; Sensor budgets are tenant + Sensor scoped.
 CREATE TABLE platform.provisioning_resource_budget (

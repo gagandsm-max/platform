@@ -9,6 +9,9 @@ import java.util.Objects;
  */
 public final class PermissionResourceBindings {
     private static final Map<Permission, ResourceType> BINDINGS = Map.ofEntries(
+            Map.entry(PlatformPermissions.PROFILE_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.PROFILE_MANAGE, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.PROFILE_ASSIGN, ResourceType.TENANT),
             Map.entry(PlatformPermissions.TENANT_READ, ResourceType.TENANT),
             Map.entry(PlatformPermissions.TENANT_CREATE, ResourceType.TENANT),
             Map.entry(PlatformPermissions.TENANT_UPDATE, ResourceType.TENANT),

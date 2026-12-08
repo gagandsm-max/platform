@@ -57,4 +57,20 @@ class OnboardingControllerTest {
         controller.decide(tenant,id,request,"key","\"1\"");
         verify(service).decide(tenant,id,request,"key","reviewer");
     }
+    @Test void activationRequiresIndependentProfileAssignmentAuthority() {
+        var provisioning=mock(com.platform.core.domain.onboarding.ProvisioningPreflightService.class);
+        var controller=new OnboardingController(service,provisioning,null);
+        var input=new com.platform.core.domain.onboarding.ProvisioningPreflightService.Request(1,"Reviewed",
+                new com.platform.core.domain.onboarding.ProvisioningAuthority.Selection(UUID.randomUUID(),1,"sensor",null));
+        // The authenticated onboarding reviewer alone cannot assign monitoring profiles.
+        var principal=new PrincipalContext("reviewer",AuthenticationState.AUTHENTICATED,Set.of(tenant),Set.of(
+                new PermissionGrant(tenant,PlatformPermissions.ONBOARDING_REVIEW,ResourceScope.tenantWide(ResourceType.TENANT))));
+        var identity=ResolvedAuthenticatedIdentity.current(new PlatformSubject(UUID.randomUUID()),
+                new AuthenticatedExternalIdentity(IdentityProviderType.OIDC,new ProviderInstanceId("platform-oidc"),new ExternalSubject("reviewer"),
+                Instant.now(),AuthenticationAssurance.withoutVerifiedMfa(),Instant.parse("2099-01-01T00:00:00Z")),Instant.now());
+        SecurityContextHolder.getContext().setAuthentication(new PlatformAuthenticationToken(identity,principal));
+        assertEquals("SCOPE_NOT_AUTHORIZED",assertThrows(DomainException.class,()->controller.activate(tenant,id,input,"key","\"1\"")).getCode());
+        verifyNoInteractions(provisioning);
+    }
+
 }

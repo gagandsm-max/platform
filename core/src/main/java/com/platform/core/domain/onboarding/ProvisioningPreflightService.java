@@ -29,6 +29,8 @@ public class ProvisioningPreflightService {
             com.platform.core.domain.credential.CredentialProfileService.parseReference(input.selection().credentialProfileRef());
         com.platform.core.domain.discovery.DiscoveryLimits.validateNoSecrets(input.reason());
         String hash=repository.hash(id,input);
+        var authority=authorities.getIfUnique();
+        if(authority!=null)authority.beforeTenantLock();
         onboarding.lockTenant(tenant);
         var previous=repository.find(tenant,key);
         if(previous.isPresent()){
@@ -39,7 +41,6 @@ public class ProvisioningPreflightService {
         if(candidate.revision()!=input.expectedRevision())throw new DomainException("STALE_VERSION","Candidate changed before preflight");
         if(!"PROVISIONING".equals(candidate.lifecycleState())||candidate.entityId()==null||!"NONE".equals(candidate.identityConflictState()))
             throw new DomainException("INVALID_STATE_TRANSITION","Approved conflict-free candidate with provisioned inventory is required");
-        var authority=authorities.getIfUnique();
         var blockers=new ArrayList<String>();
         ProvisioningAuthority.Reservation reservation=null;
         if(authority==null)blockers.add("PROVISIONING_AUTHORITY_UNAVAILABLE");
@@ -48,7 +49,7 @@ public class ProvisioningPreflightService {
                 reservation=authority.inspect(candidate,input.selection());
                 blockers.addAll(validateReservation(candidate,input.selection(),reservation,Instant.now()));
             } catch(ProvisioningAuthority.Blocked unavailable) {
-                unavailable.requirements().forEach(required->blockers.add("PREFLIGHT_"+required.name()+"_UNVERIFIED"));
+                blockers.addAll(unavailable.blockerCodes());
             }
         }
         UUID request=UUID.randomUUID();

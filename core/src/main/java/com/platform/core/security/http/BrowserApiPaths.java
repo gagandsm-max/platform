@@ -77,6 +77,7 @@ public final class BrowserApiPaths {
                 || RECURRING.matcher(path).matches()
                 || path.matches("^/api/v1/tenants/"+UUID+"/sites(?:/"+UUID+")?$")
                 || CREDENTIAL.matcher(path).matches()
+                || path.matches("^/api/v1/tenants/"+UUID+"/monitoring-profiles/"+UUID+"/versions/[1-9][0-9]{0,9}$")
                 || OperationalApiPaths.matches(method,path);
     }
 
@@ -86,6 +87,7 @@ public final class BrowserApiPaths {
         if (path == null || query != null && !query.isEmpty()) return false;
         if (path.contains("%") || path.contains("\\") || path.contains("//") || path.contains("..")) return false;
         if (OperationalApiPaths.matches(method,path)) return true;
+        if ("PUT".equals(method) && path.matches("^/api/v1/tenants/"+UUID+"/monitoring-profiles/"+UUID+"/versions/[1-9][0-9]{0,9}$")) return true;
         String root = "^/api/v1/tenants/" + UUID;
         return "POST".equals(method) && (path.matches(root + "/discovery/requests$")
                 || path.matches(root + "/discovery/"+UUID+"/cancel$")

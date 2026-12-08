@@ -31,3 +31,5 @@ V030__topology_dependency_and_reporting.sql|MIG-PLAN-007 + operational topology/
 V031__sensor_poll_execution_leases.sql|Core-authoritative recurring execution leases, generation fencing and credential-resolution audit
 V032__discovery_execution_leases.sql|Durable discovery claims, historical result receipts and provisioning preflight
 V033__op_intel_schedule_state.sql|Operational intelligence automatic evaluation scheduler durable lease and status state
+V034__provisioning_profiles_capacity.sql|Immutable monitoring profiles, explicit profile assignment and physical resource reservations
+V035__licence_admission.sql|Verified effective licence authority and canonical entity entitlement reservations

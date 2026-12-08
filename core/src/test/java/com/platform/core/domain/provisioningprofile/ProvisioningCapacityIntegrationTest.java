@@ -10,7 +10,7 @@ import java.util.concurrent.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 /** Actual PostgreSQL transaction/lock/migration obligations. NOT a mock concurrency claim. */
-@Tag("runtime")
+@Tag("postgres")
 class ProvisioningCapacityIntegrationTest {
     static PostgresTestSupport postgres;
     MonitoringProfileService profiles;ProvisioningCapacityService capacities;

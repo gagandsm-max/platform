@@ -12,16 +12,17 @@ import java.time.temporal.ChronoUnit;
 import java.util.*;
 /** Core-owned durable scheduling/lease transitions. Sensor cannot mint offline authority. */
 public class SensorPollExecutionService {
+ private final com.platform.core.domain.licensing.EntitlementAdmissionService licensing;
  public record Claim(String assignmentId,long assignmentGeneration,String planChecksum,UUID ownerId,Instant slotDue){}
  public record Proof(UUID ownerId,UUID token){@Override public String toString(){return "LeaseProof[REDACTED]";}}
  public record Authorized(SensorPollLease lease,SensorBoundPollGrantService.BoundGrant bound){}
  private final SensorPollLeaseRepository leases;private final SensorPollGrantBindingRepository bindings;
  private final SensorControlRepository sensors;private final SensorExecutionIncarnationRepository incarnations;
  private final EntityManagementEndpointRepository endpoints;private final SensorPollGrantIssuer issuer;private final SensorBoundPollGrantService bound;
- public SensorPollExecutionService(SensorPollLeaseRepository leases,SensorPollGrantBindingRepository bindings,SensorControlRepository sensors,SensorExecutionIncarnationRepository incarnations,EntityManagementEndpointRepository endpoints,SensorPollGrantIssuer issuer,SensorBoundPollGrantService bound){this.leases=leases;this.bindings=bindings;this.sensors=sensors;this.incarnations=incarnations;this.endpoints=endpoints;this.issuer=issuer;this.bound=bound;}
+ public SensorPollExecutionService(SensorPollLeaseRepository leases,SensorPollGrantBindingRepository bindings,SensorControlRepository sensors,SensorExecutionIncarnationRepository incarnations,EntityManagementEndpointRepository endpoints,SensorPollGrantIssuer issuer,SensorBoundPollGrantService bound,com.platform.core.domain.licensing.EntitlementAdmissionService licensing){this.licensing=java.util.Objects.requireNonNull(licensing);this.leases=leases;this.bindings=bindings;this.sensors=sensors;this.incarnations=incarnations;this.endpoints=endpoints;this.issuer=issuer;this.bound=bound;}
  @Transactional("transactionManager") public SensorPollLease claim(ResolvedSensorAuthority authority,Claim input){
   if(authority==null||input==null||input.ownerId()==null||input.slotDue()==null||input.assignmentId()==null||input.assignmentId().isBlank()||input.assignmentId().length()>128||input.assignmentGeneration()<1||input.assignmentGeneration()>9007199254740991L||input.planChecksum()==null||!input.planChecksum().matches("[a-f0-9]{64}"))throw refused();
-  var s=authority.scope();leases.lockTenant(s.tenantId());
+  var s=authority.scope();licensing.lockAuthority();leases.lockTenant(s.tenantId());
   var principal=sensors.lockPrincipalForUpdate(s.tenantId(),s.sensorId());
   var credential=sensors.lockCredentialForShare(authority.credentialId());
   Instant now=leases.now();
@@ -29,6 +30,7 @@ public class SensorPollExecutionService {
   var selector=new SensorPollGrantBindingRepository.Binding(new UUID(0,0),s.tenantId(),s.sensorId(),new UUID(0,0),1,input.assignmentId(),input.assignmentGeneration(),input.planChecksum());
   var assignment=bindings.lockCurrentAssignment(selector).orElseThrow(SensorPollExecutionService::refused);
   UUID entity;try{entity=UUID.fromString(assignment.entityId());}catch(RuntimeException ex){throw refused();}
+  Instant commercialUntil=licensing.requirePolling(s.tenantId(),entity);
   var protocol=SensorPollGrant.Protocol.valueOf(assignment.protocol());
   if(!"NETWORK_POLL".equals(assignment.executionClass())||!SensorCapability.roleAllows(principal.role(),protocol==SensorPollGrant.Protocol.SNMP?SensorCapability.SNMP:SensorCapability.ICMP)||!s.tenantId().equals(assignment.tenantId())||!s.sensorId().equals(assignment.sensorId())||!bindings.lockActiveEntity(s.tenantId(),entity))throw refused();
   var endpoint=endpoints.findActivePrimary(s.tenantId(),entity).orElseThrow(SensorPollExecutionService::refused);
@@ -41,7 +43,7 @@ public class SensorPollExecutionService {
   Instant due=currentDue(assignment,now);if(!due.equals(input.slotDue().truncatedTo(ChronoUnit.MICROS)))throw refused();
   if(previous.isPresent()&&(previous.get().excludesReplacement(now)||!due.isAfter(previous.get().slotDue())))throw busy();
   long fence=previous.isEmpty()?1:Math.addExact(previous.get().fence(),1);if(fence>9007199254740991L)throw refused();
-  Instant end=due.plusMillis(assignment.cadenceMs());if(!end.isAfter(now))throw refused();
+  Instant end=due.plusMillis(assignment.cadenceMs());if(commercialUntil.isBefore(end))end=commercialUntil;if(!end.isAfter(now))throw refused();
   Instant expires=now.plusMillis(assignment.executionTimeoutMs());if(end.isBefore(expires))expires=end;
   if(credential.notAfter().isBefore(expires))expires=credential.notAfter();if(!expires.isAfter(now))throw refused();
   var grant=issuer.issue(new SensorPollGrantIssuer.IssueRequest(s.tenantId(),s.sensorId(),entity,endpoint.endpointId(),protocol,fence,input.assignmentGeneration(),assignment.monitorDefinitionId(),input.planChecksum(),now,end,"core-recurring-scheduler"));
@@ -51,12 +53,13 @@ public class SensorPollExecutionService {
  }
  @Transactional("transactionManager") public Authorized authorize(ResolvedSensorAuthority authority,UUID grantId,UUID leaseId,Proof proof){
   if(authority==null||grantId==null||leaseId==null||proof==null||proof.ownerId()==null||proof.token()==null)throw refused();
-  var s=authority.scope();leases.lockTenant(s.tenantId());var lease=leases.find(s.tenantId(),s.sensorId(),leaseId).orElseThrow(SensorPollExecutionService::refused);
+  var s=authority.scope();licensing.lockAuthority();leases.lockTenant(s.tenantId());var lease=leases.find(s.tenantId(),s.sensorId(),leaseId).orElseThrow(SensorPollExecutionService::refused);
   if(!grantId.equals(lease.grantId())||!lease.authorizes(proof.ownerId(),proof.token(),leases.now()))throw refused();
+  licensing.requirePolling(s.tenantId(),lease.entityId());
   var current=bound.requireBoundGrant(authority,grantId);if(!lease.authorizes(proof.ownerId(),proof.token(),leases.now()))throw refused();return new Authorized(lease,current);
  }
  @Transactional("transactionManager") public SensorPollLease renew(ResolvedSensorAuthority authority,UUID leaseId,Proof proof){
-  if(authority==null||leaseId==null)throw refused();var s=authority.scope();leases.lockTenant(s.tenantId());var row=leases.find(s.tenantId(),s.sensorId(),leaseId).orElseThrow(SensorPollExecutionService::refused);
+  if(authority==null||leaseId==null)throw refused();var s=authority.scope();licensing.lockAuthority();leases.lockTenant(s.tenantId());var row=leases.find(s.tenantId(),s.sensorId(),leaseId).orElseThrow(SensorPollExecutionService::refused);
   var verified=authorize(authority,row.grantId(),leaseId,proof);Instant now=leases.now();Instant expiry=now.plusMillis(verified.bound().assignment().executionTimeoutMs());if(verified.bound().grant().windowEnd().isBefore(expiry))expiry=verified.bound().grant().windowEnd();
   // Renewal never shrinks or revives expired authority and never crosses its Core-issued slot.
   if(!row.authorizes(proof.ownerId(),proof.token(),now))throw refused();if(expiry.isBefore(row.expiresAt()))expiry=row.expiresAt();
@@ -77,7 +80,7 @@ public class SensorPollExecutionService {
   var canceled=row.withStatus("CANCELLED");leases.update(canceled);return canceled;
  }
  @Transactional("transactionManager") public SensorPollLeaseController.View view(ResolvedSensorAuthority authority,UUID leaseId,Proof proof){
-  if(authority==null||leaseId==null)throw refused();var scope=authority.scope();leases.lockTenant(scope.tenantId());var row=leases.find(scope.tenantId(),scope.sensorId(),leaseId).orElseThrow(SensorPollExecutionService::refused);
+  if(authority==null||leaseId==null)throw refused();var scope=authority.scope();licensing.lockAuthority();leases.lockTenant(scope.tenantId());var row=leases.find(scope.tenantId(),scope.sensorId(),leaseId).orElseThrow(SensorPollExecutionService::refused);
   var admitted=authorize(authority,row.grantId(),leaseId,proof);var grant=admitted.bound().grant();return new SensorPollLeaseController.View(row.leaseId(),row.grantId(),row.ownerId(),row.token(),row.fence(),row.slotDue(),row.expiresAt(),leases.now(),admitted.bound().assignment().assignmentId(),grant.assignmentGeneration(),admitted.bound().planChecksum(),row.tenantId(),row.sensorId(),row.entityId(),row.protocol(),grant.issuedAddress(),row.executionState(leases.now()));
  }
  @Transactional("transactionManager") public java.util.Map<String,Object> admissionStatus(UUID tenant,String sensor){
