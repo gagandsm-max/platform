@@ -324,7 +324,12 @@ func main() {
 	}
 
 	controlLoopDone := make(chan struct{})
-	go runControlReconcileLoop(ctx, controlReconciler, controlStatus, cfg.ControlReconcileInterval, logger, controlLoopDone)
+	storageObservation := storageObservationIteration(cfg.ProvisioningStorageResourceID, diskSpool, client, logger)
+    if storageObservation == nil {
+        logger.Info("Provisioning storage observation unavailable: no physical resource binding",
+            "event_code", "SENSOR_PROVISIONING_STORAGE_UNCONFIGURED")
+    }
+    go runControlReconcileLoop(ctx, controlReconciler, controlStatus, cfg.ControlReconcileInterval, logger, controlLoopDone, storageObservation)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -462,6 +467,7 @@ func runControlReconcileLoop(
 	interval time.Duration,
 	logger *slog.Logger,
 	done chan struct{},
+	iterationHooks ...func(context.Context),
 ) {
 	defer close(done)
 	if interval <= 0 {
@@ -471,7 +477,11 @@ func runControlReconcileLoop(
 		if ctx.Err() != nil {
 			return
 		}
-		res, err := rec.RunOnce(ctx)
+		for _, hook := range iterationHooks {
+            if hook != nil && ctx.Err() == nil { hook(ctx) }
+        }
+        if ctx.Err() != nil { return }
+        res, err := rec.RunOnce(ctx)
 		status.Observe(res, err)
 		if err != nil {
 			eventCode := controlReconcileEventCode(res, err)
