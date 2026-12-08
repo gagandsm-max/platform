@@ -72,6 +72,8 @@ type EndpointAutofill =
   | { readonly state: 'idle' }
   | { readonly state: 'loading'; readonly entityId: string }
   | { readonly state: 'filled'; readonly entityId: string; readonly address: string }
+  /** Primary ACTIVE address known from Core, but the form target was not overwritten (edit/reopen). */
+  | { readonly state: 'known'; readonly entityId: string; readonly address: string }
   | { readonly state: 'missing'; readonly entityId: string }
   | { readonly state: 'unavailable'; readonly entityId: string };
 
@@ -293,8 +295,11 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
                 issues: {},
               };
             });
+            setEndpointAutofill({ state: 'filled', entityId: id, address: target.address });
+          } else {
+            // Edit/reopen: keep the saved target; never claim it was "Filled from…".
+            setEndpointAutofill({ state: 'known', entityId: id, address: target.address });
           }
-          setEndpointAutofill({ state: 'filled', entityId: id, address: target.address });
           return;
         }
         setEndpointAutofill({ state: 'missing', entityId: id });
@@ -503,6 +508,9 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
     }
     if (endpointAutofill.state === 'filled') {
       return `Filled from the device’s primary ACTIVE management address (${endpointAutofill.address}). You can change it; Core still checks the exact primary when you save.`;
+    }
+    if (endpointAutofill.state === 'known') {
+      return `Primary ACTIVE management address is ${endpointAutofill.address}. Saved target was kept; Core still checks the exact primary when you save.`;
     }
     if (endpointAutofill.state === 'missing') {
       return 'No primary ACTIVE management address is recorded for this device (or the browser cannot read it yet). Leave the target blank or type it manually; Core still checks the exact primary when you save.';

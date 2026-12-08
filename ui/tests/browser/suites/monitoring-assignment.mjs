@@ -343,5 +343,19 @@ export default (h) => {
       assert.match(await evaluate('document.querySelector("[data-testid=recurring-target-hint]").textContent'), /cannot read|No primary ACTIVE/);
       await shot('ma12-endpoint-404');
     }],
+
+    ['[monitoring-endpoint-autofill] edit/reopen keeps saved target and does not claim Filled from', async () => {
+      await openTab();
+      await loadSensor('fixture-sensor-1');
+      await waitLoaded('fixture-sensor-1');
+      await rowButton('fixture-icmp-1', 'Edit');
+      await waitFor('document.querySelector("[data-testid=recurring-target-hint]")?.dataset?.endpointAutofill === "known"', 'edit shows known primary, not filled');
+      assert.equal(await evaluate('document.getElementById("recurring-field-target").value'), '192.0.2.10', 'saved target kept');
+      const hint = await evaluate('document.querySelector("[data-testid=recurring-target-hint]").textContent');
+      assert.match(hint, /Primary ACTIVE management address is 192\.0\.2\.10/);
+      assert.match(hint, /Saved target was kept/);
+      assert.doesNotMatch(hint, /Filled from/);
+      await shot('ma13-endpoint-edit-known');
+    }],
   ];
 };
