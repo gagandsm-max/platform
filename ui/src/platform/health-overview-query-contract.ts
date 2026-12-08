@@ -17,11 +17,42 @@ export type HealthQueryScope =
 
 const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
+/** Query keys that participate in H9 health scope (region_id is rejected, never written). */
+export const HEALTH_QUERY_SCOPE_PARAM_KEYS = ['site_id', 'group_id', 'service_id', 'region_id'] as const;
+
 function requireUuid(value: string, field: string): string {
   if (!UUID_RE.test(value)) {
     throw new Error(`${field} must be a canonical UUID`);
   }
   return value;
+}
+
+export function stripHealthQueryScopeParams(params: URLSearchParams): void {
+  for (const key of HEALTH_QUERY_SCOPE_PARAM_KEYS) {
+    params.delete(key);
+  }
+}
+
+/** Replace exclusive H9 scope params; preserves unrelated query keys (tabs, etc.). Never emits region_id. */
+export function applyHealthQueryScopeToSearchParams(
+  params: URLSearchParams,
+  scope: HealthQueryScope = { kind: 'tenant' },
+): void {
+  stripHealthQueryScopeParams(params);
+  appendHealthQueryScope(params, scope);
+}
+
+/** Build a pathname + search href for workspace navigation with an exclusive health scope. */
+export function pathnameWithHealthQueryScope(
+  pathname: string,
+  scope: HealthQueryScope = { kind: 'tenant' },
+  existingSearch: string = '',
+): string {
+  const raw = existingSearch.startsWith('?') ? existingSearch.slice(1) : existingSearch;
+  const params = new URLSearchParams(raw);
+  applyHealthQueryScopeToSearchParams(params, scope);
+  const query = params.toString();
+  return query ? `${pathname}?${query}` : pathname;
 }
 
 export function appendHealthQueryScope(params: URLSearchParams, scope: HealthQueryScope = { kind: 'tenant' }): void {

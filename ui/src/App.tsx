@@ -296,6 +296,8 @@ export const App: React.FC = () => {
             access={FOUNDATION_ACCESS}
             onNavigate={(workspace) => navigateTo(workspace.path)}
             monitoringSession={injectedSession ?? browserTransport}
+            locationSearch={currentSearch}
+            onNavigatePath={navigateTo}
           />
         ) : routeResolution.kind === 'primary' ? (
           <CategoryLanding

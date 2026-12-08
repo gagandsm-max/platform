@@ -1108,6 +1108,55 @@ kbd {
   padding: 0.4rem 0.55rem;
 }
 
+.health-overview__scope-control {
+  margin: 0 0 1rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  max-width: 36rem;
+}
+
+.health-overview__scope-site {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 0.88rem;
+  color: var(--text-muted);
+}
+
+.health-overview__scope-site select,
+.health-overview__scope-service input {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.4rem 0.55rem;
+}
+
+.health-overview__scope-hint,
+.health-overview__scope-error {
+  margin: 0;
+  font-size: 0.88rem;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.health-overview__scope-error {
+  color: var(--text);
+}
+
+.health-overview__scope-service form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  margin-top: 0.35rem;
+}
+
 .health-overview__table-scroll {
   min-width: 0;
   max-width: 100%;

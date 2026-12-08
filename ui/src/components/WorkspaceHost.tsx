@@ -24,6 +24,7 @@ import {
   type HealthOverviewBinding,
 } from '../platform/health-overview-binding';
 import { loadHealthOverviewBinding } from '../platform/health-overview-live-client';
+import { HealthOverviewScopeControl } from './health-overview/HealthOverviewScopeControl';
 import { parseHealthQueryScope } from '../platform/health-overview-query-contract';
 import { resolveHealthOverviewHostDataState } from '../platform/health-overview';
 import { loadAlertConsoleBinding } from '../platform/alert-console-live-client';
@@ -48,6 +49,9 @@ interface WorkspaceHostProps {
    * When absent, UI-010 keeps the sign-in placeholder and issues no inventory calls.
    */
   monitoringSession?: MonitoringSession | null;
+  /** Synced from App navigation so query scope changes reload without popstate. */
+  locationSearch?: string;
+  onNavigatePath?: (path: string) => void;
 }
 
 /**
@@ -67,6 +71,8 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
   onNavigate,
   dataState,
   monitoringSession = null,
+  locationSearch = '',
+  onNavigatePath,
 }) => {
   // Tab selection is indexed (not label-keyed) and remounted via key={workspace.id} from the parent.
   const [activeTabIndex, setActiveTabIndex] = useState(0);
@@ -127,11 +133,10 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     const domain = workspace.id === 'ui-009' ? 'network' as const : 'infra' as const;
     setHealthLoadState('loading');
     setLiveHealthBinding(null);
+    const search = locationSearch || (typeof window !== 'undefined' ? window.location.search : '');
     let scope;
     try {
-      scope = typeof window !== 'undefined'
-        ? parseHealthQueryScope(new URLSearchParams(window.location.search))
-        : { kind: 'tenant' as const };
+      scope = parseHealthQueryScope(new URLSearchParams(search.startsWith('?') ? search.slice(1) : search));
     } catch {
       // Invalid exclusive scope or region_id — fail closed without inventing tenant-wide aggregates.
       setLiveHealthBinding(null);
@@ -155,7 +160,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isHealthOverview, monitoringSession, workspace.id]);
+  }, [isHealthOverview, monitoringSession, workspace.id, locationSearch]);
 
   useEffect(() => {
     let cancelled = false;
@@ -351,6 +356,14 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
         data-data-state={resolvedDataState}
         data-capability={workspace.backendCapability}
       >
+        {isHealthOverview && monitoringSession && onNavigatePath ? (
+          <HealthOverviewScopeControl
+            session={monitoringSession}
+            pathname={workspace.path}
+            locationSearch={locationSearch}
+            onNavigatePath={onNavigatePath}
+          />
+        ) : null}
         {workspace.id === 'ui-009' ? (
           <NetworkHealthOverview
             workspace={workspace}

@@ -5,10 +5,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyHealthQueryScopeToSearchParams,
   healthGridPath,
   healthSummaryPath,
   parseHealthQueryScope,
+  pathnameWithHealthQueryScope,
   probeHealthQueryReadiness,
+  stripHealthQueryScopeParams,
 } from '../.test-dist/platform/health-overview-query-contract.js';
 
 const tenant = '018f0e0a-0000-7000-8000-0000000000a1';
@@ -55,6 +58,21 @@ test('unauthorized health probe does not fabricate aggregates', async () => {
     tenant,
   );
   assert.equal(readiness.status, 'unauthorized');
+});
+
+test('pathnameWithHealthQueryScope preserves unrelated params and never emits region_id', () => {
+  const href = pathnameWithHealthQueryScope(
+    '/network-health-overview',
+    { kind: 'site', siteId: SITE },
+    '?tab=Summary&site_id=old',
+  );
+  assert.equal(href, `/network-health-overview?tab=Summary&site_id=${SITE}`);
+  assert.doesNotMatch(href, /region_id/);
+
+  const params = new URLSearchParams('group_id=x&foo=1');
+  stripHealthQueryScopeParams(params);
+  applyHealthQueryScopeToSearchParams(params, { kind: 'tenant' });
+  assert.equal(params.toString(), 'foo=1');
 });
 
 test('parseHealthQueryScope is exclusive and rejects region_id', () => {

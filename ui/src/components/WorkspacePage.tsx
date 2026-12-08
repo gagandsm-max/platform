@@ -9,6 +9,8 @@ interface WorkspacePageProps {
   access: AccessContext;
   onNavigate: (workspace: WorkspaceDefinition) => void;
   monitoringSession?: MonitoringSession | null;
+  locationSearch?: string;
+  onNavigatePath?: (path: string) => void;
 }
 
 /** Thin route adapter; remount host on workspace id change to clear tab state. */
@@ -17,6 +19,8 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
   access,
   onNavigate,
   monitoringSession,
+  locationSearch = '',
+  onNavigatePath,
 }) => (
   <WorkspaceHost
     key={workspace.id}
@@ -24,5 +28,7 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
     access={access}
     onNavigate={onNavigate}
     monitoringSession={monitoringSession === undefined ? readMonitoringSession() : monitoringSession}
+    locationSearch={locationSearch}
+    onNavigatePath={onNavigatePath}
   />
 );
