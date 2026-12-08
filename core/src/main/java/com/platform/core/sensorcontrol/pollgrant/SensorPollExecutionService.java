@@ -81,7 +81,13 @@ public class SensorPollExecutionService {
   var admitted=authorize(authority,row.grantId(),leaseId,proof);var grant=admitted.bound().grant();return new SensorPollLeaseController.View(row.leaseId(),row.grantId(),row.ownerId(),row.token(),row.fence(),row.slotDue(),row.expiresAt(),leases.now(),admitted.bound().assignment().assignmentId(),grant.assignmentGeneration(),admitted.bound().planChecksum(),row.tenantId(),row.sensorId(),row.entityId(),row.protocol(),grant.issuedAddress(),row.executionState(leases.now()));
  }
  @Transactional("transactionManager") public java.util.Map<String,Object> admissionStatus(UUID tenant,String sensor){
-  leases.lockTenant(tenant);return java.util.Map.of("state","CORE_LEASE_REQUIRED","provider","POSTGRESQL","unexpiredLeaseRecords",leases.countActive(tenant,sensor),"unresolvedPriorExecutionCustody",leases.countUnconfirmed(tenant,sensor));
+  leases.lockTenant(tenant);
+  var observations=leases.recentObservations(tenant,sensor,101);
+  return java.util.Map.of("state","CORE_LEASE_REQUIRED","provider","POSTGRESQL",
+   "observedAt",leases.now(),"unexpiredLeaseRecords",leases.countActive(tenant,sensor),
+   "unresolvedPriorExecutionCustody",leases.countUnconfirmed(tenant,sensor),
+   "recentLeaseRecords",observations.stream().limit(100).toList(),"recentLeaseRecordsTruncated",observations.size()>100,
+   "executionOutcome","NOT_ESTABLISHED_BY_LEASE_RECORDS");
  }
  /** Matches existing Sensor FNV-1a length-prefixed phase v1, quantized to PG microseconds. */
  static Instant currentDue(RecurringAssignment a,Instant now){

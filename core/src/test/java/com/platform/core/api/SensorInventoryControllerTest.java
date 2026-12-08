@@ -21,4 +21,26 @@ class SensorInventoryControllerTest {
         assertThrows(DomainException.class,()->controller.list(UUID.randomUUID(),1,201));
         verifyNoInteractions(repository,tenants);
     }
+    @Test void detailExposesRoleCompatibilityWithoutClaimingInstalledRuntimeCapability() {
+        var repository=mock(SensorControlRepository.class);var tenants=mock(TenantService.class);
+        var tenant=UUID.randomUUID();var now=java.time.Instant.parse("2026-12-08T00:00:00Z");
+        when(repository.findPrincipalByTenantAndId(tenant,"sensor-1")).thenReturn(Optional.of(
+            new SensorPrincipal("sensor-1",tenant,null,SensorRole.NETWORK,SensorLifecycleStatus.ACTIVE,false,now,now)));
+        var result=new SensorInventoryController(repository,tenants).get(tenant,"sensor-1");
+        assertEquals("NOT_REPORTED",result.capabilityState());assertFalse(result.executionCapabilityVerified());
+        assertTrue(result.roleCapabilities().containsAll(List.of("SNMP","ICMP","DISCOVERY")));
+        assertFalse(result.roleCapabilities().contains("WINRM"));
+        verify(repository).findPrincipalByTenantAndId(tenant,"sensor-1");verifyNoMoreInteractions(repository);
+    }
+    @Test void detailNeverFallsBackToGlobalSensorLookup() {
+        var repository=mock(SensorControlRepository.class);var tenants=mock(TenantService.class);var tenant=UUID.randomUUID();
+        when(repository.findPrincipalByTenantAndId(tenant,"foreign")).thenReturn(Optional.empty());
+        assertThrows(DomainException.class,()->new SensorInventoryController(repository,tenants).get(tenant,"foreign"));
+        verify(repository).findPrincipalByTenantAndId(tenant,"foreign");verifyNoMoreInteractions(repository);
+    }
+    @Test void malformedSensorDetailFailsBeforeDatabaseAccess() {
+        var repository=mock(SensorControlRepository.class);var tenants=mock(TenantService.class);
+        assertThrows(DomainException.class,()->new SensorInventoryController(repository,tenants).get(UUID.randomUUID(),"../sensor"));
+        verifyNoInteractions(repository,tenants);
+    }
 }

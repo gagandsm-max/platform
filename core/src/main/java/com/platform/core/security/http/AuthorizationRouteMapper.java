@@ -107,7 +107,7 @@ public class AuthorizationRouteMapper {
                 || JOURNEY_ONBOARDING_DECIDE.matcher(remainder).matches() && isPost) {
             return PlatformPermissions.ONBOARDING_REVIEW;
         }
-        if (remainder.equals("/sensors")) return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ : null;
+        if (remainder.matches("/sensors(?:/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127})?")) return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ : null;
         if (remainder.matches("/sensors/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/recurring-assignments/execution-admission")) return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ : null;
         if (JOURNEY_RECURRING.matcher(remainder).matches()) {
             return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ
@@ -230,6 +230,9 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
+        if (remainder.equals("/operational-intelligence/status")) return isGet ? PlatformPermissions.HEALTH_READ : null;
+        if (remainder.equals("/operational-intelligence:run")) return isPost ? PlatformPermissions.POLICY_MANAGE : null;
+        if (remainder.matches("/report-runs/"+profileUuid+"/artifact:revoke")) return isPost ? PlatformPermissions.REPORTS_MANAGE : null;
         if (remainder.equals("/alerts") || remainder.startsWith("/alerts/") || remainder.equals("/alerts:bulk-action")) {
             if (isGet) {
                 return PlatformPermissions.ALERTS_READ;
