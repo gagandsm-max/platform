@@ -67,6 +67,7 @@ public final class BrowserApiPaths {
         return ME.matcher(path).matches()
                 || TENANT.matcher(path).matches()
                 || ENTITY.matcher(path).matches()
+                || path.matches("^/api/v1/tenants/"+UUID+"/entities/"+UUID+"/management-endpoints(?:/primary)?$")
                 || HEALTH_QUERY.matcher(path).matches()
                 || ALERTS.matcher(path).matches()
                 || DISCOVERY.matcher(path).matches()
