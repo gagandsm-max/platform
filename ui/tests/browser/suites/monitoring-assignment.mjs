@@ -45,7 +45,7 @@ export default (h) => {
       await openTab();
       await waitFor('document.querySelector("[data-testid=recurring-sensor-inventory-ready]")', 'sensor inventory ready');
       assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sensor-results]") !== null'), true, 'authorized Sensor inventory is listed');
-      assert.match(await evaluate('document.querySelector("[data-testid=recurring-sensor-inventory-ready]").textContent'), /ACTIVE Sensor|authorized inventory|62e93ac/);
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-sensor-inventory-ready]").textContent'), /ACTIVE Sensor|authorized inventory|Role capabilities|enrolled compatibility/);
       assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sensor-pick-fixture-sensor-1]") !== null'), true);
       await waitFor(`[...document.querySelectorAll("${PANEL} button")].some((b) => b.textContent === "fixture-sensor-2")`, 'credential-profile suggestions');
       const hint = await evaluate('document.getElementById("recurring-suggestions-hint").textContent');
@@ -175,6 +175,39 @@ export default (h) => {
       assert.equal(await evaluate('document.getElementById("recurring-field-credentialProfileRef").options.length'), 1);
       assert.match(await evaluate('document.getElementById("recurring-field-credentialProfileRef").getAttribute("aria-describedby")'), /recurring-credential-none/);
       await shot('ma04-snmp-no-eligible-profile');
+    }],
+
+    ['[monitoring-assignment] INFRASTRUCTURE Sensor warns when ICMP/SNMP is outside enrolled capabilities', async () => {
+      await openTab();
+      await clickText('[data-testid=recurring-sensor-pick-fixture-sensor-2]', 'fixture-sensor-2');
+      await waitLoaded('fixture-sensor-2');
+      await waitFor('document.querySelector("[data-testid=recurring-sensor-compat]")', 'compat summary');
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-sensor-compat]").textContent'), /SSH|WINRM|INFRA/);
+      assert.doesNotMatch(await evaluate('document.querySelector("[data-testid=recurring-sensor-compat]").textContent'), /\bICMP\b|\bSNMP\b/);
+      await clickText(`${PANEL} button`, 'Add ICMP assignment');
+      await waitFor('document.querySelector("[data-testid=recurring-protocol-compat]")', 'ICMP protocol mismatch');
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-protocol-compat]").textContent'), /do not include ICMP/);
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-protocol-compat]").textContent'), /ERR_RECURRING_PROTOCOL_NOT_ALLOWED/);
+      assert.equal(await evaluate('document.getElementById("recurring-field-protocol").getAttribute("aria-describedby")'), 'recurring-protocol-compat');
+      await pressKey('Escape', 27);
+      await waitFor('!document.querySelector("[data-testid=recurring-form]")', 'ICMP form closed');
+      await clickText(`${PANEL} button`, 'Add SNMP assignment');
+      await waitFor('document.querySelector("[data-testid=recurring-protocol-compat]")', 'SNMP protocol mismatch');
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-protocol-compat]").textContent'), /do not include SNMP/);
+      await shot('ma04b-protocol-compat-false');
+    }],
+
+    ['[monitoring-assignment] typed Sensor ID uses getSensor when inventory is empty for protocol-compat', async () => {
+      await openTab({ mode: 'ma-sensors-empty' });
+      await waitFor('document.querySelector("[data-testid=recurring-sensor-inventory-empty]")', 'empty inventory');
+      assert.equal(await evaluate('document.querySelector("[data-testid=recurring-sensor-results]")'), null);
+      await loadSensor('fixture-sensor-2');
+      await waitLoaded('fixture-sensor-2');
+      await waitFor('document.querySelector("[data-testid=recurring-sensor-compat]")', 'detail-driven compat');
+      await clickText(`${PANEL} button`, 'Add ICMP assignment');
+      await waitFor('document.querySelector("[data-testid=recurring-protocol-compat]")', 'typed-ID protocol mismatch');
+      assert.match(await evaluate('document.querySelector("[data-testid=recurring-protocol-compat]").textContent'), /do not include ICMP/);
+      await shot('ma04c-typed-getsensor-protocol-compat');
     }],
 
     ['[monitoring-assignment] a generation conflict saves nothing, reloads and keeps unsaved edits for re-apply', async () => {
