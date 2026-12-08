@@ -543,7 +543,7 @@ public class ClickHouseMetricObservationReader {
         }
     }
 
-    static HttpResponse.BodyHandler<String> boundedStringHandler(int maxBytes) {
+    public static HttpResponse.BodyHandler<String> boundedStringHandler(int maxBytes) {
         return responseInfo -> new BoundedStringSubscriber(maxBytes);
     }
 
