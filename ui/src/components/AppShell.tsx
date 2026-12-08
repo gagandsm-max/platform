@@ -275,6 +275,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                         type="button"
                         key={destination.id}
                         className={`nav-link ${isActive ? 'nav-link--active' : ''}`}
+                        data-primary-nav-id={destination.id}
                         aria-current={isActive ? 'page' : undefined}
                         onClick={() => onNavigatePrimary(destination)}
                       >

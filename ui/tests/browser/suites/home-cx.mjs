@@ -104,6 +104,22 @@ export default (h) => {
       await waitFor('document.getElementById("provisioning-tab-credentials")?.getAttribute("aria-selected") === "true"', 'credentials tab selected');
     }],
 
+    ['[home-cx] Same-pathname search clear re-syncs provisioning tab to review', async () => {
+      // provisioning is sidebar:false; SF1 is same-pathname query mutation while the workflow stays mounted.
+      await open({ ...FIXTURE, route: '/' });
+      await waitFor('document.querySelector("[data-testid=home-journey-monitoring-configuration]")', 'monitoring CTA');
+      await clickText('[data-testid=home-journey-monitoring-configuration]', 'Open monitoring configuration');
+      await waitFor('document.getElementById("provisioning-tab-recurring")?.getAttribute("aria-selected") === "true"', 'recurring selected');
+      await evaluate(`(() => {
+        history.pushState({}, '', '/provisioning');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        return location.search;
+      })()`);
+      await waitFor('location.pathname === "/provisioning" && location.search === ""', 'tab query cleared');
+      await waitFor('document.getElementById("provisioning-tab-review")?.getAttribute("aria-selected") === "true"', 'review selected after search clear');
+      assert.equal(await evaluate('document.getElementById("provisioning-tab-recurring")?.getAttribute("aria-selected")'), 'false');
+    }],
+
     ['[home-cx] Alert console and false-alert journey CTAs reach existing workspace paths', async () => {
       await open({ ...FIXTURE, route: '/' });
       await waitFor('document.querySelector("[data-testid=home-journey-alert-console]")', 'alert CTA');

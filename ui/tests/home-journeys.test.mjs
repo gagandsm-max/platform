@@ -9,6 +9,8 @@ import test from 'node:test';
 import {
   HOME_JOURNEY_SPECS,
   categoryLandingSupportsReports,
+  normalizeJourneySearch,
+  provisioningTabFromSearch,
   resolveHomeJourneys,
 } from '../.test-dist/platform/home-journeys.js';
 import { PRIMARY_NAV_DESTINATIONS } from '../.test-dist/platform/primary-navigation.js';
@@ -76,4 +78,14 @@ test('HomeOverview surfaces the resolved journeys nav, not only status cards', (
   assert.match(homeOverviewSource, /aria-labelledby="home-journeys-title"/);
   assert.match(homeOverviewSource, /Continue into/);
   assert.match(homeOverviewSource, /Estate status/);
+});
+
+test('provisioningTabFromSearch allowlists tabs and defaults unknown values', () => {
+  assert.equal(provisioningTabFromSearch('?tab=recurring'), 'recurring');
+  assert.equal(provisioningTabFromSearch('?tab=credentials'), 'credentials');
+  assert.equal(provisioningTabFromSearch(''), null);
+  assert.equal(provisioningTabFromSearch('?tab=evil'), null);
+  assert.equal(normalizeJourneySearch('?tab=recurring'), '?tab=recurring');
+  assert.throws(() => normalizeJourneySearch('tab=recurring'));
+  assert.throws(() => normalizeJourneySearch('?tab=recurring#x'));
 });

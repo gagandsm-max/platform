@@ -97,6 +97,7 @@ const applyTheme = (mode: ThemeMode): (() => void) => {
 
 export const App: React.FC = () => {
   const [currentPath, setCurrentPath] = useState(window.location.pathname || '/');
+  const [currentSearch, setCurrentSearch] = useState(window.location.search || '');
   const [theme, setTheme] = useState<ThemeMode>(readThemePreference);
   const [density, setDensity] = useState<DensityMode>(readDensityPreference);
   const [browserSession, setBrowserSession] = useState<BrowserSessionState>({ status: 'unavailable' });
@@ -187,7 +188,10 @@ export const App: React.FC = () => {
       : undefined;
 
   useEffect(() => {
-    const onPopState = () => setCurrentPath(window.location.pathname || '/');
+    const onPopState = () => {
+      setCurrentPath(window.location.pathname || '/');
+      setCurrentSearch(window.location.search || '');
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -220,12 +224,14 @@ export const App: React.FC = () => {
   const navigateTo = (path: string) => {
     const url = new URL(path, window.location.origin);
     const nextPath = url.pathname || '/';
-    const href = `${nextPath}${url.search}${url.hash}`;
+    const nextSearch = url.search || '';
+    const href = `${nextPath}${nextSearch}${url.hash}`;
     const currentHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (href !== currentHref) {
       window.history.pushState({}, '', href);
     }
     setCurrentPath(nextPath);
+    setCurrentSearch(nextSearch);
   };
 
   const fallbackAction = fallbackPrimary
@@ -287,6 +293,8 @@ export const App: React.FC = () => {
             onNavigateWorkspace={(workspace) => navigateTo(workspace.path)}
             onNavigatePrimary={(destination) => navigateTo(destination.path)}
             onNavigatePath={navigateTo}
+            locationSearch={currentSearch}
+            onLocationSearchChange={setCurrentSearch}
             studioChildren={
               routeResolution.destination.id === 'studios' ? studioChildren : []
             }

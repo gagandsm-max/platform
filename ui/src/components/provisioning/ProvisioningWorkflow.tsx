@@ -20,14 +20,22 @@ const initialTab = (): TabId => provisioningTabFromSearch(window.location.search
 
 interface ProvisioningWorkflowProps {
   session: MonitoringSession;
+  /** App-owned `location.search` so same-pathname query navigations re-sync the tab. */
+  locationSearch?: string;
+  onLocationSearchChange?: (search: string) => void;
 }
 
-export const ProvisioningWorkflow: React.FC<ProvisioningWorkflowProps> = ({ session }) => {
+export const ProvisioningWorkflow: React.FC<ProvisioningWorkflowProps> = ({
+  session,
+  locationSearch,
+  onLocationSearchChange,
+}) => {
   const [tenant, setTenant] = useState<{ loading: boolean; tenantId: string | null; count: number }>({ loading: true, tenantId: null, count: 0 });
   const [tenantKey, setTenantKey] = useState(0);
   const [active, setActive] = useState<TabId>(initialTab);
   const [visited, setVisited] = useState<ReadonlySet<TabId>>(() => new Set<TabId>([initialTab()]));
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
+  const searchSignal = locationSearch ?? window.location.search;
 
   useEffect(() => {
     let cancelled = false;
@@ -41,14 +49,10 @@ export const ProvisioningWorkflow: React.FC<ProvisioningWorkflowProps> = ({ sess
   }, [session, tenantKey]);
 
   useEffect(() => {
-    const onPop = () => {
-      const tab = provisioningTabFromSearch(window.location.search) ?? 'review';
-      setActive(tab);
-      setVisited((current) => (current.has(tab) ? current : new Set([...current, tab])));
-    };
-    window.addEventListener('popstate', onPop);
-    return () => window.removeEventListener('popstate', onPop);
-  }, []);
+    const tab = provisioningTabFromSearch(searchSignal) ?? 'review';
+    setActive(tab);
+    setVisited((current) => (current.has(tab) ? current : new Set([...current, tab])));
+  }, [searchSignal]);
 
   const selectTab = (id: TabId, focus: boolean) => {
     setActive(id);
@@ -56,10 +60,12 @@ export const ProvisioningWorkflow: React.FC<ProvisioningWorkflowProps> = ({ sess
     const url = new URL(window.location.href);
     if (id === 'review') url.searchParams.delete('tab');
     else url.searchParams.set('tab', id);
-    const href = `${url.pathname}${url.search}${url.hash}`;
+    const nextSearch = url.search || '';
+    const href = `${url.pathname}${nextSearch}${url.hash}`;
     if (href !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
       window.history.replaceState(window.history.state, '', href);
     }
+    onLocationSearchChange?.(nextSearch);
     if (focus) tabRefs.current[id]?.focus();
   };
 

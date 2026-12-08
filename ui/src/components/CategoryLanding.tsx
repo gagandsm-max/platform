@@ -19,6 +19,9 @@ interface CategoryLandingProps {
   onNavigateWorkspace: (workspace: WorkspaceDefinition) => void;
   onNavigatePrimary: (destination: PrimaryNavDestination) => void;
   onNavigatePath?: (path: string) => void;
+  /** Current `location.search` from App so same-pathname query changes remount/sync tabs. */
+  locationSearch?: string;
+  onLocationSearchChange?: (search: string) => void;
   studioChildren?: readonly PrimaryNavDestination[];
   /**
    * Authenticated transport for Inventory entity binding.
@@ -39,6 +42,8 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   onNavigateWorkspace,
   onNavigatePrimary,
   onNavigatePath,
+  locationSearch = '',
+  onLocationSearchChange,
   studioChildren = [],
   monitoringSession = null,
 }) => {
@@ -146,7 +151,11 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
             onNavigatePath={onNavigatePath}
           />
         ) : provisioningSession ? (
-          <ProvisioningWorkflow session={provisioningSession} />
+          <ProvisioningWorkflow
+            session={provisioningSession}
+            locationSearch={locationSearch}
+            onLocationSearchChange={onLocationSearchChange}
+          />
         ) : reportsSession ? (
           <ReportingWorkflow session={reportsSession} />
         ) : (
