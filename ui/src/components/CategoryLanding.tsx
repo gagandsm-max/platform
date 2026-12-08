@@ -53,6 +53,8 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   const needsSignIn = sessionBound && monitoringSession == null;
   const capabilityPending = destination.backendCapability === 'PENDING_BACKEND'
     && homeSession == null && workflowSession == null && !needsSignIn;
+  const boundSession = homeSession ?? inventorySession ?? workflowSession;
+  const fixtureBound = boundSession?.evidenceClass === 'CONTROLLED_FIXTURE';
 
   return (
     <div
@@ -71,14 +73,14 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
         </div>
         <div className="workspace-header__badges">
           <span
-            className={capabilityPending || needsSignIn || workflowSession ? 'status-pill status-pill--pending' : 'status-pill status-pill--ready'}
+            className={capabilityPending || needsSignIn || workflowSession || fixtureBound ? 'status-pill status-pill--pending' : 'status-pill status-pill--ready'}
             data-capability={destination.backendCapability}
           >
             {needsSignIn
               ? 'Sign-in required'
               : capabilityPending
                 ? 'Not available in this release'
-                : workflowSession?.evidenceClass === 'CONTROLLED_FIXTURE'
+                : fixtureBound
                   ? 'Fixture — not live'
                   : workflowSession
                   ? 'Partially available'
