@@ -240,7 +240,7 @@ export const AlertPolicyForm: React.FC<AlertPolicyFormProps> = ({ session, tenan
           <div className="provisioning__inline-fields">
             <div className="provisioning__field">
               <label htmlFor={id('scopeKind')}>Scope</label>
-              <select value={draft.scopeKind} {...a11y('scopeKind', true)} onChange={(e) => update({ scopeKind: e.target.value, scopeId: e.target.value === 'TENANT' ? '' : draft.scopeId })}>
+              <select value={draft.scopeKind} {...a11y('scopeKind', true)} onChange={(e) => update({ scopeKind: e.target.value, scopeId: '' })}>
                 {SCOPE_KINDS.map((k) => <option key={k} value={k}>{scopeKindLabel(k)}</option>)}
               </select>
               {error('scopeKind')}

@@ -170,13 +170,18 @@ export default (h) => {
     }],
 
     ['[home-cx] Operational intelligence journey deep-links /reports?tab=pipeline', async () => {
-      await open({ ...FIXTURE, route: '/' });
+      // Reporting + OI fixtures required so the workflow tabs mount (bare FIXTURE conceals report-definitions).
+      await open({
+        shims: 'fixture-data,fixture-reporting,fixture-oi-status,fixture-session',
+        route: '/',
+      });
       await waitFor('document.querySelector("[data-testid=home-journey-operational-intelligence]")', 'OI CTA');
       await clickText('[data-testid=home-journey-operational-intelligence]', 'Open pipeline status');
       await waitFor('location.pathname === "/reports"', 'reports path');
       await waitFor('location.search.includes("tab=pipeline")', 'pipeline query');
+      await waitFor('document.querySelector("[data-testid=reporting-workflow]")', 'reporting workflow');
       await waitFor('document.querySelector("#reporting-tab-pipeline[aria-selected=\\"true\\"]")', 'pipeline tab selected');
-      await waitFor('document.querySelector("[data-testid=oi-status-panel], [data-testid=oi-status-unavailable], [data-testid=reporting-unavailable]")', 'OI or reporting surface');
+      await waitFor('document.querySelector("[data-testid=oi-status-panel], [data-testid=oi-status-unavailable]")', 'OI surface');
       await shot('home-cx-03b-oi-pipeline');
     }],
 
