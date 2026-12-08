@@ -51,6 +51,7 @@ ALLOWED_OWNER_FILES = {
     "cleanup-result.json",
     "lease-released.json",
     "command-ledger.json",
+    "runtime-journal.jsonl",
     "prior-custody-metadata.txt",
     "custody-hold.json",
     "preflight-refused.json",
@@ -64,6 +65,7 @@ ALLOWED_OWNER_FILES = {
     "workload.stderr",
 }
 ALLOWED_OWNER_PREFIXES = ("initial-", "cleanup-")
+EXCLUDED_OWNER_FILES = {"cleanup-mount-inventory.stdout"}
 ALLOWED_RUN_DIR_FILES = {
     "source-head.txt",
     "source-status.txt",
@@ -74,6 +76,7 @@ ALLOWED_RUN_DIR_FILES = {
     "identity-profile.txt",
     "workload-processes.log",
     "cleanup.log",
+    "stack.log",
     "remaining-containers.txt",
     "remaining-volumes.txt",
     "remaining-networks.txt",
@@ -255,19 +258,19 @@ def stage_kafka_observer(
     assert isinstance(extract_info, dict) and isinstance(compile_info, dict)
 
     old_handlers = {}
-    if threading_main := True:
-        try:
-            def _handle_signal(signum, _frame):
-                raise RuntimeError(f"Observer staging interrupted by signal {signum}")
-            for sig in (signal.SIGTERM, signal.SIGINT):
-                old_handlers[sig] = signal.getsignal(sig)
-                signal.signal(sig, _handle_signal)
-        except ValueError:
-            old_handlers = {}
+    try:
+        def _handle_signal(signum, _frame):
+            raise RuntimeError(f"Observer staging interrupted by signal {signum}")
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            old_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _handle_signal)
+    except ValueError:
+        old_handlers = {}
 
     manifest: dict | None = None
     try:
         t1 = _remaining_step_timeout(deadline_monotonic, work_cutoff_epoch, 300)
+        extract_info["created"] = True
         proc = runner(
             [
                 "docker", "create",
@@ -282,8 +285,8 @@ def stage_kafka_observer(
         )
         extract_info["create_rc"] = int(proc.returncode)
         if proc.returncode != 0:
+            extract_info["created"] = False
             raise RuntimeError(f"Helper container create failed ({extract_cid}) rc={proc.returncode}")
-        extract_info["created"] = True
 
         t2 = _remaining_step_timeout(deadline_monotonic, work_cutoff_epoch, 120)
         cp_proc = runner(
@@ -334,7 +337,17 @@ def stage_kafka_observer(
                     rm_proc = runner(["docker", "rm", "-f", cid], check=False, timeout=30)
                     info["rm_rc"] = int(rm_proc.returncode)
                     if rm_proc.returncode != 0:
-                        cleanup_ok = False
+                        # If create/run was interrupted before daemon created the container, verify absence explicitly.
+                        ps_proc = runner(
+                            ["docker", "ps", "-aq", "--filter", f"name=^/?{cid}$"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            timeout=15,
+                        )
+                        still_exists = (ps_proc.returncode != 0) or bool((ps_proc.stdout or "").strip())
+                        if info.get("create_rc") == 0 or info.get("run_rc") == 0 or still_exists:
+                            cleanup_ok = False
                 except BaseException as rm_exc:
                     info["rm_rc"] = -1
                     info["rm_error"] = f"{type(rm_exc).__name__}: {rm_exc}"
@@ -391,7 +404,7 @@ def prepare_campaign(
     command_timeout: int = 2700,
     session_timeout: int = 3300,
     cleanup_timeout: int = 300,
-    term_grace: int = 5,
+    term_grace: int = 10,
 ) -> dict[str, Path | dict]:
     """Create disposable campaign config, lockfile, and empty owner evidence dir outside workspace."""
     repo_resolved = repo_root.resolve(strict=True)
@@ -449,7 +462,7 @@ def check_project_residuals(project: str, runner=subprocess.run) -> list[str]:
     checks = [
         ("containers-compose", ["docker", "ps", "-a", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.ID}} {{.Names}} {{.Status}}"]),
         ("containers-helper-label", ["docker", "ps", "-a", "--filter", f"label=amrudai.rt03.project={project}", "--format", "{{.ID}} {{.Names}} {{.Status}}"]),
-        ("containers-name", ["docker", "ps", "-a", "--filter", f"name=^{project}-", "--format", "{{.ID}} {{.Names}} {{.Status}}"]),
+        ("containers-name", ["docker", "ps", "-a", "--filter", f"name=^/?{project}-", "--format", "{{.ID}} {{.Names}} {{.Status}}"]),
         ("networks-compose", ["docker", "network", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"]),
         ("networks-name", ["docker", "network", "ls", "--filter", f"name=^{project}-", "--format", "{{.Name}}"]),
         ("volumes-compose", ["docker", "volume", "ls", "--filter", f"label=com.docker.compose.project={project}", "--format", "{{.Name}}"]),
@@ -476,9 +489,13 @@ def check_project_residuals(project: str, runner=subprocess.run) -> list[str]:
 
 def _redact_text(text: str) -> str:
     redacted = SECRET_VALUE_RE.sub("[REDACTED]", text)
-    if len(redacted.encode("utf-8")) > MAX_EVIDENCE_FILE_BYTES:
-        encoded = redacted.encode("utf-8")[:MAX_EVIDENCE_FILE_BYTES]
-        redacted = encoded.decode("utf-8", errors="ignore") + "\n...[TRUNCATED_BOUNDED_RETENTION]\n"
+    encoded = redacted.encode("utf-8")
+    if len(encoded) > MAX_EVIDENCE_FILE_BYTES:
+        head_budget = 64 * 1024
+        tail_budget = MAX_EVIDENCE_FILE_BYTES - head_budget - 64
+        head = encoded[:head_budget].decode("utf-8", errors="ignore")
+        tail = encoded[-tail_budget:].decode("utf-8", errors="ignore")
+        redacted = f"{head}\n...[TRUNCATED_BOUNDED_RETENTION]...\n{tail}"
     return redacted
 
 
@@ -553,7 +570,7 @@ def export_non_secret_evidence(
 
     if owner_evidence and owner_evidence.is_dir():
         for p in sorted(owner_evidence.iterdir()):
-            if not p.is_file():
+            if not p.is_file() or p.name in EXCLUDED_OWNER_FILES:
                 continue
             if p.name in ALLOWED_OWNER_FILES or p.name.startswith(ALLOWED_OWNER_PREFIXES):
                 rel = Path("runtime-owner") / p.name

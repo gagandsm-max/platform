@@ -109,6 +109,8 @@ class HostedRt03ContractTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0)
                 if cmd[:3] == ["docker", "rm", "-f"] and f"{project}-helper-kafka-jar" in cmd:
                     return subprocess.CompletedProcess(cmd, 1)
+                if cmd[:3] == ["docker", "ps", "-aq"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"abc {project}-helper-kafka-jar\n", stderr="")
                 return subprocess.CompletedProcess(cmd, 0)
 
             with self.assertRaises(RuntimeError):
@@ -187,6 +189,8 @@ class HostedRt03ContractTests(unittest.TestCase):
                     owner_ev = work_dir / "runtime-owner-evidence"
                     (owner_ev / "cleanup-result.json").write_text('{"cleanup_verified": true}\n', encoding="utf-8")
                     (owner_ev / "command-ledger.json").write_text('[{"label":"stage-kafka-observer","exit":0}]\n', encoding="utf-8")
+                    (owner_ev / "runtime-journal.jsonl").write_text('{"event":"RUNTIME_READY"}\n', encoding="utf-8")
+                    (owner_ev / "cleanup-mount-inventory.stdout").write_text('[{"Config":{"Env":["DB_PASSWORD=raw"]}}]\n', encoding="utf-8")
                     run_dir = work_dir / "e2e-run"
                     (run_dir / "evidence" / "pki").mkdir(parents=True)
                     (run_dir / "evidence" / "pki" / "ca.key").write_text("SECRET_KEY", encoding="utf-8")
@@ -221,6 +225,8 @@ class HostedRt03ContractTests(unittest.TestCase):
             self.assertEqual([x.get("label") or x.get("action") for x in stdin_lines], ["stage-kafka-observer", "workload", "release"])
 
             self.assertFalse((export_dir / "e2e-run" / "evidence" / "pki" / "ca.key").exists())
+            self.assertFalse((export_dir / "runtime-owner" / "cleanup-mount-inventory.stdout").exists())
+            self.assertTrue((export_dir / "runtime-owner" / "runtime-journal.jsonl").is_file())
             results = (export_dir / "e2e-run" / "evidence" / "results.txt").read_text(encoding="utf-8")
             self.assertNotIn("secret_tok", results)
             self.assertIn("[REDACTED]", results)
