@@ -45,6 +45,7 @@ export default (h) => {
       assert.match(body, /Controlled fixture|not live/i);
       assert.match(body, /Discover and onboard/);
       assert.match(body, /Configure recurring monitoring/);
+      assert.match(body, /Credential profiles/);
       assert.match(body, /Device inventory/);
       assert.match(body, /Alert console/);
       assert.match(body, /False-alert policies/);
@@ -55,6 +56,7 @@ export default (h) => {
       assert.deepEqual(ids, [
         'discovery-onboarding',
         'monitoring-configuration',
+        'credential-profiles',
         'device-inventory',
         'alert-console',
         'false-alert-policies',
@@ -86,6 +88,20 @@ export default (h) => {
       await clickText('[data-testid=home-journey-discovery-onboarding]', 'Open provisioning');
       await waitFor('location.pathname === "/provisioning"', 'provisioning route');
       await waitFor('document.querySelector("[data-primary-nav-id=provisioning]")', 'provisioning landing');
+    }],
+
+    ['[home-cx] Monitoring and credentials journeys open the matching provisioning tabs', async () => {
+      await open({ ...FIXTURE, route: '/' });
+      await waitFor('document.querySelector("[data-testid=home-journey-monitoring-configuration]")', 'monitoring CTA');
+      await clickText('[data-testid=home-journey-monitoring-configuration]', 'Open monitoring configuration');
+      await waitFor('location.pathname === "/provisioning" && location.search.includes("tab=recurring")', 'recurring deep link');
+      await waitFor('document.getElementById("provisioning-tab-recurring")?.getAttribute("aria-selected") === "true"', 'recurring tab selected');
+
+      await open({ ...FIXTURE, route: '/' });
+      await waitFor('document.querySelector("[data-testid=home-journey-credential-profiles]")', 'credentials CTA');
+      await clickText('[data-testid=home-journey-credential-profiles]', 'Open credential profiles');
+      await waitFor('location.pathname === "/provisioning" && location.search.includes("tab=credentials")', 'credentials deep link');
+      await waitFor('document.getElementById("provisioning-tab-credentials")?.getAttribute("aria-selected") === "true"', 'credentials tab selected');
     }],
 
     ['[home-cx] Alert console and false-alert journey CTAs reach existing workspace paths', async () => {

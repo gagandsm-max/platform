@@ -18,6 +18,7 @@ interface CategoryLandingProps {
   access: AccessContext;
   onNavigateWorkspace: (workspace: WorkspaceDefinition) => void;
   onNavigatePrimary: (destination: PrimaryNavDestination) => void;
+  onNavigatePath?: (path: string) => void;
   studioChildren?: readonly PrimaryNavDestination[];
   /**
    * Authenticated transport for Inventory entity binding.
@@ -37,6 +38,7 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   access,
   onNavigateWorkspace,
   onNavigatePrimary,
+  onNavigatePath,
   studioChildren = [],
   monitoringSession = null,
 }) => {
@@ -141,6 +143,7 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
             session={homeSession}
             onNavigateWorkspace={onNavigateWorkspace}
             onNavigatePrimary={onNavigatePrimary}
+            onNavigatePath={onNavigatePath}
           />
         ) : provisioningSession ? (
           <ProvisioningWorkflow session={provisioningSession} />

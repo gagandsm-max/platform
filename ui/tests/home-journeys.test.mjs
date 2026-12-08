@@ -19,28 +19,26 @@ const homeOverviewSource = readFileSync(join(here, '../src/components/home/HomeO
 
 test('home journeys resolve only existing primary-nav and workspace targets', () => {
   const journeys = resolveHomeJourneys();
-  assert.equal(journeys.length, 8);
+  assert.equal(journeys.length, 9);
   for (const journey of journeys) {
     if (journey.targetKind === 'primary') {
-      assert.ok(
-        PRIMARY_NAV_DESTINATIONS.some((destination) => destination.id === journey.targetId),
-        `unknown primary ${journey.targetId}`,
-      );
-      assert.equal(journey.path, PRIMARY_NAV_DESTINATIONS.find((d) => d.id === journey.targetId).path);
+      const destination = PRIMARY_NAV_DESTINATIONS.find((d) => d.id === journey.targetId);
+      assert.ok(destination, `unknown primary ${journey.targetId}`);
+      assert.ok(journey.path === destination.path || journey.path.startsWith(`${destination.path}?`));
     } else {
-      assert.ok(
-        WORKSPACES.some((workspace) => workspace.id === journey.targetId),
-        `unknown workspace ${journey.targetId}`,
-      );
-      assert.equal(journey.path, WORKSPACES.find((w) => w.id === journey.targetId).path);
+      const workspace = WORKSPACES.find((w) => w.id === journey.targetId);
+      assert.ok(workspace, `unknown workspace ${journey.targetId}`);
+      assert.ok(journey.path === workspace.path || journey.path.startsWith(`${workspace.path}?`));
     }
   }
 });
 
-test('home journeys cover discovery, monitoring, inventory, alerts, health and reports when supported', () => {
+test('home journeys cover discovery, monitoring, credentials, inventory, alerts, health and reports when supported', () => {
   const byId = Object.fromEntries(resolveHomeJourneys().map((journey) => [journey.id, journey]));
   assert.equal(byId['discovery-onboarding']?.targetId, 'provisioning');
   assert.equal(byId['monitoring-configuration']?.targetId, 'provisioning');
+  assert.equal(byId['monitoring-configuration']?.path, '/provisioning?tab=recurring');
+  assert.equal(byId['credential-profiles']?.path, '/provisioning?tab=credentials');
   assert.equal(byId['device-inventory']?.targetId, 'inventory');
   assert.equal(byId['alert-console']?.targetId, 'ui-055');
   assert.equal(byId['false-alert-policies']?.targetId, 'ui-059');

@@ -218,10 +218,14 @@ export const App: React.FC = () => {
   };
 
   const navigateTo = (path: string) => {
-    if (path !== window.location.pathname) {
-      window.history.pushState({}, '', path);
+    const url = new URL(path, window.location.origin);
+    const nextPath = url.pathname || '/';
+    const href = `${nextPath}${url.search}${url.hash}`;
+    const currentHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (href !== currentHref) {
+      window.history.pushState({}, '', href);
     }
-    setCurrentPath(path);
+    setCurrentPath(nextPath);
   };
 
   const fallbackAction = fallbackPrimary
@@ -282,6 +286,7 @@ export const App: React.FC = () => {
             access={FOUNDATION_ACCESS}
             onNavigateWorkspace={(workspace) => navigateTo(workspace.path)}
             onNavigatePrimary={(destination) => navigateTo(destination.path)}
+            onNavigatePath={navigateTo}
             studioChildren={
               routeResolution.destination.id === 'studios' ? studioChildren : []
             }

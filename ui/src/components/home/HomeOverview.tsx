@@ -12,6 +12,8 @@ interface HomeOverviewProps {
   session: MonitoringSession;
   onNavigateWorkspace: (workspace: WorkspaceDefinition) => void;
   onNavigatePrimary: (destination: PrimaryNavDestination) => void;
+  /** Prefer for journeys so `?tab=` deep links are preserved. */
+  onNavigatePath?: (path: string) => void;
 }
 
 const SEVERITY_ORDER = ['CRITICAL', 'MAJOR', 'MINOR', 'WARNING', 'INFO'];
@@ -26,7 +28,12 @@ function activateJourney(
   journey: ResolvedHomeJourney,
   onNavigateWorkspace: (workspace: WorkspaceDefinition) => void,
   onNavigatePrimary: (destination: PrimaryNavDestination) => void,
+  onNavigatePath?: (path: string) => void,
 ): void {
+  if (onNavigatePath) {
+    onNavigatePath(journey.path);
+    return;
+  }
   if (journey.targetKind === 'primary' && journey.destination) {
     onNavigatePrimary(journey.destination);
     return;
@@ -36,7 +43,12 @@ function activateJourney(
   }
 }
 
-export const HomeOverview: React.FC<HomeOverviewProps> = ({ session, onNavigateWorkspace, onNavigatePrimary }) => {
+export const HomeOverview: React.FC<HomeOverviewProps> = ({
+  session,
+  onNavigateWorkspace,
+  onNavigatePrimary,
+  onNavigatePath,
+}) => {
   const [model, setModel] = useState<HomeOverviewModel | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [failed, setFailed] = useState(false);
@@ -208,7 +220,7 @@ export const HomeOverview: React.FC<HomeOverviewProps> = ({ session, onNavigateW
                   type="button"
                   className="home-overview__journey-cta"
                   data-testid={`home-journey-${journey.id}`}
-                  onClick={() => activateJourney(journey, onNavigateWorkspace, onNavigatePrimary)}
+                  onClick={() => activateJourney(journey, onNavigateWorkspace, onNavigatePrimary, onNavigatePath)}
                 >
                   {journey.cta}
                 </button>

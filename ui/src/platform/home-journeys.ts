@@ -15,6 +15,8 @@ export interface HomeJourneySpec {
   readonly cta: string;
   readonly targetKind: HomeJourneyTargetKind;
   readonly targetId: string;
+  /** Optional query retained on the resolved path (e.g. `?tab=recurring`). Must start with `?`. */
+  readonly search?: string;
 }
 
 export interface ResolvedHomeJourney extends HomeJourneySpec {
@@ -36,6 +38,28 @@ export function categoryLandingSupportsReports(
   return reports != null && reports.path === '/reports';
 }
 
+/** Reject invented fragments; only a single `?…` query is retained. */
+export function normalizeJourneySearch(search: string | undefined): string {
+  if (search == null || search === '') return '';
+  if (!search.startsWith('?') || search.includes('#') || search.length > 128) {
+    throw new Error('journey search must be a short ?query');
+  }
+  return search;
+}
+
+/** Allowed provisioning tab ids for `?tab=` deep links from Home journeys. */
+export const PROVISIONING_TAB_IDS = ['review', 'discovery', 'credentials', 'recurring'] as const;
+export type ProvisioningTabId = (typeof PROVISIONING_TAB_IDS)[number];
+
+export function provisioningTabFromSearch(search: string): ProvisioningTabId | null {
+  const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  const tab = params.get('tab');
+  if (tab != null && (PROVISIONING_TAB_IDS as readonly string[]).includes(tab)) {
+    return tab as ProvisioningTabId;
+  }
+  return null;
+}
+
 /** Authoritative Home journey catalogue. Targets must exist in the live registries. */
 export const HOME_JOURNEY_SPECS: readonly HomeJourneySpec[] = [
   {
@@ -53,6 +77,16 @@ export const HOME_JOURNEY_SPECS: readonly HomeJourneySpec[] = [
     cta: 'Open monitoring configuration',
     targetKind: 'primary',
     targetId: 'provisioning',
+    search: '?tab=recurring',
+  },
+  {
+    id: 'credential-profiles',
+    title: 'Credential profiles',
+    description: 'Create and rotate SNMP credential profiles used by discovery and monitoring.',
+    cta: 'Open credential profiles',
+    targetKind: 'primary',
+    targetId: 'provisioning',
+    search: '?tab=credentials',
   },
   {
     id: 'device-inventory',
@@ -125,9 +159,10 @@ export function resolveHomeJourneys(options?: {
       if (!destination) {
         continue;
       }
+      const search = normalizeJourneySearch(spec.search);
       resolved.push({
         ...spec,
-        path: destination.path,
+        path: `${destination.path}${search}`,
         label: destination.label,
         destination,
       });
@@ -137,9 +172,10 @@ export function resolveHomeJourneys(options?: {
     if (!workspace) {
       continue;
     }
+    const search = normalizeJourneySearch(spec.search);
     resolved.push({
       ...spec,
-      path: workspace.path,
+      path: `${workspace.path}${search}`,
       label: workspace.label,
       workspace,
     });

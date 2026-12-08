@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { PageState } from '../PageState';
 import { evidenceLabel, type MonitoringSession } from '../../platform/entity-monitoring';
+import { provisioningTabFromSearch, type ProvisioningTabId } from '../../platform/home-journeys';
 import { readTenantScopes } from '../../platform/home-overview-client';
 import { CredentialProfilesPanel } from './CredentialProfilesPanel';
 import { DiscoveryPanel } from './DiscoveryPanel';
@@ -12,8 +13,10 @@ const TABS = [
   { id: 'discovery', label: 'Discovery' },
   { id: 'credentials', label: 'Credential profiles' },
   { id: 'recurring', label: 'Recurring monitoring' },
-] as const;
-type TabId = (typeof TABS)[number]['id'];
+] as const satisfies readonly { readonly id: ProvisioningTabId; readonly label: string }[];
+type TabId = ProvisioningTabId;
+
+const initialTab = (): TabId => provisioningTabFromSearch(window.location.search) ?? 'review';
 
 interface ProvisioningWorkflowProps {
   session: MonitoringSession;
@@ -22,8 +25,8 @@ interface ProvisioningWorkflowProps {
 export const ProvisioningWorkflow: React.FC<ProvisioningWorkflowProps> = ({ session }) => {
   const [tenant, setTenant] = useState<{ loading: boolean; tenantId: string | null; count: number }>({ loading: true, tenantId: null, count: 0 });
   const [tenantKey, setTenantKey] = useState(0);
-  const [active, setActive] = useState<TabId>('review');
-  const [visited, setVisited] = useState<ReadonlySet<TabId>>(() => new Set<TabId>(['review']));
+  const [active, setActive] = useState<TabId>(initialTab);
+  const [visited, setVisited] = useState<ReadonlySet<TabId>>(() => new Set<TabId>([initialTab()]));
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
 
   useEffect(() => {
@@ -37,9 +40,26 @@ export const ProvisioningWorkflow: React.FC<ProvisioningWorkflowProps> = ({ sess
     };
   }, [session, tenantKey]);
 
+  useEffect(() => {
+    const onPop = () => {
+      const tab = provisioningTabFromSearch(window.location.search) ?? 'review';
+      setActive(tab);
+      setVisited((current) => (current.has(tab) ? current : new Set([...current, tab])));
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
   const selectTab = (id: TabId, focus: boolean) => {
     setActive(id);
     setVisited((current) => (current.has(id) ? current : new Set([...current, id])));
+    const url = new URL(window.location.href);
+    if (id === 'review') url.searchParams.delete('tab');
+    else url.searchParams.set('tab', id);
+    const href = `${url.pathname}${url.search}${url.hash}`;
+    if (href !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
+      window.history.replaceState(window.history.state, '', href);
+    }
     if (focus) tabRefs.current[id]?.focus();
   };
 
