@@ -296,7 +296,8 @@ class OperationalIntelligencePipelineTest {
         when(pipelineRepo.listActiveTenantsAfter(null, 20)).thenReturn(List.of(TENANT_A, TENANT_B));
         org.mockito.Mockito.doThrow(new IllegalStateException("database unavailable"))
                 .doNothing().when(pipelineRepo).recordTelemetryArrival(TENANT_A, NOW, NOW);
-        assertThrows(IllegalStateException.class, () -> pipeline.drainTelemetryTriggers());
+        assertDoesNotThrow(() -> pipeline.drainTelemetryTriggers());
+        verify(pipelineRepo, org.mockito.Mockito.never()).recordTelemetryArrival(TENANT_B, NOW, NOW);
         pipeline.drainTelemetryTriggers();
         verify(pipelineRepo, org.mockito.Mockito.times(2)).recordTelemetryArrival(TENANT_A, NOW, NOW);
         verify(pipelineRepo).recordTelemetryArrival(TENANT_B, NOW, NOW);
