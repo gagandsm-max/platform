@@ -104,19 +104,17 @@ export default (h) => {
       await waitFor('document.getElementById("provisioning-tab-credentials")?.getAttribute("aria-selected") === "true"', 'credentials tab selected');
     }],
 
-    ['[home-cx] Same-pathname search clear re-syncs provisioning tab to review', async () => {
-      // provisioning is sidebar:false; SF1 is same-pathname query mutation while the workflow stays mounted.
+    ['[home-cx] Same-pathname App navigateTo clear re-syncs provisioning tab to review', async () => {
+      // SF1: App.navigateTo changes search without popstate while ProvisioningWorkflow stays mounted
+      // (provisioning is sidebar:false). Must go through window.__platformNavigateTo, not synthetic popstate.
       await open({ ...FIXTURE, route: '/' });
       await waitFor('document.querySelector("[data-testid=home-journey-monitoring-configuration]")', 'monitoring CTA');
       await clickText('[data-testid=home-journey-monitoring-configuration]', 'Open monitoring configuration');
       await waitFor('document.getElementById("provisioning-tab-recurring")?.getAttribute("aria-selected") === "true"', 'recurring selected');
-      await evaluate(`(() => {
-        history.pushState({}, '', '/provisioning');
-        window.dispatchEvent(new PopStateEvent('popstate'));
-        return location.search;
-      })()`);
-      await waitFor('location.pathname === "/provisioning" && location.search === ""', 'tab query cleared');
-      await waitFor('document.getElementById("provisioning-tab-review")?.getAttribute("aria-selected") === "true"', 'review selected after search clear');
+      await waitFor('typeof window.__platformNavigateTo === "function"', 'App navigateTo harness');
+      await evaluate('window.__platformNavigateTo("/provisioning")');
+      await waitFor('location.pathname === "/provisioning" && location.search === ""', 'tab query cleared via navigateTo');
+      await waitFor('document.getElementById("provisioning-tab-review")?.getAttribute("aria-selected") === "true"', 'review selected after App navigateTo');
       assert.equal(await evaluate('document.getElementById("provisioning-tab-recurring")?.getAttribute("aria-selected")'), 'false');
     }],
 

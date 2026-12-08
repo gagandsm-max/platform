@@ -234,6 +234,17 @@ export const App: React.FC = () => {
     setCurrentSearch(nextSearch);
   };
 
+  // Browser-harness seam: call App-owned navigation (pushState, no popstate) to lock same-path query sync.
+  useEffect(() => {
+    const host = window as Window & { __platformNavigateTo?: (path: string) => void };
+    host.__platformNavigateTo = navigateTo;
+    return () => {
+      if (host.__platformNavigateTo === navigateTo) {
+        delete host.__platformNavigateTo;
+      }
+    };
+  });
+
   const fallbackAction = fallbackPrimary
     ? () => navigateTo(fallbackPrimary.path)
     : undefined;
