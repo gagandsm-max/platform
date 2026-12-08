@@ -75,11 +75,17 @@ export interface MetricQueryDraft {
   limit: number;
 }
 
+/** Bounded default window: last hour ending “now” at module load (UI also offers Last 15m/1h/24h). */
+function defaultMetricWindow(): { readonly from: string; readonly to: string } {
+  const to = new Date();
+  const from = new Date(to.getTime() - 60 * 60 * 1000);
+  return { from: from.toISOString(), to: to.toISOString() };
+}
+
 export const DEFAULT_METRIC_DRAFT: MetricQueryDraft = {
   metricId: AGENT_METRIC_SELECTORS.CPU_UTILIZATION.metricId,
   valueKind: 'NUMERIC',
-  from: '2026-10-21T10:00:00.000Z',
-  to: '2026-10-21T11:00:00.000Z',
+  ...defaultMetricWindow(),
   limit: 100,
 };
 
