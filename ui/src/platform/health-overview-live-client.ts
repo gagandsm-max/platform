@@ -58,10 +58,13 @@ const SEMANTIC_TO_STATUS: Readonly<Record<string, EntityEvidenceStatus>> = {
   NO_DATA: 'NO_MONITORING_DATA',
   UNKNOWN: 'UNKNOWN',
   STALE: 'STALE',
+  UP: 'UP',
+  DEGRADED: 'DEGRADED',
   MONITORING_DEGRADED: 'MONITORING_DEGRADED',
+  SLA_DEGRADED: 'SLA_DEGRADED',
+  REDUNDANCY_LOST: 'REDUNDANCY_LOST',
+  DOWN: 'DOWN',
   EXPECTED_STATE: 'EXPECTED_STATE',
-  DEGRADED: 'MONITORING_DEGRADED',
-  // DOWN / UP are never synthesized into DEVICE_DOWN presentation here.
 };
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -74,12 +77,12 @@ function mapSemantic(value: unknown): EntityEvidenceStatus {
   if (typeof value !== 'string') {
     return 'UNKNOWN';
   }
-  if (isDeviceDownFabrication(value)) {
-    // Evidence said DOWN but UI must not invent a device-down presentation without
-    // a full Alert Evidence Contract path — keep UNKNOWN rather than DEVICE_DOWN.
+  const key = value.trim().toUpperCase().replace(/[\s-]+/g, '_');
+  if (isDeviceDownFabrication(key)) {
+    // Refuse fabricated DEVICE_DOWN / HOST_DOWN labels — never invent them client-side.
     return 'UNKNOWN';
   }
-  return SEMANTIC_TO_STATUS[value] ?? 'UNKNOWN';
+  return SEMANTIC_TO_STATUS[key] ?? 'UNKNOWN';
 }
 
 function mapCollector(value: unknown): HealthOverviewRowPlaceholder['collector'] {
@@ -286,7 +289,7 @@ export async function loadHealthOverviewBinding(
     return null;
   }
   if (isDeviceDownFabrication(summary.semanticState)) {
-    // Refuse to bind a fabricated/collapsed DOWN summary into the overview.
+    // Refuse fabricated DEVICE_DOWN / HOST_DOWN only — Core DOWN remains bindable.
     return null;
   }
 

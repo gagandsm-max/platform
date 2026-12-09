@@ -33,11 +33,18 @@ export type HealthBindingDataState = ScreenDataState | 'no-data';
 /**
  * Semantic entity presentation status.
  * Missing or unavailable monitoring evidence must never collapse to DEVICE_DOWN.
+ * Authoritative Core states (UP / DEGRADED / SLA_DEGRADED / REDUNDANCY_LOST / DOWN)
+ * stay distinct from MONITORING_DEGRADED and must not be remapped into UNKNOWN.
  */
 export type EntityEvidenceStatus =
   | 'UNKNOWN'
   | 'STALE'
+  | 'UP'
+  | 'DEGRADED'
   | 'MONITORING_DEGRADED'
+  | 'SLA_DEGRADED'
+  | 'REDUNDANCY_LOST'
+  | 'DOWN'
   | 'PARTIAL'
   | 'SOURCE_UNAVAILABLE'
   | 'NO_MONITORING_DATA'
@@ -225,14 +232,20 @@ export const resolveHealthOverviewHostDataState = (
 export const ENTITY_EVIDENCE_STATUS_LABELS: Readonly<Record<EntityEvidenceStatus, string>> = {
   UNKNOWN: 'Unknown',
   STALE: 'Stale',
+  UP: 'Up',
+  DEGRADED: 'Degraded',
   MONITORING_DEGRADED: 'Monitoring degraded',
+  SLA_DEGRADED: 'SLA degraded',
+  REDUNDANCY_LOST: 'Redundancy lost',
+  DOWN: 'Down',
   PARTIAL: 'Partial evidence',
   SOURCE_UNAVAILABLE: 'Source unavailable',
   NO_MONITORING_DATA: 'No monitoring data',
   EXPECTED_STATE: 'Expected state',
 };
 
+/** Fabricated client labels only — Core authoritative DOWN is a distinct semantic state. */
 export const isDeviceDownFabrication = (status: string): boolean => {
   const normalized = status.trim().toUpperCase().replace(/[\s-]+/g, '_');
-  return normalized === 'DEVICE_DOWN' || normalized === 'DOWN' || normalized === 'HOST_DOWN';
+  return normalized === 'DEVICE_DOWN' || normalized === 'HOST_DOWN';
 };

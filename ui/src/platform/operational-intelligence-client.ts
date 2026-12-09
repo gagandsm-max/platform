@@ -103,9 +103,12 @@ function statusPath(tenantId: string): string {
   return `${tenantRoot(tenantId)}/operational-intelligence/status`;
 }
 
-function runPath(tenantId: string, bypassCadence: boolean): string {
-  const q = bypassCadence ? 'bypassCadence=true' : 'bypassCadence=false';
-  return `${tenantRoot(tenantId)}/operational-intelligence:run?${q}`;
+/**
+ * Browser write allowlist (`BrowserApiPaths.coreWrite`) rejects any non-empty query.
+ * Core defaults bypassCadence=true when the query is absent — omit it for browser POSTs.
+ */
+function runPath(tenantId: string): string {
+  return `${tenantRoot(tenantId)}/operational-intelligence:run`;
 }
 
 export async function getOperationalIntelligenceStatus(
@@ -122,7 +125,7 @@ export async function getOperationalIntelligenceStatus(
 
 /**
  * Triggers a lease-fenced tenant cycle. Core returns 409 STALE_VERSION when another node holds the lease.
- * Query string is part of the Java contract; browser write allowlist may still reject until Codex admits it.
+ * Browser POSTs omit bypassCadence query (Core default true) — FE-OI-01 / BrowserApiPaths.coreWrite.
  */
 export async function runOperationalIntelligenceNow(
   session: CoreApiSession,
@@ -131,9 +134,14 @@ export async function runOperationalIntelligenceNow(
   signal?: AbortSignal,
 ): Promise<OiResult<PipelineCycleResult>> {
   if (!isUuid(tenantId)) return invalidInput(['tenantId must be a canonical UUID']);
+  if (!bypassCadence) {
+    return invalidInput([
+      'bypassCadence=false is not browser-allowlisted; omit query (Core default true) or use a non-browser lane',
+    ]);
+  }
   const outcome = await readParsed(
     session,
-    runPath(tenantId, bypassCadence),
+    runPath(tenantId),
     jsonMutationInit('POST', undefined, {}, signal),
     200,
     STALE_CODES,

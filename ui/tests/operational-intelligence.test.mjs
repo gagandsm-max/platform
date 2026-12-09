@@ -84,16 +84,28 @@ test('getOperationalIntelligenceStatus maps concealed 404 to not-found', async (
   assert.equal(result.kind, 'not-found');
 });
 
-test('runOperationalIntelligenceNow sends bypassCadence query and maps lease 409 to stale', async () => {
+test('runOperationalIntelligenceNow omits bypassCadence query and maps lease 409 to stale', async () => {
   let seen = null;
   const result = await runOperationalIntelligenceNow(session((path, init) => {
     seen = { path, method: init.method };
     return json({ code: 'STALE_VERSION', message: 'lease held' }, 409);
   }), T, true);
-  assert.match(seen.path, /operational-intelligence:run\?bypassCadence=true$/);
+  assert.match(seen.path, /operational-intelligence:run$/);
+  assert.equal(seen.path.includes('?'), false);
   assert.equal(seen.method, 'POST');
   assert.equal(isOiFailure(result), true);
   assert.equal(result.kind, 'stale');
+});
+
+test('runOperationalIntelligenceNow refuses bypassCadence=false on browser path', async () => {
+  let called = false;
+  const result = await runOperationalIntelligenceNow(session(() => {
+    called = true;
+    return json({}, 200);
+  }), T, false);
+  assert.equal(called, false);
+  assert.equal(isOiFailure(result), true);
+  assert.equal(result.kind, 'invalid-input');
 });
 
 test('runOperationalIntelligenceNow returns cycle counters on 200', async () => {
