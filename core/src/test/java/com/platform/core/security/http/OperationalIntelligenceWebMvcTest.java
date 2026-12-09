@@ -35,6 +35,7 @@ import com.platform.core.domain.reporting.ReportRun;
 import com.platform.core.domain.reporting.ReportingService;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.logging.CorrelationIdFilter;
+import com.platform.core.persistence.IncidentRepository;
 import com.platform.core.persistence.SuppressionRuleRepository;
 import com.platform.core.security.authorization.Permission;
 import com.platform.core.security.authorization.PermissionGrant;
@@ -101,6 +102,7 @@ class OperationalIntelligenceWebMvcTest {
     private static final UUID SUBJECT_READER = UUID.fromString("018f0e0a-0000-7000-8000-0000000000ac");
     private static final UUID SUBJECT_ACK_ONLY = UUID.fromString("018f0e0a-0000-7000-8000-0000000000ad");
     private static final UUID SUBJECT_CLOSE_ONLY = UUID.fromString("018f0e0a-0000-7000-8000-0000000000ae");
+    private static final UUID SUBJECT_INC_READ_ONLY = UUID.fromString("018f0e0a-0000-7000-8000-0000000000af");
     private static final UUID TENANT_A = UUID.fromString("018f0e0a-0000-7000-8000-0000000000a1");
     private static final UUID ALERT_1 = UUID.fromString("018f0e0a-0000-7000-8000-000000000c01");
     private static final UUID INC_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000d001");
@@ -122,6 +124,7 @@ class OperationalIntelligenceWebMvcTest {
     @MockBean private OperationalIntelligencePipelineService pipelineService;
     @MockBean private TenantService tenantService;
     @MockBean private SuppressionRuleRepository suppressionRuleRepository;
+    @MockBean private IncidentRepository incidentRepository;
 
     @Test
     void alertAcknowledgeHonorsIfMatchEtagAndRejectsUnauthorizedReader() throws Exception {
@@ -349,34 +352,72 @@ class OperationalIntelligenceWebMvcTest {
                 .andExpect(jsonPath("$.tenantId").value(TENANT_A.toString()))
                 .andExpect(jsonPath("$.methodology").value("OBSERVED_TIMESTAMP_DELTAS_AND_REVISION_COUNTS_ONLY"));
 
-        // Flight Recorder retrieval + durable pin endpoints require INCIDENTS_READ / INCIDENTS_MANAGE
+        // Flight Recorder retrieval + durable pin endpoints require INCIDENTS_READ / INCIDENTS_MANAGE,
+        // and protect RCA contents behind RCA_VIEW (OI9-02).
         Incident inc = new Incident(INC_1, TENANT_A, "root:1", "Outage", "OPEN", "P1", "admin",
                 Map.of(), "PENDING", "NONE", NOW, null, null, null, 1L, NOW, NOW);
-        IncidentFlightRecorderBundle bundle = new IncidentFlightRecorderBundle(
-                UUID.randomUUID(), TENANT_A, INC_1, "ON_DEMAND", "operator",
+        RcaRevision secretRca = new RcaRevision(
+                RCA_1, TENANT_A, 1, "CONCLUDED", Map.of("entityId", "r1"), "HIGH",
+                List.of(), List.of("ev:1"), List.of(), List.of(), List.of(),
+                "ag-deterministic-rca-1.0", "rules-p22-v1", new byte[]{1}, NOW);
+        IncidentFlightRecorderBundle bundleWithRca = new IncidentFlightRecorderBundle(
+                UUID.randomUUID(), TENANT_A, INC_1, "ON_DEMAND", SUBJECT_ADMIN.toString(),
                 NOW.minusSeconds(900), NOW.plusSeconds(900), "COMPLETE", 100, List.of(),
                 inc, List.of(), List.of(), List.of(), List.of(), List.of(),
-                Map.of(), Map.of(), List.of(), null, List.of(), List.of(), List.of(), NOW);
+                Map.of(), Map.of(), List.of(), secretRca, List.of(), List.of(),
+                List.of(new IncidentFlightRecorderBundle.TimelineEntry(NOW, "RCA_REVISION", "rca:1", "CONCLUDED", "eng", "GOOD")),
+                NOW);
         when(flightRecorderService.captureIncidentWindow(
-                eq(TENANT_A), eq(INC_1), eq("ON_DEMAND"), eq(SUBJECT_ADMIN.toString()))).thenReturn(bundle);
+                eq(TENANT_A), eq(INC_1), eq("ON_DEMAND"), any())).thenReturn(bundleWithRca);
+        when(flightRecorderService.getPinnedWindow(TENANT_A, INC_1, bundleWithRca.evidenceWindowId()))
+                .thenReturn(new IncidentFlightRecorderBundle.PinnedManifest(
+                        bundleWithRca.evidenceWindowId(), UUID.randomUUID(), "abc", "COMPLETE", 100, List.of(), bundleWithRca));
         when(flightRecorderService.listPinnedWindows(TENANT_A, INC_1)).thenReturn(List.of());
         when(flightRecorderService.pinIncidentWindow(eq(TENANT_A), eq(INC_1), eq("PINNED"), eq(SUBJECT_ADMIN.toString())))
                 .thenReturn(new IncidentFlightRecorderBundle.PinnedManifest(
-                        bundle.evidenceWindowId(), UUID.randomUUID(), "abc", "COMPLETE", 100, List.of(), bundle));
+                        bundleWithRca.evidenceWindowId(), UUID.randomUUID(), "abc", "COMPLETE", 100, List.of(), bundleWithRca));
 
         mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/flight-recorder")
                         .header("Authorization", "Bearer " + signedJwt("reader")))
                 .andExpect(status().isNotFound());
+        // Caller with INCIDENTS_READ but WITHOUT RCA_VIEW cannot access /rca and receives RCA-redacted bundle (OI9-02)
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/rca")
+                        .header("Authorization", "Bearer " + signedJwt("incidents-read-only")))
+                .andExpect(status().isNotFound());
         mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/flight-recorder")
+                        .header("Authorization", "Bearer " + signedJwt("incidents-read-only")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.bundle.latestRcaRevision").doesNotExist())
+                .andExpect(jsonPath("$.bundle.rcaFeedback").isEmpty())
+                .andExpect(jsonPath("$.bundle.timeline").isEmpty())
+                .andExpect(jsonPath("$.bundle.missingSources[0]").value("rca:REDACTED_REQUIRES_RCA_VIEW"));
+        // Caller with RCA_VIEW receives full unredacted bundle, and ?windowId= retrieves exact pinned snapshot (OI9-03)
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/flight-recorder")
+                        .param("windowId", bundleWithRca.evidenceWindowId().toString())
                         .header("Authorization", "Bearer " + signedJwt("admin")))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.bundle.latestRcaRevision.outcome").value("CONCLUDED"))
                 .andExpect(jsonPath("$.bundle.state").value("COMPLETE"));
         mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/flight-recorder:pin")
                         .header("Authorization", "Bearer " + signedJwt("admin")))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.manifestHash").value("abc"));
 
-        // Http error mappings: SERVICE_UNAVAILABLE -> 503, invalid value-summary window -> 400, STALE_VERSION -> 409
+        // Http error mappings: SERVICE_UNAVAILABLE -> 503, invalid value-summary window -> 400, STALE_VERSION -> 409,
+        // and OI9-06 truncation signaling when incident cap is reached.
+        List<Incident> maxIncidents = new java.util.ArrayList<>();
+        for (int i = 0; i < com.platform.core.api.PageResult.MAX_LIMIT; i++) {
+            maxIncidents.add(inc);
+        }
+        when(incidentRepository.listByTenant(eq(TENANT_A), any(), any(), any(), eq(com.platform.core.api.PageResult.MAX_LIMIT), eq(0L)))
+                .thenReturn(maxIncidents);
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/operational-intelligence/value-summary")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.state").value("PARTIAL"))
+                .andExpect(jsonPath("$.truncated").value(true))
+                .andExpect(jsonPath("$.truncationReasons[0]").value("incidents_truncated"));
+
         when(flightRecorderService.captureIncidentWindow(
                 eq(TENANT_A), eq(INC_1), eq("ON_DEMAND"), eq(SUBJECT_ADMIN.toString())))
                 .thenThrow(new DomainException("SERVICE_UNAVAILABLE", "Incident Flight Recorder service is unavailable"));
@@ -487,6 +528,9 @@ class OperationalIntelligenceWebMvcTest {
                 if ("close-only".equals(key.externalSubject().value())) {
                     return Optional.of(new IdentityDirectory.MappedIdentity(new PlatformSubject(SUBJECT_CLOSE_ONLY), false));
                 }
+                if ("incidents-read-only".equals(key.externalSubject().value())) {
+                    return Optional.of(new IdentityDirectory.MappedIdentity(new PlatformSubject(SUBJECT_INC_READ_ONLY), false));
+                }
                 return Optional.empty();
             };
         }
@@ -530,6 +574,12 @@ class OperationalIntelligenceWebMvcTest {
                     return new PermissionGrantDirectory.PrincipalAuthorization(
                             Set.of(TENANT_A),
                             Set.of(new PermissionGrant(TENANT_A, PlatformPermissions.ALERTS_CLOSE,
+                                    ResourceScope.tenantWide(ResourceType.TENANT))));
+                }
+                if (SUBJECT_INC_READ_ONLY.equals(subject.subjectId())) {
+                    return new PermissionGrantDirectory.PrincipalAuthorization(
+                            Set.of(TENANT_A),
+                            Set.of(new PermissionGrant(TENANT_A, PlatformPermissions.INCIDENTS_READ,
                                     ResourceScope.tenantWide(ResourceType.TENANT))));
                 }
                 return new PermissionGrantDirectory.PrincipalAuthorization(Set.of(), Set.of());

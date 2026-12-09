@@ -21,6 +21,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -42,6 +43,8 @@ import java.util.UUID;
 @Service
 public class ServiceImpactService {
 
+    public static final int MAX_IMPACTED_SERVICES = 20;
+    public static final int MAX_MEMBERS_PER_SERVICE = 200;
     private static final Duration TELEMETRY_LOOKBACK = Duration.ofHours(24);
     private static final long DEFAULT_FRESHNESS_SECONDS = 300L;
 
@@ -127,36 +130,96 @@ public class ServiceImpactService {
         this.clock = clock == null ? Clock.systemUTC() : clock;
     }
 
+    /**
+     * Bounded pre-fetched collector & telemetry snapshot captured outside any PostgreSQL lock/transaction
+     * so fenced RCA/pipeline cycles never invoke external ClickHouse HTTP reads while holding locks (OI9-04).
+     */
+    public record PrefetchedServiceImpactEvidence(
+            Set<UUID> prefetchedEntityIds,
+            Map<UUID, CollectorHealthAssessment> collectorsByEntity,
+            @Nullable TelemetryEvidenceBatch telemetryBatch
+    ) {
+    }
+
+    public PrefetchedServiceImpactEvidence prefetchImpactEvidence(UUID tenantId, Instant asOf) {
+        Instant now = asOf == null ? Instant.now(clock) : asOf;
+        List<ServiceDefinition> services = topologyRepo.listServices(tenantId);
+        if (services == null || services.isEmpty()) {
+            return new PrefetchedServiceImpactEvidence(Set.of(), Map.of(), new TelemetryEvidenceBatch(true, Map.of()));
+        }
+        Set<UUID> memberIds = new LinkedHashSet<>();
+        int svcCount = Math.min(MAX_IMPACTED_SERVICES, services.size());
+        for (int i = 0; i < svcCount; i++) {
+            List<ServiceMember> rawMembers = topologyRepo.listServiceMembers(tenantId, services.get(i).serviceId());
+            if (rawMembers == null) {
+                continue;
+            }
+            int memCount = Math.min(MAX_MEMBERS_PER_SERVICE, rawMembers.size());
+            for (int m = 0; m < memCount; m++) {
+                memberIds.add(rawMembers.get(m).entityId());
+            }
+        }
+        if (memberIds.isEmpty()) {
+            return new PrefetchedServiceImpactEvidence(Set.of(), Map.of(), new TelemetryEvidenceBatch(true, Map.of()));
+        }
+        List<UUID> idList = List.copyOf(memberIds);
+        Map<UUID, CollectorHealthAssessment> collectors = collectorPort == null
+                ? Map.of()
+                : safeCollectorMap(collectorPort.assessEntities(tenantId, idList, now));
+        TelemetryEvidenceBatch batch = telemetryPort == null
+                ? null
+                : telemetryPort.readLatestForEntities(tenantId, idList, now.minus(TELEMETRY_LOOKBACK), now);
+        return new PrefetchedServiceImpactEvidence(Set.copyOf(memberIds), Map.copyOf(collectors), batch);
+    }
+
     public List<Map<String, Object>> assessImpactedServices(UUID tenantId, Set<UUID> affectedEntities) {
+        return assessImpactedServices(tenantId, affectedEntities, null);
+    }
+
+    public List<Map<String, Object>> assessImpactedServices(
+            UUID tenantId,
+            Set<UUID> affectedEntities,
+            @Nullable PrefetchedServiceImpactEvidence prefetched
+    ) {
         if (affectedEntities == null || affectedEntities.isEmpty()) {
             return List.of();
         }
         Instant now = Instant.now(clock);
         List<ServiceDefinition> services = topologyRepo.listServices(tenantId);
         List<Map<String, Object>> impacts = new ArrayList<>();
+        boolean servicesTruncated = services != null && services.size() > MAX_IMPACTED_SERVICES;
+        int svcLimit = services == null ? 0 : Math.min(MAX_IMPACTED_SERVICES, services.size());
 
-        for (ServiceDefinition svc : services) {
-            List<ServiceMember> members = topologyRepo.listServiceMembers(tenantId, svc.serviceId());
-            if (members.isEmpty()) {
+        for (int sIdx = 0; sIdx < svcLimit; sIdx++) {
+            ServiceDefinition svc = services.get(sIdx);
+            List<ServiceMember> rawMembers = topologyRepo.listServiceMembers(tenantId, svc.serviceId());
+            if (rawMembers == null || rawMembers.isEmpty()) {
                 continue;
             }
-            boolean touchesService = members.stream().anyMatch(m -> affectedEntities.contains(m.entityId()));
+            boolean membersTruncated = rawMembers.size() > MAX_MEMBERS_PER_SERVICE;
+            List<ServiceMember> members = membersTruncated ? rawMembers.subList(0, MAX_MEMBERS_PER_SERVICE) : rawMembers;
+            boolean touchesService = rawMembers.stream().anyMatch(m -> affectedEntities.contains(m.entityId()));
             if (!touchesService) {
                 continue;
             }
 
             List<UUID> memberIds = members.stream().map(ServiceMember::entityId).distinct().toList();
             Map<UUID, CollectorHealthAssessment> memberCollectors = Map.of();
-            if (collectorPort != null) {
-                Map<UUID, CollectorHealthAssessment> assessed = collectorPort.assessEntities(tenantId, memberIds, now);
-                if (assessed != null) {
-                    memberCollectors = assessed;
+            TelemetryEvidenceBatch telemetryBatch;
+            if (prefetched != null) {
+                memberCollectors = prefetched.collectorsByEntity();
+                telemetryBatch = prefetched.telemetryBatch();
+            } else {
+                if (collectorPort != null) {
+                    Map<UUID, CollectorHealthAssessment> assessed = collectorPort.assessEntities(tenantId, memberIds, now);
+                    if (assessed != null) {
+                        memberCollectors = assessed;
+                    }
                 }
+                telemetryBatch = telemetryPort == null
+                        ? null
+                        : telemetryPort.readLatestForEntities(tenantId, memberIds, now.minus(TELEMETRY_LOOKBACK), now);
             }
-
-            TelemetryEvidenceBatch telemetryBatch = telemetryPort == null
-                    ? null
-                    : telemetryPort.readLatestForEntities(tenantId, memberIds, now.minus(TELEMETRY_LOOKBACK), now);
             boolean telemetryStoreAvailable = telemetryBatch != null && telemetryBatch.storeAvailable();
             Map<UUID, EntityTelemetrySnapshot> snapshots = telemetryStoreAvailable
                     ? telemetryBatch.snapshotsByEntity()
@@ -223,11 +286,13 @@ public class ServiceImpactService {
                 // OI6-01 & "Good quality != healthy values":
                 // Require collector HEALTHY, fresh GOOD telemetry WITH actual monitored metric values,
                 // and no active policy evaluation showing TRUE (breaching) or UNKNOWN/stale.
-                CollectorHealthAssessment ch = memberCollectors.get(member.entityId());
+                // If evaluated under pre-fetched cycle evidence, treat any un-prefetched member as unevaluated.
+                boolean memberPrefetched = prefetched == null || prefetched.prefetchedEntityIds().contains(member.entityId());
+                CollectorHealthAssessment ch = memberPrefetched ? memberCollectors.get(member.entityId()) : null;
                 boolean collectorHealthy = collectorPort != null
                         && ch != null
                         && CollectorHealthAssessment.HEALTHY.equals(ch.status());
-                EntityTelemetrySnapshot snapshot = snapshots.get(member.entityId());
+                EntityTelemetrySnapshot snapshot = memberPrefetched ? snapshots.get(member.entityId()) : null;
                 boolean hasMonitoredValues = snapshot != null
                         && (!snapshot.numericMetrics().isEmpty() || !snapshot.counterMetrics().isEmpty());
                 boolean allMetricQualitiesGood = snapshot != null
@@ -308,7 +373,8 @@ public class ServiceImpactService {
             boolean restorationVerified = healthyCount >= svc.minHealthyMembers()
                     && impactedEntityIds.isEmpty()
                     && unevaluatedCount == 0
-                    && expectedStateCount == 0;
+                    && expectedStateCount == 0
+                    && !membersTruncated;
 
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("serviceId", svc.serviceId().toString());
@@ -317,6 +383,7 @@ public class ServiceImpactService {
             item.put("redundancyStatus", redundancyStatus);
             item.put("semanticState", serviceSemanticState);
             item.put("healthyMembers", healthyCount);
+            item.put("impactedMembers", impactedPrimaryCount + impactedRedundantCount);
             item.put("unevaluatedMembers", unevaluatedCount);
             item.put("requiredMinHealthy", svc.minHealthyMembers());
             item.put("maxPossibleHealthyMembers", maxPossibleHealthy);
@@ -324,11 +391,17 @@ public class ServiceImpactService {
             item.put("serviceInsufficiencyProven", insufficiencyProven);
             item.put("serviceInsufficiencyPossible", insufficiencyPossible);
             item.put("restorationVerified", restorationVerified);
+            item.put("servicesTruncated", servicesTruncated);
+            item.put("membersTruncated", membersTruncated);
             item.put("impactedEntityIds", List.copyOf(impactedEntityIds));
             item.put("unevaluatedEntityIds", List.copyOf(unevaluatedEntityIds));
             impacts.add(item);
         }
         return impacts;
+    }
+
+    private static Map<UUID, CollectorHealthAssessment> safeCollectorMap(Map<UUID, CollectorHealthAssessment> raw) {
+        return raw == null ? Map.of() : raw;
     }
 
     private static Map<UUID, List<EvalStateSnapshot>> safeEvalMap(Map<UUID, List<EvalStateSnapshot>> raw) {

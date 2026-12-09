@@ -355,11 +355,13 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
         long cycleStartNanos = System.nanoTime();
 
         try {
-            // Pre-read ClickHouse telemetry outside the PostgreSQL FOR UPDATE NOWAIT transaction.
+            // Pre-read ClickHouse telemetry outside the PostgreSQL FOR UPDATE NOWAIT transaction (M5 & OI9-04).
             AlertGenerationService.PrefetchedTenantTelemetry prefetched = alertGeneration.prefetchTenantTelemetry(
                     tenantId, now, maxPoliciesPerTenant, !bypassPolicyCadence);
+            com.platform.core.domain.incident.ServiceImpactService.PrefetchedServiceImpactEvidence prefetchedImpact =
+                    rcaEngine.prefetchServiceImpact(tenantId, now);
             FencedMutationCounts counts = pipelineRepo.executeFencedCycle(tenantId, leaseClaimId,
-                    () -> executeFencedMutations(tenantId, bypassPolicyCadence, now, prefetched, null));
+                    () -> executeFencedMutations(tenantId, bypassPolicyCadence, now, prefetched, prefetchedImpact, null));
             if (!counts.deferredPolicyIds().isEmpty()) {
                 prefetchDriftRetries.incrementAndGet();
                 tObs.prefetchDriftRetries.incrementAndGet();
@@ -368,7 +370,7 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
                 AlertGenerationService.PrefetchedTenantTelemetry reprefetched = alertGeneration.prefetchTenantTelemetry(
                         tenantId, now, maxPoliciesPerTenant, !bypassPolicyCadence);
                 FencedMutationCounts retryCounts = pipelineRepo.executeFencedCycle(tenantId, leaseClaimId,
-                        () -> executeFencedMutations(tenantId, bypassPolicyCadence, now, reprefetched, retryFilter));
+                        () -> executeFencedMutations(tenantId, bypassPolicyCadence, now, reprefetched, prefetchedImpact, retryFilter));
                 counts = new FencedMutationCounts(
                         counts.policiesEvaluated() + retryCounts.policiesEvaluated(),
                         counts.alertsTouched() + retryCounts.alertsTouched(),
@@ -421,6 +423,7 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             boolean bypassPolicyCadence,
             Instant now,
             AlertGenerationService.PrefetchedTenantTelemetry prefetched,
+            com.platform.core.domain.incident.ServiceImpactService.PrefetchedServiceImpactEvidence prefetchedImpact,
             Set<UUID> policyFilter
     ) {
         // 1. Bounded policy evaluation -> alert_current + evidence_ref + alert_lifecycle_event
@@ -461,7 +464,11 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
             if (rcaEvaluated >= maxRcaPerTick) {
                 break;
             }
-            rcaEngine.evaluateIncidentRca(tenantId, incidentId, "op-intel-scheduler");
+            if (prefetchedImpact != null) {
+                rcaEngine.evaluateIncidentRca(tenantId, incidentId, "op-intel-scheduler", prefetchedImpact);
+            } else {
+                rcaEngine.evaluateIncidentRca(tenantId, incidentId, "op-intel-scheduler");
+            }
             rcaEvaluated++;
         }
 

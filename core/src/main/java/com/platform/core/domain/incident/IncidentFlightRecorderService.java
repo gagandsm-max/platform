@@ -1,5 +1,8 @@
 package com.platform.core.domain.incident;
 
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.alert.AlertCurrent;
 import com.platform.core.domain.alert.AlertLifecycleEvent;
@@ -56,9 +59,16 @@ public class IncidentFlightRecorderService {
     public static final int MAX_LINKED_ALERTS = 200;
     public static final int MAX_CHANGE_FACTS = 50;
     public static final int MAX_FEEDBACK_ITEMS = 100;
+    public static final int MAX_RCA_REVISIONS = 50;
+    public static final int MAX_PINNED_WINDOWS = 50;
+    public static final int MAX_PIN_SNAPSHOT_BYTES = 512 * 1024;
     public static final String EVENT_PINNED = "FLIGHT_RECORDER_PINNED";
     private static final Duration DEFAULT_PRE_WINDOW = Duration.ofMinutes(15);
     private static final Duration DEFAULT_POST_WINDOW = Duration.ofMinutes(15);
+    private static final ObjectMapper CANONICAL_MAPPER = new ObjectMapper()
+            .findAndRegisterModules()
+            .configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
+            .configure(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS, false);
 
     private final TenantService tenants;
     private final IncidentRepository incidentRepo;
@@ -148,14 +158,14 @@ public class IncidentFlightRecorderService {
 
         List<String> missingSources = new ArrayList<>();
 
-        List<IncidentEvent> rawIncEvents = incidentRepo.listEvents(tenantId, incidentId);
+        List<IncidentEvent> rawIncEvents = incidentRepo.listEventsBounded(tenantId, incidentId, MAX_EVIDENCE_ITEMS + 1);
         boolean incEventsTruncated = rawIncEvents != null && rawIncEvents.size() > MAX_EVIDENCE_ITEMS;
         List<IncidentEvent> incEvents = boundedSlice(rawIncEvents, MAX_EVIDENCE_ITEMS);
         if (incEventsTruncated) {
             missingSources.add("evidence_truncated:incident_events");
         }
 
-        List<UUID> rawAlertIds = incidentRepo.listLinkedAlertIds(tenantId, incidentId);
+        List<UUID> rawAlertIds = incidentRepo.listLinkedAlertIdsBounded(tenantId, incidentId, MAX_LINKED_ALERTS + 1);
         boolean alertsTruncated = rawAlertIds != null && rawAlertIds.size() > MAX_LINKED_ALERTS;
         List<UUID> boundedAlertIds = boundedSlice(rawAlertIds, MAX_LINKED_ALERTS);
         if (alertsTruncated) {
@@ -222,16 +232,26 @@ public class IncidentFlightRecorderService {
         }
 
         List<Map<String, Object>> impactedServices = serviceImpactService.assessImpactedServices(tenantId, entitySet);
+        boolean servicesTruncated = impactedServices.stream().anyMatch(m ->
+                Boolean.TRUE.equals(m.get("servicesTruncated")) || Boolean.TRUE.equals(m.get("membersTruncated")));
+        if (servicesTruncated) {
+            missingSources.add("evidence_truncated:impacted_services");
+        }
 
         Optional<RcaInvestigation> invOpt = rcaRepo.findByTenantAndIncident(tenantId, incidentId);
         RcaRevision latestRevision = null;
         List<RcaFeedback> feedback = List.of();
         if (invOpt.isPresent()) {
-            List<RcaRevision> revs = rcaRepo.listRevisions(tenantId, invOpt.get().rcaId());
-            if (!revs.isEmpty()) {
+            List<RcaRevision> revs = rcaRepo.listRevisionsBounded(
+                    tenantId, invOpt.get().rcaId(), MAX_RCA_REVISIONS + 1);
+            if (revs != null && revs.size() > MAX_RCA_REVISIONS) {
+                missingSources.add("evidence_truncated:rca_revisions");
+            }
+            if (revs != null && !revs.isEmpty()) {
                 latestRevision = revs.get(0);
             }
-            List<RcaFeedback> rawFeedback = rcaRepo.listFeedback(tenantId, invOpt.get().rcaId());
+            List<RcaFeedback> rawFeedback = rcaRepo.listFeedbackBounded(
+                    tenantId, invOpt.get().rcaId(), MAX_FEEDBACK_ITEMS + 1);
             if (rawFeedback != null && rawFeedback.size() > MAX_FEEDBACK_ITEMS) {
                 missingSources.add("evidence_truncated:rca_feedback");
             }
@@ -332,8 +352,8 @@ public class IncidentFlightRecorderService {
     }
 
     /**
-     * Durably pins an immutable Incident Flight Recorder manifest entry into PostgreSQL
-     * {@code platform.incident_event} ledger with deterministic manifest SHA-256 digest.
+     * Durably pins an immutable bounded Incident Flight Recorder snapshot into PostgreSQL
+     * {@code platform.incident_event} ledger with deterministic canonical content SHA-256 digest (OI9-03).
      */
     @Transactional("transactionManager")
     public IncidentFlightRecorderBundle.PinnedManifest pinIncidentWindow(
@@ -344,14 +364,18 @@ public class IncidentFlightRecorderService {
     ) {
         IncidentFlightRecorderBundle bundle = captureIncidentWindow(tenantId, incidentId, triggerType, requestedBy);
         Instant now = Instant.now(clock);
-        String manifestHash = sha256Hex(
-                bundle.tenantId() + "|" + bundle.incidentId() + "|" + bundle.state()
-                        + "|" + bundle.completenessScore() + "|" + bundle.missingSources()
-                        + "|" + bundle.timeline().size() + "|" + bundle.telemetrySnapshotsByEntity().size());
+        Map<String, Object> snapshotMap = canonicalSnapshotMap(bundle);
+        byte[] canonicalBytes = canonicalJsonBytes(snapshotMap);
+        if (canonicalBytes.length > MAX_PIN_SNAPSHOT_BYTES) {
+            throw new DomainException("QUERY_LIMITED",
+                    "Pinned flight recorder snapshot size exceeds " + MAX_PIN_SNAPSHOT_BYTES + " byte limit");
+        }
+        String manifestHash = sha256BytesHex(canonicalBytes);
 
         Map<String, Object> detail = new LinkedHashMap<>();
         detail.put("evidenceWindowId", bundle.evidenceWindowId().toString());
         detail.put("manifestHash", manifestHash);
+        detail.put("snapshotBytes", canonicalBytes.length);
         detail.put("state", bundle.state());
         detail.put("completenessScore", bundle.completenessScore());
         detail.put("missingSources", bundle.missingSources());
@@ -359,6 +383,7 @@ public class IncidentFlightRecorderService {
         detail.put("windowEnd", bundle.windowEnd().toString());
         detail.put("timelineCount", bundle.timeline().size());
         detail.put("telemetryEntityCount", bundle.telemetrySnapshotsByEntity().size());
+        detail.put("snapshot", snapshotMap);
 
         UUID eventId = UuidV7.generate();
         long seq = incidentRepo.nextSeqForIncident(tenantId, incidentId);
@@ -385,13 +410,66 @@ public class IncidentFlightRecorderService {
         );
     }
 
+    public IncidentFlightRecorderBundle.PinnedManifest getPinnedWindow(
+            UUID tenantId,
+            UUID incidentId,
+            UUID evidenceWindowId
+    ) {
+        tenants.requireExists(tenantId);
+        incidentRepo.findByTenantAndId(tenantId, incidentId)
+                .orElseThrow(() -> new DomainException("INCIDENT_NOT_FOUND", "Incident not found"));
+        List<IncidentEvent> pinnedEvents = incidentRepo.listPinnedEventsBounded(
+                tenantId, incidentId, MAX_PINNED_WINDOWS);
+        if (pinnedEvents != null) {
+            for (IncidentEvent ev : pinnedEvents) {
+                Map<String, Object> detail = ev.detail();
+                if (detail == null || !EVENT_PINNED.equals(ev.type())) {
+                    continue;
+                }
+                Object idVal = detail.get("evidenceWindowId");
+                if (idVal == null || !evidenceWindowId.toString().equals(String.valueOf(idVal))) {
+                    continue;
+                }
+                Object rawSnapshot = detail.get("snapshot");
+                Object rawHash = detail.get("manifestHash");
+                if (!(rawSnapshot instanceof Map<?, ?>) || rawHash == null) {
+                    throw new DomainException("DATA_INTEGRITY_ERROR",
+                            "Pinned flight recorder entry has missing immutable snapshot payload");
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> snapshotMap = (Map<String, Object>) rawSnapshot;
+                String recomputed = sha256BytesHex(canonicalJsonBytes(snapshotMap));
+                if (!recomputed.equals(String.valueOf(rawHash))) {
+                    throw new DomainException("DATA_INTEGRITY_ERROR",
+                            "Pinned flight recorder snapshot failed digest verification");
+                }
+                IncidentFlightRecorderBundle restored;
+                try {
+                    restored = CANONICAL_MAPPER.convertValue(snapshotMap, IncidentFlightRecorderBundle.class);
+                } catch (RuntimeException ex) {
+                    throw new DomainException("DATA_INTEGRITY_ERROR",
+                            "Pinned flight recorder snapshot could not be deserialized");
+                }
+                return new IncidentFlightRecorderBundle.PinnedManifest(
+                        restored.evidenceWindowId(),
+                        ev.eventId(),
+                        String.valueOf(rawHash),
+                        restored.state(),
+                        restored.completenessScore(),
+                        restored.missingSources(),
+                        restored
+                );
+            }
+        }
+        throw new DomainException("RESOURCE_NOT_FOUND", "Pinned flight recorder window not found");
+    }
+
     public List<IncidentEvent> listPinnedWindows(UUID tenantId, UUID incidentId) {
         tenants.requireExists(tenantId);
         incidentRepo.findByTenantAndId(tenantId, incidentId)
                 .orElseThrow(() -> new DomainException("INCIDENT_NOT_FOUND", "Incident not found"));
-        return incidentRepo.listEvents(tenantId, incidentId).stream()
-                .filter(ev -> EVENT_PINNED.equals(ev.type()))
-                .toList();
+        List<IncidentEvent> events = incidentRepo.listPinnedEventsBounded(tenantId, incidentId, MAX_PINNED_WINDOWS);
+        return events == null ? List.of() : events.stream().filter(ev -> EVENT_PINNED.equals(ev.type())).toList();
     }
 
     private record TimelineBuild(List<IncidentFlightRecorderBundle.TimelineEntry> entries, boolean truncated) {
@@ -465,9 +543,21 @@ public class IncidentFlightRecorderService {
         return List.copyOf(items.subList(0, max));
     }
 
-    private static String sha256Hex(String input) {
+    private static Map<String, Object> canonicalSnapshotMap(IncidentFlightRecorderBundle bundle) {
+        return CANONICAL_MAPPER.convertValue(bundle, new TypeReference<>() {});
+    }
+
+    private static byte[] canonicalJsonBytes(Map<String, Object> snapshotMap) {
         try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8));
+            return CANONICAL_MAPPER.writeValueAsBytes(snapshotMap);
+        } catch (Exception ex) {
+            throw new IllegalStateException("Failed to serialize canonical flight recorder snapshot", ex);
+        }
+    }
+
+    private static String sha256BytesHex(byte[] bytes) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
             return HexFormat.of().formatHex(digest);
         } catch (Exception ex) {
             throw new IllegalStateException(ex);

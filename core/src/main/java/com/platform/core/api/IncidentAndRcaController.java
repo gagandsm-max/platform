@@ -10,6 +10,11 @@ import com.platform.core.domain.incident.RcaEngineService;
 import com.platform.core.domain.incident.RcaFeedback;
 import com.platform.core.domain.incident.RcaInvestigation;
 import com.platform.core.domain.incident.RcaRevision;
+import com.platform.core.security.authorization.AuthorizationEvaluator;
+import com.platform.core.security.authorization.AuthorizationRequest;
+import com.platform.core.security.authorization.PlatformPermissions;
+import com.platform.core.security.authorization.ResourceType;
+import com.platform.core.security.http.PlatformAuthenticationToken;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.lang.Nullable;
@@ -33,6 +38,8 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/v1/tenants/{tenantId}")
 public class IncidentAndRcaController {
+
+    private static final AuthorizationEvaluator AUTH_EVALUATOR = new AuthorizationEvaluator();
 
     private final IncidentCorrelationService incidents;
     private final RcaEngineService rca;
@@ -96,15 +103,20 @@ public class IncidentAndRcaController {
     public Map<String, Object> flightRecorder(
             @PathVariable UUID tenantId,
             @PathVariable UUID incidentId,
+            @RequestParam(required = false) UUID windowId,
             Authentication auth
     ) {
         if (flightRecorder == null) {
             throw new DomainException("SERVICE_UNAVAILABLE", "Incident Flight Recorder service is unavailable");
         }
-        IncidentFlightRecorderBundle bundle = flightRecorder.captureIncidentWindow(
-                tenantId, incidentId, "ON_DEMAND", actor(auth));
-        List<IncidentEvent> pinned = flightRecorder.listPinnedWindows(tenantId, incidentId);
-        return Map.of("bundle", bundle, "pinnedManifests", pinned);
+        IncidentFlightRecorderBundle bundle = windowId != null
+                ? flightRecorder.getPinnedWindow(tenantId, incidentId, windowId).bundle()
+                : flightRecorder.captureIncidentWindow(tenantId, incidentId, "ON_DEMAND", actor(auth));
+        IncidentFlightRecorderBundle authorized = redactRcaIfUnauthorized(bundle, tenantId, auth);
+        List<IncidentEvent> pinned = flightRecorder.listPinnedWindows(tenantId, incidentId).stream()
+                .map(IncidentAndRcaController::summarizePinnedEvent)
+                .toList();
+        return Map.of("bundle", authorized, "pinnedManifests", pinned);
     }
 
     @PostMapping("/incidents/{incidentId}/flight-recorder:pin")
@@ -118,7 +130,20 @@ public class IncidentAndRcaController {
         }
         IncidentFlightRecorderBundle.PinnedManifest pinned = flightRecorder.pinIncidentWindow(
                 tenantId, incidentId, "PINNED", actor(auth));
-        return ResponseEntity.status(201).body(pinned);
+        IncidentFlightRecorderBundle authorizedBundle = redactRcaIfUnauthorized(pinned.bundle(), tenantId, auth);
+        if (authorizedBundle == pinned.bundle()) {
+            return ResponseEntity.status(201).body(pinned);
+        }
+        IncidentFlightRecorderBundle.PinnedManifest redacted = new IncidentFlightRecorderBundle.PinnedManifest(
+                pinned.evidenceWindowId(),
+                pinned.eventId(),
+                pinned.manifestHash(),
+                authorizedBundle.state(),
+                authorizedBundle.completenessScore(),
+                authorizedBundle.missingSources(),
+                authorizedBundle
+        );
+        return ResponseEntity.status(201).body(redacted);
     }
 
     @PostMapping("/incidents/{incidentId}:acknowledge")
@@ -315,6 +340,77 @@ public class IncidentAndRcaController {
     ) {
         RcaRevision rev = rca.rerunByRcaId(tenantId, rcaId, actor(auth));
         return ResponseEntity.accepted().eTag("\"" + rev.revisionNo() + "\"").body(rev);
+    }
+
+    private static boolean hasRcaView(UUID tenantId, Authentication auth) {
+        if (!(auth instanceof PlatformAuthenticationToken token)) {
+            return false;
+        }
+        return AUTH_EVALUATOR.authorize(
+                token.principalContext(),
+                new AuthorizationRequest(tenantId, PlatformPermissions.RCA_VIEW, ResourceType.TENANT, tenantId)
+        ).allowed();
+    }
+
+    private static IncidentFlightRecorderBundle redactRcaIfUnauthorized(
+            IncidentFlightRecorderBundle bundle,
+            UUID tenantId,
+            Authentication auth
+    ) {
+        if (bundle == null || hasRcaView(tenantId, auth)) {
+            return bundle;
+        }
+        boolean hasProtectedRca = bundle.latestRcaRevision() != null
+                || (bundle.rcaFeedback() != null && !bundle.rcaFeedback().isEmpty())
+                || (bundle.timeline() != null && bundle.timeline().stream()
+                .anyMatch(e -> "RCA_REVISION".equals(e.stream())));
+        if (!hasProtectedRca) {
+            return bundle;
+        }
+        List<IncidentFlightRecorderBundle.TimelineEntry> filteredTimeline = bundle.timeline().stream()
+                .filter(e -> !"RCA_REVISION".equals(e.stream()))
+                .toList();
+        List<String> updatedMissing = new java.util.ArrayList<>(bundle.missingSources());
+        if (!updatedMissing.contains("rca:REDACTED_REQUIRES_RCA_VIEW")) {
+            updatedMissing.add("rca:REDACTED_REQUIRES_RCA_VIEW");
+        }
+        return new IncidentFlightRecorderBundle(
+                bundle.evidenceWindowId(),
+                bundle.tenantId(),
+                bundle.incidentId(),
+                bundle.triggerType(),
+                bundle.requestedBy(),
+                bundle.windowStart(),
+                bundle.windowEnd(),
+                bundle.state(),
+                bundle.completenessScore(),
+                List.copyOf(updatedMissing),
+                bundle.incident(),
+                bundle.incidentEvents(),
+                bundle.linkedAlerts(),
+                bundle.alertLifecycleEvents(),
+                bundle.freshTopologyEdges(),
+                bundle.staleOrInactiveTopologyEdges(),
+                bundle.collectorHealthByEntity(),
+                bundle.telemetrySnapshotsByEntity(),
+                bundle.impactedServices(),
+                null,
+                List.of(),
+                bundle.changeFacts(),
+                filteredTimeline,
+                bundle.capturedAt()
+        );
+    }
+
+    private static IncidentEvent summarizePinnedEvent(IncidentEvent ev) {
+        if (ev.detail() == null || !ev.detail().containsKey("snapshot")) {
+            return ev;
+        }
+        Map<String, Object> summary = new java.util.LinkedHashMap<>(ev.detail());
+        summary.remove("snapshot");
+        return new IncidentEvent(
+                ev.eventId(), ev.tenantId(), ev.incidentId(), ev.seq(),
+                ev.type(), ev.actor(), ev.reason(), Map.copyOf(summary), ev.occurredAt());
     }
 
     private static String actor(Authentication auth) {

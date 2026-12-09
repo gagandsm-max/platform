@@ -1,5 +1,6 @@
 package com.platform.core.domain.incident;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
 import com.platform.core.domain.alert.AlertCurrent;
 import com.platform.core.domain.alert.AlertLifecycleEvent;
 import com.platform.core.domain.health.CollectorHealthAssessment;
@@ -15,7 +16,7 @@ import java.util.UUID;
  * Missing optional telemetry/change/packet feeds degrade {@link #state()} to {@code PARTIAL}
  * with explicit {@link #missingSources()} rather than fabricating completeness.
  */
-public record IncidentFlightRecorderBundle(
+public record IncidentFlightRecorderBundle @JsonCreator(mode = JsonCreator.Mode.PROPERTIES) (
         UUID evidenceWindowId,
         UUID tenantId,
         UUID incidentId,

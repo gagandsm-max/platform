@@ -80,9 +80,24 @@ public class OperationalValueAnalyticsService {
             Instant from,
             Instant to
     ) {
-        List<AlertCurrent> safeAlerts = alerts == null ? List.of() : alerts;
+        List<AlertCurrent> rawAlerts = alerts == null ? List.of() : alerts;
         List<AlertLifecycleEvent> safeAlertEvents = alertEvents == null ? List.of() : alertEvents;
-        List<Incident> safeIncidents = incidents == null ? List.of() : incidents;
+        List<Incident> rawIncidents = incidents == null ? List.of() : incidents;
+
+        // OI9-06: Filter alert and incident cohorts cleanly by [from, to] when a window is specified.
+        List<AlertCurrent> safeAlerts = rawAlerts.stream()
+                .filter(a -> overlapsWindow(
+                        a.firstFiredAt(),
+                        a.lastEvaluatedAt() != null ? a.lastEvaluatedAt() : a.firstFiredAt(),
+                        from, to))
+                .toList();
+        List<Incident> safeIncidents = rawIncidents.stream()
+                .filter(inc -> overlapsWindow(
+                        inc.openedAt(),
+                        inc.closedAt() != null ? inc.closedAt()
+                                : (inc.resolvedAt() != null ? inc.resolvedAt() : inc.openedAt()),
+                        from, to))
+                .toList();
 
         long totalOccurrences = 0L;
         int expectedStateCount = 0;
@@ -292,5 +307,15 @@ public class OperationalValueAnalyticsService {
         int idx = (int) Math.ceil((pct / 100.0) * n) - 1;
         idx = Math.max(0, Math.min(n - 1, idx));
         return sorted.get(idx);
+    }
+
+    private static boolean overlapsWindow(Instant start, Instant end, Instant from, Instant to) {
+        if (from != null && end != null && end.isBefore(from)) {
+            return false;
+        }
+        if (to != null && start != null && start.isAfter(to)) {
+            return false;
+        }
+        return true;
     }
 }

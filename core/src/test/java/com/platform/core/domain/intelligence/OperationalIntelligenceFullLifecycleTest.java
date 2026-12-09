@@ -268,6 +268,17 @@ class OperationalIntelligenceFullLifecycleTest {
             }
             return List.copyOf(linkedAlerts.getOrDefault(iid, List.of()));
         });
+        lenient().when(incidentRepo.listLinkedAlertIdsBounded(any(), any(), anyInt())).thenAnswer(inv -> {
+            UUID tid = inv.getArgument(0);
+            UUID iid = inv.getArgument(1);
+            int limit = inv.getArgument(2);
+            Incident inc = incidentsById.get(iid);
+            if (inc == null || !tid.equals(inc.tenantId())) {
+                return List.of();
+            }
+            List<UUID> all = linkedAlerts.getOrDefault(iid, List.of());
+            return all.size() <= limit ? List.copyOf(all) : List.copyOf(all.subList(0, limit));
+        });
         lenient().when(incidentRepo.nextSeqForIncident(any(), any())).thenAnswer(inv -> {
             UUID iid = inv.getArgument(1);
             return (long) incEvents.getOrDefault(iid, List.of()).size() + 1L;
@@ -285,6 +296,30 @@ class OperationalIntelligenceFullLifecycleTest {
                 return List.of();
             }
             return List.copyOf(incEvents.getOrDefault(iid, List.of()));
+        });
+        lenient().when(incidentRepo.listEventsBounded(any(), any(), anyInt())).thenAnswer(inv -> {
+            UUID tid = inv.getArgument(0);
+            UUID iid = inv.getArgument(1);
+            int limit = inv.getArgument(2);
+            Incident inc = incidentsById.get(iid);
+            if (inc == null || !tid.equals(inc.tenantId())) {
+                return List.of();
+            }
+            List<IncidentEvent> all = incEvents.getOrDefault(iid, List.of());
+            return all.size() <= limit ? List.copyOf(all) : List.copyOf(all.subList(0, limit));
+        });
+        lenient().when(incidentRepo.listPinnedEventsBounded(any(), any(), anyInt())).thenAnswer(inv -> {
+            UUID tid = inv.getArgument(0);
+            UUID iid = inv.getArgument(1);
+            int limit = inv.getArgument(2);
+            Incident inc = incidentsById.get(iid);
+            if (inc == null || !tid.equals(inc.tenantId())) {
+                return List.of();
+            }
+            return incEvents.getOrDefault(iid, List.of()).stream()
+                    .filter(ev -> IncidentFlightRecorderService.EVENT_PINNED.equals(ev.type()))
+                    .limit(limit)
+                    .toList();
         });
         lenient().when(incidentRepo.updateIncidentStateWithVersionCheck(
                 any(), any(), any(), any(), any(), any(), any(), any(), anyLong(), any())).thenAnswer(inv -> {
@@ -338,6 +373,19 @@ class OperationalIntelligenceFullLifecycleTest {
                     .sorted(Comparator.comparingInt(RcaRevision::revisionNo).reversed())
                     .toList();
         });
+        lenient().when(rcaRepo.listRevisionsBounded(any(), any(), anyInt())).thenAnswer(inv -> {
+            UUID tid = inv.getArgument(0);
+            UUID rid = inv.getArgument(1);
+            int limit = inv.getArgument(2);
+            RcaInvestigation rca = rcaInvs.get(rid);
+            if (rca == null || !tid.equals(rca.tenantId())) {
+                return List.of();
+            }
+            return rcaRevs.getOrDefault(rid, List.of()).stream()
+                    .sorted(Comparator.comparingInt(RcaRevision::revisionNo).reversed())
+                    .limit(limit)
+                    .toList();
+        });
         lenient().doAnswer(inv -> {
             RcaInvestigation r = inv.getArgument(0);
             rcaInvs.put(r.rcaId(), r);
@@ -365,6 +413,12 @@ class OperationalIntelligenceFullLifecycleTest {
         lenient().when(rcaRepo.listFeedback(any(), any())).thenAnswer(inv -> {
             UUID rid = inv.getArgument(1);
             return List.copyOf(rcaFeedbacks.getOrDefault(rid, List.of()));
+        });
+        lenient().when(rcaRepo.listFeedbackBounded(any(), any(), anyInt())).thenAnswer(inv -> {
+            UUID rid = inv.getArgument(1);
+            int limit = inv.getArgument(2);
+            List<RcaFeedback> all = rcaFeedbacks.getOrDefault(rid, List.of());
+            return all.size() <= limit ? List.copyOf(all) : List.copyOf(all.subList(0, limit));
         });
 
         CollectorHealthPort collectorPort = (tid, eids, asOf) -> {
@@ -542,9 +596,15 @@ class OperationalIntelligenceFullLifecycleTest {
         assertEquals(5L, value.rawSignalOccurrences());
         assertEquals(2, value.qualifiedAlertCount());
         assertEquals(1, value.correlatedIncidentCount());
-        assertEquals("EVALUATED", value.alertMtta().status());
-        assertEquals("EVALUATED", value.alertMttr().status());
-        assertEquals("EVALUATED", value.timeToRootCandidate().status());
+        assertEquals("MEASURED", value.alertMtta().status());
+        assertEquals("MEASURED", value.alertMttr().status());
+        assertEquals("MEASURED", value.timeToRootCandidate().status());
+
+        // Pin retrieval returns the exact immutable snapshot even after Stage 5 recovery mutated live alerts/telemetry
+        IncidentFlightRecorderBundle.PinnedManifest recalled = flightRecorderService.getPinnedWindow(
+                TENANT_A, resolvedInc.incidentId(), pinned.evidenceWindowId());
+        assertEquals(pinned.manifestHash(), recalled.manifestHash());
+        assertEquals("OPEN", recalled.bundle().incident().state());
 
         // STAGE 6: Cross-tenant isolation enforcement
         DomainException tenantGetEx = assertThrows(DomainException.class,

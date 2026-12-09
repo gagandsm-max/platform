@@ -112,8 +112,10 @@ class IncidentFlightRecorderServiceTest {
                 "CHG-1001", "NCM_AUDIT", "GOOD", null, "corr-1");
 
         when(incidentRepo.findByTenantAndId(TENANT, INC_ID)).thenReturn(Optional.of(inc));
-        when(incidentRepo.listEvents(TENANT, INC_ID)).thenReturn(List.of(incEv));
-        when(incidentRepo.listLinkedAlertIds(TENANT, INC_ID)).thenReturn(List.of(ALERT_ID));
+        when(incidentRepo.listEventsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1))
+                .thenReturn(List.of(incEv));
+        when(incidentRepo.listLinkedAlertIdsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_LINKED_ALERTS + 1))
+                .thenReturn(List.of(ALERT_ID));
         when(alertRepo.findByTenantAndId(TENANT, ALERT_ID)).thenReturn(Optional.of(alert));
         when(alertEventRepo.listForAlertsInWindow(
                 eq(TENANT), eq(List.of(ALERT_ID)), any(), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
@@ -131,8 +133,10 @@ class IncidentFlightRecorderServiceTest {
                                 Map.of("cpu", 92.0), Map.of("cpu", 1)))));
         when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.of(inv));
-        when(rcaRepo.listRevisions(TENANT, RCA_ID)).thenReturn(List.of(rev));
-        when(rcaRepo.listFeedback(TENANT, RCA_ID)).thenReturn(List.of());
+        when(rcaRepo.listRevisionsBounded(TENANT, RCA_ID, IncidentFlightRecorderService.MAX_RCA_REVISIONS + 1))
+                .thenReturn(List.of(rev));
+        when(rcaRepo.listFeedbackBounded(TENANT, RCA_ID, IncidentFlightRecorderService.MAX_FEEDBACK_ITEMS + 1))
+                .thenReturn(List.of());
         when(changePort.findRelevantChanges(
                 eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
                 .thenReturn(List.of(change));
@@ -160,8 +164,10 @@ class IncidentFlightRecorderServiceTest {
                 "OPEN", "P2", null, Map.of("rootEntityId", ENTITY_ID.toString()), "PENDING", "NONE",
                 NOW.minusSeconds(300), null, null, null, 1L, NOW.minusSeconds(300), NOW);
         when(incidentRepo.findByTenantAndId(TENANT, INC_ID)).thenReturn(Optional.of(inc));
-        when(incidentRepo.listEvents(TENANT, INC_ID)).thenReturn(List.of());
-        when(incidentRepo.listLinkedAlertIds(TENANT, INC_ID)).thenReturn(List.of());
+        when(incidentRepo.listEventsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1))
+                .thenReturn(List.of());
+        when(incidentRepo.listLinkedAlertIdsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_LINKED_ALERTS + 1))
+                .thenReturn(List.of());
         when(topologyRepo.listActiveEdgesForEntities(
                 eq(TENANT), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
                 .thenReturn(List.of());
@@ -203,8 +209,10 @@ class IncidentFlightRecorderServiceTest {
                 NOW.minusSeconds(60), 3600, true, 1L, NOW.minusSeconds(60), NOW.minusSeconds(60));
 
         when(incidentRepo.findByTenantAndId(TENANT, INC_ID)).thenReturn(Optional.of(inc));
-        when(incidentRepo.listEvents(TENANT, INC_ID)).thenReturn(List.of());
-        when(incidentRepo.listLinkedAlertIds(TENANT, INC_ID)).thenReturn(List.of(ALERT_ID));
+        when(incidentRepo.listEventsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1))
+                .thenReturn(List.of());
+        when(incidentRepo.listLinkedAlertIdsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_LINKED_ALERTS + 1))
+                .thenReturn(List.of(ALERT_ID));
         when(alertRepo.findByTenantAndId(TENANT, ALERT_ID)).thenReturn(Optional.of(alert));
         when(alertEventRepo.listForAlertsInWindow(
                 eq(TENANT), eq(List.of(ALERT_ID)), any(), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
@@ -261,8 +269,10 @@ class IncidentFlightRecorderServiceTest {
         }
 
         when(incidentRepo.findByTenantAndId(TENANT, INC_ID)).thenReturn(Optional.of(inc));
-        when(incidentRepo.listEvents(TENANT, INC_ID)).thenReturn(List.of());
-        when(incidentRepo.listLinkedAlertIds(TENANT, INC_ID)).thenReturn(overAlerts);
+        when(incidentRepo.listEventsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1))
+                .thenReturn(List.of());
+        when(incidentRepo.listLinkedAlertIdsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_LINKED_ALERTS + 1))
+                .thenReturn(overAlerts);
         when(alertEventRepo.listForAlertsInWindow(
                 eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
                 .thenReturn(List.of(new AlertLifecycleEvent(
@@ -282,11 +292,13 @@ class IncidentFlightRecorderServiceTest {
         when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.of(
                 new RcaInvestigation(RCA_ID, TENANT, INC_ID, "CONCLUDED", 1, 1L, NOW, NOW)));
-        when(rcaRepo.listRevisions(TENANT, RCA_ID)).thenReturn(List.of(
+        when(rcaRepo.listRevisionsBounded(TENANT, RCA_ID, IncidentFlightRecorderService.MAX_RCA_REVISIONS + 1))
+                .thenReturn(List.of(
                 new RcaRevision(RCA_ID, TENANT, 1, "CONCLUDED", Map.of("entityId", ENTITY_ID.toString()), "HIGH",
                         List.of(), List.of("ev:1"), List.of(), List.of(), List.of(),
                         "ag-deterministic-rca-1.0", "rules-p22-v1", new byte[]{1}, NOW.minusSeconds(100))));
-        when(rcaRepo.listFeedback(TENANT, RCA_ID)).thenReturn(List.of());
+        when(rcaRepo.listFeedbackBounded(TENANT, RCA_ID, IncidentFlightRecorderService.MAX_FEEDBACK_ITEMS + 1))
+                .thenReturn(List.of());
         when(changePort.findRelevantChanges(
                 eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
                 .thenReturn(List.of());
@@ -299,5 +311,114 @@ class IncidentFlightRecorderServiceTest {
         assertTrue(bundle.missingSources().contains("evidence_truncated:linked_alerts"));
         assertTrue(bundle.missingSources().contains("evidence_truncated:topology_edges"));
         assertEquals(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS, bundle.freshTopologyEdges().size());
+    }
+
+    @Test
+    void oi903_pinStoresImmutableSnapshotHashesContentAndFailsClosedOnTamper() {
+        Incident inc = new Incident(INC_ID, TENANT, "root:" + ENTITY_ID, "Pin content check",
+                "OPEN", "P1", null, Map.of("rootEntityId", ENTITY_ID.toString()), "PENDING", "NONE",
+                NOW.minusSeconds(300), null, null, null, 1L, NOW.minusSeconds(300), NOW);
+        when(incidentRepo.findByTenantAndId(TENANT, INC_ID)).thenReturn(Optional.of(inc));
+        when(incidentRepo.listEventsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1))
+                .thenReturn(List.of());
+        when(incidentRepo.listLinkedAlertIdsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_LINKED_ALERTS + 1))
+                .thenReturn(List.of());
+        when(topologyRepo.listActiveEdgesForEntities(
+                eq(TENANT), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
+                .thenReturn(List.of());
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                ENTITY_ID, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.empty());
+        when(changePort.findRelevantChanges(
+                eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
+                .thenReturn(List.of());
+        when(incidentRepo.nextSeqForIncident(TENANT, INC_ID)).thenReturn(1L, 2L);
+
+        List<IncidentEvent> storedPins = new ArrayList<>();
+        org.mockito.Mockito.doAnswer(inv -> {
+            storedPins.add(inv.getArgument(0));
+            return null;
+        }).when(incidentRepo).appendEvent(any());
+        when(incidentRepo.listPinnedEventsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_PINNED_WINDOWS))
+                .thenAnswer(inv -> List.copyOf(storedPins));
+
+        // Pin #1 with cpu=92.0
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(
+                        ENTITY_ID, new EntityTelemetrySnapshot(
+                                ENTITY_ID, 2, NOW.minusSeconds(30), 1, "s1", "snmp",
+                                Map.of("cpu", 92.0), Map.of("cpu", 1)))));
+        IncidentFlightRecorderBundle.PinnedManifest p1 = completeService.pinIncidentWindow(
+                TENANT, INC_ID, "PINNED", "alice");
+
+        // Underlying telemetry mutates to cpu=15.0 -> Pin #2 gets a DIFFERENT content hash
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(
+                        ENTITY_ID, new EntityTelemetrySnapshot(
+                                ENTITY_ID, 3, NOW.minusSeconds(5), 1, "s1", "snmp",
+                                Map.of("cpu", 15.0), Map.of("cpu", 1)))));
+        IncidentFlightRecorderBundle.PinnedManifest p2 = completeService.pinIncidentWindow(
+                TENANT, INC_ID, "PINNED", "alice");
+        assertFalse(p1.manifestHash().equals(p2.manifestHash()));
+
+        // Recalling Pin #1 STILL restores cpu=92.0 despite live telemetry mutation
+        IncidentFlightRecorderBundle.PinnedManifest recalled = completeService.getPinnedWindow(
+                TENANT, INC_ID, p1.evidenceWindowId());
+        assertEquals(92.0, recalled.bundle().telemetrySnapshotsByEntity().get(ENTITY_ID).numericMetrics().get("cpu"));
+
+        // Tampering stored snapshot fails closed with DATA_INTEGRITY_ERROR
+        IncidentEvent ev = storedPins.get(0);
+        Map<String, Object> tamperedDetail = new java.util.LinkedHashMap<>(ev.detail());
+        tamperedDetail.put("manifestHash", "0".repeat(64));
+        storedPins.set(0, new IncidentEvent(
+                ev.eventId(), ev.tenantId(), ev.incidentId(), ev.seq(),
+                ev.type(), ev.actor(), ev.reason(), tamperedDetail, ev.occurredAt()));
+        DomainException tamperEx = assertThrows(DomainException.class,
+                () -> completeService.getPinnedWindow(TENANT, INC_ID, p1.evidenceWindowId()));
+        assertEquals("DATA_INTEGRITY_ERROR", tamperEx.getCode());
+    }
+
+    @Test
+    void oi905_boundedIncidentHistoryAndRcaQueriesNeverCallUnboundedMethods() {
+        Incident inc = new Incident(INC_ID, TENANT, "root:" + ENTITY_ID, "Large event history",
+                "OPEN", "P1", null, Map.of("rootEntityId", ENTITY_ID.toString()), "CONCLUDED", "NONE",
+                NOW.minusSeconds(300), null, null, null, 1L, NOW.minusSeconds(300), NOW);
+        List<IncidentEvent> overEvents = new ArrayList<>();
+        for (int i = 0; i <= IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS; i++) {
+            overEvents.add(new IncidentEvent(
+                    UUID.randomUUID(), TENANT, INC_ID, i + 1L, "NOTE", "alice", "n" + i, Map.of(), NOW.minusSeconds(i)));
+        }
+        when(incidentRepo.findByTenantAndId(TENANT, INC_ID)).thenReturn(Optional.of(inc));
+        when(incidentRepo.listEventsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1))
+                .thenReturn(overEvents);
+        when(incidentRepo.listLinkedAlertIdsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_LINKED_ALERTS + 1))
+                .thenReturn(List.of());
+        when(topologyRepo.listActiveEdgesForEntities(
+                eq(TENANT), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
+                .thenReturn(List.of());
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                ENTITY_ID, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(
+                        ENTITY_ID, new EntityTelemetrySnapshot(
+                                ENTITY_ID, 1, NOW.minusSeconds(10), 1, "s1", "snmp",
+                                Map.of("cpu", 90.0), Map.of("cpu", 1)))));
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.empty());
+        when(changePort.findRelevantChanges(
+                eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
+                .thenReturn(List.of());
+
+        IncidentFlightRecorderBundle bundle = completeService.captureIncidentWindow(TENANT, INC_ID, "ON_DEMAND", "alice");
+
+        verify(incidentRepo, never()).listEvents(any(), any());
+        verify(incidentRepo, never()).listLinkedAlertIds(any(), any());
+        verify(rcaRepo, never()).listRevisions(any(), any());
+        verify(rcaRepo, never()).listFeedback(any(), any());
+        assertEquals("PARTIAL", bundle.state());
+        assertTrue(bundle.missingSources().contains("evidence_truncated:incident_events"));
     }
 }

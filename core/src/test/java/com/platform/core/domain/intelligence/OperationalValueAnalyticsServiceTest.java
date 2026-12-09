@@ -138,7 +138,31 @@ class OperationalValueAnalyticsServiceTest {
                 List.of(inv), Map.of(rcaId, List.of(noCandidateInconclusive, resolvedCandidate)),
                 Map.of(rcaId, List.of(inWindowAccepted, outOfWindowRejected)),
                 BASE, BASE.plusSeconds(200));
-        assertEquals("EVALUATED", withLaterCandidate.timeToRootCandidate().status());
+        assertEquals("MEASURED", withLaterCandidate.timeToRootCandidate().status());
         assertEquals(75L, withLaterCandidate.timeToRootCandidate().p50Seconds());
+    }
+
+    @Test
+    void oi906_filtersAlertsAndIncidentsByRequestedWindowBeforeAggregatingCohorts() {
+        UUID aRecent = UUID.randomUUID();
+        UUID incRecent = UUID.randomUUID();
+        AlertCurrent recentAlert = new AlertCurrent(
+                aRecent, TENANT, "k-rec", UUID.randomUUID(), POLICY, 1, "DOWN", "CRITICAL", "HIGH",
+                "RESOLVED", "alice", "alice", BASE.plusSeconds(30), List.of(),
+                9, BASE, BASE.plusSeconds(60), "ev:1", incRecent, 2L, BASE, BASE.plusSeconds(60));
+        Incident recentIncident = new Incident(
+                incRecent, TENANT, "root:r-rec", "Outage", "RESOLVED", "P1",
+                "alice", Map.of(), "CONCLUDED", "NONE", BASE, BASE.plusSeconds(90), null, null, 2L, BASE, BASE.plusSeconds(90));
+
+        // Empty historical window 10 days earlier must NOT count recent alerts, raw occurrences, or incidents
+        ValueSnapshot emptyHistorical = analytics.compute(
+                List.of(recentAlert), List.of(), List.of(recentIncident), Map.of(),
+                List.of(), Map.of(), Map.of(),
+                BASE.minusSeconds(864_000), BASE.minusSeconds(860_000));
+        assertEquals(0L, emptyHistorical.rawSignalOccurrences());
+        assertEquals(0, emptyHistorical.qualifiedAlertCount());
+        assertEquals(0, emptyHistorical.correlatedIncidentCount());
+        assertEquals("INSUFFICIENT_COHORT", emptyHistorical.alertMtta().status());
+        assertEquals("UNEVALUATED", emptyHistorical.signalToAlertCompression());
     }
 }

@@ -116,40 +116,70 @@ public class OperationalIntelligenceController {
         OperationalValueAnalyticsService engine = valueAnalytics != null
                 ? valueAnalytics
                 : new OperationalValueAnalyticsService();
+        List<String> truncationReasons = new java.util.ArrayList<>();
         List<AlertCurrent> alerts = alertRepo == null
                 ? List.of()
                 : alertRepo.listFiltered(tenantId, null, null, null, null, null, null, null, PageResult.MAX_LIMIT, 0L);
-        List<AlertLifecycleEvent> alertEvents = alertEventRepo == null
+        if (alerts.size() >= PageResult.MAX_LIMIT) {
+            truncationReasons.add("alerts_truncated");
+        }
+        List<AlertLifecycleEvent> rawAlertEvents = alertEventRepo == null
                 ? List.of()
-                : alertEventRepo.listByTenant(tenantId, 1000);
+                : alertEventRepo.listByTenant(tenantId, 1001);
+        if (rawAlertEvents.size() > 1000) {
+            truncationReasons.add("alert_events_truncated");
+        }
+        List<AlertLifecycleEvent> alertEvents = rawAlertEvents.size() > 1000
+                ? rawAlertEvents.subList(0, 1000)
+                : rawAlertEvents;
+
         List<Incident> incidents = incidentRepo == null
                 ? List.of()
                 : incidentRepo.listByTenant(tenantId, null, null, null, PageResult.MAX_LIMIT, 0L);
+        if (incidents.size() >= PageResult.MAX_LIMIT) {
+            truncationReasons.add("incidents_truncated");
+        }
         Map<UUID, List<IncidentEvent>> incEvents = new HashMap<>();
         if (incidentRepo != null && incidents != null) {
+            if (incidents.size() > 50) {
+                truncationReasons.add("incident_events_truncated");
+            }
             int cap = Math.min(50, incidents.size());
             for (int i = 0; i < cap; i++) {
                 UUID incId = incidents.get(i).incidentId();
-                incEvents.put(incId, incidentRepo.listEvents(tenantId, incId));
+                incEvents.put(incId, incidentRepo.listEventsBounded(tenantId, incId, 500));
             }
         }
-        List<RcaInvestigation> investigations = rcaRepo == null
+        List<RcaInvestigation> rawInvestigations = rcaRepo == null
                 ? List.of()
-                : rcaRepo.listInvestigations(tenantId, 500);
+                : rcaRepo.listInvestigations(tenantId, 501);
+        if (rawInvestigations.size() > 500) {
+            truncationReasons.add("rca_investigations_truncated");
+        }
+        List<RcaInvestigation> investigations = rawInvestigations.size() > 500
+                ? rawInvestigations.subList(0, 500)
+                : rawInvestigations;
         Map<UUID, List<RcaRevision>> revs = new HashMap<>();
         Map<UUID, List<RcaFeedback>> feedbacks = new HashMap<>();
         if (rcaRepo != null && investigations != null) {
+            if (investigations.size() > 50) {
+                truncationReasons.add("rca_histories_truncated");
+            }
             int cap = Math.min(50, investigations.size());
             for (int i = 0; i < cap; i++) {
                 UUID rcaId = investigations.get(i).rcaId();
-                revs.put(rcaId, rcaRepo.listRevisions(tenantId, rcaId));
-                feedbacks.put(rcaId, rcaRepo.listFeedback(tenantId, rcaId));
+                revs.put(rcaId, rcaRepo.listRevisionsBounded(tenantId, rcaId, 100));
+                feedbacks.put(rcaId, rcaRepo.listFeedbackBounded(tenantId, rcaId, 100));
             }
         }
         ValueSnapshot snapshot = engine.compute(
                 alerts, alertEvents, incidents, incEvents, investigations, revs, feedbacks, windowFrom, windowTo);
+        boolean truncated = !truncationReasons.isEmpty();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("tenantId", tenantId.toString());
+        out.put("state", truncated ? "PARTIAL" : "COMPLETE");
+        out.put("truncated", truncated);
+        out.put("truncationReasons", List.copyOf(truncationReasons));
         out.put("methodology", OperationalValueAnalyticsService.METHODOLOGY);
         out.put("value", snapshot);
         return out;

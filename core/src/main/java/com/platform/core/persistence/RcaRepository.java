@@ -151,6 +151,12 @@ public class RcaRepository {
                 Map.of("tenantId", tenantId, "rcaId", rcaId), revMapper);
     }
 
+    public List<RcaRevision> listRevisionsBounded(UUID tenantId, UUID rcaId, int limit) {
+        return jdbc.query(
+                "SELECT * FROM platform.rca_revision WHERE tenant_id = :tenantId AND rca_id = :rcaId ORDER BY revision_no DESC LIMIT :limit",
+                Map.of("tenantId", tenantId, "rcaId", rcaId, "limit", Math.max(1, limit)), revMapper);
+    }
+
     public Optional<RcaRevision> findRevision(UUID tenantId, UUID rcaId, int revisionNo) {
         return jdbc.query("""
                 SELECT * FROM platform.rca_revision
@@ -190,6 +196,16 @@ public class RcaRepository {
                  ORDER BY created_at DESC
                 """,
                 Map.of("tenantId", tenantId, "rcaId", rcaId), fbMapper);
+    }
+
+    public List<RcaFeedback> listFeedbackBounded(UUID tenantId, UUID rcaId, int limit) {
+        return jdbc.query("""
+                SELECT * FROM platform.rca_feedback
+                 WHERE tenant_id = :tenantId AND rca_id = :rcaId
+                 ORDER BY created_at DESC
+                 LIMIT :limit
+                """,
+                Map.of("tenantId", tenantId, "rcaId", rcaId, "limit", Math.max(1, limit)), fbMapper);
     }
 
     private Map<String, Object> parseMap(String json) {

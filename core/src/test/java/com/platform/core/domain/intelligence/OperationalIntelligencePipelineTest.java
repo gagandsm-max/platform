@@ -370,6 +370,84 @@ class OperationalIntelligencePipelineTest {
         assertEquals(0L, pipeline.getTenantSelfObservabilitySnapshot(TENANT_A).get("cyclesSucceeded"));
     }
 
+    @Test
+    void oi904_fencedTransactionNeverInvokesServiceImpactTelemetryReadInsideLock() {
+        var telemetryPort = mock(com.platform.core.domain.health.TelemetryHealthEvidencePort.class);
+        var collectorPort = mock(com.platform.core.domain.health.CollectorHealthPort.class);
+        var topologyRepo = mock(com.platform.core.persistence.TopologyDependencyRepository.class);
+        var alertRepo = mock(com.platform.core.persistence.AlertCurrentRepository.class);
+        var rcaRepo = mock(com.platform.core.persistence.RcaRepository.class);
+        var svcId = UUID.randomUUID();
+
+        var serviceImpact = new com.platform.core.domain.incident.ServiceImpactService(
+                topologyRepo, alertRepo, collectorPort, telemetryPort, null, 300L);
+        var realRca = new RcaEngineService(
+                tenants, incidentRepo, alertRepo, rcaRepo, topologyRepo, collectorPort, serviceImpact);
+        var fencedPipeline = new OperationalIntelligencePipelineService(
+                tenants, pipelineRepo, alertGeneration, incidentCorrelation, incidentRepo,
+                realRca, healthQueries, reportRepo, reportingService,
+                "core-node-01", 20, 50, 25, Duration.ofSeconds(90), Duration.ofSeconds(10),
+                Clock.fixed(NOW, ZoneOffset.UTC),
+                new DirectExecutorService());
+
+        java.util.concurrent.atomic.AtomicBoolean insideFence = new java.util.concurrent.atomic.AtomicBoolean(false);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any()))
+                .thenReturn(true);
+        when(pipelineRepo.executeFencedCycle(eq(TENANT_A), any(), any())).thenAnswer(inv -> {
+            insideFence.set(true);
+            try {
+                return ((java.util.function.Supplier<?>) inv.getArgument(2)).get();
+            } finally {
+                insideFence.set(false);
+            }
+        });
+        when(telemetryPort.readLatestForEntities(eq(TENANT_A), any(), any(), any())).thenAnswer(inv -> {
+            if (insideFence.get()) {
+                throw new AssertionError("ClickHouse telemetry HTTP read executed inside PostgreSQL fence!");
+            }
+            return new com.platform.core.domain.health.TelemetryEvidenceBatch(true, Map.of(
+                    ENTITY_1, new com.platform.core.domain.health.EntityTelemetrySnapshot(
+                            ENTITY_1, 1, NOW.minusSeconds(5), 1, "s1", "snmp",
+                            Map.of("cpu", 95.0), Map.of(), Map.of("cpu", 1))));
+        });
+        when(topologyRepo.listServices(TENANT_A)).thenReturn(List.of(
+                new com.platform.core.domain.incident.ServiceDefinition(svcId, TENANT_A, "Edge", "CRITICAL", 1, 1L, NOW, NOW)));
+        when(topologyRepo.listServiceMembers(TENANT_A, svcId)).thenReturn(List.of(
+                new com.platform.core.domain.incident.ServiceMember(svcId, TENANT_A, ENTITY_1, "PRIMARY", 1, NOW)));
+        when(collectorPort.assessEntities(eq(TENANT_A), any(), any())).thenReturn(Map.of(
+                ENTITY_1, new com.platform.core.domain.health.CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)));
+        when(alertGeneration.prefetchTenantTelemetry(TENANT_A, NOW, 50, false))
+                .thenReturn(new AlertGenerationService.PrefetchedTenantTelemetry(Map.of()));
+        when(alertGeneration.evaluateTenantPoliciesWithPrefetched(eq(TENANT_A), eq(NOW), eq("op-intel-scheduler"), eq(50), eq(false), any()))
+                .thenReturn(new AlertGenerationService.PrefetchedEvaluationResult(
+                        new TenantEvaluationSummary(TENANT_A, 0, 0, 0, 0, List.of()), List.of()));
+        Incident openInc = new Incident(INC_1, TENANT_A, "root:" + ENTITY_1, "Outage",
+                "OPEN", "P1", null, Map.of(), "PENDING", "NONE", NOW.minusSeconds(60), null, null, null, 1L, NOW, NOW);
+        when(incidentCorrelation.correlateOpenAlerts(TENANT_A, "op-intel-scheduler")).thenReturn(List.of(openInc));
+        when(incidentRepo.listByTenant(eq(TENANT_A), any(), any(), any(), eq(25), eq(0L))).thenReturn(List.of(openInc));
+        when(incidentRepo.findByTenantAndIdForUpdate(TENANT_A, INC_1)).thenReturn(Optional.of(openInc));
+        when(incidentRepo.listLinkedAlertIds(TENANT_A, INC_1)).thenReturn(List.of(ALERT_1));
+        when(alertRepo.findByTenantAndId(TENANT_A, ALERT_1)).thenReturn(Optional.of(new AlertCurrent(
+                ALERT_1, TENANT_A, "k", ENTITY_1, POLICY_1, 1, "DOWN", "CRITICAL", "HIGH", "NEW",
+                null, null, null, List.of(), 1, NOW.minusSeconds(60), NOW, "ev:1", INC_1, 1L, NOW, NOW)));
+        when(alertRepo.listFiltered(eq(TENANT_A), any(), any(), any(), eq(ENTITY_1), any(), any(), any(), anyInt(), anyLong()))
+                .thenReturn(List.of());
+        when(topologyRepo.listActiveEdges(TENANT_A)).thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT_A, INC_1)).thenReturn(Optional.empty());
+        when(incidentRepo.updateIncidentStateWithVersionCheck(
+                eq(TENANT_A), eq(INC_1), any(), any(), any(), any(), any(), any(), eq(1L), any())).thenReturn(1);
+        when(healthQueries.summary(TENANT_A, null, null, null, null, null)).thenReturn(new HealthSummaryDto(
+                TENANT_A.toString(), "DOWN", Map.of("DOWN", 1L), List.of(),
+                new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+        when(reportRepo.listObligations(TENANT_A, PageResult.MAX_LIMIT, 0L)).thenReturn(List.of());
+        when(pipelineRepo.completeCycle(any(), any(), any(), any(), any(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(), anyBoolean()))
+                .thenReturn(1);
+
+        PipelineCycleResult res = fencedPipeline.runTenantCycle(TENANT_A, true);
+        assertEquals(1, res.rcaEvaluated());
+        verify(telemetryPort).readLatestForEntities(eq(TENANT_A), any(), any(), any());
+    }
+
     private static final class DirectExecutorService extends AbstractExecutorService {
         private boolean shutdown;
 

@@ -119,8 +119,22 @@ public class RcaEngineService {
         this.clock = clock;
     }
 
+    public ServiceImpactService.PrefetchedServiceImpactEvidence prefetchServiceImpact(UUID tenantId, Instant now) {
+        return serviceImpactService.prefetchImpactEvidence(tenantId, now);
+    }
+
     @Transactional("transactionManager")
     public RcaRevision evaluateIncidentRca(UUID tenantId, UUID incidentId, String actorId) {
+        return evaluateIncidentRca(tenantId, incidentId, actorId, null);
+    }
+
+    @Transactional("transactionManager")
+    public RcaRevision evaluateIncidentRca(
+            UUID tenantId,
+            UUID incidentId,
+            String actorId,
+            @Nullable ServiceImpactService.PrefetchedServiceImpactEvidence prefetchedImpact
+    ) {
         tenants.requireExists(tenantId);
         Instant now = Instant.now(clock);
         Incident incident = incidentRepo.findByTenantAndIdForUpdate(tenantId, incidentId)
@@ -153,7 +167,9 @@ public class RcaEngineService {
                 missingRefs.add("topology:stale_or_low_confidence:" + e.edgeId());
             }
         }
-        List<Map<String, Object>> impactedServices = serviceImpactService.assessImpactedServices(tenantId, entitySet);
+        List<Map<String, Object>> impactedServices = prefetchedImpact != null
+                ? serviceImpactService.assessImpactedServices(tenantId, entitySet, prefetchedImpact)
+                : serviceImpactService.assessImpactedServices(tenantId, entitySet);
 
         for (AlertCurrent a : linkedAlerts) {
             supportingRefs.add(a.evidenceRef());
