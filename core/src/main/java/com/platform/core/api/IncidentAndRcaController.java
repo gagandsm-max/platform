@@ -93,12 +93,16 @@ public class IncidentAndRcaController {
     }
 
     @GetMapping("/incidents/{incidentId}/flight-recorder")
-    public Map<String, Object> flightRecorder(@PathVariable UUID tenantId, @PathVariable UUID incidentId) {
+    public Map<String, Object> flightRecorder(
+            @PathVariable UUID tenantId,
+            @PathVariable UUID incidentId,
+            Authentication auth
+    ) {
         if (flightRecorder == null) {
             throw new DomainException("SERVICE_UNAVAILABLE", "Incident Flight Recorder service is unavailable");
         }
         IncidentFlightRecorderBundle bundle = flightRecorder.captureIncidentWindow(
-                tenantId, incidentId, "ON_DEMAND", "operator");
+                tenantId, incidentId, "ON_DEMAND", actor(auth));
         List<IncidentEvent> pinned = flightRecorder.listPinnedWindows(tenantId, incidentId);
         return Map.of("bundle", bundle, "pinnedManifests", pinned);
     }

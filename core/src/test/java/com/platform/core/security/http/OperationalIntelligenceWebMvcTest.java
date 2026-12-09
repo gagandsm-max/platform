@@ -357,7 +357,8 @@ class OperationalIntelligenceWebMvcTest {
                 NOW.minusSeconds(900), NOW.plusSeconds(900), "COMPLETE", 100, List.of(),
                 inc, List.of(), List.of(), List.of(), List.of(), List.of(),
                 Map.of(), Map.of(), List.of(), null, List.of(), List.of(), List.of(), NOW);
-        when(flightRecorderService.captureIncidentWindow(eq(TENANT_A), eq(INC_1), any(), any())).thenReturn(bundle);
+        when(flightRecorderService.captureIncidentWindow(
+                eq(TENANT_A), eq(INC_1), eq("ON_DEMAND"), eq(SUBJECT_ADMIN.toString()))).thenReturn(bundle);
         when(flightRecorderService.listPinnedWindows(TENANT_A, INC_1)).thenReturn(List.of());
         when(flightRecorderService.pinIncidentWindow(eq(TENANT_A), eq(INC_1), eq("PINNED"), eq(SUBJECT_ADMIN.toString())))
                 .thenReturn(new IncidentFlightRecorderBundle.PinnedManifest(
@@ -374,6 +375,32 @@ class OperationalIntelligenceWebMvcTest {
                         .header("Authorization", "Bearer " + signedJwt("admin")))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.manifestHash").value("abc"));
+
+        // Http error mappings: SERVICE_UNAVAILABLE -> 503, invalid value-summary window -> 400, STALE_VERSION -> 409
+        when(flightRecorderService.captureIncidentWindow(
+                eq(TENANT_A), eq(INC_1), eq("ON_DEMAND"), eq(SUBJECT_ADMIN.toString())))
+                .thenThrow(new DomainException("SERVICE_UNAVAILABLE", "Incident Flight Recorder service is unavailable"));
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/flight-recorder")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("SERVICE_UNAVAILABLE"));
+
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/operational-intelligence/value-summary")
+                        .param("from", "2026-12-09T12:00:00Z")
+                        .param("to", "2026-12-09T10:00:00Z")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
+
+        when(incidentService.acknowledge(eq(TENANT_A), eq(INC_1), eq(1L), eq(SUBJECT_ADMIN.toString()), any()))
+                .thenThrow(new DomainException("STALE_VERSION", "Concurrent modification conflict"));
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + ":acknowledge")
+                        .header("Authorization", "Bearer " + signedJwt("admin"))
+                        .header("If-Match", "\"1\"")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"stale retry\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("STALE_VERSION"));
     }
 
     private static String signedJwt(String subject) throws Exception {
