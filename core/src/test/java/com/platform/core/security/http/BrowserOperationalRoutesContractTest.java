@@ -5,13 +5,13 @@ class BrowserOperationalRoutesContractTest {
     private static final String ROOT="/browser/api/v1/tenants/018f0e0a-0000-7000-8000-0000000000a1";
     private static final String ID="018f0e0a-0000-7000-8000-0000000000a2";
     @Test void exactOperationalReadsAreAvailable() {
-        for(String route:new String[]{"/alerts/"+ID+"/events","/alert-policies","/alert-policies/"+ID+"/versions/1","/maintenance-windows","/suppression-rules","/incidents/"+ID+"/events","/incidents/"+ID+"/rca","/rca/"+ID+"/revisions/1","/query/topology:graph","/services/"+ID+"/impact","/operational-intelligence/status","/report-definitions/"+ID,"/report-obligations","/report-runs/"+ID+"/artifact"}) {
+        for(String route:new String[]{"/alerts/"+ID+"/events","/alert-policies","/alert-policies/"+ID+"/versions/1","/maintenance-windows","/suppression-rules","/incidents/"+ID+"/events","/incidents/"+ID+"/rca","/incidents/"+ID+"/flight-recorder","/rca/"+ID+"/revisions/1","/query/topology:graph","/services","/services/"+ID,"/services/"+ID+"/impact","/operational-intelligence/status","/operational-intelligence/value-summary","/report-definitions/"+ID,"/report-obligations","/report-runs/"+ID+"/artifact"}) {
             assertNotNull(BrowserApiPaths.target("GET",ROOT+route,null),route);
             assertNull(BrowserApiPaths.target("DELETE",ROOT+route,null),route);
         }
     }
     @Test void mutationsRequireTheirExactMethodAndPath() {
-        for(String route:new String[]{"/alerts/"+ID+":acknowledge","/alert-policies/"+ID+"/versions/1:validate","/maintenance-windows:preview","/suppression-rules/"+ID+":enable","/incidents/"+ID+":reopen","/incidents/"+ID+"/rca:evaluate","/rca/"+ID+"/revisions/1:feedback","/operational-intelligence:run","/report-runs/"+ID+"/artifact:revoke","/topology/edges","/services","/report-obligations/"+ID+":resume","/report-runs/"+ID+":cancel"}) {
+        for(String route:new String[]{"/alerts/"+ID+":acknowledge","/alert-policies/"+ID+"/versions/1:validate","/maintenance-windows:preview","/suppression-rules/"+ID+":enable","/incidents/"+ID+":reopen","/incidents/"+ID+"/rca:evaluate","/incidents/"+ID+"/flight-recorder:pin","/rca/"+ID+"/revisions/1:feedback","/operational-intelligence:run","/report-runs/"+ID+"/artifact:revoke","/topology/edges","/topology/edges/"+ID+":deactivate","/services","/report-obligations/"+ID+":resume","/report-runs/"+ID+":cancel"}) {
             assertNotNull(BrowserApiPaths.target("POST",ROOT+route,null),route);
             assertNull(BrowserApiPaths.target("PUT",ROOT+route,null),route);
             assertNull(BrowserApiPaths.target("POST",ROOT+route,"privileged=true"),route);

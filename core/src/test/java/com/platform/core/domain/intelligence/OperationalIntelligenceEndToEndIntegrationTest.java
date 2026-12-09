@@ -214,7 +214,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         lifecycleService = new AlertLifecycleService(
                 tenants, alertRepo, alertEventRepo, muteRepo, maintenanceRepo, txManager);
         incidentService = new IncidentCorrelationService(tenants, alertRepo, incidentRepo, topologyRepo);
-        serviceImpactService = new ServiceImpactService(topologyRepo, alertRepo);
+        serviceImpactService = new ServiceImpactService(topologyRepo, alertRepo, collectorPort, telemetryPort);
         rcaEngine = new RcaEngineService(
                 tenants, incidentRepo, alertRepo, rcaRepo, topologyRepo, collectorPort, serviceImpactService);
         healthQueries = new HealthQueryService(

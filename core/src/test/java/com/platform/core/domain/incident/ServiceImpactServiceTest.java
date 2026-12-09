@@ -1,0 +1,219 @@
+package com.platform.core.domain.incident;
+
+import com.platform.core.domain.alert.AlertCurrent;
+import com.platform.core.domain.health.CollectorHealthAssessment;
+import com.platform.core.domain.health.CollectorHealthPort;
+import com.platform.core.domain.health.EntityTelemetrySnapshot;
+import com.platform.core.domain.health.TelemetryEvidenceBatch;
+import com.platform.core.domain.health.TelemetryHealthEvidencePort;
+import com.platform.core.persistence.AlertCurrentRepository;
+import com.platform.core.persistence.TopologyDependencyRepository;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.when;
+
+/**
+ * Exhaustive specification tests for OI6-01 (no false healthy/restoration from empty or closed
+ * alerts alone) and OI6-02 (distinguishing proven vs possible service insufficiency while preserving
+ * proven component faults).
+ */
+@ExtendWith(MockitoExtension.class)
+class ServiceImpactServiceTest {
+
+    private static final UUID TENANT = UUID.fromString("018f0e0a-0000-7000-8000-0000000000a1");
+    private static final UUID SVC_ID = UUID.fromString("018f0e0a-0000-7000-8000-000000005001");
+    private static final UUID M1 = UUID.fromString("018f0e0a-0000-7000-8000-000000000e01");
+    private static final UUID M2 = UUID.fromString("018f0e0a-0000-7000-8000-000000000e02");
+    private static final UUID M3 = UUID.fromString("018f0e0a-0000-7000-8000-000000000e03");
+    private static final Instant NOW = Instant.parse("2026-12-09T12:00:00Z");
+
+    @Mock private TopologyDependencyRepository topologyRepo;
+    @Mock private AlertCurrentRepository alertRepo;
+    @Mock private CollectorHealthPort collectorPort;
+    @Mock private TelemetryHealthEvidencePort telemetryPort;
+
+    private ServiceImpactService service;
+
+    @BeforeEach
+    void setUp() {
+        service = new ServiceImpactService(
+                topologyRepo, alertRepo, collectorPort, telemetryPort, 300L, Clock.fixed(NOW, ZoneOffset.UTC));
+    }
+
+    @Test
+    void oi601_neverMonitoredMissingStaleClosedOnlyAndCollectorOnlyKeepRestorationUnverified() {
+        ServiceDefinition svc = new ServiceDefinition(SVC_ID, TENANT, "Core Auth", "CRITICAL", 2, 1L, NOW, NOW);
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembers(TENANT, SVC_ID)).thenReturn(List.of(
+                new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW),
+                new ServiceMember(SVC_ID, TENANT, M2, "REDUNDANT", 1, NOW)
+        ));
+
+        // Case A: never-monitored (no alerts, no collector record, no telemetry snapshots)
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of());
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of());
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of()));
+        Map<String, Object> neverMonitored = service.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(0, neverMonitored.get("healthyMembers"));
+        assertEquals(2, neverMonitored.get("unevaluatedMembers"));
+        assertEquals("MONITORING_DEGRADED", neverMonitored.get("semanticState"));
+        assertEquals(Boolean.FALSE, neverMonitored.get("restorationVerified"));
+
+        // Case B: available collector HEALTHY alone, missing telemetry
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                M1, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
+                M2, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        Map<String, Object> collectorAlone = service.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(0, collectorAlone.get("healthyMembers"));
+        assertEquals(Boolean.FALSE, collectorAlone.get("restorationVerified"));
+
+        // Case C: stale telemetry on M1, telemetry store unavailable on another check
+        EntityTelemetrySnapshot staleSnap = new EntityTelemetrySnapshot(
+                M1, 2, NOW.minusSeconds(900), 1, "s1", "snmp", Map.of("cpu", 10.0), Map.of("cpu", 1));
+        EntityTelemetrySnapshot goodFreshSnap = new EntityTelemetrySnapshot(
+                M2, 2, NOW.minusSeconds(30), 1, "s1", "snmp", Map.of("cpu", 10.0), Map.of("cpu", 1));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, staleSnap, M2, goodFreshSnap)));
+        Map<String, Object> oneStale = service.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(1, oneStale.get("healthyMembers"));
+        assertEquals(1, oneStale.get("unevaluatedMembers"));
+        assertEquals(Boolean.FALSE, oneStale.get("restorationVerified"));
+
+        // Case D: closed-alert-only on M1 with telemetry store unavailable -> still unverified
+        AlertCurrent closedAlert = alert(M1, "DOWN", "CLOSED");
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of(closedAlert));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(TelemetryEvidenceBatch.unavailable());
+        Map<String, Object> closedOnlyStoreDown = service.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(0, closedOnlyStoreDown.get("healthyMembers"));
+        assertEquals(Boolean.FALSE, closedOnlyStoreDown.get("restorationVerified"));
+
+        // Case E: collector OFFLINE despite fresh telemetry snapshot -> unverified
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of());
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                M1, new CollectorHealthAssessment("OFFLINE", "WATERMARK_STALE", "s1", NOW.minusSeconds(600)),
+                M2, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        EntityTelemetrySnapshot freshM1 = new EntityTelemetrySnapshot(
+                M1, 2, NOW.minusSeconds(20), 1, "s1", "snmp", Map.of("cpu", 10.0), Map.of("cpu", 1));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, freshM1, M2, goodFreshSnap)));
+        Map<String, Object> offlineCollector = service.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(1, offlineCollector.get("healthyMembers"));
+        assertEquals(1, offlineCollector.get("unevaluatedMembers"));
+        assertEquals(Boolean.FALSE, offlineCollector.get("restorationVerified"));
+
+        // Case F: verified recovery -> resolved alert + HEALTHY collectors + fresh GOOD telemetry on both members
+        AlertCurrent resolvedAlert = alert(M1, "UP", "RESOLVED");
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of(resolvedAlert));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                M1, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
+                M2, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        Map<String, Object> verified = service.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals("HEALTHY", verified.get("redundancyStatus"));
+        assertEquals("UP", verified.get("semanticState"));
+        assertEquals(2, verified.get("healthyMembers"));
+        assertEquals(0, verified.get("unevaluatedMembers"));
+        assertEquals(Boolean.TRUE, verified.get("restorationVerified"));
+    }
+
+    @Test
+    void oi602_distinguishesPossibleFromProvenInsufficiencyWithMixedFaultAndUnknownMembers() {
+        ServiceDefinition quorumTwo = new ServiceDefinition(SVC_ID, TENANT, "Edge Pool", "HIGH", 2, 1L, NOW, NOW);
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of(quorumTwo));
+        when(topologyRepo.listServiceMembers(TENANT, SVC_ID)).thenReturn(List.of(
+                new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW),
+                new ServiceMember(SVC_ID, TENANT, M2, "PRIMARY", 1, NOW),
+                new ServiceMember(SVC_ID, TENANT, M3, "REDUNDANT", 1, NOW)
+        ));
+
+        // Scenario 1: [M1=VERIFIED_HEALTHY, M2=DOWN, M3=UNKNOWN] with minHealthy=2
+        // healthy=1, unevaluated=1 -> maxPossibleHealthy=2 >= 2 (unknown M3 may satisfy quorum!)
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of());
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M2), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of(alert(M2, "DOWN", "NEW")));
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M3), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of(alert(M3, "UNKNOWN", "NEW")));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                M1, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
+                M2, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
+                M3, new CollectorHealthAssessment("UNKNOWN", "NO_RECORD", "s1", NOW)
+        ));
+        EntityTelemetrySnapshot freshM1 = new EntityTelemetrySnapshot(
+                M1, 1, NOW.minusSeconds(15), 1, "s1", "snmp", Map.of("cpu", 20.0), Map.of("cpu", 1));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, freshM1)));
+
+        Map<String, Object> mixedPossible = service.assessImpactedServices(TENANT, Set.of(M2)).get(0);
+        assertEquals("COMPONENT_FAILURE_SERVICE_IMPACT_UNVERIFIED", mixedPossible.get("redundancyStatus"));
+        assertEquals("MONITORING_DEGRADED", mixedPossible.get("semanticState"));
+        assertEquals(Boolean.TRUE, mixedPossible.get("componentFaultsPresent"));
+        assertEquals(Boolean.FALSE, mixedPossible.get("serviceInsufficiencyProven"));
+        assertEquals(Boolean.TRUE, mixedPossible.get("serviceInsufficiencyPossible"));
+        assertEquals(List.of(M2.toString()), mixedPossible.get("impactedEntityIds"));
+        assertEquals(Boolean.FALSE, mixedPossible.get("restorationVerified"));
+
+        // Scenario 2: [M1=DOWN, M2=DOWN, M3=UNKNOWN] with minHealthy=2 -> maxPossibleHealthy=1 < 2 -> PROVEN insufficiency
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of(alert(M1, "DOWN", "NEW")));
+        Map<String, Object> provenOutage = service.assessImpactedServices(TENANT, Set.of(M1, M2)).get(0);
+        assertEquals("SERVICE_IMPACT", provenOutage.get("redundancyStatus"));
+        assertEquals("SLA_DEGRADED", provenOutage.get("semanticState"));
+        assertEquals(Boolean.TRUE, provenOutage.get("serviceInsufficiencyProven"));
+        assertEquals(Boolean.FALSE, provenOutage.get("serviceInsufficiencyPossible"));
+
+        // Scenario 3: [M1=VERIFIED_HEALTHY, M2=VERIFIED_HEALTHY, M3=DOWN (redundant)] with minHealthy=2 -> quorum met, fault preserved
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of());
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M2), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of());
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M3), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of(alert(M3, "DOWN", "NEW")));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                M1, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
+                M2, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
+                M3, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        EntityTelemetrySnapshot freshM2 = new EntityTelemetrySnapshot(
+                M2, 1, NOW.minusSeconds(15), 1, "s1", "snmp", Map.of("cpu", 25.0), Map.of("cpu", 1));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, freshM1, M2, freshM2)));
+
+        Map<String, Object> quorumMetRedundancyDegraded = service.assessImpactedServices(TENANT, Set.of(M3)).get(0);
+        assertEquals("COMPONENT_FAILURE_REDUNDANCY_DEGRADED", quorumMetRedundancyDegraded.get("redundancyStatus"));
+        assertEquals("REDUNDANCY_LOST", quorumMetRedundancyDegraded.get("semanticState"));
+        assertEquals(Boolean.FALSE, quorumMetRedundancyDegraded.get("serviceInsufficiencyProven"));
+        assertEquals(Boolean.FALSE, quorumMetRedundancyDegraded.get("restorationVerified"));
+    }
+
+    private static AlertCurrent alert(UUID entityId, String semantic, String lifecycle) {
+        return new AlertCurrent(
+                UUID.randomUUID(), TENANT, "policy|entity:" + entityId, entityId, UUID.randomUUID(), 1,
+                semantic, "CRITICAL", "HIGH", lifecycle, null, null, null, List.of(),
+                1, NOW.minusSeconds(60), NOW, "ev:1", null, 1L, NOW.minusSeconds(60), NOW);
+    }
+}

@@ -204,6 +204,20 @@ public class AlertGenerationService {
             boolean respectCadence,
             PrefetchedTenantTelemetry prefetched
     ) {
+        return evaluateTenantPoliciesWithPrefetched(
+                tenantId, evaluatedAtOverride, actorId, maxPoliciesPerCycle, respectCadence, prefetched, null);
+    }
+
+    @Transactional("transactionManager")
+    public PrefetchedEvaluationResult evaluateTenantPoliciesWithPrefetched(
+            UUID tenantId,
+            Instant evaluatedAtOverride,
+            String actorId,
+            int maxPoliciesPerCycle,
+            boolean respectCadence,
+            PrefetchedTenantTelemetry prefetched,
+            @Nullable Set<UUID> policyFilter
+    ) {
         tenants.requireExists(tenantId);
         Instant now = evaluatedAtOverride == null ? Instant.now(clock) : evaluatedAtOverride;
         int limit = Math.max(1, Math.min(maxPoliciesPerCycle, PageResult.MAX_LIMIT));
@@ -214,6 +228,9 @@ public class AlertGenerationService {
         List<PolicyEvaluationSummary> summaries = new ArrayList<>();
         List<UUID> deferredPolicyIds = new ArrayList<>();
         for (AlertPolicy policy : activePolicies) {
+            if (policyFilter != null && !policyFilter.contains(policy.policyId())) {
+                continue;
+            }
             if (respectCadence && !isPolicyDue(tenantId, policy, now)) {
                 continue;
             }
@@ -729,7 +746,13 @@ public class AlertGenerationService {
         if ("SITE".equals(selector.scopeKind())) {
             return allItems.stream().filter(e -> selector.scopeId().equals(e.siteId())).toList();
         }
-        if ("GROUP".equals(selector.scopeKind()) && memberships != null) {
+        if ("GROUP".equals(selector.scopeKind())) {
+            if (memberships == null) {
+                throw new DomainException("VALIDATION_FAILED", "GROUP scope evaluation requires membership repository");
+            }
+            if (selector.scopeId() == null) {
+                return List.of();
+            }
             Set<UUID> groupMembers = new HashSet<>(memberships.listEntityIdsInGroup(tenantId, selector.scopeId()));
             return allItems.stream().filter(e -> groupMembers.contains(e.entityId())).toList();
         }
@@ -745,7 +768,7 @@ public class AlertGenerationService {
                     .collect(java.util.stream.Collectors.toSet());
             return allItems.stream().filter(e -> serviceMembers.contains(e.entityId())).toList();
         }
-        return List.copyOf(allItems);
+        throw new DomainException("VALIDATION_FAILED", "Unsupported alert policy scope kind: " + selector.scopeKind());
     }
 
     private static Map<UUID, Map<String, MetricSample>> toSamplesMap(Map<UUID, EntityTelemetrySnapshot> snapshots) {

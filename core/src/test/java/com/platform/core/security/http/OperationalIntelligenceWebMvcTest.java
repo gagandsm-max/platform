@@ -22,9 +22,12 @@ import com.platform.core.domain.alert.AlertQueryService;
 import com.platform.core.domain.alert.SuppressionRule;
 import com.platform.core.domain.incident.Incident;
 import com.platform.core.domain.incident.IncidentCorrelationService;
+import com.platform.core.domain.incident.IncidentFlightRecorderBundle;
+import com.platform.core.domain.incident.IncidentFlightRecorderService;
 import com.platform.core.domain.incident.RcaEngineService;
 import com.platform.core.domain.incident.RcaRevision;
 import com.platform.core.domain.intelligence.OperationalIntelligencePipelineService;
+import com.platform.core.domain.intelligence.OperationalIntelligenceScheduleState;
 import com.platform.core.domain.reporting.ReportArtifact;
 import com.platform.core.domain.reporting.ReportDefinition;
 import com.platform.core.domain.reporting.ReportRenderer;
@@ -114,6 +117,7 @@ class OperationalIntelligenceWebMvcTest {
     @MockBean private AlertGenerationService alertGenerationService;
     @MockBean private IncidentCorrelationService incidentService;
     @MockBean private RcaEngineService rcaService;
+    @MockBean private IncidentFlightRecorderService flightRecorderService;
     @MockBean private ReportingService reportingService;
     @MockBean private OperationalIntelligencePipelineService pipelineService;
     @MockBean private TenantService tenantService;
@@ -317,6 +321,59 @@ class OperationalIntelligenceWebMvcTest {
                         .header("Authorization", "Bearer " + signedJwt("admin")))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.state").value("REVOKED"));
+
+        // OI6-03: Tenant status uses strictly tenant-scoped observability & trigger flag; cross-tenant denied
+        UUID tenantB = UUID.fromString("018f0e0a-0000-7000-8000-0000000000b2");
+        when(pipelineService.getStatus(TENANT_A)).thenReturn(OperationalIntelligenceScheduleState.idle(TENANT_A));
+        when(pipelineService.isTenantTelemetryTriggerPending(TENANT_A)).thenReturn(false);
+        when(pipelineService.getTenantSelfObservabilitySnapshot(TENANT_A)).thenReturn(Map.of(
+                "cyclesStarted", 0L, "cyclesSucceeded", 0L, "cyclesPartial", 0L,
+                "cyclesFailed", 0L, "prefetchDriftRetries", 0L, "overflowTelemetryTriggers", 0L,
+                "lastCycleDurationMs", 0L));
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/operational-intelligence/status")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tenantId").value(TENANT_A.toString()))
+                .andExpect(jsonPath("$.pendingTelemetryTriggers").value(0))
+                .andExpect(jsonPath("$.cyclesStarted").value(0));
+        mockMvc.perform(get("/api/v1/tenants/" + tenantB + "/operational-intelligence/status")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isNotFound());
+
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/operational-intelligence/value-summary")
+                        .header("Authorization", "Bearer " + signedJwt("reader")))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/operational-intelligence/value-summary")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tenantId").value(TENANT_A.toString()))
+                .andExpect(jsonPath("$.methodology").value("OBSERVED_TIMESTAMP_DELTAS_AND_REVISION_COUNTS_ONLY"));
+
+        // Flight Recorder retrieval + durable pin endpoints require INCIDENTS_READ / INCIDENTS_MANAGE
+        Incident inc = new Incident(INC_1, TENANT_A, "root:1", "Outage", "OPEN", "P1", "admin",
+                Map.of(), "PENDING", "NONE", NOW, null, null, null, 1L, NOW, NOW);
+        IncidentFlightRecorderBundle bundle = new IncidentFlightRecorderBundle(
+                UUID.randomUUID(), TENANT_A, INC_1, "ON_DEMAND", "operator",
+                NOW.minusSeconds(900), NOW.plusSeconds(900), "COMPLETE", 100, List.of(),
+                inc, List.of(), List.of(), List.of(), List.of(), List.of(),
+                Map.of(), Map.of(), List.of(), null, List.of(), List.of(), List.of(), NOW);
+        when(flightRecorderService.captureIncidentWindow(eq(TENANT_A), eq(INC_1), any(), any())).thenReturn(bundle);
+        when(flightRecorderService.listPinnedWindows(TENANT_A, INC_1)).thenReturn(List.of());
+        when(flightRecorderService.pinIncidentWindow(eq(TENANT_A), eq(INC_1), eq("PINNED"), eq(SUBJECT_ADMIN.toString())))
+                .thenReturn(new IncidentFlightRecorderBundle.PinnedManifest(
+                        bundle.evidenceWindowId(), UUID.randomUUID(), "abc", "COMPLETE", 100, List.of(), bundle));
+
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/flight-recorder")
+                        .header("Authorization", "Bearer " + signedJwt("reader")))
+                .andExpect(status().isNotFound());
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/flight-recorder")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.bundle.state").value("COMPLETE"));
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/flight-recorder:pin")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.manifestHash").value("abc"));
     }
 
     private static String signedJwt(String subject) throws Exception {

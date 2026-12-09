@@ -4,6 +4,9 @@ import com.platform.core.domain.DomainException;
 import com.platform.core.domain.alert.AlertCurrent;
 import com.platform.core.domain.health.CollectorHealthAssessment;
 import com.platform.core.domain.health.CollectorHealthPort;
+import com.platform.core.domain.health.EntityTelemetrySnapshot;
+import com.platform.core.domain.health.TelemetryEvidenceBatch;
+import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.persistence.AlertCurrentRepository;
 import com.platform.core.persistence.IncidentRepository;
@@ -60,6 +63,7 @@ class IncidentCorrelationAndRcaServiceTest {
     @Mock private RcaRepository rcaRepo;
     @Mock private TopologyDependencyRepository topologyRepo;
     @Mock private CollectorHealthPort collectorPort;
+    @Mock private TelemetryHealthEvidencePort telemetryPort;
     @Mock private ChangeIntelligencePort changePort;
 
     private IncidentCorrelationService incidentService;
@@ -69,8 +73,8 @@ class IncidentCorrelationAndRcaServiceTest {
     @BeforeEach
     void setUp() {
         doNothing().when(tenants).requireExists(TENANT);
-        serviceImpact = new ServiceImpactService(topologyRepo, alertRepo, collectorPort,
-                Clock.fixed(NOW, ZoneOffset.UTC));
+        serviceImpact = new ServiceImpactService(topologyRepo, alertRepo, collectorPort, telemetryPort,
+                300L, Clock.fixed(NOW, ZoneOffset.UTC));
         incidentService = new IncidentCorrelationService(
                 tenants, alertRepo, incidentRepo, topologyRepo, Clock.fixed(NOW, ZoneOffset.UTC));
         rcaService = new RcaEngineService(
@@ -155,8 +159,14 @@ class IncidentCorrelationAndRcaServiceTest {
         when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of(edge));
         when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
                 UPSTREAM_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
-                DOWNSTREAM_SW, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+                DOWNSTREAM_SW, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
+                STANDBY_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
         ));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(
+                        STANDBY_ROUTER, new EntityTelemetrySnapshot(
+                                STANDBY_ROUTER, 2, NOW.minusSeconds(15), 1, "s1", "snmp",
+                                Map.of("cpu", 12.0), Map.of("cpu", 1)))));
         when(topologyRepo.listServices(TENANT)).thenReturn(List.of(svc));
         when(topologyRepo.listServiceMembers(TENANT, SERVICE_ID)).thenReturn(members);
         when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(UPSTREAM_ROUTER), any(), any(), any(), any(Integer.class), anyLong()))
@@ -365,8 +375,14 @@ class IncidentCorrelationAndRcaServiceTest {
         when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of(edge));
         when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
                 UPSTREAM_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
-                DOWNSTREAM_SW, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+                DOWNSTREAM_SW, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
+                STANDBY_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
         ));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(
+                        STANDBY_ROUTER, new EntityTelemetrySnapshot(
+                                STANDBY_ROUTER, 2, NOW.minusSeconds(15), 1, "s1", "snmp",
+                                Map.of("cpu", 12.0), Map.of("cpu", 1)))));
         when(changePort.findRelevantChanges(eq(TENANT), any(), any(), any(), eq(25))).thenReturn(List.of(ch));
         when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
         when(incidentRepo.listByTenant(eq(TENANT), eq(null), eq(null), eq(null), eq(50), eq(0L)))
@@ -384,6 +400,38 @@ class IncidentCorrelationAndRcaServiceTest {
         List<Map<String, Object>> changeFacts = (List<Map<String, Object>>) rev.likelyCause().get("supportingChangeFacts");
         assertNotNull(changeFacts);
         assertEquals(Boolean.FALSE, changeFacts.get(0).get("causalProof"));
+
+        // 3. Fresh HIGH-confidence bidirectional dependency edges -> topology:bidirectional_dependency:* & INCONCLUSIVE
+        UUID biIncId = UUID.fromString("018f0e0a-0000-7000-8000-00000000d012");
+        Incident biInc = new Incident(biIncId, TENANT, "root:" + UPSTREAM_ROUTER, "Cycle ambiguity",
+                "OPEN", "P1", null, Map.of(), "PENDING", "NONE", NOW.minusSeconds(200), null, null, null, 1L, NOW, NOW);
+        EntityDependencyEdge forwardFresh = new EntityDependencyEdge(
+                UUID.randomUUID(), TENANT, DOWNSTREAM_SW, UPSTREAM_ROUTER,
+                "DEPENDS_ON", "LLDP", "HIGH", NOW.minusSeconds(30), 3600, true, 1L, NOW, NOW);
+        EntityDependencyEdge reverseFresh = new EntityDependencyEdge(
+                UUID.randomUUID(), TENANT, UPSTREAM_ROUTER, DOWNSTREAM_SW,
+                "DEPENDS_ON", "LLDP", "HIGH", NOW.minusSeconds(30), 3600, true, 1L, NOW, NOW);
+        when(incidentRepo.findByTenantAndIdForUpdate(TENANT, biIncId)).thenReturn(Optional.of(biInc));
+        when(incidentRepo.listLinkedAlertIds(TENANT, biIncId)).thenReturn(List.of(ALERT_UP, ALERT_DOWN));
+        when(alertRepo.findByTenantAndId(TENANT, ALERT_UP)).thenReturn(Optional.of(alert(ALERT_UP, UPSTREAM_ROUTER, "DOWN", "CRITICAL", "HIGH", "NEW", biIncId)));
+        when(alertRepo.findByTenantAndId(TENANT, ALERT_DOWN)).thenReturn(Optional.of(alert(ALERT_DOWN, DOWNSTREAM_SW, "DEGRADED", "MAJOR", "HIGH", "NEW", biIncId)));
+        when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of(forwardFresh, reverseFresh));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                UPSTREAM_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
+                DOWNSTREAM_SW, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        when(changePort.findRelevantChanges(eq(TENANT), any(), any(), any(), eq(25))).thenReturn(List.of());
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(incidentRepo.listByTenant(eq(TENANT), eq(null), eq(null), eq(null), eq(50), eq(0L)))
+                .thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT, biIncId)).thenReturn(Optional.empty());
+        when(incidentRepo.updateIncidentStateWithVersionCheck(
+                eq(TENANT), eq(biIncId), eq(null), eq(null), eq(null), any(), eq(null), eq(null), eq(1L), any()))
+                .thenReturn(1);
+
+        RcaRevision biRev = rcaService.evaluateIncidentRca(TENANT, biIncId, "rca-engine");
+        assertEquals("INCONCLUSIVE", biRev.outcome());
+        assertTrue(biRev.contradictingRefs().stream().anyMatch(r -> r.startsWith("topology:bidirectional_dependency:")));
     }
 
     private static AlertCurrent alert(

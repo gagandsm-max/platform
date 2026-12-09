@@ -9,10 +9,12 @@ import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.id.UuidV7;
 import com.platform.core.persistence.TopologyDependencyRepository;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -174,12 +176,53 @@ public class TopologyDependencyController {
         return norm;
     }
 
+    @PostMapping("/topology/edges/{edgeId}:deactivate")
+    public ResponseEntity<EntityDependencyEdge> deactivateEdge(
+            @PathVariable UUID tenantId,
+            @PathVariable UUID edgeId,
+            @RequestHeader(value = "If-Match", required = false) String ifMatch,
+            @RequestBody(required = false) EdgeDeactivateReq req
+    ) {
+        tenants.requireExists(tenantId);
+        long ver = AlertPolicyController.requireExpectedVersion(ifMatch, req == null ? null : req.expectedVersion());
+        EntityDependencyEdge existing = repo.findEdgeById(tenantId, edgeId)
+                .orElseThrow(() -> new DomainException("TOPOLOGY_EDGE_NOT_FOUND", "Topology edge not found"));
+        if (existing.version() != ver) {
+            throw new DomainException("STALE_VERSION", "Topology edge version conflict");
+        }
+        Instant now = Instant.now(clock);
+        int updated = repo.deactivateEdgeWithVersionCheck(tenantId, edgeId, ver, now);
+        if (updated == 0) {
+            throw new DomainException("STALE_VERSION", "Topology edge version conflict");
+        }
+        EntityDependencyEdge reloaded = repo.findEdgeById(tenantId, edgeId).orElseThrow();
+        return ResponseEntity.ok().eTag("\"" + reloaded.version() + "\"").body(reloaded);
+    }
+
+    @GetMapping("/services")
+    public List<ServiceDefinition> listServices(@PathVariable UUID tenantId) {
+        tenants.requireExists(tenantId);
+        return repo.listServices(tenantId);
+    }
+
+    @GetMapping("/services/{serviceId}")
+    public Map<String, Object> getService(@PathVariable UUID tenantId, @PathVariable UUID serviceId) {
+        tenants.requireExists(tenantId);
+        ServiceDefinition def = repo.findService(tenantId, serviceId)
+                .orElseThrow(() -> new DomainException("SERVICE_NOT_FOUND", "Service not found"));
+        List<ServiceMember> members = repo.listServiceMembers(tenantId, serviceId);
+        return Map.of("service", def, "members", members);
+    }
+
     @GetMapping("/services/{serviceId}/impact")
     public List<Map<String, Object>> serviceImpact(@PathVariable UUID tenantId, @PathVariable UUID serviceId) {
         tenants.requireExists(tenantId);
         List<ServiceMember> members = repo.listServiceMembers(tenantId, serviceId);
         Set<UUID> ids = members.stream().map(ServiceMember::entityId).collect(java.util.stream.Collectors.toSet());
         return impactService.assessImpactedServices(tenantId, ids);
+    }
+
+    public record EdgeDeactivateReq(Long expectedVersion) {
     }
 
     public record EdgeUpsertReq(

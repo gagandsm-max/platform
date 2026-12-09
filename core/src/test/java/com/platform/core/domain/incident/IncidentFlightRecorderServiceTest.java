@@ -5,6 +5,9 @@ import com.platform.core.domain.alert.AlertCurrent;
 import com.platform.core.domain.alert.AlertLifecycleEvent;
 import com.platform.core.domain.health.CollectorHealthAssessment;
 import com.platform.core.domain.health.CollectorHealthPort;
+import com.platform.core.domain.health.EntityTelemetrySnapshot;
+import com.platform.core.domain.health.TelemetryEvidenceBatch;
+import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.persistence.AlertCurrentRepository;
 import com.platform.core.persistence.AlertLifecycleEventRepository;
@@ -52,6 +55,7 @@ class IncidentFlightRecorderServiceTest {
     @Mock private TopologyDependencyRepository topologyRepo;
     @Mock private RcaRepository rcaRepo;
     @Mock private CollectorHealthPort collectorPort;
+    @Mock private TelemetryHealthEvidencePort telemetryPort;
     @Mock private ChangeIntelligencePort changePort;
 
     private ServiceImpactService serviceImpact;
@@ -61,14 +65,14 @@ class IncidentFlightRecorderServiceTest {
     @BeforeEach
     void setUp() {
         doNothing().when(tenants).requireExists(TENANT);
-        serviceImpact = new ServiceImpactService(topologyRepo, alertRepo, collectorPort,
-                Clock.fixed(NOW, ZoneOffset.UTC));
+        serviceImpact = new ServiceImpactService(topologyRepo, alertRepo, collectorPort, telemetryPort,
+                300L, Clock.fixed(NOW, ZoneOffset.UTC));
         completeService = new IncidentFlightRecorderService(
                 tenants, incidentRepo, alertRepo, alertEventRepo, topologyRepo, rcaRepo,
-                collectorPort, serviceImpact, changePort, Clock.fixed(NOW, ZoneOffset.UTC));
+                collectorPort, telemetryPort, serviceImpact, changePort, Clock.fixed(NOW, ZoneOffset.UTC));
         partialNoChangePortService = new IncidentFlightRecorderService(
                 tenants, incidentRepo, alertRepo, alertEventRepo, topologyRepo, rcaRepo,
-                collectorPort, serviceImpact, null, Clock.fixed(NOW, ZoneOffset.UTC));
+                collectorPort, null, serviceImpact, null, Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
     @Test
@@ -112,23 +116,33 @@ class IncidentFlightRecorderServiceTest {
         when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
                 ENTITY_ID, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
         ));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(
+                        ENTITY_ID, new EntityTelemetrySnapshot(
+                                ENTITY_ID, 2, NOW.minusSeconds(30), 1, "s1", "snmp",
+                                Map.of("cpu", 92.0), Map.of("cpu", 1)))));
         when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.of(inv));
         when(rcaRepo.listRevisions(TENANT, RCA_ID)).thenReturn(List.of(rev));
         when(rcaRepo.listFeedback(TENANT, RCA_ID)).thenReturn(List.of());
         when(changePort.findRelevantChanges(eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS)))
                 .thenReturn(List.of(change));
+        when(incidentRepo.nextSeqForIncident(TENANT, INC_ID)).thenReturn(2L);
 
-        IncidentFlightRecorderBundle bundle = completeService.captureIncidentWindow(
+        IncidentFlightRecorderBundle.PinnedManifest pinned = completeService.pinIncidentWindow(
                 TENANT, INC_ID, "INVESTIGATION", "alice");
+        IncidentFlightRecorderBundle bundle = pinned.bundle();
 
         assertEquals("COMPLETE", bundle.state());
         assertEquals(100, bundle.completenessScore());
         assertTrue(bundle.missingSources().isEmpty());
         assertEquals(4, bundle.timeline().size());
+        assertEquals(1, bundle.telemetrySnapshotsByEntity().size());
         assertEquals("EXTERNAL_CHANGE", bundle.timeline().get(0).stream());
         assertEquals(1, bundle.changeFacts().size());
         assertEquals(1, bundle.freshTopologyEdges().size());
+        org.mockito.Mockito.verify(incidentRepo).appendEvent(any());
+        assertEquals(64, pinned.manifestHash().length());
     }
 
     @Test

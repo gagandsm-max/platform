@@ -5,6 +5,9 @@ import com.platform.core.domain.alert.AlertCurrent;
 import com.platform.core.domain.alert.AlertLifecycleEvent;
 import com.platform.core.domain.health.CollectorHealthAssessment;
 import com.platform.core.domain.health.CollectorHealthPort;
+import com.platform.core.domain.health.EntityTelemetrySnapshot;
+import com.platform.core.domain.health.TelemetryEvidenceBatch;
+import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.id.UuidV7;
 import com.platform.core.persistence.AlertCurrentRepository;
@@ -15,13 +18,17 @@ import com.platform.core.persistence.TopologyDependencyRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,16 +37,17 @@ import java.util.Set;
 import java.util.UUID;
 
 /**
- * Bounded Incident Flight Recorder assembler per Platform_19 §3.6, §5 & §17.1.
+ * Bounded Incident Flight Recorder assembler & durable manifest pinner per Platform_19 §3.6, §5 & §17.1.
  * Collects tenant-scoped incident events, alert lifecycle history, temporal topology, collector posture,
- * service impact, latest RCA revision + feedback, and optional external change facts without duplicating
- * canonical storage or exposing credentials.
+ * ClickHouse telemetry snapshots, service impact, latest RCA revision + feedback, and optional external
+ * change facts without duplicating canonical storage or exposing secrets.
  */
 @Service
 public class IncidentFlightRecorderService {
 
     public static final int MAX_EVIDENCE_ITEMS = 500;
     public static final int MAX_CHANGE_FACTS = 50;
+    public static final String EVENT_PINNED = "FLIGHT_RECORDER_PINNED";
     private static final Duration DEFAULT_PRE_WINDOW = Duration.ofMinutes(15);
     private static final Duration DEFAULT_POST_WINDOW = Duration.ofMinutes(15);
 
@@ -50,25 +58,10 @@ public class IncidentFlightRecorderService {
     private final TopologyDependencyRepository topologyRepo;
     private final RcaRepository rcaRepo;
     private final CollectorHealthPort collectorPort;
+    private final TelemetryHealthEvidencePort telemetryPort;
     private final ServiceImpactService serviceImpactService;
     private final ChangeIntelligencePort changePort;
     private final Clock clock;
-
-    @Autowired
-    public IncidentFlightRecorderService(
-            TenantService tenants,
-            IncidentRepository incidentRepo,
-            AlertCurrentRepository alertRepo,
-            AlertLifecycleEventRepository alertEventRepo,
-            TopologyDependencyRepository topologyRepo,
-            RcaRepository rcaRepo,
-            CollectorHealthPort collectorPort,
-            ServiceImpactService serviceImpactService,
-            @Nullable ChangeIntelligencePort changePort
-    ) {
-        this(tenants, incidentRepo, alertRepo, alertEventRepo, topologyRepo, rcaRepo,
-                collectorPort, serviceImpactService, changePort, Clock.systemUTC());
-    }
 
     public IncidentFlightRecorderService(
             TenantService tenants,
@@ -82,6 +75,40 @@ public class IncidentFlightRecorderService {
             @Nullable ChangeIntelligencePort changePort,
             Clock clock
     ) {
+        this(tenants, incidentRepo, alertRepo, alertEventRepo, topologyRepo, rcaRepo,
+                collectorPort, null, serviceImpactService, changePort, clock);
+    }
+
+    @Autowired
+    public IncidentFlightRecorderService(
+            TenantService tenants,
+            IncidentRepository incidentRepo,
+            AlertCurrentRepository alertRepo,
+            AlertLifecycleEventRepository alertEventRepo,
+            TopologyDependencyRepository topologyRepo,
+            RcaRepository rcaRepo,
+            CollectorHealthPort collectorPort,
+            @Nullable TelemetryHealthEvidencePort telemetryPort,
+            ServiceImpactService serviceImpactService,
+            @Nullable ChangeIntelligencePort changePort
+    ) {
+        this(tenants, incidentRepo, alertRepo, alertEventRepo, topologyRepo, rcaRepo,
+                collectorPort, telemetryPort, serviceImpactService, changePort, Clock.systemUTC());
+    }
+
+    IncidentFlightRecorderService(
+            TenantService tenants,
+            IncidentRepository incidentRepo,
+            AlertCurrentRepository alertRepo,
+            AlertLifecycleEventRepository alertEventRepo,
+            TopologyDependencyRepository topologyRepo,
+            RcaRepository rcaRepo,
+            CollectorHealthPort collectorPort,
+            @Nullable TelemetryHealthEvidencePort telemetryPort,
+            ServiceImpactService serviceImpactService,
+            @Nullable ChangeIntelligencePort changePort,
+            Clock clock
+    ) {
         this.tenants = tenants;
         this.incidentRepo = incidentRepo;
         this.alertRepo = alertRepo;
@@ -89,6 +116,7 @@ public class IncidentFlightRecorderService {
         this.topologyRepo = topologyRepo;
         this.rcaRepo = rcaRepo;
         this.collectorPort = collectorPort;
+        this.telemetryPort = telemetryPort;
         this.serviceImpactService = serviceImpactService;
         this.changePort = changePort;
         this.clock = clock;
@@ -160,6 +188,17 @@ public class IncidentFlightRecorderService {
                 ? Map.of()
                 : collectorPort.assessEntities(tenantId, List.copyOf(entitySet), now);
 
+        Map<UUID, EntityTelemetrySnapshot> telemetrySnapshots = new LinkedHashMap<>();
+        boolean telemetryAvailable = false;
+        if (!entitySet.isEmpty() && telemetryPort != null) {
+            TelemetryEvidenceBatch batch = telemetryPort.readLatestForEntities(
+                    tenantId, List.copyOf(entitySet), windowStart, windowEnd);
+            if (batch != null && batch.storeAvailable()) {
+                telemetryAvailable = true;
+                telemetrySnapshots.putAll(batch.snapshotsByEntity());
+            }
+        }
+
         List<Map<String, Object>> impactedServices = serviceImpactService.assessImpactedServices(tenantId, entitySet);
 
         Optional<RcaInvestigation> invOpt = rcaRepo.findByTenantAndIncident(tenantId, incidentId);
@@ -181,6 +220,9 @@ public class IncidentFlightRecorderService {
             List<ExternalChangeFact> queried = changePort.findRelevantChanges(
                     tenantId, entitySet, windowStart, windowEnd, MAX_CHANGE_FACTS);
             changes = queried == null ? List.of() : boundedSlice(queried, MAX_CHANGE_FACTS);
+        }
+        if (telemetryPort == null || (!entitySet.isEmpty() && !telemetryAvailable)) {
+            missingSources.add("telemetry_health_port:UNAVAILABLE");
         }
         if (linkedAlerts.isEmpty()) {
             missingSources.add("alerts:NONE_LINKED");
@@ -204,17 +246,20 @@ public class IncidentFlightRecorderService {
         if (changePort == null) {
             penalty += 15;
         }
+        if (telemetryPort == null || (!entitySet.isEmpty() && !telemetryAvailable)) {
+            penalty += 15;
+        }
         if (linkedAlerts.isEmpty()) {
-            penalty += 30;
+            penalty += 25;
         }
         if (!staleEdges.isEmpty()) {
-            penalty += 15;
+            penalty += 10;
         }
         if (hasDegradedCollector) {
             penalty += 20;
         }
         if (latestRevision == null) {
-            penalty += 20;
+            penalty += 15;
         }
         int completenessScore = Math.max(0, 100 - penalty);
         String bundleState = missingSources.isEmpty() ? "COMPLETE" : "PARTIAL";
@@ -238,6 +283,7 @@ public class IncidentFlightRecorderService {
                 List.copyOf(freshEdges),
                 List.copyOf(staleEdges),
                 Map.copyOf(immutableCollectorHealth),
+                Map.copyOf(telemetrySnapshots),
                 List.copyOf(impactedServices),
                 latestRevision,
                 feedback,
@@ -245,6 +291,69 @@ public class IncidentFlightRecorderService {
                 timeline,
                 now
         );
+    }
+
+    /**
+     * Durably pins an immutable Incident Flight Recorder manifest entry into PostgreSQL
+     * {@code platform.incident_event} ledger with deterministic manifest SHA-256 digest.
+     */
+    @Transactional("transactionManager")
+    public IncidentFlightRecorderBundle.PinnedManifest pinIncidentWindow(
+            UUID tenantId,
+            UUID incidentId,
+            String triggerType,
+            String requestedBy
+    ) {
+        IncidentFlightRecorderBundle bundle = captureIncidentWindow(tenantId, incidentId, triggerType, requestedBy);
+        Instant now = Instant.now(clock);
+        String manifestHash = sha256Hex(
+                bundle.tenantId() + "|" + bundle.incidentId() + "|" + bundle.state()
+                        + "|" + bundle.completenessScore() + "|" + bundle.missingSources()
+                        + "|" + bundle.timeline().size() + "|" + bundle.telemetrySnapshotsByEntity().size());
+
+        Map<String, Object> detail = new LinkedHashMap<>();
+        detail.put("evidenceWindowId", bundle.evidenceWindowId().toString());
+        detail.put("manifestHash", manifestHash);
+        detail.put("state", bundle.state());
+        detail.put("completenessScore", bundle.completenessScore());
+        detail.put("missingSources", bundle.missingSources());
+        detail.put("windowStart", bundle.windowStart().toString());
+        detail.put("windowEnd", bundle.windowEnd().toString());
+        detail.put("timelineCount", bundle.timeline().size());
+        detail.put("telemetryEntityCount", bundle.telemetrySnapshotsByEntity().size());
+
+        UUID eventId = UuidV7.generate();
+        long seq = incidentRepo.nextSeqForIncident(tenantId, incidentId);
+        incidentRepo.appendEvent(new IncidentEvent(
+                eventId,
+                tenantId,
+                incidentId,
+                seq,
+                EVENT_PINNED,
+                (requestedBy == null || requestedBy.isBlank()) ? "system" : requestedBy.trim(),
+                "Pinned flight recorder window " + bundle.evidenceWindowId(),
+                Map.copyOf(detail),
+                now
+        ));
+
+        return new IncidentFlightRecorderBundle.PinnedManifest(
+                bundle.evidenceWindowId(),
+                eventId,
+                manifestHash,
+                bundle.state(),
+                bundle.completenessScore(),
+                bundle.missingSources(),
+                bundle
+        );
+    }
+
+    public List<IncidentEvent> listPinnedWindows(UUID tenantId, UUID incidentId) {
+        tenants.requireExists(tenantId);
+        incidentRepo.findByTenantAndId(tenantId, incidentId)
+                .orElseThrow(() -> new DomainException("INCIDENT_NOT_FOUND", "Incident not found"));
+        return incidentRepo.listEvents(tenantId, incidentId).stream()
+                .filter(ev -> EVENT_PINNED.equals(ev.type()))
+                .toList();
     }
 
     private static List<IncidentFlightRecorderBundle.TimelineEntry> buildTimeline(
@@ -310,5 +419,14 @@ public class IncidentFlightRecorderService {
             return List.copyOf(items);
         }
         return List.copyOf(items.subList(0, max));
+    }
+
+    private static String sha256Hex(String input) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(input.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex);
+        }
     }
 }

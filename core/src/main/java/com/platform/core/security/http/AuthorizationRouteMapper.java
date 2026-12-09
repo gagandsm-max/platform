@@ -241,13 +241,13 @@ public class AuthorizationRouteMapper {
             return null;
         }
         if (remainder.equals("/query/health:summary") || remainder.equals("/query/health:grid")
-                || remainder.equals("/operational-intelligence/status")) {
+                || remainder.equals("/operational-intelligence/status")
+                || remainder.equals("/operational-intelligence/value-summary")) {
             if (isGet) {
                 return PlatformPermissions.HEALTH_READ;
             }
             return null;
         }
-        if (remainder.equals("/operational-intelligence/status")) return isGet ? PlatformPermissions.HEALTH_READ : null;
         if (remainder.equals("/operational-intelligence:run")) return isPost ? PlatformPermissions.POLICY_MANAGE : null;
         if (remainder.matches("/report-runs/"+profileUuid+"/artifact:revoke")) return isPost ? PlatformPermissions.REPORTS_MANAGE : null;
         if (remainder.equals("/alerts") || remainder.startsWith("/alerts/") || remainder.equals("/alerts:bulk-action")) {

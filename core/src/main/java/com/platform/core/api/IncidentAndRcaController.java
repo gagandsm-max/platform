@@ -4,11 +4,15 @@ import com.platform.core.domain.DomainException;
 import com.platform.core.domain.incident.Incident;
 import com.platform.core.domain.incident.IncidentCorrelationService;
 import com.platform.core.domain.incident.IncidentEvent;
+import com.platform.core.domain.incident.IncidentFlightRecorderBundle;
+import com.platform.core.domain.incident.IncidentFlightRecorderService;
 import com.platform.core.domain.incident.RcaEngineService;
 import com.platform.core.domain.incident.RcaFeedback;
 import com.platform.core.domain.incident.RcaInvestigation;
 import com.platform.core.domain.incident.RcaRevision;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
+import org.springframework.lang.Nullable;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -32,10 +36,21 @@ public class IncidentAndRcaController {
 
     private final IncidentCorrelationService incidents;
     private final RcaEngineService rca;
+    private final IncidentFlightRecorderService flightRecorder;
 
     public IncidentAndRcaController(IncidentCorrelationService incidents, RcaEngineService rca) {
+        this(incidents, rca, null);
+    }
+
+    @Autowired
+    public IncidentAndRcaController(
+            IncidentCorrelationService incidents,
+            RcaEngineService rca,
+            @Nullable IncidentFlightRecorderService flightRecorder
+    ) {
         this.incidents = incidents;
         this.rca = rca;
+        this.flightRecorder = flightRecorder;
     }
 
     @PostMapping("/incidents:correlate")
@@ -75,6 +90,31 @@ public class IncidentAndRcaController {
     @GetMapping("/incidents/{incidentId}/events")
     public List<IncidentEvent> events(@PathVariable UUID tenantId, @PathVariable UUID incidentId) {
         return incidents.listEvents(tenantId, incidentId);
+    }
+
+    @GetMapping("/incidents/{incidentId}/flight-recorder")
+    public Map<String, Object> flightRecorder(@PathVariable UUID tenantId, @PathVariable UUID incidentId) {
+        if (flightRecorder == null) {
+            throw new DomainException("SERVICE_UNAVAILABLE", "Incident Flight Recorder service is unavailable");
+        }
+        IncidentFlightRecorderBundle bundle = flightRecorder.captureIncidentWindow(
+                tenantId, incidentId, "ON_DEMAND", "operator");
+        List<IncidentEvent> pinned = flightRecorder.listPinnedWindows(tenantId, incidentId);
+        return Map.of("bundle", bundle, "pinnedManifests", pinned);
+    }
+
+    @PostMapping("/incidents/{incidentId}/flight-recorder:pin")
+    public ResponseEntity<IncidentFlightRecorderBundle.PinnedManifest> pinFlightRecorder(
+            @PathVariable UUID tenantId,
+            @PathVariable UUID incidentId,
+            Authentication auth
+    ) {
+        if (flightRecorder == null) {
+            throw new DomainException("SERVICE_UNAVAILABLE", "Incident Flight Recorder service is unavailable");
+        }
+        IncidentFlightRecorderBundle.PinnedManifest pinned = flightRecorder.pinIncidentWindow(
+                tenantId, incidentId, "PINNED", actor(auth));
+        return ResponseEntity.status(201).body(pinned);
     }
 
     @PostMapping("/incidents/{incidentId}:acknowledge")

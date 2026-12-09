@@ -428,6 +428,21 @@ class AlertGenerationServiceTest {
                 null, null, "system");
         assertEquals(1, res.evaluatedEntities());
         assertEquals(1, res.alertsCreated());
+
+        // REGION scope fails closed instead of expanding to all tenant entities (H9)
+        UUID regionPolicyId = UUID.randomUUID();
+        AlertPolicy regionPolicy = new AlertPolicy(
+                regionPolicyId, TENANT, "region-bad", "CPU", Map.of(), "ACTIVE", 1, 1L, NOW, NOW, "alice");
+        AlertPolicyDefinitionV1 regionDef = new AlertPolicyDefinitionV1(
+                "1.0", new SubjectSelectorV1("REGION", UUID.randomUUID(), "cpu.utilization", null, false),
+                "CPU", cpuPolicyDef().rootCondition(), null,
+                cpuPolicyDef().severityMapping(), cpuPolicyDef().evaluationCadence(), "contract", null);
+        when(policies.findPolicy(TENANT, regionPolicyId)).thenReturn(Optional.of(regionPolicy));
+        when(policies.findVersion(TENANT, regionPolicyId, 1)).thenReturn(Optional.of(new AlertPolicyVersion(
+                regionPolicyId, TENANT, 1, regionDef, "c", new byte[]{1}, "ACTIVE", null, null, NOW, "alice", NOW)));
+        DomainException regionErr = assertThrows(DomainException.class,
+                () -> wired.evaluatePolicy(TENANT, regionPolicyId, NOW, null, null, null, "system"));
+        assertEquals("VALIDATION_FAILED", regionErr.getCode());
     }
 
     private static AlertPolicyDefinitionV1 cpuPolicyDef() {

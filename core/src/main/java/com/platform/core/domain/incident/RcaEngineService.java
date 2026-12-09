@@ -308,7 +308,7 @@ public class RcaEngineService {
             }
         }
 
-        List<Map<String, Object>> advisorySimilar = findAdvisorySimilarIncidents(tenantId, incidentId, entitySet);
+        List<Map<String, Object>> advisorySimilar = findAdvisorySimilarIncidents(tenantId, incidentId, entitySet, now);
         String outcome;
         String confidence;
         Map<String, Object> likelyCause;
@@ -365,10 +365,14 @@ public class RcaEngineService {
                 .map(m -> m.get("serviceId") + ":" + m.get("semanticState") + ":" + m.get("redundancyStatus"))
                 .sorted()
                 .toList();
+        List<String> similarDigest = advisorySimilar.stream()
+                .map(m -> m.get("incidentId") + ":" + m.get("similarityScore") + ":" + m.get("rcaStatus"))
+                .sorted()
+                .toList();
         byte[] evidenceHash = sha256(
                 incidentId + "|" + supportingRefs + "|" + contradictingRefs + "|"
                         + missingRefs + "|" + alertStateDigest + "|" + collectorDigest
-                        + "|" + freshEdgeDigest + "|" + impactDigest);
+                        + "|" + freshEdgeDigest + "|" + impactDigest + "|" + similarDigest);
         Optional<RcaInvestigation> existingInv = rcaRepo.findByTenantAndIncident(tenantId, incidentId);
         if (existingInv.isPresent()) {
             List<RcaRevision> priorRevs = rcaRepo.listRevisions(tenantId, existingInv.get().rcaId());
@@ -451,10 +455,13 @@ public class RcaEngineService {
      * historical matches score entity/root overlap + concluded RCA quality and exclude rejected
      * causal history, never acting as current causal authority.
      */
+    private static final Duration SIMILAR_LOOKBACK = Duration.ofDays(90);
+
     private List<Map<String, Object>> findAdvisorySimilarIncidents(
             UUID tenantId,
             UUID currentIncidentId,
-            Set<UUID> entitySet
+            Set<UUID> entitySet,
+            Instant now
     ) {
         if (entitySet.isEmpty()) {
             return List.of();
@@ -463,12 +470,17 @@ public class RcaEngineService {
         if (candidates == null || candidates.isEmpty()) {
             return List.of();
         }
+        Instant freshnessCutoff = now.minus(SIMILAR_LOOKBACK);
         List<Map<String, Object>> matches = new ArrayList<>();
         for (Incident hist : candidates) {
             if (currentIncidentId.equals(hist.incidentId())) {
                 continue;
             }
             if (!"RESOLVED".equals(hist.state()) && !"CLOSED".equals(hist.state())) {
+                continue;
+            }
+            Instant histTimestamp = hist.resolvedAt() != null ? hist.resolvedAt() : hist.updatedAt();
+            if (histTimestamp != null && histTimestamp.isBefore(freshnessCutoff)) {
                 continue;
             }
             Optional<RcaInvestigation> histInv = rcaRepo.findByTenantAndIncident(tenantId, hist.incidentId());

@@ -304,6 +304,72 @@ class OperationalIntelligencePipelineTest {
         verify(pipelineRepo, org.mockito.Mockito.times(2)).listActiveTenantsAfter(null, 20);
     }
 
+    @Test
+    void oi603_tenantSelfObservabilityIsolatesTenantAFromTenantBCyclesAndTriggers() {
+        doNothing().when(tenants).requireExists(TENANT_B);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_B), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any()))
+                .thenReturn(true);
+        doThrow(new DomainException("ALERT_STORE_UNAVAILABLE", "ClickHouse unavailable"))
+                .when(alertGeneration).evaluateTenantPolicies(TENANT_B, NOW, "op-intel-scheduler", 50, true);
+
+        pipeline.onTelemetryPersisted(TENANT_B, NOW);
+        assertEquals(false, pipeline.isTenantTelemetryTriggerPending(TENANT_A));
+        assertThrows(DomainException.class, () -> pipeline.runTenantCycle(TENANT_B, false));
+
+        Map<String, Long> tenantACounters = pipeline.getTenantSelfObservabilitySnapshot(TENANT_A);
+        assertEquals(0L, tenantACounters.get("cyclesStarted"));
+        assertEquals(0L, tenantACounters.get("cyclesFailed"));
+        assertEquals(0L, tenantACounters.get("prefetchDriftRetries"));
+        assertEquals(0L, tenantACounters.get("lastCycleDurationMs"));
+
+        Map<String, Long> tenantBCounters = pipeline.getTenantSelfObservabilitySnapshot(TENANT_B);
+        assertEquals(1L, tenantBCounters.get("cyclesStarted"));
+        assertEquals(1L, tenantBCounters.get("cyclesFailed"));
+    }
+
+    @Test
+    void oi604_repeatedMembershipDriftWithFullHealthCoverageReportsPartialAndRetainsRetryEligibility() {
+        doNothing().when(tenants).requireExists(TENANT_A);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any()))
+                .thenReturn(true);
+        AlertGenerationService.PrefetchedTenantTelemetry prefetched =
+                new AlertGenerationService.PrefetchedTenantTelemetry(Map.of());
+        when(alertGeneration.prefetchTenantTelemetry(TENANT_A, NOW, 50, false)).thenReturn(prefetched);
+        when(alertGeneration.evaluateTenantPoliciesWithPrefetched(
+                TENANT_A, NOW, "op-intel-scheduler", 50, false, prefetched))
+                .thenReturn(new AlertGenerationService.PrefetchedEvaluationResult(
+                        new TenantEvaluationSummary(TENANT_A, 0, 0, 0, 0, List.of()),
+                        List.of(POLICY_1)));
+        when(alertGeneration.evaluateTenantPoliciesWithPrefetched(
+                eq(TENANT_A), eq(NOW), eq("op-intel-scheduler"), eq(50), eq(false),
+                eq(prefetched), eq(java.util.Set.of(POLICY_1))))
+                .thenReturn(new AlertGenerationService.PrefetchedEvaluationResult(
+                        new TenantEvaluationSummary(TENANT_A, 0, 0, 0, 0, List.of()),
+                        List.of(POLICY_1)));
+        when(incidentCorrelation.correlateOpenAlerts(TENANT_A, "op-intel-scheduler")).thenReturn(List.of());
+        when(incidentRepo.listByTenant(eq(TENANT_A), any(), any(), any(), eq(25), eq(0L))).thenReturn(List.of());
+        when(healthQueries.summary(TENANT_A, null, null, null, null, null))
+                .thenReturn(new HealthSummaryDto(
+                        TENANT_A.toString(), "UP", Map.of("UP", 1L), List.of(),
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+        when(reportRepo.listObligations(TENANT_A, PageResult.MAX_LIMIT, 0L)).thenReturn(List.of());
+        when(pipelineRepo.completeCycle(
+                eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"),
+                eq(NOW), eq("PARTIAL"), eq("PREFETCH_DEFERRED_POLICIES"),
+                eq(0), eq(0), eq(0), eq(0), eq(0), eq(false)))
+                .thenReturn(1);
+
+        PipelineCycleResult result = pipeline.runTenantCycle(TENANT_A, true);
+        assertNotNull(result);
+        assertEquals("PARTIAL", result.status());
+        verify(pipelineRepo).completeCycle(
+                eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"),
+                eq(NOW), eq("PARTIAL"), eq("PREFETCH_DEFERRED_POLICIES"),
+                eq(0), eq(0), eq(0), eq(0), eq(0), eq(false));
+        assertEquals(1L, pipeline.getTenantSelfObservabilitySnapshot(TENANT_A).get("cyclesPartial"));
+        assertEquals(0L, pipeline.getTenantSelfObservabilitySnapshot(TENANT_A).get("cyclesSucceeded"));
+    }
+
     private static final class DirectExecutorService extends AbstractExecutorService {
         private boolean shutdown;
 

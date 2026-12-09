@@ -8,8 +8,10 @@ import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 @Repository
@@ -102,6 +104,29 @@ public class TopologyDependencyRepository {
                 Map.of("tenantId", tenantId), EDGE_MAPPER);
     }
 
+    public Optional<EntityDependencyEdge> findEdgeById(UUID tenantId, UUID edgeId) {
+        return jdbc.query("""
+                SELECT * FROM platform.entity_dependency_edge
+                 WHERE tenant_id = :tenantId AND edge_id = :edgeId
+                """,
+                Map.of("tenantId", tenantId, "edgeId", edgeId), EDGE_MAPPER).stream().findFirst();
+    }
+
+    public int deactivateEdgeWithVersionCheck(UUID tenantId, UUID edgeId, long expectedVersion, Instant updatedAt) {
+        return jdbc.update("""
+                UPDATE platform.entity_dependency_edge
+                   SET active = FALSE,
+                       version = version + 1,
+                       updated_at = :updatedAt
+                 WHERE tenant_id = :tenantId AND edge_id = :edgeId AND version = :expectedVersion
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("edgeId", edgeId)
+                        .addValue("expectedVersion", expectedVersion)
+                        .addValue("updatedAt", JdbcTime.ts(updatedAt)));
+    }
+
     public void insertService(ServiceDefinition def) {
         jdbc.update("""
                 INSERT INTO platform.service_definition (
@@ -144,6 +169,14 @@ public class TopologyDependencyRepository {
                  ORDER BY name ASC
                 """,
                 Map.of("tenantId", tenantId), SVC_MAPPER);
+    }
+
+    public Optional<ServiceDefinition> findService(UUID tenantId, UUID serviceId) {
+        return jdbc.query("""
+                SELECT * FROM platform.service_definition
+                 WHERE tenant_id = :tenantId AND service_id = :serviceId
+                """,
+                Map.of("tenantId", tenantId, "serviceId", serviceId), SVC_MAPPER).stream().findFirst();
     }
 
     public List<ServiceMember> listServiceMembers(UUID tenantId, UUID serviceId) {
