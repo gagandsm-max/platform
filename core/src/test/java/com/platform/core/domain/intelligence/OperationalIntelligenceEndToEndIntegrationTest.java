@@ -471,6 +471,35 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         IncidentFlightRecorderBundle.PinnedManifest pinned = flightRecorder.pinIncidentWindow(
                 tenantA, resolvedInc.incidentId(), "POST_INCIDENT_REVIEW", "alice");
         assertEquals(64, pinned.manifestHash().length());
+        IncidentFlightRecorderBundle.PinnedManifest reloadedPinned = flightRecorder.getPinnedWindow(
+                tenantA, resolvedInc.incidentId(), pinned.evidenceWindowId());
+        assertEquals(pinned.manifestHash(), reloadedPinned.manifestHash());
+        assertEquals(pinned.bundle().evidenceWindowId(), reloadedPinned.bundle().evidenceWindowId());
+
+        // 6b. Activating v2 invalidates stale pre-activation v1 FALSE eval states until re-evaluated under v2
+        Thread.sleep(5);
+        long v2ExpectedVer = policyRepo.findPolicy(tenantA, policy.policyId()).orElseThrow().version();
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(
+                tenantA, policy.policyId(), 2, "BACKTEST", "bt-pg-2", v2ExpectedVer, "alice"));
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(
+                tenantA, policy.policyId(), 2, "SHADOW", "sh-pg-2", v2ExpectedVer + 1, "alice"));
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(
+                tenantA, policy.policyId(), 2, "ACTIVE", null, v2ExpectedVer + 2, "alice"));
+        assertEquals(2, policyRepo.findPolicy(tenantA, policy.policyId()).orElseThrow().currentVersionNo());
+        assertFalse("UP".equals(healthQueries.summary(tenantA, siteA.siteId().toString(), null, null, null, null).semanticState()));
+        Map<String, Object> staleSvc = serviceImpactService.assessImpactedServices(
+                tenantA, java.util.Set.of(router.entityId(), sw.entityId())).get(0);
+        assertEquals(Boolean.FALSE, staleSvc.get("restorationVerified"));
+
+        SIMULATED_CPU.set(Map.of(router.entityId(), 22.0, sw.entityId(), 20.0));
+        Thread.sleep(5);
+        reqNewTx.execute(s -> alertGeneration.evaluatePolicy(
+                tenantA, policy.policyId(), Instant.now(), null, null, null, "v2-reverify"));
+        assertEquals("UP", healthQueries.summary(tenantA, siteA.siteId().toString(), null, null, null, null).semanticState());
+        Map<String, Object> reverifiedSvc = serviceImpactService.assessImpactedServices(
+                tenantA, java.util.Set.of(router.entityId(), sw.entityId())).get(0);
+        assertEquals(Boolean.TRUE, reverifiedSvc.get("restorationVerified"));
+
         assertEquals(1, topologyRepo.deactivateEdgeWithVersionCheck(tenantA, edgeId, 1L, Instant.now()));
         Incident reopenedInc = reqNewTx.execute(s -> incidentService.reopen(
                 tenantA, resolvedInc.incidentId(), resolvedInc.version(), "alice", "verification reopen"));

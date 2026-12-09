@@ -332,10 +332,15 @@ public class AlertPolicyRepository {
         }
         Map<UUID, List<EvalStateSnapshot>> byEntity = new HashMap<>();
         jdbc.query("""
-                SELECT s.*
+                SELECT s.*,
+                       v.activated_at AS version_activated_at
                   FROM platform.alert_policy_eval_state s
                   JOIN platform.alert_policy p
                     ON p.tenant_id = s.tenant_id AND p.policy_id = s.policy_id
+                  LEFT JOIN platform.alert_policy_version v
+                    ON v.tenant_id = p.tenant_id
+                   AND v.policy_id = p.policy_id
+                   AND v.version_no = p.current_version_no
                  WHERE s.tenant_id = :tenantId
                    AND p.lifecycle_state = 'ACTIVE'
                    AND s.entity_id IN (:entityIds)
@@ -345,13 +350,22 @@ public class AlertPolicyRepository {
                         .addValue("entityIds", entityIds),
                 rs -> {
                     UUID entityId = rs.getObject("entity_id", UUID.class);
+                    Instant activatedAt = JdbcTime.instant(rs.getTimestamp("version_activated_at"));
+                    Instant lastObs = JdbcTime.instant(rs.getTimestamp("last_observed_at"));
+                    Instant lastEvalAt = JdbcTime.instant(rs.getTimestamp("updated_at"));
+                    Instant evalRef = lastEvalAt != null ? lastEvalAt : lastObs;
+                    TriState evalResult = TriState.valueOf(rs.getString("last_eval_result"));
+                    if (activatedAt != null && (evalRef == null || evalRef.isBefore(activatedAt))) {
+                        // Pre-activation eval state belongs to a superseded policy version and cannot assert UP.
+                        evalResult = TriState.UNKNOWN;
+                    }
                     EvalStateSnapshot snap = new EvalStateSnapshot(
                             rs.getInt("consecutive_true_count"),
                             rs.getInt("consecutive_clear_count"),
                             JdbcTime.instant(rs.getTimestamp("condition_started_at")),
                             JdbcTime.instant(rs.getTimestamp("last_unknown_at")),
-                            TriState.valueOf(rs.getString("last_eval_result")),
-                            JdbcTime.instant(rs.getTimestamp("last_observed_at")),
+                            evalResult,
+                            lastObs,
                             rs.getString("last_counter_value"),
                             (Double) rs.getObject("last_numeric_value"),
                             rs.getInt("flap_transitions"),

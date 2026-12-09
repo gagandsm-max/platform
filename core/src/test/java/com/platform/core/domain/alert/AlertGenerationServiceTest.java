@@ -445,6 +445,43 @@ class AlertGenerationServiceTest {
         assertEquals("VALIDATION_FAILED", regionErr.getCode());
     }
 
+    @Test
+    void stagedVersionOnActivePolicyAdvancesBacktestShadowActiveWithoutPausingCurrentVersion() {
+        AlertPolicyDefinitionV1 defV2 = cpuPolicyDef();
+        AlertPolicy activeV1 = new AlertPolicy(POLICY, TENANT, "cpu-high", "CPU", Map.of(), "ACTIVE", 1, 4L, NOW, NOW, "alice");
+        AlertPolicyVersion v2Draft = new AlertPolicyVersion(POLICY, TENANT, 2, defV2, "contract-cpu-v1",
+                new byte[]{3, 4}, "DRAFT", null, null, null, null, NOW);
+        AlertPolicyVersion v2Backtested = new AlertPolicyVersion(POLICY, TENANT, 2, defV2, "contract-cpu-v1",
+                new byte[]{3, 4}, "DRAFT", "bt-v2", null, null, null, NOW);
+        AlertPolicyVersion v2Shadowed = new AlertPolicyVersion(POLICY, TENANT, 2, defV2, "contract-cpu-v1",
+                new byte[]{3, 4}, "DRAFT", "bt-v2", "sh-v2", null, null, NOW);
+
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(activeV1));
+        when(policies.findVersion(TENANT, POLICY, 2)).thenReturn(Optional.of(v2Draft));
+        when(policies.updatePolicyLifecycleWithVersionCheck(TENANT, POLICY, "ACTIVE", 1, 4L, NOW)).thenReturn(1);
+        policyService.advanceLifecycle(TENANT, POLICY, 2, "BACKTEST", "bt-v2", 4L, "alice");
+        verify(policies).updateVersionRefs(TENANT, POLICY, 2, "bt-v2", null, null, null);
+        verify(policies).updatePolicyLifecycleWithVersionCheck(TENANT, POLICY, "ACTIVE", 1, 4L, NOW);
+
+        AlertPolicy activeV1Bump = new AlertPolicy(POLICY, TENANT, "cpu-high", "CPU", Map.of(), "ACTIVE", 1, 5L, NOW, NOW, "alice");
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(activeV1Bump));
+        when(policies.findVersion(TENANT, POLICY, 2)).thenReturn(Optional.of(v2Backtested));
+        assertThrows(DomainException.class,
+                () -> policyService.advanceLifecycle(TENANT, POLICY, 2, "ACTIVE", null, 5L, "alice"));
+        when(policies.updatePolicyLifecycleWithVersionCheck(TENANT, POLICY, "ACTIVE", 1, 5L, NOW)).thenReturn(1);
+        policyService.advanceLifecycle(TENANT, POLICY, 2, "SHADOW", "sh-v2", 5L, "alice");
+        verify(policies).updateVersionRefs(TENANT, POLICY, 2, "bt-v2", "sh-v2", null, null);
+        verify(policies).updatePolicyLifecycleWithVersionCheck(TENANT, POLICY, "ACTIVE", 1, 5L, NOW);
+
+        AlertPolicy activeV1Bump2 = new AlertPolicy(POLICY, TENANT, "cpu-high", "CPU", Map.of(), "ACTIVE", 1, 6L, NOW, NOW, "alice");
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(activeV1Bump2));
+        when(policies.findVersion(TENANT, POLICY, 2)).thenReturn(Optional.of(v2Shadowed));
+        when(policies.updatePolicyLifecycleWithVersionCheck(TENANT, POLICY, "ACTIVE", 2, 6L, NOW)).thenReturn(1);
+        policyService.advanceLifecycle(TENANT, POLICY, 2, "ACTIVE", null, 6L, "alice");
+        verify(policies).updateVersionRefs(TENANT, POLICY, 2, "bt-v2", "sh-v2", NOW, "alice");
+        verify(policies).updatePolicyLifecycleWithVersionCheck(TENANT, POLICY, "ACTIVE", 2, 6L, NOW);
+    }
+
     private static AlertPolicyDefinitionV1 cpuPolicyDef() {
         return new AlertPolicyDefinitionV1(
                 "1.0",

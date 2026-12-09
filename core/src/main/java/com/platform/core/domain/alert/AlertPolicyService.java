@@ -228,6 +228,12 @@ public class AlertPolicyService {
                 .orElseThrow(() -> new DomainException("VERSION_NOT_FOUND", "Policy version not found"));
 
         String current = policy.lifecycleState();
+        boolean stagedVersionOnActivePolicy = "ACTIVE".equals(current)
+                && policy.currentVersionNo() != null
+                && versionNo != policy.currentVersionNo()
+                && !"RETIRED".equals(target);
+        String nextPolicyState = target;
+        Integer nextCurrentVersionNo = versionNo;
         Instant now = Instant.now(clock);
         String backtestRef = version.backtestRef();
         String shadowRef = version.shadowRef();
@@ -236,22 +242,30 @@ public class AlertPolicyService {
 
         switch (target) {
             case "BACKTEST" -> {
-                if (!"DRAFT".equals(current) && !"BACKTEST".equals(current)) {
+                if (!stagedVersionOnActivePolicy && !"DRAFT".equals(current) && !"BACKTEST".equals(current)) {
                     throw new DomainException("INVALID_TRANSITION", "Cannot move " + current + " to BACKTEST");
                 }
                 if (evidenceRef == null || evidenceRef.isBlank()) {
                     throw new DomainException("EVIDENCE_REQUIRED", "Backtest evidence reference is required");
                 }
                 backtestRef = evidenceRef.trim();
+                if (stagedVersionOnActivePolicy) {
+                    nextPolicyState = current;
+                    nextCurrentVersionNo = policy.currentVersionNo();
+                }
             }
             case "SHADOW" -> {
-                if (!"BACKTEST".equals(current) && !"SHADOW".equals(current)) {
+                if (!stagedVersionOnActivePolicy && !"BACKTEST".equals(current) && !"SHADOW".equals(current)) {
                     throw new DomainException("INVALID_TRANSITION", "Must complete BACKTEST before SHADOW");
                 }
                 if ((backtestRef == null || backtestRef.isBlank()) || (evidenceRef == null || evidenceRef.isBlank())) {
                     throw new DomainException("EVIDENCE_REQUIRED", "Backtest and shadow evidence references are required");
                 }
                 shadowRef = evidenceRef.trim();
+                if (stagedVersionOnActivePolicy) {
+                    nextPolicyState = current;
+                    nextCurrentVersionNo = policy.currentVersionNo();
+                }
             }
             case "ACTIVE" -> {
                 if (!"SHADOW".equals(current) && !"ACTIVE".equals(current)) {
@@ -275,7 +289,8 @@ public class AlertPolicyService {
         }
 
         policies.updateVersionRefs(tenantId, policyId, versionNo, backtestRef, shadowRef, activatedAt, activatedBy);
-        int updated = policies.updatePolicyLifecycleWithVersionCheck(tenantId, policyId, target, versionNo, expectedVersion, now);
+        int updated = policies.updatePolicyLifecycleWithVersionCheck(
+                tenantId, policyId, nextPolicyState, nextCurrentVersionNo, expectedVersion, now);
         if (updated == 0) {
             throw new DomainException("STALE_VERSION", "Policy updated concurrently");
         }
