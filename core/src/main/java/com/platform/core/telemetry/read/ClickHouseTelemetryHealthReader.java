@@ -104,7 +104,7 @@ public class ClickHouseTelemetryHealthReader implements TelemetryHealthEvidenceP
         for (int start = 0; start < entityIds.size(); start += 200) {
             List<UUID> chunk = entityIds.subList(start, Math.min(entityIds.size(), start + 200));
             TelemetryEvidenceBatch batch = readChunkForEntities(tenantId, chunk, fromInclusive, toExclusive);
-            if (!batch.available()) {
+            if (!batch.storeAvailable()) {
                 return new TelemetryEvidenceBatch(false, Map.of());
             }
             merged.putAll(batch.snapshotsByEntity());
