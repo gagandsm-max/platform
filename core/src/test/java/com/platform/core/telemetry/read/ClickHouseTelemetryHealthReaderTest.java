@@ -68,4 +68,35 @@ class ClickHouseTelemetryHealthReaderTest {
         assertFalse(batch.storeAvailable());
         assertTrue(batch.snapshotsByEntity().isEmpty());
     }
+    @Test
+    @SuppressWarnings("unchecked")
+    void laterChunkFailureDiscardsEarlierSnapshotsInsteadOfReportingPartialHealth() {
+        HttpClient client = org.mockito.Mockito.mock(HttpClient.class);
+        java.net.http.HttpResponse<String> first = org.mockito.Mockito.mock(java.net.http.HttpResponse.class);
+        java.net.http.HttpResponse<String> second = org.mockito.Mockito.mock(java.net.http.HttpResponse.class);
+        var headers = java.net.http.HttpHeaders.of(java.util.Map.of(), (name, value) -> true);
+        org.mockito.Mockito.when(first.statusCode()).thenReturn(200);
+        org.mockito.Mockito.when(first.headers()).thenReturn(headers);
+        org.mockito.Mockito.when(first.body()).thenReturn("""
+                {"entity_id":"00000000-0000-0000-0000-000000000001","metric_id":"cpu.utilization","latest_ts":"2026-12-07 11:59:30.000","latest_value":68.5,"latest_counter_value":"","latest_quality":1,"latest_sensor_id":"sensor-1","latest_protocol":"SNMP","sample_count":"1"}
+                """);
+        org.mockito.Mockito.when(second.statusCode()).thenReturn(503);
+        org.mockito.Mockito.when(client.sendAsync(
+                org.mockito.ArgumentMatchers.any(java.net.http.HttpRequest.class),
+                org.mockito.ArgumentMatchers.<java.net.http.HttpResponse.BodyHandler<String>>any()))
+                .thenReturn(java.util.concurrent.CompletableFuture.completedFuture(first),
+                        java.util.concurrent.CompletableFuture.completedFuture(second));
+        var reader = new ClickHouseTelemetryHealthReader("http://fixture.invalid", "Basic dGVzdDp0ZXN0",
+                client, new ObjectMapper(), Duration.ofSeconds(1));
+        var entities = java.util.stream.IntStream.rangeClosed(1, 201)
+                .mapToObj(value -> new UUID(0L, value)).toList();
+        var batch = reader.readLatestForEntities(UUID.randomUUID(), entities,
+                Instant.parse("2026-12-07T11:00:00Z"), Instant.parse("2026-12-07T12:00:00Z"));
+        assertFalse(batch.storeAvailable());
+        assertTrue(batch.snapshotsByEntity().isEmpty());
+        org.mockito.Mockito.verify(client, org.mockito.Mockito.times(2)).sendAsync(
+                org.mockito.ArgumentMatchers.any(java.net.http.HttpRequest.class),
+                org.mockito.ArgumentMatchers.<java.net.http.HttpResponse.BodyHandler<String>>any());
+    }
+
 }
