@@ -6,6 +6,7 @@ import com.platform.core.domain.DomainException;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.id.UuidV7;
 import com.platform.core.persistence.AlertPolicyRepository;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -34,6 +35,7 @@ public class AlertPolicyService {
     private final ObjectMapper mapper;
     private final Clock clock;
 
+    @Autowired
     public AlertPolicyService(
             TenantService tenants,
             AlertPolicyRepository policies,
