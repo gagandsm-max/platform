@@ -60,19 +60,22 @@ class IncidentCorrelationAndRcaServiceTest {
     @Mock private RcaRepository rcaRepo;
     @Mock private TopologyDependencyRepository topologyRepo;
     @Mock private CollectorHealthPort collectorPort;
+    @Mock private ChangeIntelligencePort changePort;
 
     private IncidentCorrelationService incidentService;
+    private ServiceImpactService serviceImpact;
     private RcaEngineService rcaService;
 
     @BeforeEach
     void setUp() {
         doNothing().when(tenants).requireExists(TENANT);
-        ServiceImpactService impactService = new ServiceImpactService(topologyRepo, alertRepo);
+        serviceImpact = new ServiceImpactService(topologyRepo, alertRepo, collectorPort,
+                Clock.fixed(NOW, ZoneOffset.UTC));
         incidentService = new IncidentCorrelationService(
                 tenants, alertRepo, incidentRepo, topologyRepo, Clock.fixed(NOW, ZoneOffset.UTC));
         rcaService = new RcaEngineService(
                 tenants, incidentRepo, alertRepo, rcaRepo, topologyRepo, collectorPort,
-                impactService, Clock.fixed(NOW, ZoneOffset.UTC));
+                serviceImpact, changePort, Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
     @Test
@@ -285,6 +288,10 @@ class IncidentCorrelationAndRcaServiceTest {
                 .thenReturn(List.of());
         when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(STANDBY_ROUTER), any(), any(), any(), any(Integer.class), anyLong()))
                 .thenReturn(List.of(monDegraded));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                UPSTREAM_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
+                STANDBY_ROUTER, new CollectorHealthAssessment("OFFLINE", "WATERMARK_STALE", "s1", NOW)
+        ));
 
         List<Map<String, Object>> impact = serviceImpact.assessImpactedServices(TENANT, java.util.Set.of(UPSTREAM_ROUTER));
         assertEquals(1, impact.size());
@@ -292,6 +299,91 @@ class IncidentCorrelationAndRcaServiceTest {
         assertEquals("MONITORING_DEGRADED", impact.get(0).get("semanticState"));
         assertEquals(1, impact.get(0).get("unevaluatedMembers"));
         assertEquals(Boolean.FALSE, impact.get(0).get("restorationVerified"));
+
+        // Silent service member with OFFLINE collector is never counted healthy or verified-restored
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(STANDBY_ROUTER), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of());
+        List<Map<String, Object>> silentOfflineImpact = serviceImpact.assessImpactedServices(
+                TENANT, java.util.Set.of(UPSTREAM_ROUTER));
+        assertEquals(1, silentOfflineImpact.get(0).get("unevaluatedMembers"));
+        assertEquals(Boolean.FALSE, silentOfflineImpact.get(0).get("restorationVerified"));
+    }
+
+    @Test
+    void separatesMonitoringClustersUpgradesMergedPriorityDetectsTemporalInversionAndIncludesAdvisoryChanges() {
+        // 1. Pure MONITORING_DEGRADED alert keys under monitoring:<entity>, while critical fault merges & upgrades P3->P1
+        AlertCurrent monAlert = alert(ALERT_DOWN, DOWNSTREAM_SW, "MONITORING_DEGRADED", "WARNING", "LOW", "NEW", null);
+        AlertCurrent opCrit = alert(ALERT_UP, UPSTREAM_ROUTER, "DOWN", "CRITICAL", "HIGH", "NEW", null);
+        UUID existingOpenId = UUID.fromString("018f0e0a-0000-7000-8000-00000000d010");
+        Incident existingLow = new Incident(
+                existingOpenId, TENANT, "root:" + UPSTREAM_ROUTER, "Existing", "OPEN", "P3",
+                null, Map.of(), "CONCLUDED", "NONE", NOW.minusSeconds(300), null, null, null, 1L, NOW, NOW);
+
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt(), eq(0L)))
+                .thenReturn(List.of(monAlert, opCrit));
+        when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of());
+        when(incidentRepo.findOpenByCorrelationKeyForUpdate(TENANT, "root:" + UPSTREAM_ROUTER))
+                .thenReturn(Optional.of(existingLow));
+        when(incidentRepo.findOpenByCorrelationKeyForUpdate(TENANT, "monitoring:" + DOWNSTREAM_SW))
+                .thenReturn(Optional.empty());
+        when(incidentRepo.insertIfNoOpenConflict(any())).thenReturn(true);
+        when(alertRepo.findByTenantAndIdForUpdate(TENANT, opCrit.alertId())).thenReturn(Optional.of(opCrit));
+        when(alertRepo.findByTenantAndIdForUpdate(TENANT, monAlert.alertId())).thenReturn(Optional.of(monAlert));
+        when(alertRepo.updateAlertWithExpectedVersion(any(), anyLong())).thenReturn(1);
+        when(incidentRepo.findByTenantAndId(TENANT, existingOpenId)).thenReturn(Optional.of(
+                new Incident(existingOpenId, TENANT, "root:" + UPSTREAM_ROUTER, "Existing", "OPEN", "P1",
+                        null, Map.of(), "PENDING", "NONE", NOW.minusSeconds(300), null, null, null, 2L, NOW, NOW)));
+
+        List<Incident> correlated = incidentService.correlateOpenAlerts(TENANT, "correlator");
+        assertEquals(2, correlated.size());
+        verify(incidentRepo).updateIncidentStateWithVersionCheck(
+                eq(TENANT), eq(existingOpenId), eq(null), eq("P1"), eq(null), eq("PENDING"),
+                eq(null), eq(null), eq(1L), any());
+
+        // 2. Temporal causal inversion (downstream fired 5m BEFORE upstream) + ChangeIntelligencePort (non-causal)
+        UUID invIncId = UUID.fromString("018f0e0a-0000-7000-8000-00000000d011");
+        Incident invInc = new Incident(invIncId, TENANT, "root:" + UPSTREAM_ROUTER, "Inverted time",
+                "OPEN", "P1", null, Map.of(), "PENDING", "NONE", NOW.minusSeconds(400), null, null, null, 1L, NOW, NOW);
+        AlertCurrent lateUpstream = new AlertCurrent(
+                ALERT_UP, TENANT, "k-up", UPSTREAM_ROUTER, POLICY_ID, 1, "DOWN", "CRITICAL", "HIGH",
+                "NEW", null, null, null, List.of(), 1, NOW.minusSeconds(60), NOW, "ev:up", invIncId, 1L, NOW, NOW);
+        AlertCurrent earlyDownstream = new AlertCurrent(
+                ALERT_DOWN, TENANT, "k-down", DOWNSTREAM_SW, POLICY_ID, 1, "DEGRADED", "MAJOR", "HIGH",
+                "NEW", null, null, null, List.of(), 1, NOW.minusSeconds(360), NOW, "ev:down", invIncId, 1L, NOW, NOW);
+        EntityDependencyEdge edge = new EntityDependencyEdge(
+                UUID.randomUUID(), TENANT, DOWNSTREAM_SW, UPSTREAM_ROUTER,
+                "DEPENDS_ON", "LLDP", "HIGH", NOW.minusSeconds(120), 3600, true, 1L, NOW, NOW);
+        ExternalChangeFact ch = new ExternalChangeFact(
+                UUID.randomUUID(), TENANT, "DEPLOYMENT", "cd-1", NOW.minusSeconds(420), NOW.minusSeconds(410),
+                "ci-bot", java.util.Set.of(UPSTREAM_ROUTER), java.util.Set.of(), "ROLLOUT", "v9",
+                "SUCCEEDED", "REL-9", "CD_WEBHOOK", "GOOD", null, "c-9");
+
+        when(incidentRepo.findByTenantAndIdForUpdate(TENANT, invIncId)).thenReturn(Optional.of(invInc));
+        when(incidentRepo.listLinkedAlertIds(TENANT, invIncId)).thenReturn(List.of(ALERT_UP, ALERT_DOWN));
+        when(alertRepo.findByTenantAndId(TENANT, ALERT_UP)).thenReturn(Optional.of(lateUpstream));
+        when(alertRepo.findByTenantAndId(TENANT, ALERT_DOWN)).thenReturn(Optional.of(earlyDownstream));
+        when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of(edge));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                UPSTREAM_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
+                DOWNSTREAM_SW, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        when(changePort.findRelevantChanges(eq(TENANT), any(), any(), any(), eq(25))).thenReturn(List.of(ch));
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(incidentRepo.listByTenant(eq(TENANT), eq(null), eq(null), eq(null), eq(50), eq(0L)))
+                .thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT, invIncId)).thenReturn(Optional.empty());
+        when(incidentRepo.updateIncidentStateWithVersionCheck(
+                eq(TENANT), eq(invIncId), eq(null), eq(null), eq(null), any(), eq(null), eq(null), eq(1L), any()))
+                .thenReturn(1);
+
+        RcaRevision rev = rcaService.evaluateIncidentRca(TENANT, invIncId, "rca-engine");
+        assertEquals("INCONCLUSIVE", rev.outcome());
+        assertTrue(rev.contradictingRefs().stream().anyMatch(r -> r.startsWith("temporal:upstream_fired_after_downstream:")));
+        assertTrue(rev.supportingRefs().contains("change:DEPLOYMENT:" + ch.changeId()));
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> changeFacts = (List<Map<String, Object>>) rev.likelyCause().get("supportingChangeFacts");
+        assertNotNull(changeFacts);
+        assertEquals(Boolean.FALSE, changeFacts.get(0).get("causalProof"));
     }
 
     private static AlertCurrent alert(

@@ -19,6 +19,9 @@ public record EntityDependencyEdge(
         Instant updatedAt
 ) {
     public boolean isFreshAt(Instant asOf) {
-        return active && observedAt != null && !observedAt.plusSeconds(freshnessTtlSeconds).isBefore(asOf);
+        return active
+                && observedAt != null
+                && !observedAt.isAfter(asOf)
+                && !observedAt.plusSeconds(freshnessTtlSeconds).isBefore(asOf);
     }
 }

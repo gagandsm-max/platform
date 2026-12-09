@@ -11,12 +11,14 @@ import com.platform.core.persistence.IncidentRepository;
 import com.platform.core.persistence.RcaRepository;
 import com.platform.core.persistence.TopologyDependencyRepository;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -40,6 +42,8 @@ public class RcaEngineService {
 
     private static final String ENGINE_VERSION = "ag-deterministic-rca-1.0";
     private static final String RULE_SET_VERSION = "rules-p22-v1";
+    private static final Duration TEMPORAL_CAUSAL_TOLERANCE = Duration.ofSeconds(60);
+    private static final Duration CHANGE_LOOKBACK = Duration.ofHours(2);
 
     private final TenantService tenants;
     private final IncidentRepository incidentRepo;
@@ -48,6 +52,7 @@ public class RcaEngineService {
     private final TopologyDependencyRepository topologyRepo;
     private final CollectorHealthPort collectorPort;
     private final ServiceImpactService serviceImpactService;
+    private final ChangeIntelligencePort changePort;
     private final Clock clock;
 
     @Autowired
@@ -58,10 +63,24 @@ public class RcaEngineService {
             RcaRepository rcaRepo,
             TopologyDependencyRepository topologyRepo,
             CollectorHealthPort collectorPort,
+            ServiceImpactService serviceImpactService,
+            @Nullable ChangeIntelligencePort changePort
+    ) {
+        this(tenants, incidentRepo, alertRepo, rcaRepo, topologyRepo, collectorPort,
+                serviceImpactService, changePort, Clock.systemUTC());
+    }
+
+    public RcaEngineService(
+            TenantService tenants,
+            IncidentRepository incidentRepo,
+            AlertCurrentRepository alertRepo,
+            RcaRepository rcaRepo,
+            TopologyDependencyRepository topologyRepo,
+            CollectorHealthPort collectorPort,
             ServiceImpactService serviceImpactService
     ) {
         this(tenants, incidentRepo, alertRepo, rcaRepo, topologyRepo, collectorPort,
-                serviceImpactService, Clock.systemUTC());
+                serviceImpactService, null, Clock.systemUTC());
     }
 
     RcaEngineService(
@@ -74,6 +93,21 @@ public class RcaEngineService {
             ServiceImpactService serviceImpactService,
             Clock clock
     ) {
+        this(tenants, incidentRepo, alertRepo, rcaRepo, topologyRepo, collectorPort,
+                serviceImpactService, null, clock);
+    }
+
+    RcaEngineService(
+            TenantService tenants,
+            IncidentRepository incidentRepo,
+            AlertCurrentRepository alertRepo,
+            RcaRepository rcaRepo,
+            TopologyDependencyRepository topologyRepo,
+            CollectorHealthPort collectorPort,
+            ServiceImpactService serviceImpactService,
+            @Nullable ChangeIntelligencePort changePort,
+            Clock clock
+    ) {
         this.tenants = tenants;
         this.incidentRepo = incidentRepo;
         this.alertRepo = alertRepo;
@@ -81,6 +115,7 @@ public class RcaEngineService {
         this.topologyRepo = topologyRepo;
         this.collectorPort = collectorPort;
         this.serviceImpactService = serviceImpactService;
+        this.changePort = changePort;
         this.clock = clock;
     }
 
@@ -145,10 +180,31 @@ public class RcaEngineService {
             }
         }
 
+        List<ExternalChangeFact> relevantChanges = List.of();
+        if (changePort != null && !entitySet.isEmpty()) {
+            Instant earliestAlertAt = linkedAlerts.stream()
+                    .map(AlertCurrent::firstFiredAt)
+                    .filter(t -> t != null)
+                    .min(Comparator.naturalOrder())
+                    .orElse(incident.openedAt());
+            List<ExternalChangeFact> queried = changePort.findRelevantChanges(
+                    tenantId, entitySet, earliestAlertAt.minus(CHANGE_LOOKBACK), now, 25);
+            if (queried != null && !queried.isEmpty()) {
+                relevantChanges = queried;
+                for (ExternalChangeFact ch : queried) {
+                    supportingRefs.add(ch.normalizedEvidenceRef());
+                }
+            }
+        }
+
         // Topology scoring: score each entity hypothesis by upstream precedence + severity + counterfactual downstream fit.
         Map<UUID, List<UUID>> downstreamByParent = new HashMap<>();
         Set<String> directedPairs = new HashSet<>();
+        int touchingFreshEdgeCount = 0;
         for (EntityDependencyEdge e : freshEdges) {
+            if (entitySet.contains(e.srcEntityId()) || entitySet.contains(e.dstEntityId())) {
+                touchingFreshEdgeCount++;
+            }
             UUID parent = null;
             UUID child = null;
             if ("DEPENDS_ON".equals(e.relationship()) || "HOSTED_ON".equals(e.relationship())) {
@@ -191,8 +247,16 @@ public class RcaEngineService {
         } else {
             // Rank entity candidates deterministically.
             Map<UUID, List<AlertCurrent>> byEntity = new LinkedHashMap<>();
+            Map<UUID, Instant> earliestAlertByEntity = new HashMap<>();
             for (AlertCurrent a : linkedAlerts) {
                 byEntity.computeIfAbsent(a.entityId(), k -> new ArrayList<>()).add(a);
+                if (a.firstFiredAt() != null) {
+                    earliestAlertByEntity.merge(a.entityId(), a.firstFiredAt(),
+                            (x, y) -> x.isBefore(y) ? x : y);
+                }
+            }
+            if (byEntity.size() > 1 && touchingFreshEdgeCount == 0) {
+                missingRefs.add("topology:no_fresh_edges_for_multi_entity_incident");
             }
 
             List<ScoredCandidate> scored = new ArrayList<>();
@@ -208,6 +272,15 @@ public class RcaEngineService {
                     .thenComparing(s -> s.entityId().toString()));
 
             UUID primaryEntity = scored.get(0).entityId();
+            Instant primaryFirstFired = earliestAlertByEntity.get(primaryEntity);
+            for (UUID downstreamId : downstreamByParent.getOrDefault(primaryEntity, List.of())) {
+                Instant childFirstFired = earliestAlertByEntity.get(downstreamId);
+                if (primaryFirstFired != null && childFirstFired != null
+                        && childFirstFired.plus(TEMPORAL_CAUSAL_TOLERANCE).isBefore(primaryFirstFired)) {
+                    contradictingRefs.add("temporal:upstream_fired_after_downstream:" + primaryEntity + ":" + downstreamId);
+                }
+            }
+
             for (ScoredCandidate cand : scored) {
                 boolean isPrimary = cand.entityId().equals(primaryEntity);
                 String role = isPrimary ? "PRIMARY_CAUSE"
@@ -255,6 +328,9 @@ public class RcaEngineService {
                 if (!advisorySimilar.isEmpty()) {
                     lc.put("advisorySimilarIncidents", advisorySimilar);
                 }
+                if (!relevantChanges.isEmpty()) {
+                    lc.put("supportingChangeFacts", summarizeChanges(relevantChanges));
+                }
                 likelyCause = Map.copyOf(lc);
             }
         } else {
@@ -267,6 +343,9 @@ public class RcaEngineService {
             if (!advisorySimilar.isEmpty()) {
                 lc.put("advisorySimilarIncidents", advisorySimilar);
             }
+            if (!relevantChanges.isEmpty()) {
+                lc.put("supportingChangeFacts", summarizeChanges(relevantChanges));
+            }
             likelyCause = Map.copyOf(lc);
         }
 
@@ -278,9 +357,18 @@ public class RcaEngineService {
                 .map(e -> e.getKey() + ":" + e.getValue().status())
                 .sorted()
                 .toList();
+        List<String> freshEdgeDigest = freshEdges.stream()
+                .map(e -> e.edgeId() + ":" + e.observedAt() + ":" + e.confidence())
+                .sorted()
+                .toList();
+        List<String> impactDigest = impactedServices.stream()
+                .map(m -> m.get("serviceId") + ":" + m.get("semanticState") + ":" + m.get("redundancyStatus"))
+                .sorted()
+                .toList();
         byte[] evidenceHash = sha256(
                 incidentId + "|" + supportingRefs + "|" + contradictingRefs + "|"
-                        + missingRefs + "|" + alertStateDigest + "|" + collectorDigest);
+                        + missingRefs + "|" + alertStateDigest + "|" + collectorDigest
+                        + "|" + freshEdgeDigest + "|" + impactDigest);
         Optional<RcaInvestigation> existingInv = rcaRepo.findByTenantAndIncident(tenantId, incidentId);
         if (existingInv.isPresent()) {
             List<RcaRevision> priorRevs = rcaRepo.listRevisions(tenantId, existingInv.get().rcaId());
@@ -359,8 +447,9 @@ public class RcaEngineService {
     }
 
     /**
-     * Strictly advisory Similar Incident Memory lookup: historical matches never determine
-     * current causal outcome or override missing/contradictory evidence.
+     * Strictly advisory Similar Incident Memory lookup per Platform_19 PRD-OIV-007:
+     * historical matches score entity/root overlap + concluded RCA quality and exclude rejected
+     * causal history, never acting as current causal authority.
      */
     private List<Map<String, Object>> findAdvisorySimilarIncidents(
             UUID tenantId,
@@ -382,6 +471,15 @@ public class RcaEngineService {
             if (!"RESOLVED".equals(hist.state()) && !"CLOSED".equals(hist.state())) {
                 continue;
             }
+            Optional<RcaInvestigation> histInv = rcaRepo.findByTenantAndIncident(tenantId, hist.incidentId());
+            if (histInv.isPresent()) {
+                List<RcaFeedback> histFb = rcaRepo.listFeedback(tenantId, histInv.get().rcaId());
+                if (histFb != null && !histFb.isEmpty()
+                        && histFb.stream().anyMatch(f -> "REJECT".equalsIgnoreCase(f.verdict()))
+                        && histFb.stream().noneMatch(f -> "ACCEPT".equalsIgnoreCase(f.verdict()))) {
+                    continue;
+                }
+            }
             List<UUID> histAlerts = incidentRepo.listLinkedAlertIds(tenantId, hist.incidentId());
             int overlap = 0;
             for (UUID aid : histAlerts) {
@@ -390,30 +488,74 @@ public class RcaEngineService {
                     overlap++;
                 }
             }
-            if (overlap == 0 && hist.correlationKey() != null && hist.correlationKey().startsWith("root:")) {
+            boolean rootMatch = false;
+            if (hist.correlationKey() != null && hist.correlationKey().startsWith("root:")) {
                 try {
                     UUID rootId = UUID.fromString(hist.correlationKey().substring("root:".length()));
                     if (entitySet.contains(rootId)) {
-                        overlap = 1;
+                        rootMatch = true;
+                        if (overlap == 0) {
+                            overlap = 1;
+                        }
                     }
                 } catch (IllegalArgumentException ignored) {
                 }
             }
             if (overlap > 0) {
+                List<String> factors = new ArrayList<>();
+                int score = Math.min(60, overlap * 30);
+                factors.add("entity_overlap:" + overlap);
+                if (rootMatch) {
+                    score += 20;
+                    factors.add("root_entity_match");
+                }
+                if ("CONCLUDED".equals(hist.rcaStatus())) {
+                    score += 20;
+                    factors.add("concluded_historical_rca");
+                }
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("incidentId", hist.incidentId().toString());
                 item.put("state", hist.state());
                 item.put("rcaStatus", hist.rcaStatus());
                 item.put("matchedEntityCount", overlap);
+                item.put("similarityScore", Math.min(100, score));
+                item.put("matchingFactors", List.copyOf(factors));
+                if (hist.resolvedAt() != null && hist.openedAt() != null && !hist.resolvedAt().isBefore(hist.openedAt())) {
+                    item.put("restorationTimeSeconds", Duration.between(hist.openedAt(), hist.resolvedAt()).getSeconds());
+                }
                 item.put("advisoryOnly", true);
                 item.put("causalAuthority", false);
                 matches.add(item);
-                if (matches.size() >= 5) {
-                    break;
-                }
             }
         }
+        matches.sort(Comparator.<Map<String, Object>>comparingInt(
+                m -> ((Number) m.getOrDefault("similarityScore", 0)).intValue()).reversed()
+                .thenComparing(m -> String.valueOf(m.get("incidentId"))));
+        if (matches.size() > 5) {
+            return List.copyOf(matches.subList(0, 5));
+        }
         return List.copyOf(matches);
+    }
+
+    private static List<Map<String, Object>> summarizeChanges(List<ExternalChangeFact> changes) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (ExternalChangeFact ch : changes) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("changeId", ch.changeId().toString());
+            row.put("sourceType", ch.sourceType());
+            row.put("changeType", ch.changeType());
+            row.put("result", ch.result());
+            if (ch.eventTime() != null) {
+                row.put("eventTime", ch.eventTime().toString());
+            }
+            row.put("temporalCorrelationOnly", true);
+            row.put("causalProof", false);
+            out.add(Map.copyOf(row));
+            if (out.size() >= 5) {
+                break;
+            }
+        }
+        return List.copyOf(out);
     }
 
     private static int severityWeight(List<AlertCurrent> list) {

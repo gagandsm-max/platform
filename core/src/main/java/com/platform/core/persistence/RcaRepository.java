@@ -23,6 +23,7 @@ public class RcaRepository {
     private final ObjectMapper mapper;
     private final RowMapper<RcaInvestigation> invMapper;
     private final RowMapper<RcaRevision> revMapper;
+    private final RowMapper<RcaFeedback> fbMapper;
 
     public RcaRepository(NamedParameterJdbcTemplate jdbc, ObjectMapper mapper) {
         this.jdbc = jdbc;
@@ -52,6 +53,17 @@ public class RcaRepository {
                 rs.getString("engine_version"),
                 rs.getString("rule_set_version"),
                 rs.getBytes("evidence_set_hash"),
+                JdbcTime.instant(rs.getTimestamp("created_at"))
+        );
+        this.fbMapper = (rs, rowNum) -> new RcaFeedback(
+                rs.getObject("feedback_id", UUID.class),
+                rs.getObject("tenant_id", UUID.class),
+                rs.getObject("rca_id", UUID.class),
+                rs.getInt("revision_no"),
+                rs.getString("verdict"),
+                rs.getString("reason_code"),
+                rs.getString("note"),
+                rs.getString("actor_id"),
                 JdbcTime.instant(rs.getTimestamp("created_at"))
         );
     }
@@ -169,6 +181,15 @@ public class RcaRepository {
                         .addValue("note", fb.note())
                         .addValue("actorId", fb.actorId())
                         .addValue("createdAt", JdbcTime.ts(fb.createdAt())));
+    }
+
+    public List<RcaFeedback> listFeedback(UUID tenantId, UUID rcaId) {
+        return jdbc.query("""
+                SELECT * FROM platform.rca_feedback
+                 WHERE tenant_id = :tenantId AND rca_id = :rcaId
+                 ORDER BY created_at DESC
+                """,
+                Map.of("tenantId", tenantId, "rcaId", rcaId), fbMapper);
     }
 
     private Map<String, Object> parseMap(String json) {

@@ -115,14 +115,29 @@ public class IncidentCorrelationService {
             alertedEntities.add(a.entityId());
         }
 
-        // Resolve canonical root entity for each alerted entity within active fault subgraph.
+        // Resolve canonical root entity for each alerted entity within active fault subgraph,
+        // separating pure monitoring/collector-gap alerts from operational fault clusters.
+        Map<UUID, Instant> earliestOperationalByEntity = new HashMap<>();
+        Set<UUID> operationalAlertedEntities = new HashSet<>();
+        for (AlertCurrent a : activeAlerts) {
+            if (!isMonitoringGapOrExpected(a)) {
+                operationalAlertedEntities.add(a.entityId());
+                earliestOperationalByEntity.merge(a.entityId(), a.firstFiredAt(),
+                        (x, y) -> x.isBefore(y) ? x : y);
+            }
+        }
+        Set<UUID> candidatePool = operationalAlertedEntities.isEmpty() ? alertedEntities : operationalAlertedEntities;
+
         Map<String, List<AlertCurrent>> grouped = new LinkedHashMap<>();
         for (AlertCurrent alert : activeAlerts) {
             if (alert.incidentId() != null) {
                 continue; // Already correlated
             }
-            UUID rootEntity = resolveRootCandidate(alert.entityId(), upstreamByEntity, alertedEntities);
-            String corrKey = "root:" + rootEntity;
+            boolean monitoringOnly = isMonitoringGap(alert)
+                    && !operationalAlertedEntities.contains(alert.entityId());
+            UUID rootEntity = resolveRootCandidate(
+                    alert.entityId(), upstreamByEntity, candidatePool, earliestOperationalByEntity);
+            String corrKey = (monitoringOnly ? "monitoring:" : "root:") + rootEntity;
             grouped.computeIfAbsent(corrKey, k -> new ArrayList<>()).add(alert);
         }
 
@@ -140,8 +155,10 @@ public class IncidentCorrelationService {
             } else {
                 UUID incId = UuidV7.generate();
                 String priority = highestPriority(clusterAlerts);
-                UUID rootEntity = UUID.fromString(corrKey.substring("root:".length()));
-                String title = "Correlated operational incident on scope " + rootEntity;
+                UUID rootEntity = UUID.fromString(corrKey.substring(corrKey.indexOf(':') + 1));
+                String title = corrKey.startsWith("monitoring:")
+                        ? "Monitoring gap incident on scope " + rootEntity
+                        : "Correlated operational incident on scope " + rootEntity;
                 Incident candidate = new Incident(
                         incId,
                         tenantId,
@@ -181,8 +198,11 @@ public class IncidentCorrelationService {
                 }
             }
             if (mergedIntoExisting) {
+                String clusterPrio = highestPriority(clusterAlerts);
+                String upgradedPrio = higherPriority(targetIncident.priority(), clusterPrio);
+                String priorityArg = upgradedPrio.equals(targetIncident.priority()) ? null : upgradedPrio;
                 incidentRepo.updateIncidentStateWithVersionCheck(
-                        tenantId, targetIncident.incidentId(), null, null, null,
+                        tenantId, targetIncident.incidentId(), null, priorityArg, null,
                         "PENDING", null, null, targetIncident.version(), now);
                 targetIncident = incidentRepo.findByTenantAndId(tenantId, targetIncident.incidentId())
                         .orElse(targetIncident);
@@ -514,26 +534,45 @@ public class IncidentCorrelationService {
     private UUID resolveRootCandidate(
             UUID entityId,
             Map<UUID, Set<UUID>> upstreamByEntity,
-            Set<UUID> alertedEntities
+            Set<UUID> alertedEntities,
+            Map<UUID, Instant> earliestByEntity
     ) {
         UUID current = entityId;
         Set<UUID> visited = new HashSet<>();
         visited.add(current);
         while (true) {
             Set<UUID> parents = upstreamByEntity.getOrDefault(current, Set.of());
-            UUID nextAlerted = null;
+            List<UUID> sortedParents = new ArrayList<>();
             for (UUID p : parents) {
                 if (alertedEntities.contains(p) && !visited.contains(p)) {
-                    nextAlerted = p;
-                    break;
+                    sortedParents.add(p);
                 }
             }
-            if (nextAlerted == null) {
+            if (sortedParents.isEmpty()) {
                 return current;
             }
+            sortedParents.sort(java.util.Comparator
+                    .<UUID, Instant>comparing(p -> earliestByEntity.getOrDefault(p, Instant.MAX))
+                    .thenComparing(UUID::toString));
+            UUID nextAlerted = sortedParents.get(0);
             visited.add(nextAlerted);
             current = nextAlerted;
         }
+    }
+
+    private static boolean isMonitoringGap(AlertCurrent alert) {
+        if (alert == null || alert.semanticState() == null) {
+            return false;
+        }
+        return switch (alert.semanticState().toUpperCase(Locale.ROOT)) {
+            case "MONITORING_DEGRADED", "STALE", "NO_DATA", "UNKNOWN" -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean isMonitoringGapOrExpected(AlertCurrent alert) {
+        return isMonitoringGap(alert)
+                || (alert != null && "EXPECTED_STATE".equalsIgnoreCase(alert.semanticState()));
     }
 
     private Incident requireForUpdate(UUID tenantId, UUID incidentId, long expectedVersion) {
@@ -570,16 +609,34 @@ public class IncidentCorrelationService {
     }
 
     private static String highestPriority(List<AlertCurrent> alerts) {
+        boolean anyMajor = false;
         for (AlertCurrent a : alerts) {
+            if ("EXPECTED_STATE".equalsIgnoreCase(a.semanticState())) {
+                continue;
+            }
             if ("CRITICAL".equalsIgnoreCase(a.severity())) {
                 return "P1";
             }
-        }
-        for (AlertCurrent a : alerts) {
             if ("MAJOR".equalsIgnoreCase(a.severity())) {
-                return "P2";
+                anyMajor = true;
             }
         }
-        return "P3";
+        return anyMajor ? "P2" : "P3";
+    }
+
+    private static String higherPriority(String a, String b) {
+        return priorityRank(a) <= priorityRank(b) ? a : b;
+    }
+
+    private static int priorityRank(String p) {
+        if (p == null) {
+            return 9;
+        }
+        return switch (p.toUpperCase(Locale.ROOT)) {
+            case "P1" -> 1;
+            case "P2" -> 2;
+            case "P3" -> 3;
+            default -> 4;
+        };
     }
 }
