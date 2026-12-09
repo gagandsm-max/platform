@@ -7,7 +7,7 @@ import org.junit.jupiter.api.*;
 import java.time.Instant;
 import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
-/** Compiled obligation only; actual PostgreSQL admission remains separately controlled. */
+/** PostgreSQL execution obligation; authored source is not compilation or executed evidence. */
 @Tag("postgres")
 class DiscoveryLeaseRepositoryIntegrationTest {
  static PostgresTestSupport pg;DiscoveryRepository repository;DiscoveryService service;UUID tenant,id;
@@ -20,4 +20,28 @@ class DiscoveryLeaseRepositoryIntegrationTest {
  @Test void concurrentClaimHasOneWinner() throws Exception {var barrier=new java.util.concurrent.CyclicBarrier(2);var pool=java.util.concurrent.Executors.newFixedThreadPool(2);try{var a=pool.submit(()->{barrier.await();return pg.tx().execute(status->service.fetchTaskForSensor(tenant,"sensor")).isPresent();});var b=pool.submit(()->{barrier.await();return pg.tx().execute(status->service.fetchTaskForSensor(tenant,"sensor")).isPresent();});assertNotEquals(a.get(20,java.util.concurrent.TimeUnit.SECONDS),b.get(20,java.util.concurrent.TimeUnit.SECONDS));}finally{pool.shutdownNow();}}
  @Test void expiredLeaseCanBeReassignedButLiveLeaseCannot(){var task=pg.tx().execute(status->service.fetchTaskForSensor(tenant,"sensor")).orElseThrow();assertThrows(DomainException.class,()->pg.tx().execute(status->service.assignSensorFromControlPlane(tenant,id,"replacement")));pg.jdbc().update("UPDATE platform.discovery_request SET lease_expires_at=now()-interval '1 second' WHERE request_id=?",id);pg.tx().executeWithoutResult(status->service.assignSensorFromControlPlane(tenant,id,"replacement"));var replacement=pg.tx().execute(status->service.fetchTaskForSensor(tenant,"replacement")).orElseThrow();assertEquals(task.assignmentVersion()+1,replacement.assignmentVersion());assertEquals("STALE_EVIDENCE_RECORDED",pg.tx().execute(status->service.ingestResultsFromSensor(tenant,"sensor",id,task.assignmentVersion(),List.of(),"COMPLETED",null)).custodyDisposition());}
  @Test void staleReceiptIsImmutableAndCannotMutateReplacementRequest(){var task=pg.tx().execute(status->service.fetchTaskForSensor(tenant,"sensor")).orElseThrow();pg.jdbc().update("UPDATE platform.discovery_request SET lease_expires_at=now()-interval '1 second' WHERE request_id=?",id);pg.tx().executeWithoutResult(status->service.assignSensorFromControlPlane(tenant,id,"replacement"));var receipt=pg.tx().execute(status->service.ingestResultsFromSensor(tenant,"sensor",id,task.assignmentVersion(),List.of(),"COMPLETED",null));assertEquals("STALE_EVIDENCE_RECORDED",receipt.custodyDisposition());var replay=pg.tx().execute(status->service.ingestResultsFromSensor(tenant,"sensor",id,task.assignmentVersion(),List.of(),"COMPLETED",null));assertEquals(receipt.receiptId(),replay.receiptId());assertTrue(replay.replay());assertThrows(DomainException.class,()->pg.tx().execute(status->service.ingestResultsFromSensor(tenant,"sensor",id,task.assignmentVersion(),List.of(),"FAILED","different")));assertEquals("replacement",service.getRequest(tenant,id).assignedSensorId());assertEquals(DiscoveryStatus.ASSIGNED,service.getRequest(tenant,id).status());assertEquals(1,pg.jdbc().queryForObject("SELECT count(*) FROM platform.discovery_result_receipt WHERE request_id=?",Integer.class,id));assertTrue(repository.findResultHash(tenant,id).isEmpty());}
+ @Test void databaseAuthorityClockAdvancesWithinOneTransaction(){
+  pg.tx().executeWithoutResult(status->{var transactionStart=pg.jdbc().queryForObject("SELECT now()",java.sql.Timestamp.class).toInstant();pg.jdbc().execute("SELECT pg_sleep(0.02)");assertTrue(repository.currentTime().isAfter(transactionStart));});
+ }
+ @Test void staleCallerTimestampCannotRenewAlreadyExpiredLease(){
+  var task=pg.tx().execute(status->service.fetchTaskForSensor(tenant,"sensor")).orElseThrow();
+  pg.jdbc().update("UPDATE platform.discovery_request SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE request_id=?",id);
+  assertTrue(pg.tx().execute(status->repository.renewLease(tenant,"sensor",id,task.assignmentVersion(),repository.currentTime().minusSeconds(60))).isEmpty());
+  assertTrue(pg.jdbc().queryForObject("SELECT lease_expires_at<clock_timestamp() FROM platform.discovery_request WHERE request_id=?",Boolean.class,id));
+ }
+ @Test void commitBoundaryExpiryRollsBackEvidenceCandidatesStatusAndReceipt(){
+  var task=pg.tx().execute(status->service.fetchTaskForSensor(tenant,"sensor")).orElseThrow();repository=org.mockito.Mockito.spy(repository);service=new DiscoveryService(repository,new TenantService(new TenantRepository(pg.namedJdbc())));
+  var evidence=new DiscoveryService.SensorEvidenceItem("192.0.2.1","ICMP","ECHO","SUCCESS","OBSERVED","ICMP_ECHO_REPLY",Map.of(),Map.of(),1);
+  // Actual PostgreSQL writes and Spring commit; only the boundary clock observation is synthetic.
+  assertEquals("DISCOVERY_LEASE_EXPIRED",assertThrows(DomainException.class,()->pg.tx().execute(status->{
+   var result=service.ingestResultsFromSensor(tenant,"sensor",id,task.assignmentVersion(),List.of(evidence),"COMPLETED",null);
+   org.mockito.Mockito.doReturn(task.leaseExpiresAt()).when(repository).currentTime();return result;
+  })).getCode());
+  assertEquals("RUNNING",pg.jdbc().queryForObject("SELECT status FROM platform.discovery_request WHERE request_id=?",String.class,id));
+  assertEquals(0,pg.jdbc().queryForObject("SELECT count(*) FROM platform.discovery_evidence WHERE request_id=?",Integer.class,id));
+  assertEquals(0,pg.jdbc().queryForObject("SELECT count(*) FROM platform.discovery_candidate WHERE request_id=?",Integer.class,id));
+  assertEquals(0,pg.jdbc().queryForObject("SELECT count(*) FROM platform.discovery_result_receipt WHERE request_id=?",Integer.class,id));
+  assertTrue(repository.findResultHash(tenant,id).isEmpty());
+ }
+
 }

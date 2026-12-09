@@ -48,6 +48,13 @@ public class DiscoveryRepository {
         this.mapper = new ObjectMapper();
     }
 
+    /** PostgreSQL wall time advances inside a transaction; transaction-start now() is not a lease clock. */
+    public Instant currentTime() {
+        Timestamp time=jdbc.queryForObject("SELECT clock_timestamp()",Map.of(),Timestamp.class);
+        if(time==null)throw new com.platform.core.domain.DomainException("DATABASE_UNAVAILABLE","Discovery authority clock is unavailable");
+        return time.toInstant();
+    }
+
     private final RowMapper<DiscoveryRequest> REQUEST_MAPPER = (rs, rowNum) -> {
         List<DiscoveryMethod> methods = parseJsonList(rs.getString("requested_methods"), DiscoveryMethod.class);
         Map<String, Object> summary = parseJsonMap(rs.getString("summary_json"));
@@ -279,7 +286,7 @@ public class DiscoveryRepository {
     public record ResultReceipt(UUID receiptId,String hash,String disposition) {}
     public void recordClaim(AssignedRequest assignment,List<DiscoveryTarget> targets) {
         var request=assignment.request();
-        jdbc.update("INSERT INTO platform.discovery_execution_claim(tenant_id,request_id,assignment_version,sensor_id,scope_json,claimed_at,initial_lease_expires_at) VALUES(:tenant,:request,:generation,:sensor,CAST(:scope AS jsonb),now(),:expiry)",
+        jdbc.update("INSERT INTO platform.discovery_execution_claim(tenant_id,request_id,assignment_version,sensor_id,scope_json,claimed_at,initial_lease_expires_at) VALUES(:tenant,:request,:generation,:sensor,CAST(:scope AS jsonb),clock_timestamp(),:expiry)",
             new MapSqlParameterSource("tenant",request.tenantId()).addValue("request",request.requestId()).addValue("generation",assignment.assignmentVersion()).addValue("sensor",request.assignedSensorId()).addValue("scope",toJson(new ClaimScope(targets.stream().map(DiscoveryTarget::targetAddress).toList(),request.requestedMethods().stream().map(Enum::name).toList(),request.credentialProfileRef(),request.snmpPort(),request.timeoutMs(),request.maxRetries(),request.siteId(),request.sensorPoolId()))).addValue("expiry",Timestamp.from(assignment.leaseExpiresAt())));
     }
     public Optional<ClaimScope> findClaim(UUID tenant,String sensor,UUID request,long generation) {
@@ -299,7 +306,7 @@ public class DiscoveryRepository {
             return previous.get();
         }
         UUID receipt=UuidV7.generate();
-        jdbc.update("INSERT INTO platform.discovery_result_receipt(receipt_id,tenant_id,request_id,assignment_version,sensor_id,result_sha256,disposition,evidence_json,received_at) VALUES(:receipt,:tenant,:request,:generation,:sensor,:hash,:disposition,CAST(:payload AS jsonb),now())",
+        jdbc.update("INSERT INTO platform.discovery_result_receipt(receipt_id,tenant_id,request_id,assignment_version,sensor_id,result_sha256,disposition,evidence_json,received_at) VALUES(:receipt,:tenant,:request,:generation,:sensor,:hash,:disposition,CAST(:payload AS jsonb),clock_timestamp())",
             new MapSqlParameterSource("receipt",receipt).addValue("tenant",tenant).addValue("request",request).addValue("generation",generation).addValue("sensor",sensor).addValue("hash",hash).addValue("payload",payload).addValue("disposition",disposition));
         return new ResultReceipt(receipt,hash,disposition);
     }
@@ -317,7 +324,7 @@ public class DiscoveryRepository {
             new MapSqlParameterSource("tenant",tenant).addValue("request",request).addValue("generation",generation).addValue("maximum",Timestamp.from(maximum)),(rs,n)->rs.getTimestamp(1).toInstant()).stream().findFirst();
     }
     public Optional<Instant> renewLease(UUID tenant,String sensor,UUID request,long generation,Instant now) {
-        return jdbc.query("UPDATE platform.discovery_request SET lease_expires_at=LEAST(:expires,started_at + (timeout_ms::bigint*(max_retries+1)*GREATEST((SELECT count(*) FROM platform.discovery_target t WHERE t.tenant_id=discovery_request.tenant_id AND t.request_id=discovery_request.request_id),1)*GREATEST(jsonb_array_length(requested_methods),1)+30000)*interval '1 millisecond') WHERE tenant_id=:tenant AND assigned_sensor_id=:sensor AND request_id=:request AND assignment_version=:generation AND status='RUNNING' AND lease_expires_at>:now AND started_at + (timeout_ms::bigint*(max_retries+1)*GREATEST((SELECT count(*) FROM platform.discovery_target t WHERE t.tenant_id=discovery_request.tenant_id AND t.request_id=discovery_request.request_id),1)*GREATEST(jsonb_array_length(requested_methods),1)+30000)*interval '1 millisecond'>:now RETURNING lease_expires_at",
+        return jdbc.query("UPDATE platform.discovery_request SET lease_expires_at=LEAST(:expires,started_at + (timeout_ms::bigint*(max_retries+1)*GREATEST((SELECT count(*) FROM platform.discovery_target t WHERE t.tenant_id=discovery_request.tenant_id AND t.request_id=discovery_request.request_id),1)*GREATEST(jsonb_array_length(requested_methods),1)+30000)*interval '1 millisecond') WHERE tenant_id=:tenant AND assigned_sensor_id=:sensor AND request_id=:request AND assignment_version=:generation AND status='RUNNING' AND lease_expires_at>clock_timestamp() AND started_at + (timeout_ms::bigint*(max_retries+1)*GREATEST((SELECT count(*) FROM platform.discovery_target t WHERE t.tenant_id=discovery_request.tenant_id AND t.request_id=discovery_request.request_id),1)*GREATEST(jsonb_array_length(requested_methods),1)+30000)*interval '1 millisecond'>clock_timestamp() RETURNING lease_expires_at",
             new MapSqlParameterSource("tenant",tenant).addValue("sensor",sensor).addValue("request",request).addValue("generation",generation).addValue("now",Timestamp.from(now)).addValue("expires",Timestamp.from(now.plusSeconds(300))),
             (rs,n)->rs.getTimestamp(1).toInstant()).stream().findFirst();
     }

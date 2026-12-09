@@ -39,6 +39,19 @@ public class DiscoveryService {
         this.tenantService = tenantService;
     }
 
+    Instant currentTime() {return repository.currentTime();}
+
+    /** Runs inside the existing transaction, after normal work but before any durable authority commits. */
+    private void guardLeaseAtCommit(Instant expiry) {
+        if(expiry==null)throw new DomainException("DISCOVERY_LEASE_EXPIRED","Current discovery execution lease is required");
+        if(org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive())
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(new org.springframework.transaction.support.TransactionSynchronization(){
+                @Override public void beforeCommit(boolean readOnly){
+                    if(!expiry.isAfter(currentTime()))throw new DomainException("DISCOVERY_LEASE_EXPIRED","Discovery execution lease expired before commit");
+                }
+            });
+    }
+
     @Transactional("transactionManager")
     public DiscoveryRequest createDiscovery(
             UUID tenantId,
@@ -81,7 +94,7 @@ public class DiscoveryService {
 
         UUID requestId = UuidV7.generate();
         String corrId = corr != null ? corr : requestId.toString();
-        Instant now = Instant.now();
+        Instant now = currentTime();
         List<DiscoveryTarget> discoveryTargets = new ArrayList<>(targets.size());
         for (String targetAddr : targets) {
             discoveryTargets.add(new DiscoveryTarget(
@@ -202,7 +215,7 @@ public class DiscoveryService {
             throw new DomainException("INVALID_STATE_TRANSITION", "Terminal discovery request cannot be cancelled");
         }
         if (request.status() != DiscoveryStatus.CANCELLED) {
-            repository.updateStatus(tenantId, requestId, DiscoveryStatus.CANCELLED, null, Instant.now(),
+            repository.updateStatus(tenantId, requestId, DiscoveryStatus.CANCELLED, null, currentTime(),
                     "Cancelled by user", null);
             log.info("Discovery request cancelled: requestId={}, tenantId={}", requestId, tenantId);
         }
@@ -217,7 +230,7 @@ public class DiscoveryService {
         tenantService.get(tenant);
         var current=repository.findByIdForUpdate(tenant,id).orElseThrow(()->new DomainException("RESOURCE_NOT_FOUND","Discovery request not found"));
         if(current.status()==DiscoveryStatus.COMPLETED||current.status()==DiscoveryStatus.FAILED)throw new DomainException("INVALID_STATE_TRANSITION","Terminal discovery request cannot be cancelled");
-        if(current.status()!=DiscoveryStatus.CANCELLED)repository.updateStatus(tenant,id,DiscoveryStatus.CANCELLED,null,Instant.now(),clean,Map.of("cancellationReason",clean,"cancelledBy",subject));
+        if(current.status()!=DiscoveryStatus.CANCELLED)repository.updateStatus(tenant,id,DiscoveryStatus.CANCELLED,null,currentTime(),clean,Map.of("cancellationReason",clean,"cancelledBy",subject));
         return repository.findById(tenant,id).orElseThrow();
     }
 
@@ -242,18 +255,19 @@ public class DiscoveryService {
     @Transactional("transactionManager")
     public Optional<DiscoveryTaskPayload> fetchTaskForSensor(UUID tenant,String authenticatedSensorId,Instant certificateExpiry) {
         String sensorId = boundedRequired(authenticatedSensorId, 128, "Authenticated Sensor identity");
-        Optional<AssignedRequest> claimed = tenant==null ? repository.claimAssignedRequestForSensor(sensorId, Instant.now()) : repository.claimAssignedRequestForSensor(tenant,sensorId,Instant.now());
+        Optional<AssignedRequest> claimed = tenant==null ? repository.claimAssignedRequestForSensor(sensorId, currentTime()) : repository.claimAssignedRequestForSensor(tenant,sensorId,currentTime());
         if (claimed.isEmpty()) return Optional.empty();
 
         AssignedRequest assignment = claimed.get();
         DiscoveryRequest req = assignment.request();
         if(certificateExpiry!=null){
-            if(!certificateExpiry.isAfter(Instant.now()))throw new DomainException("SCOPE_NOT_AUTHORIZED","Discovery credential expired before claim");
+            if(!certificateExpiry.isAfter(currentTime()))throw new DomainException("SCOPE_NOT_AUTHORIZED","Discovery credential expired before claim");
             Instant expiry=capLease(req.tenantId(),req.requestId(),assignment.assignmentVersion(),certificateExpiry);
             assignment=new AssignedRequest(req,assignment.assignmentVersion(),expiry);
         }
         List<DiscoveryTarget> targets = repository.listTargets(req.tenantId(), req.requestId());
         repository.recordClaim(assignment,targets);
+        guardLeaseAtCommit(assignment.leaseExpiresAt());
         log.info("Discovery task claimed: requestId={}, tenantId={}, sensorId={}, assignmentVersion={}, targetCount={}",
                 req.requestId(), req.tenantId(), sensorId, assignment.assignmentVersion(), targets.size());
         return Optional.of(new DiscoveryTaskPayload(
@@ -275,7 +289,7 @@ public class DiscoveryService {
             return new ResultIngestOutcome(current.status(),true,tenant,previous.get().disposition(),previous.get().receiptId(),generation,hash);
         }
         var assigned=repository.findAssignedForUpdate(tenant,sensor,request);
-        if(assigned.isPresent()&&assigned.get().assignmentVersion()==generation&&current.status()==DiscoveryStatus.RUNNING&&assigned.get().leaseExpiresAt()!=null&&assigned.get().leaseExpiresAt().isAfter(Instant.now()))
+        if(assigned.isPresent()&&assigned.get().assignmentVersion()==generation&&current.status()==DiscoveryStatus.RUNNING&&assigned.get().leaseExpiresAt()!=null&&assigned.get().leaseExpiresAt().isAfter(currentTime()))
             return ingestResultsFromSensor(sensor,request,generation,items,status,reason);
         var claim=repository.findClaim(tenant,sensor,request,generation).orElseThrow(()->new DomainException("SCOPE_NOT_AUTHORIZED","No original discovery claim authorizes this evidence"));
         validateHistoricalEvidence(claim,items,status,reason);
@@ -318,7 +332,7 @@ public class DiscoveryService {
             throw new DomainException("INVALID_STATE_TRANSITION", "Discovery results are accepted only for RUNNING requests");
         }
 
-        requireLiveLease(locked,Instant.now());
+        requireLiveLease(locked,currentTime());
         DiscoveryStatus finalStatus = parseFinalStatus(overallStatus);
         String boundedFailure = boundedOptional(failureReason, 512, "Failure reason");
         DiscoveryLimits.validateNoSecrets(boundedFailure);
@@ -337,7 +351,7 @@ public class DiscoveryService {
         Set<String> evidenceKeys = new HashSet<>();
         List<DiscoveryEvidence> evidenceList = new ArrayList<>(items.size());
         Map<String, List<SensorEvidenceItem>> perTarget = new HashMap<>();
-        Instant now = Instant.now();
+        Instant now = currentTime();
 
         for (SensorEvidenceItem item : items) {
             if (item == null) throw new DomainException("VALIDATION_FAILED", "Discovery evidence item cannot be null");
@@ -371,24 +385,25 @@ public class DiscoveryService {
         }
 
         // Revalidate after parsing before any durable result/candidate writes.
-        requireLiveLease(locked,Instant.now());
+        requireLiveLease(locked,currentTime());
         repository.recordResultHash(tenantId,requestId,resultHash);
         repository.recordEvidence(tenantId, requestId, evidenceList);
         int candidateCount = aggregateCandidates(request, perTarget, now);
         int reachedCount = (int) perTarget.values().stream().filter(DiscoveryService::hasSuccessfulReachabilityEvidence).count();
-        Instant completedAt = Instant.now();
+        Instant completedAt = currentTime();
         long durationMs = request.startedAt() == null ? 0 : Math.max(0, Duration.between(request.startedAt(), completedAt).toMillis());
         Map<String, Object> summary = Map.of(
                 "targetCount", targets.size(), "probedCount", perTarget.size(), "reachedCount", reachedCount,
                 "candidateCount", candidateCount, "evidenceCount", evidenceList.size(), "durationMs", durationMs,
                 "sensorId", sensorId, "assignmentVersion", assignmentVersion
         );
-        requireLiveLease(locked,Instant.now());
+        requireLiveLease(locked,currentTime());
         repository.updateStatus(tenantId, requestId, finalStatus, null, completedAt, boundedFailure, summary);
         log.info("Discovery result accepted: requestId={}, tenantId={}, sensorId={}, status={}, evidenceCount={}, candidateCount={}",
                 requestId, tenantId, sensorId, finalStatus, evidenceList.size(), candidateCount);
         var receipt=repository.recordReceipt(tenantId,sensorId,requestId,assignmentVersion,resultHash,resultPayload(evidenceItems,overallStatus,failureReason),"ACCEPTED");
         if(receipt==null)throw new DomainException("DATABASE_UNAVAILABLE","Durable discovery result receipt is unavailable");
+        guardLeaseAtCommit(locked.leaseExpiresAt());
         return new ResultIngestOutcome(finalStatus,false,tenantId,"ACCEPTED",receipt.receiptId(),assignmentVersion,resultHash);
     }
 
@@ -399,8 +414,16 @@ public class DiscoveryService {
     @Transactional("transactionManager")
     public Instant renewLease(UUID tenant,String sensor,UUID request,long generation) {
         if(!ControlGenerationLimits.isPositiveJsonSafe(generation))throw new DomainException("VALIDATION_FAILED","Invalid discovery assignment generation");
-        return repository.renewLease(tenant,sensor,request,generation,Instant.now()).orElseThrow(()->
+        // Acquire the existing request row before observing authority time. A blocked UPDATE must
+        // not evaluate eligibility before waiting and then revive an expired unchanged row.
+        var assignment=repository.findAssignedForUpdate(tenant,sensor,request)
+                .filter(a->a.assignmentVersion()==generation&&a.request().status()==DiscoveryStatus.RUNNING)
+                .orElseThrow(()->new DomainException("DISCOVERY_LEASE_EXPIRED","Current discovery execution lease is unavailable"));
+        requireLiveLease(assignment,currentTime());
+        Instant expiry=repository.renewLease(tenant,sensor,request,generation,currentTime()).orElseThrow(()->
             new DomainException("DISCOVERY_LEASE_EXPIRED","Current discovery execution lease is unavailable"));
+        guardLeaseAtCommit(expiry);
+        return expiry;
     }
     public Instant capLease(UUID tenant,UUID request,long generation,Instant maximum) {
         return repository.capLease(tenant,request,generation,maximum).orElseThrow(()->new DomainException("DISCOVERY_LEASE_EXPIRED","Discovery execution lease unavailable"));

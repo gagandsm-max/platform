@@ -52,6 +52,7 @@ class DiscoveryServiceTest {
     @BeforeEach
     void setUp() {
         repository = mock(DiscoveryRepository.class);
+        when(repository.currentTime()).thenAnswer(call->Instant.now());
         when(repository.recordReceipt(any(),any(),any(),anyLong(),any(),any(),any())).thenAnswer(call->new DiscoveryRepository.ResultReceipt(UUID.randomUUID(),call.getArgument(4),call.getArgument(6)));
         tenantService = mock(TenantService.class);
         when(tenantService.get(tenantId)).thenReturn(activeTenant);
