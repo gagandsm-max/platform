@@ -133,8 +133,8 @@ export interface ServiceImpactRecord {
   readonly redundancyStatus: string;
   readonly semanticState: string;
   readonly healthyMembers: number;
-  /** Members in MONITORING_DEGRADED/STALE/UNKNOWN/NO_DATA — not counted as healthy. */
-  readonly unevaluatedMembers: number;
+  /** Members in MONITORING_DEGRADED/STALE/UNKNOWN/NO_DATA — not counted as healthy. Null when Core omitted the field. */
+  readonly unevaluatedMembers: number | null;
   readonly requiredMinHealthy: number;
   /** True only when healthy≥min, no impacted members, and unevaluated==0. Null when Core omitted the field. */
   readonly restorationVerified: boolean | null;
@@ -371,7 +371,7 @@ export function parseServiceImpact(raw: unknown): ServiceImpactRecord {
     redundancyStatus: reqString(body, 'redundancyStatus'),
     semanticState: reqString(body, 'semanticState'),
     healthyMembers: reqInteger(body, 'healthyMembers', 0),
-    unevaluatedMembers: optionalNonNegInt(body, 'unevaluatedMembers') ?? 0,
+    unevaluatedMembers: optionalNonNegInt(body, 'unevaluatedMembers'),
     requiredMinHealthy: reqInteger(body, 'requiredMinHealthy', 0),
     restorationVerified: optionalBoolean(body, 'restorationVerified'),
     impactedEntityIds: uuidArray(body, 'impactedEntityIds'),

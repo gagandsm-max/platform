@@ -289,8 +289,15 @@ test('service impact defaults missing Inc6 fields and refuses causal similar-inc
     serviceId: SERVICE, name: 'Legacy', redundancyStatus: 'HEALTHY', semanticState: 'UP',
     healthyMembers: 2, requiredMinHealthy: 1, impactedEntityIds: [],
   });
-  assert.equal(legacy.unevaluatedMembers, 0);
+  assert.equal(legacy.unevaluatedMembers, null);
   assert.equal(legacy.restorationVerified, null);
+  const explicitZero = parseServiceImpact({
+    serviceId: SERVICE, name: 'Zero', redundancyStatus: 'HEALTHY', semanticState: 'UP',
+    healthyMembers: 2, unevaluatedMembers: 0, requiredMinHealthy: 1, restorationVerified: true,
+    impactedEntityIds: [],
+  });
+  assert.equal(explicitZero.unevaluatedMembers, 0);
+  assert.equal(explicitZero.restorationVerified, true);
 
   const rev = parseRcaRevision({
     rcaId: RCA, tenantId: TENANT, revisionNo: 1, outcome: 'CONCLUDED', confidence: 'HIGH',

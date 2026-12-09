@@ -180,7 +180,7 @@ export const ImpactedServicesTable: React.FC<{
               </td>
               <td>{serviceStateLabel(service.semanticState)}</td>
               <td>{service.healthyMembers} of at least {service.requiredMinHealthy} needed</td>
-              <td>{service.unevaluatedMembers}</td>
+              <td>{service.unevaluatedMembers == null ? 'Not reported' : service.unevaluatedMembers}</td>
               <td>
                 {service.restorationVerified == null
                   ? 'Not reported'
