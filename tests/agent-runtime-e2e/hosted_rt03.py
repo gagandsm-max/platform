@@ -42,11 +42,22 @@ RECEIPT_RESERVE_BYTES = 64 * 1024
 
 SECRET_DIR_PARTS = {"pki", "agent-certs", "certs", "secrets", "keys", "private", "credentials"}
 SECRET_FILE_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".truststore", ".crt", ".csr", ".env")
-SECRET_VALUE_RE = re.compile(
-    r"(?im)(Authorization\s*:\s*Bearer\s+\S+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
-    r"[\"']?\b(?:CLIENT_SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|BEARER_TOKEN|SECRET_KEY)\b[\"']?\s*[=:]\s*[\"']?[^\s,;}\"']+)"
+SECRET_ENV_KEY_RE = re.compile(
+    r"^(?:[A-Za-z0-9_.-]*_)?(?:PASSWORD|PASSWD|SECRET|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|"
+    r"BEARER_TOKEN|ID_TOKEN|AUTH_TOKEN|OAUTH_TOKEN|SESSION_TOKEN|CSRF_TOKEN|JWT_TOKEN|CLIENT_SECRET|"
+    r"SECRET_KEY|CREDENTIAL|CREDENTIALS|TOKEN)(?:_VALUE|_PLAINTEXT)?$",
+    re.IGNORECASE,
 )
-SECRET_ENV_KEY_RE = re.compile(r"(?:SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE_KEY|CREDENTIAL|API_KEY)", re.IGNORECASE)
+SECRET_KV_VALUE_RE = re.compile(
+    r'(?im)(?P<prefix>["\']?\b[A-Za-z0-9_.-]*(?:[A-Za-z0-9_.-]*_)?'
+    r'(?:CLIENT_SECRET|SECRET_KEY|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|'
+    r'BEARER_TOKEN|ID_TOKEN|AUTH_TOKEN|OAUTH_TOKEN|SESSION_TOKEN|CSRF_TOKEN|JWT_TOKEN|SECRET|CREDENTIAL|TOKEN)'
+    r'(?:_VALUE|_PLAINTEXT)?\b["\']?\s*[=:]\s*)'
+    r'(?P<val>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;}\]"\'&]+)'
+)
+SECRET_BEARER_RE = re.compile(r"(?im)Authorization\s*:\s*Bearer\s+\S+")
+SECRET_PEM_RE = re.compile(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END [A-Z0-9 ]*PRIVATE KEY-----)?")
+SECRET_URL_CRED_RE = re.compile(r"([A-Za-z0-9+._-]+://[^:\s/@]+:)([^@\s/]+)(@)")
 
 ALLOWED_OWNER_FILES = {
     "lease-acquired.json",
@@ -554,8 +565,46 @@ def check_project_residuals(project: str, runner=subprocess.run) -> list[str]:
     return residuals
 
 
+def _replace_kv_secret(match: re.Match[str]) -> str:
+    prefix = match.group("prefix")
+    raw_val = match.group("val")
+    if len(raw_val) >= 2 and raw_val[0] in ('"', "'") and raw_val[-1] == raw_val[0]:
+        quote = raw_val[0]
+        return f"{prefix}{quote}[REDACTED]{quote}"
+    return f"{prefix}[REDACTED]"
+
+
+def _redact_json_structure(obj: object) -> object:
+    if isinstance(obj, dict):
+        out: dict[object, object] = {}
+        for k, v in obj.items():
+            key_str = str(k)
+            if isinstance(v, (dict, list)):
+                out[k] = _redact_json_structure(v)
+            elif SECRET_ENV_KEY_RE.match(key_str):
+                out[k] = "[REDACTED]"
+            elif isinstance(v, str):
+                out[k] = _redact_text_inline(v)
+            else:
+                out[k] = v
+        return out
+    if isinstance(obj, list):
+        return [_redact_json_structure(item) for item in obj]
+    if isinstance(obj, str):
+        return _redact_text_inline(obj)
+    return obj
+
+
+def _redact_text_inline(text: str) -> str:
+    redacted = SECRET_PEM_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    redacted = SECRET_BEARER_RE.sub("Authorization: Bearer [REDACTED]", redacted)
+    redacted = SECRET_URL_CRED_RE.sub(r"\1[REDACTED]\3", redacted)
+    redacted = SECRET_KV_VALUE_RE.sub(_replace_kv_secret, redacted)
+    return redacted
+
+
 def _redact_text(text: str, *, max_file_bytes: int = MAX_EVIDENCE_FILE_BYTES) -> str:
-    redacted = SECRET_VALUE_RE.sub("[REDACTED]", text)
+    redacted = _redact_text_inline(text)
     encoded = redacted.encode("utf-8")
     if len(encoded) > max_file_bytes:
         marker = "\n...[TRUNCATED_BOUNDED_RETENTION]...\n"
@@ -642,7 +691,7 @@ def _sanitize_compose_graph(
         env_raw = svc.get("environment") or {}
         if isinstance(env_raw, dict):
             env_safe: dict[str, object] | list[str] = {
-                k: ("[REDACTED]" if SECRET_ENV_KEY_RE.search(str(k)) else v)
+                k: ("[REDACTED]" if SECRET_ENV_KEY_RE.match(str(k)) else _redact_json_structure(v))
                 for k, v in env_raw.items()
             }
         elif isinstance(env_raw, list):
@@ -650,7 +699,7 @@ def _sanitize_compose_graph(
             for item in env_raw:
                 s = str(item)
                 key = s.split("=", 1)[0]
-                if SECRET_ENV_KEY_RE.search(key):
+                if SECRET_ENV_KEY_RE.match(key):
                     env_list.append(f"{key}=[REDACTED]" if "=" in s else "[REDACTED]")
                 else:
                     env_list.append(_redact_text(s))
@@ -675,6 +724,30 @@ def _sanitize_compose_graph(
     }
 
 
+def _sanitize_allowlisted_payload(raw: str, suffix: str) -> str:
+    lower_suffix = suffix.lower()
+    if lower_suffix == ".json":
+        try:
+            parsed = json.loads(raw)
+            return json.dumps(_redact_json_structure(parsed), indent=2) + "\n"
+        except Exception:
+            pass
+    elif lower_suffix == ".jsonl":
+        lines_out: list[str] = []
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("{") or stripped.startswith("["):
+                try:
+                    parsed = json.loads(stripped)
+                    lines_out.append(json.dumps(_redact_json_structure(parsed), separators=(",", ":")))
+                    continue
+                except Exception:
+                    pass
+            lines_out.append(_redact_text_inline(line))
+        return "\n".join(lines_out) + ("\n" if raw.endswith("\n") else "")
+    return raw
+
+
 def _copy_allowlisted_text(
     src: Path,
     dst: Path,
@@ -685,7 +758,8 @@ def _copy_allowlisted_text(
     if remaining_budget[0] <= 0:
         return False, "budget_exhausted"
     raw = src.read_text(encoding="utf-8", errors="replace")
-    sanitized = _redact_text(raw, max_file_bytes=max_file_bytes)
+    structured_sanitized = _sanitize_allowlisted_payload(raw, src.suffix)
+    sanitized = _redact_text(structured_sanitized, max_file_bytes=max_file_bytes)
     data = sanitized.encode("utf-8")
     if len(data) > remaining_budget[0]:
         return False, "budget_exceeded"
@@ -922,82 +996,193 @@ def export_non_secret_evidence(
         disposition = "PASS" if (effective_rc == 0 and cleanup_verified and mandatory_evidence_ok) else "FAIL"
 
     content_bytes_used = content_cap - remaining_budget[0]
-    receipt = {
-        "source_sha": source_sha,
-        "run_id": run_id,
-        "run_attempt": run_attempt,
-        "project": project,
-        "execution_admitted": admitted,
-        "preflight_refused": not admitted,
-        "preflight_residuals_absent": preflight_residuals_absent,
-        "disposition": disposition,
-        "exit_code": effective_rc,
-        "workload_exit_code": rc,
-        "budget": budget,
-        "residuals": residuals,
-        "owner_cleanup_verified": owner_cleanup_verified,
-        "owner_release_verified": owner_release_verified,
-        "observer_cleanup_verified": observer_cleanup_verified,
-        "cleanup_verified": cleanup_verified,
-        "mandatory_evidence_ok": mandatory_evidence_ok,
-        "missing_mandatory": missing_mandatory,
-        "excluded_mandatory_due_to_budget": excluded_mandatory_due_to_budget,
-        "rejected_unsafe_references": rejected_unsafe_references,
-        "excluded_secret_count": excluded_secret_count,
-        "skipped_optional_due_to_budget_count": len(skipped_optional_budget),
-        "skipped_optional_due_to_budget": skipped_optional_budget[:50],
-        "retention_days": 7,
-        "file_bytes_limit": max_file_bytes,
-        "bundle_bytes_limit": max_bundle_bytes,
-        "receipt_reserve_bytes": effective_reserve,
-        "exported_content_bytes": content_bytes_used,
-        "excluded_classes": ["pki/", "agent-certs/", "*.key", "*.pem", "*.p12", "*.jks", ".env", "raw container-state env"],
-        "exported_files": exported,
-    }
+    rejected_sanitized = [
+        {"path": str(item.get("path", ""))[:160], "reason": str(item.get("reason", ""))[:64]}
+        for item in rejected_unsafe_references
+    ]
+    missing_sanitized = [str(x)[:160] for x in missing_mandatory]
+    excluded_mandatory_sanitized = [str(x)[:160] for x in excluded_mandatory_due_to_budget]
+    residuals_sanitized = [str(x)[:160] for x in residuals]
+
+    def _build_receipt(
+        *,
+        list_cap: int | None,
+        optional_cap: int,
+        include_excluded_classes: bool,
+    ) -> dict[str, object]:
+        def _slice(items: list) -> list:
+            return items if list_cap is None else items[:list_cap]
+
+        doc: dict[str, object] = {
+            "source_sha": source_sha,
+            "run_id": run_id,
+            "run_attempt": run_attempt,
+            "project": project,
+            "execution_admitted": admitted,
+            "preflight_refused": not admitted,
+            "preflight_residuals_absent": preflight_residuals_absent,
+            "disposition": disposition,
+            "exit_code": effective_rc,
+            "workload_exit_code": rc,
+            "budget": budget,
+            "residuals_count": len(residuals_sanitized),
+            "residuals": _slice(residuals_sanitized),
+            "owner_cleanup_verified": owner_cleanup_verified,
+            "owner_release_verified": owner_release_verified,
+            "observer_cleanup_verified": observer_cleanup_verified,
+            "cleanup_verified": cleanup_verified,
+            "mandatory_evidence_ok": mandatory_evidence_ok,
+            "missing_mandatory_count": len(missing_sanitized),
+            "missing_mandatory": _slice(missing_sanitized),
+            "excluded_mandatory_due_to_budget_count": len(excluded_mandatory_sanitized),
+            "excluded_mandatory_due_to_budget": _slice(excluded_mandatory_sanitized),
+            "rejected_unsafe_references_count": len(rejected_sanitized),
+            "rejected_unsafe_references": _slice(rejected_sanitized),
+            "excluded_secret_count": excluded_secret_count,
+            "skipped_optional_due_to_budget_count": len(skipped_optional_budget),
+            "skipped_optional_due_to_budget": skipped_optional_budget[:optional_cap] if optional_cap > 0 else [],
+            "retention_days": 7,
+            "file_bytes_limit": max_file_bytes,
+            "bundle_bytes_limit": max_bundle_bytes,
+            "receipt_reserve_bytes": effective_reserve,
+            "exported_content_bytes": content_bytes_used,
+            "exported_files_count": len(exported),
+            "exported_files": _slice(exported),
+        }
+        if include_excluded_classes:
+            doc["excluded_classes"] = [
+                "pki/", "agent-certs/", "*.key", "*.pem", "*.p12", "*.jks", ".env", "raw container-state env"
+            ]
+        if list_cap is not None:
+            doc["receipt_compacted"] = True
+            doc["rejected_unsafe_omitted_count"] = max(0, len(rejected_sanitized) - len(doc["rejected_unsafe_references"]))  # type: ignore[arg-type]
+            doc["missing_mandatory_omitted_count"] = max(0, len(missing_sanitized) - len(doc["missing_mandatory"]))  # type: ignore[arg-type]
+            doc["excluded_mandatory_omitted_count"] = max(0, len(excluded_mandatory_sanitized) - len(doc["excluded_mandatory_due_to_budget"]))  # type: ignore[arg-type]
+            doc["residuals_omitted_count"] = max(0, len(residuals_sanitized) - len(doc["residuals"]))  # type: ignore[arg-type]
+            doc["exported_files_omitted_count"] = max(0, len(exported) - len(doc["exported_files"]))  # type: ignore[arg-type]
+        return doc
+
     receipt_path = export_dir / "qualification-receipt.json"
-    receipt_budget = max_bundle_bytes - content_bytes_used
-    receipt_bytes = (json.dumps(receipt, indent=2) + "\n").encode("utf-8")
+    receipt_budget = max(0, max_bundle_bytes - content_bytes_used)
+    attempts = [
+        (None, 50, True, {"indent": 2}),
+        (10, 0, True, {"indent": 2}),
+        (3, 0, False, {"separators": (",", ":")}),
+        (0, 0, False, {"separators": (",", ":")}),
+    ]
+    receipt_bytes = b""
+    for lcap, ocap, inc_classes, dump_kw in attempts:
+        doc = _build_receipt(list_cap=lcap, optional_cap=ocap, include_excluded_classes=inc_classes)
+        candidate_bytes = (json.dumps(doc, **dump_kw) + "\n").encode("utf-8")
+        receipt_bytes = candidate_bytes
+        if len(receipt_bytes) <= receipt_budget:
+            break
     if len(receipt_bytes) > receipt_budget:
-        receipt["exported_files_truncated"] = len(exported)
-        receipt["exported_files"] = exported[:25]
-        receipt["skipped_optional_due_to_budget"] = []
-        receipt_bytes = (json.dumps(receipt, indent=2) + "\n").encode("utf-8")
-    if len(receipt_bytes) > receipt_budget:
-        receipt["exported_files"] = []
-        receipt_bytes = (json.dumps(receipt, separators=(",", ":")) + "\n").encode("utf-8")
+        minimal_doc = {
+            "source_sha": source_sha,
+            "run_id": run_id,
+            "project": project,
+            "disposition": disposition,
+            "exit_code": effective_rc,
+            "cleanup_verified": cleanup_verified,
+            "mandatory_evidence_ok": mandatory_evidence_ok,
+            "residuals_count": len(residuals_sanitized),
+            "missing_mandatory_count": len(missing_sanitized),
+            "excluded_mandatory_count": len(excluded_mandatory_sanitized),
+            "rejected_unsafe_count": len(rejected_sanitized),
+            "exported_files_count": len(exported),
+            "exported_content_bytes": content_bytes_used,
+            "bundle_bytes_limit": max_bundle_bytes,
+            "receipt_compacted": True,
+        }
+        receipt_bytes = (json.dumps(minimal_doc, separators=(",", ":")) + "\n").encode("utf-8")
+    if content_bytes_used + len(receipt_bytes) > max_bundle_bytes:
+        raise ValueError(
+            f"Final receipt ({len(receipt_bytes)}B) plus content ({content_bytes_used}B) "
+            f"exceeds max_bundle_bytes={max_bundle_bytes}"
+        )
     receipt_path.write_bytes(receipt_bytes)
     return receipt_path
 
 
+def inspect_summary_unsafe_references(run_dir: Path) -> list[dict[str, str]]:
+    """Inspect all paths read by format_non_secret_summary for symlinks or confinement escapes."""
+    unsafe: list[dict[str, str]] = []
+    if not run_dir.exists() and not run_dir.is_symlink():
+        return unsafe
+    if run_dir.is_symlink():
+        return [{"path": "e2e-run", "reason": "unsafe_root_symlink"}]
+    for fname in ("source-head.txt", "exits.txt", "identity-profile.txt"):
+        fpath = run_dir / fname
+        if fpath.exists() or fpath.is_symlink():
+            safe, reason = _inspect_safe_file(fpath, run_dir)
+            if not safe:
+                unsafe.append({"path": f"e2e-run/{fname}", "reason": reason})
+    evidence_dir = run_dir / "evidence"
+    if evidence_dir.is_symlink():
+        unsafe.append({"path": "e2e-run/evidence", "reason": "unsafe_symlink_rejected"})
+    elif evidence_dir.is_dir():
+        for p in sorted(evidence_dir.rglob("*")):
+            if p.is_symlink():
+                rel = p.relative_to(run_dir)
+                unsafe.append({"path": f"e2e-run/{rel}", "reason": "unsafe_symlink_rejected"})
+    return unsafe
+
+
 def format_non_secret_summary(run_dir: Path, project: str, residuals: list[str], *, budget_reason: str = "") -> str:
-    """Render bounded non-secret summary lines, strictly omitting pki/ and private keys."""
+    """Render bounded non-secret summary lines, strictly rejecting symlinks and redacting secrets."""
     lines = [
         f"## RT03 Hosted Qualification Summary (`{project}`)",
         "",
     ]
     if budget_reason:
         lines.append(f"- Budget state: `{budget_reason}`")
-    for fname in ("source-head.txt", "exits.txt", "identity-profile.txt"):
-        fpath = run_dir / fname
-        if fpath.is_file():
-            content = _redact_text(fpath.read_text(encoding="utf-8", errors="replace")).strip()
-            lines.append(f"### `{fname}`")
-            lines.append("```text")
-            lines.append(content[:2000])
-            lines.append("```")
+    if run_dir.is_symlink():
+        lines.append("- e2e-run: `REJECTED_UNSAFE_REFERENCE (unsafe_root_symlink)`")
+    else:
+        for fname in ("source-head.txt", "exits.txt", "identity-profile.txt"):
+            fpath = run_dir / fname
+            if fpath.exists() or fpath.is_symlink():
+                safe, reason = _inspect_safe_file(fpath, run_dir)
+                if not safe:
+                    lines.append(f"### `{fname}`")
+                    lines.append(f"- `REJECTED_UNSAFE_REFERENCE ({reason})`")
+                    continue
+                sanitized_payload = _sanitize_allowlisted_payload(
+                    fpath.read_text(encoding="utf-8", errors="replace"), fpath.suffix
+                )
+                content = _redact_text(sanitized_payload).strip()
+                lines.append(f"### `{fname}`")
+                lines.append("```text")
+                lines.append(content[:2000])
+                lines.append("```")
 
-    evidence_dir = run_dir / "evidence"
-    if evidence_dir.is_dir():
-        files = sorted(
-            str(p.relative_to(evidence_dir))
-            for p in evidence_dir.rglob("*")
-            if p.is_file() and not any(part in SECRET_DIR_PARTS for part in p.parts) and not p.name.endswith(SECRET_FILE_SUFFIXES)
-        )
-        lines.append(f"### Evidence artifacts ({len(files)} files, keys excluded)")
-        for rel in files[:40]:
-            lines.append(f"- `{rel}`")
-        if len(files) > 40:
-            lines.append(f"- ... ({len(files) - 40} more)")
+        evidence_dir = run_dir / "evidence"
+        if evidence_dir.is_symlink():
+            lines.append("### Evidence artifacts")
+            lines.append("- `REJECTED_UNSAFE_REFERENCE (unsafe_symlink_rejected)`")
+        elif evidence_dir.is_dir():
+            files: list[str] = []
+            unsafe_ev_count = 0
+            for p in sorted(evidence_dir.rglob("*")):
+                if p.is_symlink():
+                    unsafe_ev_count += 1
+                    continue
+                if not p.is_file():
+                    continue
+                rel_ev = p.relative_to(evidence_dir)
+                if _is_secret_or_restricted(rel_ev) or p.suffix.lower() not in ALLOWED_EVIDENCE_SUFFIXES:
+                    continue
+                safe, _ = _inspect_safe_file(p, run_dir)
+                if not safe:
+                    unsafe_ev_count += 1
+                    continue
+                files.append(str(rel_ev))
+            lines.append(f"### Evidence artifacts ({len(files)} files, keys excluded, unsafe_rejected={unsafe_ev_count})")
+            for rel in files[:40]:
+                lines.append(f"- `{rel}`")
+            if len(files) > 40:
+                lines.append(f"- ... ({len(files) - 40} more)")
 
     if residuals:
         lines.append("### Residual Docker resources (FAIL-CLOSED)")
@@ -1130,6 +1315,7 @@ def run_hosted_rt03(
         rc = int(proc.returncode)
     finally:
         residuals = check_project_residuals(str(campaign["project"]), runner=runner)
+        unsafe_summary_refs = inspect_summary_unsafe_references(run_dir)
         summary = format_non_secret_summary(run_dir, str(campaign["project"]), residuals, budget_reason=str(budget["reason"]))
         step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
         if step_summary:
@@ -1144,7 +1330,7 @@ def run_hosted_rt03(
                 run_id=run_id,
                 run_attempt=run_attempt,
                 project=str(campaign["project"]),
-                rc=1 if (residuals and rc == 0) else rc,
+                rc=1 if ((residuals or unsafe_summary_refs) and rc == 0) else rc,
                 residuals=residuals,
                 budget=budget,
                 owner_evidence=owner_evidence,
@@ -1154,6 +1340,8 @@ def run_hosted_rt03(
             exported_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
             if exported_receipt.get("disposition") != "PASS" and rc == 0:
                 rc = int(exported_receipt.get("exit_code") or 1)
+        elif unsafe_summary_refs and rc == 0:
+            rc = 1
         if lock_path.exists():
             lock_path.unlink()
 

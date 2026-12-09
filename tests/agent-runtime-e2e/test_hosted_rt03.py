@@ -509,6 +509,126 @@ class HostedRt03ContractTests(unittest.TestCase):
             self.assertEqual(receipt["disposition"], "FAIL")
             self.assertGreater(len(receipt["excluded_mandatory_due_to_budget"]), 0)
 
+    def test_summary_symlink_bypass_prefixed_secrets_and_compacted_receipt_size_cap(self) -> None:
+        import os
+
+        admitted_budget = hosted_rt03.compute_remaining_budgets(None, None, now_epoch=1000)
+
+        # RT03-CDA-R1 + RT03-CDA-R2: full run_hosted finally path rejects summary symlinks and redacts prefixed/JSON secrets
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            work_dir = t / "work"
+            export_dir = t / "export"
+            summary_file = t / "github_step_summary.md"
+            outside_canary = t / "outside-canary.txt"
+            outside_canary.write_text("CANARY_OUTSIDE_SYMLINK_LEAK\n", encoding="utf-8")
+
+            def fake_runner(cmd, **kwargs):
+                if cmd[:2] == ["docker", "ps"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:2] == ["docker", "network"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if cmd[:2] == ["docker", "volume"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if len(cmd) >= 3 and str(cmd[1]).endswith("scripts/platform.sh"):
+                    env_arg = kwargs.get("env") or {}
+                    run_dir = Path(env_arg["PLATFORM_E2E_RUN_DIR"])
+                    owner_dir = run_dir.parent / "runtime-owner"
+                    (run_dir / "evidence").mkdir(parents=True, exist_ok=True)
+                    owner_dir.mkdir(parents=True, exist_ok=True)
+                    (owner_dir / "cleanup-result.json").write_text('{"status":"RELEASE_READY","cleanup_verified":true}\n', encoding="utf-8")
+                    (owner_dir / "lease-released.json").write_text('{"event":"RUNTIME_RELEASED","status":"RELEASED","cleanup_verified":true}\n', encoding="utf-8")
+                    (run_dir / "source-head.txt").write_text("DB_PASSWORD=CANARY_SUMMARY_PW\n", encoding="utf-8")
+                    (run_dir / "exits.txt").symlink_to(outside_canary)
+                    (run_dir / "evidence" / "diag.json").write_text(
+                        json.dumps({
+                            "db": {"db_password": "CANARY_NESTED_JSON_PW"},
+                            "credentials": {"api_key": "CANARY_API_KEY"},
+                            "token_count": 7,
+                            "password_policy": "strict",
+                        }),
+                        encoding="utf-8",
+                    )
+                    (run_dir / "evidence" / "app.log").write_text(
+                        "DB_PASSWORD=CANARY_LOG_PW\nurl=postgres://svc:CANARY_URL_PW@db:5432/nms\n",
+                        encoding="utf-8",
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            old_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+            os.environ["GITHUB_STEP_SUMMARY"] = str(summary_file)
+            try:
+                rc = hosted_rt03.run_hosted_rt03(
+                    ROOT,
+                    work_dir,
+                    run_id="48000099",
+                    run_attempt="1",
+                    export_dir=export_dir,
+                    source_sha="a" * 40,
+                    runner=fake_runner,
+                )
+            finally:
+                if old_summary is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = old_summary
+
+            self.assertNotEqual(rc, 0)
+            summary_text = summary_file.read_text(encoding="utf-8")
+            self.assertNotIn("CANARY_OUTSIDE_SYMLINK_LEAK", summary_text)
+            self.assertNotIn("CANARY_SUMMARY_PW", summary_text)
+            self.assertIn("REJECTED_UNSAFE_REFERENCE", summary_text)
+
+            diag_exported = json.loads((export_dir / "e2e-run" / "evidence" / "diag.json").read_text(encoding="utf-8"))
+            self.assertEqual(diag_exported["db"]["db_password"], "[REDACTED]")
+            self.assertEqual(diag_exported["credentials"]["api_key"], "[REDACTED]")
+            self.assertEqual(diag_exported["token_count"], 7)
+            self.assertEqual(diag_exported["password_policy"], "strict")
+            log_exported = (export_dir / "e2e-run" / "evidence" / "app.log").read_text(encoding="utf-8")
+            self.assertNotIn("CANARY_LOG_PW", log_exported)
+            self.assertNotIn("CANARY_URL_PW", log_exported)
+            receipt = json.loads((export_dir / "qualification-receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["disposition"], "FAIL")
+
+        # RT03-CDA-R3: 40 rejected symlink references with max_bundle_bytes=4096 must enforce total size <= 4096
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            outside = t / "outside.txt"
+            outside.write_text("SECRET", encoding="utf-8")
+            owner_ev = t / "owner"
+            run_dir = t / "run"
+            export_dir = t / "export"
+            owner_ev.mkdir()
+            (run_dir / "evidence").mkdir(parents=True)
+            (owner_ev / "cleanup-result.json").write_text('{"status":"RELEASE_READY","cleanup_verified":true}\n', encoding="utf-8")
+            (owner_ev / "lease-released.json").write_text('{"event":"RUNTIME_RELEASED","status":"RELEASED","cleanup_verified":true}\n', encoding="utf-8")
+            for i in range(40):
+                (run_dir / "evidence" / f"bad-symlink-ref-{i:02d}-{'x' * 60}.txt").symlink_to(outside)
+
+            rpath = hosted_rt03.export_non_secret_evidence(
+                export_dir,
+                source_sha="b" * 40,
+                run_id="48000100",
+                run_attempt="1",
+                project="agent-e2e-gh-48000100-1",
+                rc=0,
+                residuals=[],
+                budget=admitted_budget,
+                owner_evidence=owner_ev,
+                run_dir=run_dir,
+                max_file_bytes=4096,
+                max_bundle_bytes=4096,
+                receipt_reserve_bytes=2048,
+            )
+            receipt = json.loads(rpath.read_text(encoding="utf-8"))
+            self.assertEqual(receipt["disposition"], "FAIL")
+            self.assertFalse(receipt["mandatory_evidence_ok"])
+            self.assertGreaterEqual(receipt["rejected_unsafe_references_count"], 40)
+            self.assertTrue(receipt.get("receipt_compacted"))
+            total_bytes = sum(p.stat().st_size for p in export_dir.rglob("*") if p.is_file())
+            self.assertLessEqual(total_bytes, 4096)
+
     def test_workflow_file_routes_artifacts_and_preserves_canonical_ci(self) -> None:
         self.assertTrue(WORKFLOW_PATH.is_file())
         self.assertTrue(CANONICAL_CI_PATH.is_file())
