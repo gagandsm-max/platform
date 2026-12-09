@@ -1,6 +1,10 @@
 package com.platform.core.sensorcontrol;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.core.config.PersistenceConfig;
+import com.platform.core.domain.credential.CredentialCipher;
+import com.platform.core.domain.credential.CredentialProfileRepository;
+import com.platform.core.domain.credential.CredentialProfileService;
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.discovery.DiscoveryMethod;
 import com.platform.core.domain.discovery.DiscoveryRequest;
@@ -83,6 +87,7 @@ class DiscoveryPlacementConcurrencyIntegrationTest {
         ctx.registerBean(DiscoveryRepository.class, () -> new DiscoveryRepository(named));
         ctx.registerBean(SecurityAuditEmitter.class, SecurityAuditEmitter::new);
         ctx.registerBean(DiscoveryPlacementMetrics.class, DiscoveryPlacementMetrics::new);
+        registerCredentialDependencies(ctx);
         ctx.register(
                 TenantService.class,
                 SiteService.class,
@@ -109,6 +114,15 @@ class DiscoveryPlacementConcurrencyIntegrationTest {
         if (pg != null) {
             pg.stop();
         }
+    }
+
+    private void registerCredentialDependencies(AnnotationConfigApplicationContext context) {
+        context.registerBean(ObjectMapper.class, ObjectMapper::new);
+        context.registerBean(CredentialProfileRepository.class,
+                () -> new CredentialProfileRepository(named, context.getBean(ObjectMapper.class)));
+        // ICMP-only fixtures need no secret key; actual credential use remains fail-closed.
+        context.registerBean(CredentialCipher.class, () -> new CredentialCipher(""));
+        context.register(CredentialProfileService.class);
     }
 
     private DiscoveryRequest createPending(UUID tenantId, String name, String idem) {
@@ -368,6 +382,7 @@ class DiscoveryPlacementConcurrencyIntegrationTest {
             failCtx.registerBean(SensorControlRepository.class, () -> new SensorControlRepository(named));
             failCtx.registerBean(SecurityAuditEmitter.class, SecurityAuditEmitter::new);
             failCtx.registerBean(DiscoveryPlacementMetrics.class, DiscoveryPlacementMetrics::new);
+            registerCredentialDependencies(failCtx);
             failCtx.register(TenantService.class, DiscoveryService.class, DiscoveryPlacementService.class);
             failCtx.refresh();
 
