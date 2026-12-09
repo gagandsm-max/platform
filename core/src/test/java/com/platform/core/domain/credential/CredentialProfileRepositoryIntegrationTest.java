@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Actual PostgreSQL obligation; requires separately admitted runtime execution. */
 @Tag("runtime")
+@Tag("postgres")
 class CredentialProfileRepositoryIntegrationTest {
     private static PostgresTestSupport postgres;
     private CredentialProfileRepository repository;

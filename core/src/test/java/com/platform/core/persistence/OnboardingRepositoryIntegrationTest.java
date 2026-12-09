@@ -12,6 +12,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Requires separately admitted PostgreSQL harness; never part of source-only qualification. */
 @Tag("runtime")
+@Tag("postgres")
 class OnboardingRepositoryIntegrationTest {
     private static PostgresTestSupport postgres;
     private OnboardingRepository repository;

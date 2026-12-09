@@ -44,7 +44,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -81,7 +80,6 @@ class ReportingServiceAndRendererTest {
 
     @BeforeEach
     void setUp() {
-        doNothing().when(tenants).requireExists(TENANT);
         service = new ReportingService(
                 tenants, reportRepo, healthQueries, alertRepo, alertEventRepo,
                 policyRepo, incidentRepo, rcaRepo, Clock.fixed(NOW, ZoneOffset.UTC));
@@ -148,7 +146,10 @@ class ReportingServiceAndRendererTest {
         ReportingService.ReportRunExecution exec = service.executeRun(
                 TENANT, def.reportDefId(), 1, NOW.minusSeconds(3600), NOW, null, null, null, "alice");
 
-        assertEquals("SUCCEEDED", exec.run().state());
+        // Historical availability cannot be established from a current health snapshot.
+        assertEquals("PARTIAL", exec.run().state());
+        assertEquals("PARTIAL_EVIDENCE_COVERAGE", exec.run().failureCode());
+        assertEquals("CURRENT_SNAPSHOT_ONLY", exec.run().quality().get("availabilityEvidenceMode"));
         assertEquals("PDF", exec.artifact().format());
         assertEquals(300, ((Number) exec.run().quality().get("mttaSampleCount")).intValue() == 1 ? 300 : -1);
         assertEquals(1, exec.run().quality().get("alertMttrSampleCount"));
