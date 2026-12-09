@@ -544,6 +544,7 @@ class HostedRt03ContractTests(unittest.TestCase):
                         json.dumps({
                             "db": {"db_password": "CANARY_NESTED_JSON_PW"},
                             "credentials": {"api_key": "CANARY_API_KEY"},
+                            "auth_config": {"api_key": "CANARY_NESTED_API_KEY"},
                             "token_count": 7,
                             "password_policy": "strict",
                         }),
@@ -580,9 +581,14 @@ class HostedRt03ContractTests(unittest.TestCase):
             self.assertNotIn("CANARY_SUMMARY_PW", summary_text)
             self.assertIn("REJECTED_UNSAFE_REFERENCE", summary_text)
 
-            diag_exported = json.loads((export_dir / "e2e-run" / "evidence" / "diag.json").read_text(encoding="utf-8"))
+            diag_text = (export_dir / "e2e-run" / "evidence" / "diag.json").read_text(encoding="utf-8")
+            self.assertNotIn("CANARY_NESTED_JSON_PW", diag_text)
+            self.assertNotIn("CANARY_API_KEY", diag_text)
+            self.assertNotIn("CANARY_NESTED_API_KEY", diag_text)
+            diag_exported = json.loads(diag_text)
             self.assertEqual(diag_exported["db"]["db_password"], "[REDACTED]")
-            self.assertEqual(diag_exported["credentials"]["api_key"], "[REDACTED]")
+            self.assertEqual(diag_exported["credentials"], "[REDACTED]")
+            self.assertEqual(diag_exported["auth_config"]["api_key"], "[REDACTED]")
             self.assertEqual(diag_exported["token_count"], 7)
             self.assertEqual(diag_exported["password_policy"], "strict")
             log_exported = (export_dir / "e2e-run" / "evidence" / "app.log").read_text(encoding="utf-8")
@@ -628,6 +634,126 @@ class HostedRt03ContractTests(unittest.TestCase):
             self.assertTrue(receipt.get("receipt_compacted"))
             total_bytes = sum(p.stat().st_size for p in export_dir.rglob("*") if p.is_file())
             self.assertLessEqual(total_bytes, 4096)
+
+    def test_rt03_79_r2_redacts_aws_and_container_secrets_while_preserving_valid_json_and_metadata(self) -> None:
+        admitted_budget = hosted_rt03.compute_remaining_budgets(None, None, now_epoch=1000)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            owner_ev = t / "owner"
+            run_dir = t / "run"
+            export_dir = t / "export"
+            owner_ev.mkdir()
+            (run_dir / "evidence").mkdir(parents=True)
+            (owner_ev / "cleanup-result.json").write_text('{"status":"RELEASE_READY","cleanup_verified":true}\n', encoding="utf-8")
+            (owner_ev / "lease-released.json").write_text('{"event":"RUNTIME_RELEASED","status":"RELEASED","cleanup_verified":true}\n', encoding="utf-8")
+            (run_dir / "compose.json").write_text(
+                json.dumps({
+                    "name": "p",
+                    "services": {
+                        "core": {
+                            "image": "core:1",
+                            "environment": {
+                                "AWS_SECRET_ACCESS_KEY": "AWS_SECRET_CANARY",
+                                "AZURE_CLIENT_SECRET_1": "AZURE_SECRET_CANARY",
+                                "DB_PASSWORD": "DB_PASSWORD_CANARY",
+                                "LOG_LEVEL": "info",
+                                "TOKEN_COUNT": 7,
+                                "PASSWORD_POLICY": "strict",
+                            },
+                        },
+                        "agent": {
+                            "image": "agent:1",
+                            "environment": [
+                                "AWS_SECRET_ACCESS_KEY=AWS_LIST_SECRET_CANARY",
+                                "KAFKA_SASL_PASSWORD=KAFKA_LIST_CANARY",
+                                "MAX_TOKENS=256",
+                            ],
+                        },
+                    },
+                }),
+                encoding="utf-8",
+            )
+            (run_dir / "evidence" / "diag.json").write_text(
+                json.dumps({
+                    "password": ["ARRAY_SECRET_CANARY"],
+                    "access_token": {"value": "OBJECT_TOKEN_CANARY"},
+                    "nested": {"aws_secret_access_key": "NESTED_AWS_CANARY"},
+                    "inline_note": "AWS_SECRET_ACCESS_KEY=INLINE_AWS_CANARY token_count=7",
+                    "token_count": 7,
+                    "max_tokens": 256,
+                    "password_policy": "strict",
+                    "credential_profile_id": "prof-01",
+                }),
+                encoding="utf-8",
+            )
+            (owner_ev / "runtime-journal.jsonl").write_text(
+                json.dumps({"password": ["JSONL_ARRAY_CANARY"], "token_count": 3}) + "\n"
+                + "AWS_SECRET_ACCESS_KEY=RAW_JSONL_AWS_CANARY password_policy=strict\n",
+                encoding="utf-8",
+            )
+            (run_dir / "evidence" / "app.log").write_text(
+                "AWS_SECRET_ACCESS_KEY=LOG_AWS_CANARY token_count=7 password_policy=strict\n",
+                encoding="utf-8",
+            )
+
+            rpath = hosted_rt03.export_non_secret_evidence(
+                export_dir,
+                source_sha="c" * 40,
+                run_id="48000101",
+                run_attempt="1",
+                project="agent-e2e-gh-48000101-1",
+                rc=0,
+                residuals=[],
+                budget=admitted_budget,
+                owner_evidence=owner_ev,
+                run_dir=run_dir,
+            )
+            receipt = json.loads(rpath.read_text(encoding="utf-8"))
+            self.assertEqual(receipt["disposition"], "PASS")
+
+            graph_raw = (export_dir / "e2e-run" / "compose-sanitized.json").read_text(encoding="utf-8")
+            self.assertNotIn("AWS_SECRET_CANARY", graph_raw)
+            self.assertNotIn("AZURE_SECRET_CANARY", graph_raw)
+            self.assertNotIn("DB_PASSWORD_CANARY", graph_raw)
+            self.assertNotIn("AWS_LIST_SECRET_CANARY", graph_raw)
+            self.assertNotIn("KAFKA_LIST_CANARY", graph_raw)
+            graph = json.loads(graph_raw)
+            core_env = graph["services"]["core"]["environment"]
+            self.assertEqual(core_env["AWS_SECRET_ACCESS_KEY"], "[REDACTED]")
+            self.assertEqual(core_env["AZURE_CLIENT_SECRET_1"], "[REDACTED]")
+            self.assertEqual(core_env["DB_PASSWORD"], "[REDACTED]")
+            self.assertEqual(core_env["LOG_LEVEL"], "info")
+            self.assertEqual(core_env["TOKEN_COUNT"], 7)
+            self.assertEqual(core_env["PASSWORD_POLICY"], "strict")
+            self.assertEqual(
+                graph["services"]["agent"]["environment"],
+                ["AWS_SECRET_ACCESS_KEY=[REDACTED]", "KAFKA_SASL_PASSWORD=[REDACTED]", "MAX_TOKENS=256"],
+            )
+
+            diag_raw = (export_dir / "e2e-run" / "evidence" / "diag.json").read_text(encoding="utf-8")
+            self.assertNotIn("ARRAY_SECRET_CANARY", diag_raw)
+            self.assertNotIn("OBJECT_TOKEN_CANARY", diag_raw)
+            self.assertNotIn("NESTED_AWS_CANARY", diag_raw)
+            self.assertNotIn("INLINE_AWS_CANARY", diag_raw)
+            diag = json.loads(diag_raw)
+            self.assertEqual(diag["password"], "[REDACTED]")
+            self.assertEqual(diag["access_token"], "[REDACTED]")
+            self.assertEqual(diag["nested"]["aws_secret_access_key"], "[REDACTED]")
+            self.assertEqual(diag["inline_note"], "AWS_SECRET_ACCESS_KEY=[REDACTED] token_count=7")
+            self.assertEqual(diag["token_count"], 7)
+            self.assertEqual(diag["max_tokens"], 256)
+            self.assertEqual(diag["password_policy"], "strict")
+            self.assertEqual(diag["credential_profile_id"], "prof-01")
+
+            jsonl_raw = (export_dir / "runtime-owner" / "runtime-journal.jsonl").read_text(encoding="utf-8")
+            self.assertNotIn("JSONL_ARRAY_CANARY", jsonl_raw)
+            self.assertNotIn("RAW_JSONL_AWS_CANARY", jsonl_raw)
+            first_line = json.loads(jsonl_raw.splitlines()[0])
+            self.assertEqual(first_line, {"password": "[REDACTED]", "token_count": 3})
+            self.assertIn("AWS_SECRET_ACCESS_KEY=[REDACTED] password_policy=strict", jsonl_raw.splitlines()[1])
+            app_log_raw = (export_dir / "e2e-run" / "evidence" / "app.log").read_text(encoding="utf-8")
+            self.assertNotIn("LOG_AWS_CANARY", app_log_raw)
+            self.assertIn("AWS_SECRET_ACCESS_KEY=[REDACTED] token_count=7 password_policy=strict", app_log_raw)
 
     def test_workflow_file_routes_artifacts_and_preserves_canonical_ci(self) -> None:
         self.assertTrue(WORKFLOW_PATH.is_file())

@@ -42,17 +42,64 @@ RECEIPT_RESERVE_BYTES = 64 * 1024
 
 SECRET_DIR_PARTS = {"pki", "agent-certs", "certs", "secrets", "keys", "private", "credentials"}
 SECRET_FILE_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".truststore", ".crt", ".csr", ".env")
-SECRET_ENV_KEY_RE = re.compile(
-    r"^(?:[A-Za-z0-9_.-]*_)?(?:PASSWORD|PASSWD|SECRET|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|"
-    r"BEARER_TOKEN|ID_TOKEN|AUTH_TOKEN|OAUTH_TOKEN|SESSION_TOKEN|CSRF_TOKEN|JWT_TOKEN|CLIENT_SECRET|"
-    r"SECRET_KEY|CREDENTIAL|CREDENTIALS|TOKEN)(?:_VALUE|_PLAINTEXT)?$",
-    re.IGNORECASE,
-)
-SECRET_KV_VALUE_RE = re.compile(
-    r'(?im)(?P<prefix>["\']?\b[A-Za-z0-9_.-]*(?:[A-Za-z0-9_.-]*_)?'
-    r'(?:CLIENT_SECRET|SECRET_KEY|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|'
-    r'BEARER_TOKEN|ID_TOKEN|AUTH_TOKEN|OAUTH_TOKEN|SESSION_TOKEN|CSRF_TOKEN|JWT_TOKEN|SECRET|CREDENTIAL|TOKEN)'
-    r'(?:_VALUE|_PLAINTEXT)?\b["\']?\s*[=:]\s*)'
+_SENSITIVE_KEY_TOKENS = frozenset({
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "PASSPHRASE",
+    "TOKEN",
+    "CREDENTIAL",
+    "CREDENTIALS",
+    "AUTHORIZATION",
+    "BEARER",
+    "DSN",
+    "CONNECTION_STRING",
+})
+_SENSITIVE_KEY_BIGRAMS = frozenset({
+    ("PRIVATE", "KEY"),
+    ("API", "KEY"),
+    ("ACCESS", "KEY"),
+    ("SECRET", "KEY"),
+    ("SIGNING", "KEY"),
+    ("ENCRYPTION", "KEY"),
+    ("MASTER", "KEY"),
+    ("SSH", "KEY"),
+    ("TLS", "KEY"),
+    ("CLIENT", "SECRET"),
+    ("AUTH", "HEADER"),
+    ("CONNECTION", "STRING"),
+})
+_HARMLESS_METADATA_SUFFIXES = frozenset({
+    "COUNT",
+    "COUNTS",
+    "POLICY",
+    "POLICIES",
+    "LENGTH",
+    "MIN_LENGTH",
+    "MAX_LENGTH",
+    "TTL",
+    "EXPIRY",
+    "EXPIRES",
+    "VERSION",
+    "ALGORITHM",
+    "MODE",
+    "FORMAT",
+    "SCHEMA",
+    "ENABLED",
+    "REQUIRED",
+    "STATUS",
+    "STATE",
+    "ID",
+    "IDS",
+    "REF",
+    "REFS",
+    "NAME",
+    "NAMES",
+    "TYPE",
+    "KIND",
+})
+KV_CANDIDATE_RE = re.compile(
+    r'(?im)(?P<prefix>(?P<q>["\']?)\b(?P<key>[A-Za-z0-9_.-]+)\b(?P=q)\s*[=:]\s*)'
     r'(?P<val>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[^\s,;}\]"\'&]+)'
 )
 SECRET_BEARER_RE = re.compile(r"(?im)Authorization\s*:\s*Bearer\s+\S+")
@@ -565,7 +612,32 @@ def check_project_residuals(project: str, runner=subprocess.run) -> list[str]:
     return residuals
 
 
+def _is_sensitive_key(key: str) -> bool:
+    camel_split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(key))
+    tokens = [t for t in re.split(r"[^A-Za-z0-9]+", camel_split.upper()) if t]
+    if not tokens:
+        return False
+    core = list(tokens)
+    while len(core) > 1 and core[-1].isdigit():
+        core.pop()
+    if core[-1] == "TOKENS" and len(core) > 1 and core[-2] in {"MAX", "MIN", "TOTAL", "USED", "REMAINING", "PROMPT", "COMPLETION"}:
+        return False
+    if core[-1] == "SECONDS" and len(core) >= 2 and core[-2] in {"TTL", "EXPIRY", "AGE", "LIFETIME", "TIMEOUT"}:
+        return False
+    token_set = set(core)
+    has_secret_token = bool(token_set & _SENSITIVE_KEY_TOKENS) or ("_".join(core) in _SENSITIVE_KEY_TOKENS)
+    if not has_secret_token and len(core) >= 2:
+        has_secret_token = any((core[i], core[i + 1]) in _SENSITIVE_KEY_BIGRAMS for i in range(len(core) - 1))
+    if not has_secret_token:
+        return False
+    if len(core) >= 2 and (core[-1] in _HARMLESS_METADATA_SUFFIXES or f"{core[-2]}_{core[-1]}" in _HARMLESS_METADATA_SUFFIXES):
+        return False
+    return True
+
+
 def _replace_kv_secret(match: re.Match[str]) -> str:
+    if not _is_sensitive_key(match.group("key")):
+        return match.group(0)
     prefix = match.group("prefix")
     raw_val = match.group("val")
     if len(raw_val) >= 2 and raw_val[0] in ('"', "'") and raw_val[-1] == raw_val[0]:
@@ -579,10 +651,10 @@ def _redact_json_structure(obj: object) -> object:
         out: dict[object, object] = {}
         for k, v in obj.items():
             key_str = str(k)
-            if isinstance(v, (dict, list)):
-                out[k] = _redact_json_structure(v)
-            elif SECRET_ENV_KEY_RE.match(key_str):
+            if _is_sensitive_key(key_str):
                 out[k] = "[REDACTED]"
+            elif isinstance(v, (dict, list)):
+                out[k] = _redact_json_structure(v)
             elif isinstance(v, str):
                 out[k] = _redact_text_inline(v)
             else:
@@ -599,25 +671,28 @@ def _redact_text_inline(text: str) -> str:
     redacted = SECRET_PEM_RE.sub("[REDACTED_PRIVATE_KEY]", text)
     redacted = SECRET_BEARER_RE.sub("Authorization: Bearer [REDACTED]", redacted)
     redacted = SECRET_URL_CRED_RE.sub(r"\1[REDACTED]\3", redacted)
-    redacted = SECRET_KV_VALUE_RE.sub(_replace_kv_secret, redacted)
+    redacted = KV_CANDIDATE_RE.sub(_replace_kv_secret, redacted)
     return redacted
+
+
+def _truncate_text_bounded(text: str, *, max_file_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_file_bytes:
+        return text
+    marker = "\n...[TRUNCATED_BOUNDED_RETENTION]...\n"
+    marker_len = len(marker.encode("utf-8"))
+    if max_file_bytes <= marker_len + 16:
+        return encoded[:max_file_bytes].decode("utf-8", errors="ignore")
+    avail = max_file_bytes - marker_len
+    head_budget = min(64 * 1024, avail // 2)
+    tail_budget = avail - head_budget
+    head = encoded[:head_budget].decode("utf-8", errors="ignore")
+    tail = encoded[-tail_budget:].decode("utf-8", errors="ignore") if tail_budget > 0 else ""
+    return f"{head}{marker}{tail}"
 
 
 def _redact_text(text: str, *, max_file_bytes: int = MAX_EVIDENCE_FILE_BYTES) -> str:
-    redacted = _redact_text_inline(text)
-    encoded = redacted.encode("utf-8")
-    if len(encoded) > max_file_bytes:
-        marker = "\n...[TRUNCATED_BOUNDED_RETENTION]...\n"
-        marker_len = len(marker.encode("utf-8"))
-        if max_file_bytes <= marker_len + 16:
-            return encoded[:max_file_bytes].decode("utf-8", errors="ignore")
-        avail = max_file_bytes - marker_len
-        head_budget = min(64 * 1024, avail // 2)
-        tail_budget = avail - head_budget
-        head = encoded[:head_budget].decode("utf-8", errors="ignore")
-        tail = encoded[-tail_budget:].decode("utf-8", errors="ignore") if tail_budget > 0 else ""
-        redacted = f"{head}{marker}{tail}"
-    return redacted
+    return _truncate_text_bounded(_redact_text_inline(text), max_file_bytes=max_file_bytes)
 
 
 def _is_secret_or_restricted(rel: Path) -> bool:
@@ -691,7 +766,7 @@ def _sanitize_compose_graph(
         env_raw = svc.get("environment") or {}
         if isinstance(env_raw, dict):
             env_safe: dict[str, object] | list[str] = {
-                k: ("[REDACTED]" if SECRET_ENV_KEY_RE.match(str(k)) else _redact_json_structure(v))
+                k: ("[REDACTED]" if _is_sensitive_key(str(k)) else _redact_json_structure(v))
                 for k, v in env_raw.items()
             }
         elif isinstance(env_raw, list):
@@ -699,7 +774,7 @@ def _sanitize_compose_graph(
             for item in env_raw:
                 s = str(item)
                 key = s.split("=", 1)[0]
-                if SECRET_ENV_KEY_RE.match(key):
+                if _is_sensitive_key(key):
                     env_list.append(f"{key}=[REDACTED]" if "=" in s else "[REDACTED]")
                 else:
                     env_list.append(_redact_text(s))
@@ -725,11 +800,16 @@ def _sanitize_compose_graph(
 
 
 def _sanitize_allowlisted_payload(raw: str, suffix: str) -> str:
+    text, _ = _sanitize_allowlisted_payload_with_kind(raw, suffix)
+    return text
+
+
+def _sanitize_allowlisted_payload_with_kind(raw: str, suffix: str) -> tuple[str, bool]:
     lower_suffix = suffix.lower()
     if lower_suffix == ".json":
         try:
             parsed = json.loads(raw)
-            return json.dumps(_redact_json_structure(parsed), indent=2) + "\n"
+            return json.dumps(_redact_json_structure(parsed), indent=2) + "\n", True
         except Exception:
             pass
     elif lower_suffix == ".jsonl":
@@ -744,8 +824,30 @@ def _sanitize_allowlisted_payload(raw: str, suffix: str) -> str:
                 except Exception:
                     pass
             lines_out.append(_redact_text_inline(line))
-        return "\n".join(lines_out) + ("\n" if raw.endswith("\n") else "")
-    return raw
+        return "\n".join(lines_out) + ("\n" if raw.endswith("\n") else ""), True
+    return raw, False
+
+
+def _sanitize_payload_bounded(raw: str, suffix: str, *, max_file_bytes: int = MAX_EVIDENCE_FILE_BYTES) -> str:
+    structured_sanitized, already_structured = _sanitize_allowlisted_payload_with_kind(raw, suffix)
+    if already_structured:
+        encoded = structured_sanitized.encode("utf-8")
+        if len(encoded) <= max_file_bytes:
+            return structured_sanitized
+        if suffix.lower() == ".json":
+            marker_json = json.dumps(
+                {
+                    "truncated": True,
+                    "reason": "MAX_FILE_BYTES_EXCEEDED",
+                    "max_file_bytes": max_file_bytes,
+                    "original_redacted_bytes": len(encoded),
+                },
+                indent=2,
+            ) + "\n"
+            if len(marker_json.encode("utf-8")) <= max_file_bytes:
+                return marker_json
+        return _truncate_text_bounded(structured_sanitized, max_file_bytes=max_file_bytes)
+    return _redact_text(structured_sanitized, max_file_bytes=max_file_bytes)
 
 
 def _copy_allowlisted_text(
@@ -758,8 +860,7 @@ def _copy_allowlisted_text(
     if remaining_budget[0] <= 0:
         return False, "budget_exhausted"
     raw = src.read_text(encoding="utf-8", errors="replace")
-    structured_sanitized = _sanitize_allowlisted_payload(raw, src.suffix)
-    sanitized = _redact_text(structured_sanitized, max_file_bytes=max_file_bytes)
+    sanitized = _sanitize_payload_bounded(raw, src.suffix, max_file_bytes=max_file_bytes)
     data = sanitized.encode("utf-8")
     if len(data) > remaining_budget[0]:
         return False, "budget_exceeded"
@@ -1148,10 +1249,9 @@ def format_non_secret_summary(run_dir: Path, project: str, residuals: list[str],
                     lines.append(f"### `{fname}`")
                     lines.append(f"- `REJECTED_UNSAFE_REFERENCE ({reason})`")
                     continue
-                sanitized_payload = _sanitize_allowlisted_payload(
+                content = _sanitize_payload_bounded(
                     fpath.read_text(encoding="utf-8", errors="replace"), fpath.suffix
-                )
-                content = _redact_text(sanitized_payload).strip()
+                ).strip()
                 lines.append(f"### `{fname}`")
                 lines.append("```text")
                 lines.append(content[:2000])
