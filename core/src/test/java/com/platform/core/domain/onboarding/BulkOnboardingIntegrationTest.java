@@ -39,4 +39,23 @@ class BulkOnboardingIntegrationTest {
     @Test void preflightDenialIsPreservedAndCannotCountAsActiveMonitoring(){UUID candidate=UUID.randomUUID();var activation=new ProvisioningPreflightService.Request(2,"Activate after approval",new ProvisioningAuthority.Selection(UUID.randomUUID(),1,"sensor",null));when(provisioning.activate(eq(tenant),eq(candidate),eq(activation),anyString(),anyString())).thenReturn(new ProvisioningPreflightService.Result(UUID.randomUUID(),candidate,2,"PREFLIGHT",List.of("PREFLIGHT_SENSOR_CAPACITY_UNVERIFIED")));var result=service.submit(tenant,input(new BulkOnboardingService.Item(candidate,"ACTIVATE",null,activation)),"activation",actor(tenant));assertEquals("SKIPPED",result.items().getFirst().state());assertEquals("PREFLIGHT_BLOCKED",result.items().getFirst().errorCode());assertEquals("PREFLIGHT",result.items().getFirst().result().path("state").asText());assertEquals(0,effects());}
     @Test void durableCreationDoesNotClaimOrLaunchAnAsyncExecutor(){var created=service.createPending(tenant,input(item(UUID.randomUUID())),"pending",actor(tenant));assertEquals("PENDING",created.state());assertTrue(created.continuationRequired());assertEquals("INTERNAL_COORDINATION_ONLY",created.executionMode());assertEquals(0,effects());verifyNoInteractions(onboarding,provisioning);}
 
+    private BulkOnboardingService.Result asyncOwnedParent(BulkOnboardingService.Input payload){
+        var pending=service.createPending(tenant,payload,"async-parent",actor(tenant));
+        pg.jdbc().update("INSERT INTO platform.async_operation(tenant_id,operation_id,kind,requested_by,created_by,updated_by,resource_scope,total_count,result_ref,correlation_id,expires_at) VALUES(?,?,'ONBOARDING_BULK_DECIDE','bulk-reviewer','bulk-reviewer','bulk-reviewer','{}'::jsonb,1,'/status','fixture',clock_timestamp()+interval '1 minute')",tenant,pending.requestId());
+        return pending;
+    }
+    @Test void legacyInternalControlsCannotBypassAdmittedAsyncLifecycle(){
+        var pending=asyncOwnedParent(input(item(UUID.randomUUID())));var control=new BulkOnboardingService.Control(pending.revision(),"Legacy invocation");
+        assertEquals("INVALID_STATE_TRANSITION",assertThrows(DomainException.class,()->service.continueRequest(tenant,pending.requestId(),control,"continue",actor(tenant))).getCode());
+        assertEquals("INVALID_STATE_TRANSITION",assertThrows(DomainException.class,()->service.cancel(tenant,pending.requestId(),control,"cancel",actor(tenant))).getCode());
+        assertEquals("INVALID_STATE_TRANSITION",assertThrows(DomainException.class,()->service.get(tenant,pending.requestId(),actor(tenant))).getCode());
+        assertEquals(0,effects());assertEquals("QUEUED",pg.jdbc().queryForObject("SELECT state FROM platform.async_operation WHERE operation_id=?",String.class,pending.requestId()));
+        assertEquals(0,pg.jdbc().queryForObject("SELECT count(*) FROM platform.bulk_onboarding_control WHERE request_id=?",Integer.class,pending.requestId()));
+    }
+    @Test void legacySubmitReplayCannotDrainAdmittedAsyncParent(){
+        var payload=input(item(UUID.randomUUID()));asyncOwnedParent(payload);
+        assertEquals("INVALID_STATE_TRANSITION",assertThrows(DomainException.class,()->service.submit(tenant,payload,"async-parent",actor(tenant))).getCode());
+        assertEquals(0,effects());verifyNoInteractions(onboarding,provisioning);
+    }
+
 }

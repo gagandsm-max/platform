@@ -152,7 +152,12 @@ public class BulkOnboardingService {
              revision=revision+1,updated_at=clock_timestamp() WHERE tenant_id=:tenant AND request_id=:id
             """,p);
     }
-    private Parent parent(UUID tenant,UUID id,boolean lock){var rows=jdbc.query("SELECT request_id,revision,state,requested_by,reason FROM platform.bulk_onboarding_request WHERE tenant_id=:tenant AND request_id=:id"+(lock?" FOR UPDATE":""),params(tenant,id),(rs,n)->new Parent(rs.getObject(1,UUID.class),rs.getLong(2),rs.getString(3),rs.getString(4),rs.getString(5)));if(rows.isEmpty())throw error("RESOURCE_NOT_FOUND");return rows.get(0);}
+    private Parent parent(UUID tenant,UUID id,boolean lock){var rows=jdbc.query("SELECT request_id,revision,state,requested_by,reason FROM platform.bulk_onboarding_request WHERE tenant_id=:tenant AND request_id=:id"+(lock?" FOR UPDATE":""),params(tenant,id),(rs,n)->new Parent(rs.getObject(1,UUID.class),rs.getLong(2),rs.getString(3),rs.getString(4),rs.getString(5)));if(rows.isEmpty())throw error("RESOURCE_NOT_FOUND");
+        // An admitted async parent has its own deadline, grants and cancellation protocol.
+        // Legacy internal entrypoints must never drain or mutate that same parent.
+        if(Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM platform.async_operation WHERE tenant_id=:tenant AND operation_id=:id)",params(tenant,id),Boolean.class)))throw error("INVALID_STATE_TRANSITION");
+        return rows.get(0);
+    }
     static Input normalize(Input input){
         if(input==null||input.items()==null||input.items().isEmpty()||input.items().size()>MAX_ITEMS)throw error("QUERY_LIMIT_EXCEEDED");reason(input.reason());
         var seen=new HashSet<String>();var items=new ArrayList<Item>();
