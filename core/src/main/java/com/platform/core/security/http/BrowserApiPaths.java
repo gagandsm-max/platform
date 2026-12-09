@@ -64,6 +64,8 @@ public final class BrowserApiPaths {
         if (path.contains("%") || path.contains("\\") || path.contains("//") || path.contains("..")) {
             return false;
         }
+        if(path.matches("^/api/v1/tenants/"+UUID+"/(?:operations|onboarding/bulk-decisions)/"+UUID+"$"))
+            return query==null||query.isEmpty();
         return ME.matcher(path).matches()
                 || TENANT.matcher(path).matches()
                 || ENTITY.matcher(path).matches()
@@ -94,6 +96,8 @@ public final class BrowserApiPaths {
         return "POST".equals(method) && (path.matches(root + "/discovery/requests$")
                 || path.matches(root + "/discovery/"+UUID+"/cancel$")
                 || path.matches(root + "/onboarding/candidates/" + UUID + ":(?:decide|activate)$")
+                || path.matches(root + "/onboarding/candidates:bulk-decide$")
+                || path.matches(root + "/(?:operations|onboarding/bulk-decisions)/"+UUID+":cancel$")
                 || path.matches(root + "/credential-profiles$")
                 || path.matches(root + "/credential-profiles/" + UUID + ":(?:rotate|revoke)$"))
                 || "PUT".equals(method) && RECURRING.matcher(path).matches();

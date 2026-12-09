@@ -38,6 +38,11 @@ class ApiExceptionHandlerSupportabilityTest {
             new com.platform.core.domain.DomainException("STALE_VERSION", "Reload candidate before deciding"), null).getStatusCode());
     }
 
+    @Test void disabledBulkExecutorIsActionableServiceUnavailable(){
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE,handler.handleDomain(
+            new com.platform.core.domain.DomainException("ASYNC_EXECUTOR_UNAVAILABLE","No executor admitted"),null).getStatusCode());
+    }
+
     @BeforeEach
     void setUp() {
         handler = new ApiExceptionHandler();

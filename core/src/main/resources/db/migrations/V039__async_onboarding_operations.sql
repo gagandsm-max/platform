@@ -17,6 +17,7 @@ CREATE TABLE platform.async_operation (
  revision BIGINT NOT NULL DEFAULT 1 CHECK(revision>0),
  correlation_id UUID NOT NULL,
  created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+ updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
  started_at TIMESTAMPTZ NULL,
  ended_at TIMESTAMPTZ NULL,
  expires_at TIMESTAMPTZ NOT NULL,
@@ -25,6 +26,6 @@ CREATE TABLE platform.async_operation (
  CHECK(success_count>=0 AND failed_count>=0 AND skipped_count>=0 AND success_count+failed_count+skipped_count<=total_count),
  CHECK(expires_at>created_at)
 );
-CREATE INDEX async_operation_queue ON platform.async_operation(state,created_at) WHERE state IN('QUEUED','RUNNING');
+CREATE INDEX async_operation_queue ON platform.async_operation(state,updated_at) WHERE state IN('QUEUED','RUNNING');
 CREATE INDEX async_operation_tenant ON platform.async_operation(tenant_id,kind,created_at DESC);
 CREATE UNIQUE INDEX async_operation_active_batch ON platform.async_operation(tenant_id,kind,(resource_scope->>'batch_id')) WHERE state IN('QUEUED','RUNNING') AND resource_scope ? 'batch_id';

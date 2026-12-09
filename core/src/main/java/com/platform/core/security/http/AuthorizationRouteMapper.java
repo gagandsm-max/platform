@@ -123,6 +123,13 @@ public class AuthorizationRouteMapper {
                 || JOURNEY_DISCOVERY_CANCEL.matcher(remainder).matches() && isPost) {
             return PlatformPermissions.DISCOVERY_RUN;
         }
+        if (isPost && remainder.equals("/onboarding/candidates:bulk-decide")
+                || isGet && remainder.matches("/(?:operations|onboarding/bulk-decisions)/"+JOURNEY_UUID)
+                || isPost && remainder.matches("/(?:operations|onboarding/bulk-decisions)/"+JOURNEY_UUID+":cancel")) {
+            // This initial common-operation kind is ONBOARDING_BULK_DECIDE only.
+            // The controller refuses other kinds; future kinds need their creating permission.
+            return PlatformPermissions.ONBOARDING_REVIEW;
+        }
         if (JOURNEY_ONBOARDING_READ.matcher(remainder).matches() && isGet
                 || JOURNEY_ONBOARDING_DECIDE.matcher(remainder).matches() && isPost) {
             return PlatformPermissions.ONBOARDING_REVIEW;

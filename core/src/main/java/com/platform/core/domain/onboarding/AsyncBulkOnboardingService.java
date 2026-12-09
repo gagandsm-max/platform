@@ -39,14 +39,22 @@ public class AsyncBulkOnboardingService {
     private final ObjectMapper json;
     private final BulkOnboardingService bulk;
     private final PermissionGrantDirectory directory;
-    private final TransactionTemplate outer,nested;
+    private final TransactionTemplate outer,nested,read;
     private final boolean enabled;
+    @Autowired
     public AsyncBulkOnboardingService(NamedParameterJdbcTemplate jdbc,ObjectMapper json,BulkOnboardingService bulk,
         PermissionGrantDirectory directory,@Qualifier("transactionManager") PlatformTransactionManager manager,
-        @Value("${platform.onboarding.bulk.executor.enabled:false}") boolean enabled){
+        @Value("${platform.onboarding.bulk.executor.enabled:false}") String enabled){
+        this(jdbc,json,bulk,directory,manager,strictEnabled(enabled));
+    }
+    // Direct bounded fixtures only. Production construction uses the same literal gate as the scheduler.
+    AsyncBulkOnboardingService(NamedParameterJdbcTemplate jdbc,ObjectMapper json,BulkOnboardingService bulk,
+        PermissionGrantDirectory directory,PlatformTransactionManager manager,boolean enabled){
         this.jdbc=jdbc;this.json=json.copy().findAndRegisterModules();this.bulk=bulk;this.directory=directory;this.enabled=enabled;
         outer=new TransactionTemplate(manager);outer.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);outer.setTimeout(30);
         nested=new TransactionTemplate(manager);nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+        read=new TransactionTemplate(manager);read.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        read.setReadOnly(true);read.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);read.setTimeout(30);
     }
     public Status submit(UUID tenant,Request request,String key,PlatformAuthenticationToken authentication){
         if(!enabled)throw error("ASYNC_EXECUTOR_UNAVAILABLE");
@@ -72,6 +80,11 @@ public class AsyncBulkOnboardingService {
             return status(row(tenant,id,true));
         });
     }
+    static boolean strictEnabled(String value){
+        if("true".equalsIgnoreCase(value))return true;
+        if("false".equalsIgnoreCase(value))return false;
+        throw new IllegalArgumentException("Bulk executor flag must be literal true or false");
+    }
     static BulkOnboardingService.Input normalize(Request request){
         if(request==null||request.decision()==null||!Set.of("APPROVE","UNMANAGED","REJECT","EXCLUDE").contains(request.decision()))throw error("VALIDATION_FAILED");
         String display=request.enrichment()==null?null:request.enrichment().displayName();
@@ -81,7 +94,7 @@ public class AsyncBulkOnboardingService {
         var items=request.items().stream().map(i->{if(i==null)throw error("VALIDATION_FAILED");return new BulkOnboardingService.Item(i.id(),"DECIDE",new DecideRequest(request.decision(),i.expectedRevision(),request.reason(),display),null);}).toList();
         return BulkOnboardingService.normalize(new BulkOnboardingService.Input(request.reason(),items));
     }
-    public Status get(UUID tenant,UUID id,PrincipalContext principal){authorize(principal,tenant);return outer.execute(tx->status(row(tenant,id,true)));}
+    public Status get(UUID tenant,UUID id,PrincipalContext principal){authorize(principal,tenant);return read.execute(tx->status(row(tenant,id,false)));}
     public Status cancel(UUID tenant,UUID id,long revision,String key,Cancel request,PrincipalContext principal){
         authorize(principal,tenant);bounded(key,128);if(request==null)throw error("VALIDATION_FAILED");bounded(request.reason(),1000);
         com.platform.core.domain.discovery.DiscoveryLimits.validateNoSecrets(request.reason());
@@ -91,13 +104,13 @@ public class AsyncBulkOnboardingService {
             if(!previous.isEmpty()){if(!previous.get(0).equals(p.getValue("hash")))throw error("IDEMPOTENCY_CONFLICT");return status(r);}
             if(r.revision()!=revision)throw error("STALE_VERSION");if(!active(r))throw error("INVALID_STATE_TRANSITION");
             jdbc.update("INSERT INTO platform.bulk_onboarding_control(tenant_id,request_id,idempotency_key,request_sha256,action,expected_revision,actor_id,reason) VALUES(:tenant,:id,:key,:hash,'CANCEL',:revision,:actor,:reason)",p);
-            jdbc.update("UPDATE platform.async_operation SET cancel_requested=true,revision=revision+1 WHERE tenant_id=:tenant AND operation_id=:id",p);
+            jdbc.update("UPDATE platform.async_operation SET cancel_requested=true,revision=revision+1,updated_at=clock_timestamp() WHERE tenant_id=:tenant AND operation_id=:id",p);
             return status(row(tenant,id,true));
         });
     }
     /** Retain async and parent locks across child savepoint rollback and failure accounting. */
     public void tick(){if(!enabled)return;outer.executeWithoutResult(tx->{
-        var rows=jdbc.query("SELECT tenant_id,operation_id FROM platform.async_operation WHERE kind='ONBOARDING_BULK_DECIDE' AND state IN('QUEUED','RUNNING') ORDER BY created_at,operation_id LIMIT 1 FOR UPDATE SKIP LOCKED",Map.of(),(rs,n)->new UUID[]{rs.getObject(1,UUID.class),rs.getObject(2,UUID.class)});
+        var rows=jdbc.query("SELECT tenant_id,operation_id FROM platform.async_operation WHERE kind='ONBOARDING_BULK_DECIDE' AND state IN('QUEUED','RUNNING') ORDER BY updated_at,operation_id LIMIT 1 FOR UPDATE SKIP LOCKED",Map.of(),(rs,n)->new UUID[]{rs.getObject(1,UUID.class),rs.getObject(2,UUID.class)});
         if(rows.isEmpty())return;Row r=row(rows.get(0)[0],rows.get(0)[1],false);var p=params(r);
         jdbc.queryForObject("SELECT revision FROM platform.bulk_onboarding_request WHERE tenant_id=:tenant AND request_id=:id FOR UPDATE",p,Long.class);
         // Cancellation needs no renewed commercial or authentication authority.
@@ -131,14 +144,14 @@ public class AsyncBulkOnboardingService {
         var p=params(r).addValue("actor",r.actor()).addValue("code",code).addValue("state",state);
         jdbc.update("UPDATE platform.bulk_onboarding_item SET state='CANCELLED_NOT_STARTED',error_code=:code,executed_by=:actor,finished_at=clock_timestamp() WHERE tenant_id=:tenant AND request_id=:id AND state='PENDING'",p);
         summarize(r);
-        jdbc.update("UPDATE platform.async_operation SET state=:state,error_code=:code,ended_at=clock_timestamp(),revision=revision+1 WHERE tenant_id=:tenant AND operation_id=:id AND state IN('QUEUED','RUNNING','FAILED','PARTIAL')",p);
+        jdbc.update("UPDATE platform.async_operation SET state=:state,error_code=:code,ended_at=clock_timestamp(),revision=revision+1,updated_at=clock_timestamp() WHERE tenant_id=:tenant AND operation_id=:id AND state IN('QUEUED','RUNNING','FAILED','PARTIAL')",p);
         jdbc.update("UPDATE platform.bulk_onboarding_request SET state=:state,revision=revision+1,updated_at=clock_timestamp() WHERE tenant_id=:tenant AND request_id=:id",p.addValue("state","TIMED_OUT".equals(state)?"FAILED":state));
     }
     private void summarize(Row r){var p=params(r);jdbc.update("""
         UPDATE platform.async_operation a SET success_count=c.ok,failed_count=c.bad,skipped_count=c.skip,
          state=CASE WHEN c.pending>0 THEN 'RUNNING' WHEN c.ok=a.total_count THEN 'SUCCEEDED' WHEN c.ok>0 THEN 'PARTIAL' ELSE 'FAILED' END,
          started_at=coalesce(started_at,clock_timestamp()),ended_at=CASE WHEN c.pending=0 THEN clock_timestamp() ELSE NULL END,
-         cursor=jsonb_build_object('processed',c.ok+c.bad+c.skip),revision=revision+1
+         cursor=jsonb_build_object('processed',c.ok+c.bad+c.skip),revision=revision+1,updated_at=clock_timestamp()
         FROM (SELECT count(*) FILTER(WHERE state='APPLIED')::int ok,count(*) FILTER(WHERE state IN('FAILED','CONFLICT'))::int bad,
          count(*) FILTER(WHERE state IN('SKIPPED','CANCELLED_NOT_STARTED'))::int skip,count(*) FILTER(WHERE state='PENDING')::int pending
          FROM platform.bulk_onboarding_item WHERE tenant_id=:tenant AND request_id=:id) c

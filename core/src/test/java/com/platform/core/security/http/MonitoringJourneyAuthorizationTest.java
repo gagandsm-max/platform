@@ -65,4 +65,34 @@ class MonitoringJourneyAuthorizationTest {
         assertNull(BrowserApiPaths.target("POST","/browser/api/v1/tenants/"+tenant+"/sensor/provisioning/resource-observations",null));
     }
 
+    @Test void asynchronousBulkRoutesRequireExactMethodsAndTenantReviewAuthority(){
+        var mapper=new AuthorizationRouteMapper();
+        var routes=Map.of("POST /onboarding/candidates:bulk-decide",PlatformPermissions.ONBOARDING_REVIEW,
+            "GET /operations/"+id,PlatformPermissions.ONBOARDING_REVIEW,
+            "GET /onboarding/bulk-decisions/"+id,PlatformPermissions.ONBOARDING_REVIEW,
+            "POST /operations/"+id+":cancel",PlatformPermissions.ONBOARDING_REVIEW,
+            "POST /onboarding/bulk-decisions/"+id+":cancel",PlatformPermissions.ONBOARDING_REVIEW);
+        routes.forEach((operation,permission)->{
+            var parts=operation.split(" ");String path="/api/v1/tenants/"+tenant+parts[1];
+            assertTrue(mapper.evaluate(principal(permission),parts[0],path).orElseThrow().allowed());
+            assertFalse(mapper.evaluate(principal(PlatformPermissions.TENANT_READ),parts[0],path).orElseThrow().allowed());
+            assertFalse(mapper.evaluate(principal(permission),parts[0],"/api/v1/tenants/"+other+parts[1]).orElseThrow().allowed());
+            assertFalse(mapper.evaluate(principal(permission),"DELETE",path).orElseThrow().allowed());
+            assertFalse(mapper.evaluate(principal(permission),parts[0],path+"/unexpected").orElseThrow().allowed());
+        });
+    }
+    @Test void browserBulkRoutesDoNotExposeOtherOperationsOrCadenceOverrides(){
+        String root="/browser/api/v1/tenants/"+tenant;
+        assertNotNull(BrowserApiPaths.target("POST",root+"/onboarding/candidates:bulk-decide",null));
+        for(String family:List.of("/operations/","/onboarding/bulk-decisions/")){
+            assertNotNull(BrowserApiPaths.target("GET",root+family+id,null));
+            assertNotNull(BrowserApiPaths.target("POST",root+family+id+":cancel",null));
+            assertNull(BrowserApiPaths.target("GET",root+family+id+":cancel",null));
+            assertNull(BrowserApiPaths.target("POST",root+family+id,null));
+            assertNull(BrowserApiPaths.target("GET",root+family+id,"tenant=other"));
+        }
+        assertNull(BrowserApiPaths.target("POST",root+"/onboarding/candidates:bulk-decide","bypassCadence=true"));
+        assertNull(BrowserApiPaths.target("GET",root+"/operations",null));
+    }
+
 }

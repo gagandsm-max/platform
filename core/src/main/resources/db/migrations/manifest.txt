@@ -36,3 +36,4 @@ V035__licence_admission.sql|Verified effective licence authority and canonical e
 V036__qualified_workload_models.sql|Immutable qualified workload models and measured Sensor execution fences
 V037__licence_lifecycle_receipts.sql|Customer licence lifecycle audit and reconciliation receipts
 V038__bulk_onboarding_requests.sql|Durable internal per-item onboarding coordination
+V039__async_onboarding_operations.sql|Governed durable asynchronous bulk decision execution and cancellation

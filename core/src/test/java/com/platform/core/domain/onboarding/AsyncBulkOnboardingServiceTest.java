@@ -15,4 +15,14 @@ class AsyncBulkOnboardingServiceTest {
     @Test void duplicateCandidateAndStaleRevisionAreRejectedBeforeAdmission(){UUID id=UUID.randomUUID();assertThrows(DomainException.class,()->AsyncBulkOnboardingService.normalize(request(List.of(new Candidate(id,1),new Candidate(id,2)),"REJECT",null)));assertThrows(DomainException.class,()->AsyncBulkOnboardingService.normalize(request(List.of(new Candidate(id,0)),"REJECT",null)));}
     @Test void noCandidateAndOversizedBatchCannotCreateJob(){assertThrows(DomainException.class,()->AsyncBulkOnboardingService.normalize(request(List.of(),"REJECT",null)));var items=new ArrayList<Candidate>();for(int i=0;i<201;i++)items.add(new Candidate(UUID.randomUUID(),1));assertThrows(DomainException.class,()->AsyncBulkOnboardingService.normalize(request(items,"REJECT",null)));}
     @Test void secretEnrichmentIsRejected(){assertThrows(DomainException.class,()->AsyncBulkOnboardingService.normalize(request(List.of(new Candidate(UUID.randomUUID(),1)),"REJECT",new Enrichment("password=canary"))));}
+    @Test void executorFlagRejectsBooleanAliasesThatDoNotEnableScheduledBean(){
+        // Spring's general Boolean converter accepts yes/on/1, but ConditionalOnProperty
+        // havingValue=true does not. Admission must never accept that mismatch.
+        for(String alias:List.of("yes","on","1"," true ","false ",""))assertThrows(IllegalArgumentException.class,()->AsyncBulkOnboardingService.strictEnabled(alias));
+    }
+    @Test void executorFlagMatchesTheActualSchedulerCondition(){
+        String required=AsyncBulkOnboardingScheduler.class.getAnnotation(org.springframework.boot.autoconfigure.condition.ConditionalOnProperty.class).havingValue();
+        for(String value:List.of("true","TRUE","false","FALSE"))assertEquals(required.equalsIgnoreCase(value),AsyncBulkOnboardingService.strictEnabled(value));
+    }
+
 }
