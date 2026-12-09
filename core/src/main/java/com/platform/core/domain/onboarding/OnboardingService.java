@@ -41,6 +41,7 @@ public class OnboardingService {
             throw new DomainException("VALIDATION_FAILED","Positive expected revision is required");
         if (request.displayName()!=null && (request.displayName().isBlank() || request.displayName().length()>255))
             throw new DomainException("VALIDATION_FAILED","Display name must contain 1..255 characters");
+        com.platform.core.domain.discovery.DiscoveryLimits.validateNoSecrets(request.reason());
         // Length-prefixed values prevent delimiter collisions in the idempotency identity.
         String hash=DiscoveryCandidateIdentity.dedupeKey(id+"|"+request.expectedRevision()+"|"+
             encode(request.decision())+encode(request.reason())+encode(request.displayName()));

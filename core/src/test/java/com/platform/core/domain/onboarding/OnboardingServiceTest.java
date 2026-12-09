@@ -33,6 +33,31 @@ class OnboardingServiceTest {
         return new OnboardingCandidate(id,tenant,"NETWORK_DISCOVERY","site:none|address:10.0.0.1","key",UUID.randomUUID(),
             "10.0.0.1",null,state,conflict,"router",null,null,version,Instant.now(),Instant.now());
     }
+    @Test void secretBearingDecisionReasonsAreRejectedBeforeRepositoryAccess() {
+        for (String reason : java.util.List.of("password=not-a-real-password", "community=fixture-only",
+                "secret=fixture-only", "private_key fixture", "auth_pass fixture", "priv_pass fixture",
+                "api_key fixture", "token=fixture-only")) {
+            DomainException error=assertThrows(DomainException.class,()->service.decide(tenant,id,
+                new DecideRequest("REJECT",1,reason,null),"key","operator"),reason);
+            assertEquals("SECRET_MATERIAL_PROHIBITED",error.getCode());
+        }
+        verifyNoInteractions(repository,entities,endpoints);
+    }
+    @Test void everyDecisionPathRejectsSecretBearingAuditReason() {
+        for (String decision : java.util.List.of("APPROVE","REJECT","EXCLUDE","UNMANAGED","REOPEN")) {
+            DomainException error=assertThrows(DomainException.class,()->service.decide(tenant,id,
+                new DecideRequest(decision,1,"PASSWORD = fixture-only",null),"key","operator"),decision);
+            assertEquals("SECRET_MATERIAL_PROHIBITED",error.getCode());
+        }
+        verifyNoInteractions(repository,entities,endpoints);
+    }
+    @Test void ordinaryCredentialWorkflowReasonIsPreservedExactlyInAudit() {
+        String reason="Credential profile reviewed through the approved workflow";
+        var result=service.decide(tenant,id,new DecideRequest("REJECT",1,reason,null),"key","operator");
+        assertEquals("REJECTED",result.lifecycleState());
+        verify(repository).appendDecision(any(),eq(result),eq("operator"),eq(reason),eq("key"),anyString());
+        verifyNoInteractions(entities,endpoints);
+    }
     @Test void approvalCreatesRealInventoryAndEndpointWithoutActivatingMonitoring() {
         var result=service.decide(tenant,id,new DecideRequest("APPROVE",1,"Verified discovery evidence","Branch Router"),"key","operator");
         assertEquals("PROVISIONING",result.lifecycleState());assertEquals("PENDING_PREFLIGHT",result.provisioningStatus());
