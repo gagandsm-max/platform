@@ -74,7 +74,11 @@ export const HealthOverviewScopeControl: React.FC<HealthOverviewScopeControlProp
   useEffect(() => {
     if (parsed.ok && parsed.scope.kind === 'service') {
       setServiceDraft(parsed.scope.serviceId);
+      return;
     }
+    // Clear stale paste when leaving service scope (tenant/site/group).
+    setServiceDraft('');
+    setServiceIssue(null);
   }, [parsed]);
 
   const navigateScope = (scope: HealthQueryScope) => {

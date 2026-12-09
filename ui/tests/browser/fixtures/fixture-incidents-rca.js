@@ -56,7 +56,7 @@
       [I[2]]: [event(I[2], 1, 'CREATED'), event(I[2], 2, 'RESOLVED', { actor: 'noc-b', reason: 'load returned to normal' })],
       [I[3]]: [event(I[3], 1, 'CREATED'), event(I[3], 2, 'CLOSED', { actor: 'noc-b', reason: 'device retired' })],
     };
-    const service = (o) => ({ serviceId: SERVICE, name: 'Payments (fixture)', criticality: 'HIGH', redundancyStatus: 'COMPONENT_FAILURE_REDUNDANCY_HEALTHY', semanticState: 'REDUNDANCY_LOST', healthyMembers: 1, requiredMinHealthy: 1, impactedEntityIds: [E[1]], ...o });
+    const service = (o) => ({ serviceId: SERVICE, name: 'Payments (fixture)', criticality: 'HIGH', redundancyStatus: 'COMPONENT_FAILURE_REDUNDANCY_HEALTHY', semanticState: 'REDUNDANCY_LOST', healthyMembers: 1, unevaluatedMembers: 0, requiredMinHealthy: 1, restorationVerified: false, impactedEntityIds: [E[1]], ...o });
     const revision = (rcaId, no, o) => ({
       rcaId, tenantId: T, revisionNo: no, outcome: 'INCONCLUSIVE', likelyCause: null, confidence: 'LOW', hypotheses: [],
       supportingRefs: [], contradictingRefs: [], missingRefs: [], impactedServiceRefs: [],
@@ -82,7 +82,19 @@
     // Evaluating incident 2 concludes with HIGH confidence while a collector gap is still listed as missing.
     const evaluation = (incidentId) => revision(RCA_2, 1, {
       outcome: 'CONCLUDED', confidence: 'HIGH',
-      likelyCause: { entityId: E[0], causalRole: 'PRIMARY_CAUSE', summary: 'WAN uplink degradation on edge-sw-1 (fixture)' },
+      likelyCause: {
+        entityId: E[0],
+        causalRole: 'PRIMARY_CAUSE',
+        summary: 'WAN uplink degradation on edge-sw-1 (fixture)',
+        advisorySimilarIncidents: [{
+          incidentId: I[2],
+          state: 'RESOLVED',
+          rcaStatus: 'CONCLUDED',
+          matchedEntityCount: 1,
+          advisoryOnly: true,
+          causalAuthority: false,
+        }],
+      },
       hypotheses: [hypothesis({ incidentId, candidateEntityId: E[0], causalRole: 'PRIMARY_CAUSE', status: 'ACCEPTED', confidence: 'HIGH', supportingEvidenceRefs: ['fixture://evidence/2'], missingExpectedEvidence: [`collector:${E[2]}:TELEMETRY_GAP`] })],
       supportingRefs: ['fixture://evidence/2'], contradictingRefs: [], missingRefs: [`collector:${E[2]}:TELEMETRY_GAP`],
       impactedServiceRefs: [service({ serviceId: SERVICE_2, name: 'Branch VPN (fixture)', criticality: 'MEDIUM', redundancyStatus: 'SERVICE_IMPACT', semanticState: 'SLA_DEGRADED', healthyMembers: 0, requiredMinHealthy: 1, impactedEntityIds: [E[0]] })],

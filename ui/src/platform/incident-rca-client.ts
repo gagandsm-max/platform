@@ -94,10 +94,22 @@ export interface RcaInvestigationRecord {
   readonly updatedAt: string | null;
 }
 
+/** Advisory Similar Incident Memory — never causal authority (Platform_19). */
+export interface AdvisorySimilarIncident {
+  readonly incidentId: string;
+  readonly state: string | null;
+  readonly rcaStatus: string | null;
+  readonly matchedEntityCount: number;
+  readonly advisoryOnly: true;
+  readonly causalAuthority: false;
+}
+
 export interface RcaLikelyCause {
   readonly entityId: string | null;
   readonly causalRole: string | null;
   readonly summary: string | null;
+  /** Present only when Core attaches advisory similar-incident memory. */
+  readonly advisorySimilarIncidents: readonly AdvisorySimilarIncident[];
 }
 
 export interface RcaHypothesis {
@@ -121,7 +133,11 @@ export interface ServiceImpactRecord {
   readonly redundancyStatus: string;
   readonly semanticState: string;
   readonly healthyMembers: number;
+  /** Members in MONITORING_DEGRADED/STALE/UNKNOWN/NO_DATA — not counted as healthy. */
+  readonly unevaluatedMembers: number;
   readonly requiredMinHealthy: number;
+  /** True only when healthy≥min, no impacted members, and unevaluated==0. Null when Core omitted the field. */
+  readonly restorationVerified: boolean | null;
   readonly impactedEntityIds: readonly string[];
 }
 
@@ -320,6 +336,32 @@ function parseHypothesis(raw: unknown): RcaHypothesis {
   };
 }
 
+function optionalNonNegInt(raw: Record<string, unknown>, field: string): number | null {
+  if (!(field in raw) || raw[field] === null || raw[field] === undefined) return null;
+  return reqInteger(raw, field, 0);
+}
+
+function optionalBoolean(raw: Record<string, unknown>, field: string): boolean | null {
+  if (!(field in raw) || raw[field] === null || raw[field] === undefined) return null;
+  return reqBoolean(raw, field);
+}
+
+function parseAdvisorySimilar(raw: unknown): AdvisorySimilarIncident {
+  const body = asRecord(raw, 'advisorySimilarIncident');
+  // Fail closed: Core must assert advisory-only; never promote similarity to cause.
+  if (body.advisoryOnly !== true || body.causalAuthority !== false) {
+    malformed('advisorySimilarIncident must declare advisoryOnly=true and causalAuthority=false');
+  }
+  return {
+    incidentId: reqUuid(body, 'incidentId'),
+    state: optString(body, 'state'),
+    rcaStatus: optString(body, 'rcaStatus'),
+    matchedEntityCount: reqInteger(body, 'matchedEntityCount', 0),
+    advisoryOnly: true,
+    causalAuthority: false,
+  };
+}
+
 export function parseServiceImpact(raw: unknown): ServiceImpactRecord {
   const body = asRecord(raw, 'service impact');
   return {
@@ -329,7 +371,9 @@ export function parseServiceImpact(raw: unknown): ServiceImpactRecord {
     redundancyStatus: reqString(body, 'redundancyStatus'),
     semanticState: reqString(body, 'semanticState'),
     healthyMembers: reqInteger(body, 'healthyMembers', 0),
+    unevaluatedMembers: optionalNonNegInt(body, 'unevaluatedMembers') ?? 0,
     requiredMinHealthy: reqInteger(body, 'requiredMinHealthy', 0),
+    restorationVerified: optionalBoolean(body, 'restorationVerified'),
     impactedEntityIds: uuidArray(body, 'impactedEntityIds'),
   };
 }
@@ -337,10 +381,15 @@ export function parseServiceImpact(raw: unknown): ServiceImpactRecord {
 function parseLikelyCause(raw: unknown): RcaLikelyCause | null {
   if (raw == null) return null;
   const body = asRecord(raw, 'likelyCause');
+  const similarRaw = body.advisorySimilarIncidents;
+  const advisorySimilarIncidents = similarRaw == null
+    ? []
+    : listOf(body, 'advisorySimilarIncidents', parseAdvisorySimilar);
   return {
     entityId: optUuid(body, 'entityId'),
     causalRole: optString(body, 'causalRole'),
     summary: optString(body, 'summary'),
+    advisorySimilarIncidents,
   };
 }
 

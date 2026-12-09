@@ -46,6 +46,23 @@ export const RcaOutcomeSummary: React.FC<{ revision: RcaRevisionRecord; names: N
       <div><dt>Evidence</dt><dd>{revision.supportingRefs.length} supporting · {revision.contradictingRefs.length} contradicting · {revision.missingRefs.length} missing</dd></div>
     </dl>
     {revision.likelyCause?.summary ? <p className="incident-rca__hint">Engine note: {revision.likelyCause.summary}</p> : null}
+    {revision.likelyCause && revision.likelyCause.advisorySimilarIncidents.length > 0 ? (
+      <div className="incident-rca__advisory" data-testid="rca-advisory-similar" data-causal-authority="false">
+        <h4 className="incident-rca__subheading">Similar past incidents (advisory only)</h4>
+        <p className="incident-rca__hint">
+          These matches are memory aids. They are not proof of the current root cause and do not change this revision&apos;s outcome.
+        </p>
+        <ul>
+          {revision.likelyCause.advisorySimilarIncidents.map((item) => (
+            <li key={item.incidentId}>
+              Incident {item.incidentId.slice(0, 8)}… · {item.matchedEntityCount} shared entit{item.matchedEntityCount === 1 ? 'y' : 'ies'}
+              {item.state ? ` · ${item.state}` : ''}
+              {item.rcaStatus ? ` · prior analysis ${item.rcaStatus}` : ''}
+            </li>
+          ))}
+        </ul>
+      </div>
+    ) : null}
     <Reference code={`${revision.outcome} · ${revision.engineVersion ?? 'engine not reported'} · ${revision.ruleSetVersion ?? 'rules not reported'}`} />
   </section>
 );
@@ -143,13 +160,19 @@ export const ImpactedServicesTable: React.FC<{
             <th scope="col">Service impact</th>
             <th scope="col">State</th>
             <th scope="col">Healthy members</th>
+            <th scope="col">Unevaluated members</th>
+            <th scope="col">Restoration</th>
             <th scope="col">Affected members</th>
             {onCheck ? <th scope="col"><span className="sr-only">Actions</span></th> : null}
           </tr>
         </thead>
         <tbody>
           {services.map((service) => (
-            <tr key={service.serviceId} data-redundancy={service.redundancyStatus}>
+            <tr
+              key={service.serviceId}
+              data-redundancy={service.redundancyStatus}
+              data-restoration-verified={service.restorationVerified == null ? 'unknown' : String(service.restorationVerified)}
+            >
               <td>{service.name}</td>
               <td>
                 <span className={`incident-rca__tone incident-rca__tone--${redundancyTone(service.redundancyStatus)}`}>{redundancyLabel(service.redundancyStatus)}</span>
@@ -157,6 +180,14 @@ export const ImpactedServicesTable: React.FC<{
               </td>
               <td>{serviceStateLabel(service.semanticState)}</td>
               <td>{service.healthyMembers} of at least {service.requiredMinHealthy} needed</td>
+              <td>{service.unevaluatedMembers}</td>
+              <td>
+                {service.restorationVerified == null
+                  ? 'Not reported'
+                  : service.restorationVerified
+                    ? 'Verified (healthy, no impact, no unevaluated)'
+                    : 'Not verified'}
+              </td>
               <td>{service.impactedEntityIds.length}</td>
               {onCheck ? (
                 <td><button type="button" onClick={() => onCheck(service.serviceId)}>Check current impact<span className="sr-only"> for {service.name}</span></button></td>

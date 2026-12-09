@@ -23,6 +23,8 @@ import {
   isFailure,
   listIncidentEvents,
   listIncidents,
+  parseRcaRevision,
+  parseServiceImpact,
   rerunRca,
   splitIncident,
   submitRcaFeedback,
@@ -271,12 +273,53 @@ test('topology graph and service impact parse Java shapes', async () => {
 
   const impact = recorder(() => json([{
     serviceId: SERVICE, name: 'Payments', criticality: 'HIGH', redundancyStatus: 'COMPONENT_FAILURE_REDUNDANCY_HEALTHY',
-    semanticState: 'REDUNDANCY_LOST', healthyMembers: 1, requiredMinHealthy: 1, impactedEntityIds: [ENTITY],
+    semanticState: 'REDUNDANCY_LOST', healthyMembers: 1, unevaluatedMembers: 1, requiredMinHealthy: 1,
+    restorationVerified: false, impactedEntityIds: [ENTITY],
   }]));
   const read = await getServiceImpact(impact.session, TENANT, SERVICE);
   assert.equal(read.kind, 'ok');
   assert.equal(impact.calls[0].path, `${ROOT}/services/${SERVICE}/impact`);
+  assert.equal(read.impacts[0].unevaluatedMembers, 1);
+  assert.equal(read.impacts[0].restorationVerified, false);
   assert.ok(!/down/i.test(redundancyLabel(read.impacts[0].redundancyStatus)), 'redundancy loss is not rendered as down');
+});
+
+test('service impact defaults missing Inc6 fields and refuses causal similar-incident memory', () => {
+  const legacy = parseServiceImpact({
+    serviceId: SERVICE, name: 'Legacy', redundancyStatus: 'HEALTHY', semanticState: 'UP',
+    healthyMembers: 2, requiredMinHealthy: 1, impactedEntityIds: [],
+  });
+  assert.equal(legacy.unevaluatedMembers, 0);
+  assert.equal(legacy.restorationVerified, null);
+
+  const rev = parseRcaRevision({
+    rcaId: RCA, tenantId: TENANT, revisionNo: 1, outcome: 'CONCLUDED', confidence: 'HIGH',
+    likelyCause: {
+      entityId: ENTITY, causalRole: 'PRIMARY_CAUSE', summary: 'x',
+      advisorySimilarIncidents: [{
+        incidentId: OTHER_INCIDENT, state: 'RESOLVED', rcaStatus: 'CONCLUDED', matchedEntityCount: 2,
+        advisoryOnly: true, causalAuthority: false,
+      }],
+    },
+    hypotheses: [], supportingRefs: [], contradictingRefs: [], missingRefs: [],
+    impactedServiceRefs: [], engineVersion: 'e', ruleSetVersion: 'r', evidenceSetHash: 'aa',
+    createdAt: '2026-12-08T00:00:00Z',
+  }, TENANT, RCA);
+  assert.equal(rev.likelyCause.advisorySimilarIncidents.length, 1);
+  assert.equal(rev.likelyCause.advisorySimilarIncidents[0].advisoryOnly, true);
+  assert.equal(rev.likelyCause.advisorySimilarIncidents[0].causalAuthority, false);
+
+  assert.throws(() => parseRcaRevision({
+    rcaId: RCA, tenantId: TENANT, revisionNo: 1, outcome: 'CONCLUDED', confidence: 'HIGH',
+    likelyCause: {
+      entityId: ENTITY, causalRole: 'PRIMARY_CAUSE', summary: 'x',
+      advisorySimilarIncidents: [{
+        incidentId: OTHER_INCIDENT, matchedEntityCount: 1, advisoryOnly: false, causalAuthority: true,
+      }],
+    },
+    hypotheses: [], supportingRefs: [], contradictingRefs: [], missingRefs: [],
+    impactedServiceRefs: [],
+  }, TENANT, RCA));
 });
 
 // --- writes ------------------------------------------------------------------------------------

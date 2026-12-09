@@ -25,6 +25,19 @@ import {
 
 const STALE_CODES: ReadonlySet<string> = new Set(['STALE_VERSION']);
 
+/** Bounded pipeline self-observability counters (Inc6); null when Core omits them. */
+export interface PipelineSelfObservability {
+  readonly cyclesStarted: number | null;
+  readonly cyclesSucceeded: number | null;
+  readonly cyclesPartial: number | null;
+  readonly cyclesFailed: number | null;
+  readonly catchupDeferredCount: number | null;
+  readonly prefetchDriftRetries: number | null;
+  readonly droppedOverflowEvents: number | null;
+  readonly overflowTelemetryTriggers: number | null;
+  readonly lastCycleDurationMs: number | null;
+}
+
 export interface OperationalIntelligenceStatus {
   readonly tenantId: string;
   readonly lastStatus: string;
@@ -38,6 +51,7 @@ export interface OperationalIntelligenceStatus {
   readonly reportsExecuted: number;
   readonly leaseActive: boolean;
   readonly pendingTelemetryTriggers: number;
+  readonly selfObservability: PipelineSelfObservability;
 }
 
 export interface PipelineCycleResult {
@@ -65,6 +79,11 @@ function coreEmptyString(raw: Record<string, unknown>, field: string): string | 
   return value.length === 0 ? null : value;
 }
 
+function optionalCounter(raw: Record<string, unknown>, field: string): number | null {
+  if (!(field in raw) || raw[field] === null || raw[field] === undefined) return null;
+  return reqInteger(raw, field, 0);
+}
+
 export function parseOperationalIntelligenceStatus(raw: unknown, expectedTenantId: string): OperationalIntelligenceStatus {
   const r = asRecord(raw, 'operational-intelligence status');
   const tenantId = requireSameTenant(r, expectedTenantId);
@@ -81,6 +100,17 @@ export function parseOperationalIntelligenceStatus(raw: unknown, expectedTenantI
     reportsExecuted: reqInteger(r, 'reportsExecuted', 0),
     leaseActive: reqBoolean(r, 'leaseActive'),
     pendingTelemetryTriggers: reqInteger(r, 'pendingTelemetryTriggers', 0),
+    selfObservability: {
+      cyclesStarted: optionalCounter(r, 'cyclesStarted'),
+      cyclesSucceeded: optionalCounter(r, 'cyclesSucceeded'),
+      cyclesPartial: optionalCounter(r, 'cyclesPartial'),
+      cyclesFailed: optionalCounter(r, 'cyclesFailed'),
+      catchupDeferredCount: optionalCounter(r, 'catchupDeferredCount'),
+      prefetchDriftRetries: optionalCounter(r, 'prefetchDriftRetries'),
+      droppedOverflowEvents: optionalCounter(r, 'droppedOverflowEvents'),
+      overflowTelemetryTriggers: optionalCounter(r, 'overflowTelemetryTriggers'),
+      lastCycleDurationMs: optionalCounter(r, 'lastCycleDurationMs'),
+    },
   };
 }
 

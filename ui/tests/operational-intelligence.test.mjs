@@ -38,6 +38,24 @@ test('status parse treats empty Core strings as null and keeps zero counters', (
   assert.equal(s.lastErrorCode, null);
   assert.equal(s.policiesEvaluated, 0);
   assert.equal(s.leaseActive, false);
+  assert.equal(s.selfObservability.cyclesStarted, null);
+});
+
+test('status parse surfaces Inc6 self-observability counters when present', () => {
+  const s = parseOperationalIntelligenceStatus(statusBody({
+    cyclesStarted: 4,
+    cyclesSucceeded: 2,
+    cyclesPartial: 1,
+    cyclesFailed: 1,
+    catchupDeferredCount: 3,
+    prefetchDriftRetries: 1,
+    droppedOverflowEvents: 0,
+    overflowTelemetryTriggers: 2,
+    lastCycleDurationMs: 120,
+  }), T);
+  assert.equal(s.selfObservability.cyclesStarted, 4);
+  assert.equal(s.selfObservability.catchupDeferredCount, 3);
+  assert.equal(s.selfObservability.lastCycleDurationMs, 120);
 });
 
 test('status parse rejects foreign tenant', () => {
