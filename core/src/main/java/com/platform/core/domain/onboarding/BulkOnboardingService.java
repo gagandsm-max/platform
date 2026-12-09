@@ -124,6 +124,12 @@ public class BulkOnboardingService {
             }
         }
     }
+    /** Async executor owns the outer PostgreSQL row lock and savepoint transaction. */
+    @Transactional(value="transactionManager",propagation=Propagation.MANDATORY)
+    public Object executeDurableDecision(UUID tenant,Item item,String key,PrincipalContext principal){
+        if(!"DECIDE".equals(item.operation()))throw error("VALIDATION_FAILED");
+        return executeItem(tenant,item,key,principal);
+    }
     /** Reapplies every existing controller-only rule, including per-profile credential use. */
     Object executeItem(UUID tenant,Item item,String key,PrincipalContext principal){
         authorize(principal,tenant,PlatformPermissions.ONBOARDING_REVIEW);
