@@ -755,6 +755,147 @@ class HostedRt03ContractTests(unittest.TestCase):
             self.assertNotIn("LOG_AWS_CANARY", app_log_raw)
             self.assertIn("AWS_SECRET_ACCESS_KEY=[REDACTED] token_count=7 password_policy=strict", app_log_raw)
 
+    def test_rt03_p0_02_preflight_failure_receipt_bounded_non_secret_and_unadmitted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            export_dir = t / "export"
+            preflight_log = t / "rt03-preflight.log"
+            preflight_log.write_text(
+                "Running offline tests...\n"
+                "FAIL: test_effective_diff_excludes_product_runtime\n"
+                "AWS_SECRET_ACCESS_KEY=PREFLIGHT_SECRET_CANARY\n"
+                + ("X" * 16000)
+                + "\n",
+                encoding="utf-8",
+            )
+
+            rpath = hosted_rt03.emit_preflight_failure_receipt(
+                export_dir,
+                source_sha="a" * 40,
+                run_id="48310999",
+                run_attempt="1",
+                failure_stage="offline_preflight",
+                reason="Offline preflight failed with DB_PASSWORD=CANARY_REASON",
+                preflight_log=preflight_log,
+                max_file_bytes=2048,
+                max_bundle_bytes=8192,
+                receipt_reserve_bytes=2048,
+            )
+            self.assertTrue(rpath.is_file())
+            receipt = json.loads(rpath.read_text(encoding="utf-8"))
+            self.assertEqual(receipt["disposition"], "FAIL")
+            self.assertEqual(receipt["exit_code"], 1)
+            self.assertFalse(receipt["execution_admitted"])
+            self.assertTrue(receipt["preflight_refused"])
+            self.assertTrue(receipt["preflight_failure"])
+            self.assertFalse(receipt["cleanup_verified"])
+            self.assertIsNone(receipt["owner_cleanup_verified"])
+            self.assertIsNone(receipt["owner_release_verified"])
+            self.assertIsNone(receipt["observer_cleanup_verified"])
+            self.assertIsNone(receipt["workload_exit_code"])
+            self.assertFalse(receipt["residuals_checked"])
+            self.assertIsNone(receipt["preflight_residuals_absent"])
+            self.assertEqual(receipt["preflight_failure_stage"], "offline_preflight")
+            self.assertNotIn("CANARY_REASON", receipt["preflight_failure_reason"])
+            self.assertIn("[REDACTED]", receipt["preflight_failure_reason"])
+
+            exported_log = (export_dir / "preflight" / "preflight-failure.log").read_text(encoding="utf-8")
+            self.assertNotIn("PREFLIGHT_SECRET_CANARY", exported_log)
+            self.assertIn("AWS_SECRET_ACCESS_KEY=[REDACTED]", exported_log)
+            self.assertLessEqual(
+                sum(p.stat().st_size for p in export_dir.rglob("*") if p.is_file()),
+                8192,
+            )
+
+            # only_if_missing must preserve an existing valid receipt (e.g. from run_hosted_rt03).
+            sentinel = json.dumps({
+                "source_sha": "b" * 40,
+                "run_id": "48310999",
+                "disposition": "REFUSED_PREFLIGHT",
+                "execution_admitted": False,
+                "cleanup_verified": False,
+            })
+            rpath.write_text(sentinel, encoding="utf-8")
+            preserved = hosted_rt03.emit_preflight_failure_receipt(
+                export_dir,
+                source_sha="a" * 40,
+                run_id="48310999",
+                only_if_missing=True,
+            )
+            self.assertEqual(json.loads(preserved.read_text(encoding="utf-8"))["disposition"], "REFUSED_PREFLIGHT")
+
+        # Symlink preflight log is rejected cleanly without leaking outside file contents.
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            outside = t / "outside-secret.txt"
+            outside.write_text("OUTSIDE_PREFLIGHT_SYMLINK_SECRET", encoding="utf-8")
+            symlink_log = t / "symlink-preflight.log"
+            symlink_log.symlink_to(outside)
+            export_dir = t / "export"
+            rpath = hosted_rt03.emit_preflight_failure_receipt(
+                export_dir,
+                source_sha="c" * 40,
+                run_id="48311000",
+                preflight_log=symlink_log,
+            )
+            self.assertFalse((export_dir / "preflight" / "preflight-failure.log").exists())
+            receipt = json.loads(rpath.read_text(encoding="utf-8"))
+            self.assertFalse(receipt["mandatory_evidence_ok"])
+            self.assertEqual(receipt["rejected_unsafe_references_count"], 1)
+
+        # prepare_campaign failure inside run_hosted_rt03 emits bounded failure receipt rather than empty export_dir.
+        with tempfile.TemporaryDirectory() as tmp:
+            export_dir = Path(tmp) / "export"
+            rc = hosted_rt03.run_hosted_rt03(
+                ROOT,
+                ROOT / "illegal-work-dir-inside-repo",
+                run_id="48311001",
+                run_attempt="1",
+                export_dir=export_dir,
+                source_sha="d" * 40,
+                work_cutoff_epoch=4240,
+                job_deadline_epoch=4600,
+                now_epoch=1000,
+            )
+            self.assertEqual(rc, 1)
+            receipt = json.loads((export_dir / "qualification-receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(receipt["disposition"], "FAIL")
+            self.assertFalse(receipt["execution_admitted"])
+            self.assertFalse(receipt["cleanup_verified"])
+            self.assertEqual(receipt["preflight_failure_stage"], "prepare_campaign")
+
+    def test_rt03_p0_02_verify_clean_never_asserts_cleanup_on_unadmitted_workload(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            export_dir = Path(tmp) / "export"
+            hosted_rt03.emit_preflight_failure_receipt(
+                export_dir,
+                source_sha="e" * 40,
+                run_id="48311002",
+                failure_stage="offline_preflight",
+            )
+            called = []
+
+            def fail_if_docker_called(*args, **kwargs):
+                called.append(args)
+                raise AssertionError("verify_clean must not assert Docker workload cleanup for unadmitted run")
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = hosted_rt03.verify_clean(
+                    "48311002",
+                    "1",
+                    export_dir=export_dir,
+                    runner=fail_if_docker_called,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(called, [])
+            out = buf.getvalue()
+            self.assertNotIn("Zero residual Docker & helper resources", out)
+            self.assertIn("NOT_ADMITTED", out)
+
     def test_workflow_file_routes_artifacts_and_preserves_canonical_ci(self) -> None:
         self.assertTrue(WORKFLOW_PATH.is_file())
         self.assertTrue(CANONICAL_CI_PATH.is_file())
@@ -764,6 +905,11 @@ class HostedRt03ContractTests(unittest.TestCase):
         self.assertIn("pull_request:", wf)
         self.assertIn("types: [labeled]", wf)
         self.assertIn("rt03-hosted-qual", wf)
+        self.assertIn("CI_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}", wf)
+        self.assertIn("BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}", wf)
+        self.assertIn("preflight-failure", wf)
+        self.assertIn("steps.rt03_run.outcome != 'skipped'", wf)
+        self.assertIn("--export-dir \"$RUNNER_TEMP/rt03-export\"", wf)
         self.assertIn("persist-credentials: false", wf)
         self.assertIn("permissions:\n  contents: read", wf)
         self.assertIn("runs-on: ubuntu-24.04", wf)

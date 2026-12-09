@@ -62,16 +62,19 @@ jobs:
           persist-credentials: false
 
       - name: Verify exact source provenance
+        id: provenance
         env:
           CI_EVENT_NAME: ${{ github.event_name }}
           CI_EVENT_ACTION: ${{ github.event.action }}
           CI_PR_LABEL: ${{ github.event.label.name }}
           CI_PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           CI_REPO: ${{ github.repository }}
+          CI_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           CI_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CI_EVENT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          base_sha=""
           case "$CI_EVENT_NAME" in
             workflow_dispatch)
               expected_sha="$CI_EVENT_SHA"
@@ -86,6 +89,15 @@ jobs:
                 echo "::error::Refusing cross-repository/fork PR RT03 qualification ($CI_PR_HEAD_REPO != $CI_REPO)"
                 exit 1
               fi
+              if [[ ! "$CI_PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::error::Missing or malformed pull_request base SHA: base=$CI_PR_BASE_SHA"
+                exit 1
+              fi
+              git cat-file -e "${CI_PR_BASE_SHA}^{commit}" || {
+                echo "::error::Required pull_request base commit is unavailable: $CI_PR_BASE_SHA"
+                exit 1
+              }
+              base_sha="$CI_PR_BASE_SHA"
               expected_sha="$CI_PR_HEAD_SHA"
               qualification="rt03-hosted-pull-request-labeled"
               ;;
@@ -105,11 +117,12 @@ jobs:
           fi
           source_tree=$(git rev-parse --verify 'HEAD^{tree}')
           source_parents=$(git cat-file -p HEAD | sed -n '/^$/q; s/^parent //p' | paste -sd ' ' -)
-          printf 'Qualification=%s event_sha=%s source_commit=%s source_tree=%s parents=%s\n' \
-            "$qualification" "$expected_sha" "$actual_sha" "$source_tree" "$source_parents" \
+          printf 'Qualification=%s event_sha=%s base_sha=%s source_commit=%s source_tree=%s parents=%s\n' \
+            "$qualification" "$expected_sha" "${base_sha:-none}" "$actual_sha" "$source_tree" "$source_parents" \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Install and verify job-local Docker Compose 5.5.0
+        id: compose
         run: |
           set -euo pipefail
           plugin_dir="$RUNNER_TEMP/platform-ci-docker-cli/cli-plugins"
@@ -125,15 +138,21 @@ jobs:
           echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
 
       - name: Record runner baseline capacity and verify offline contracts
+        id: preflight
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
           df -h
           free -m
           nproc
-          python3 -m unittest tests/agent-runtime-e2e/test_hosted_rt03.py
-          python3 tests/engineering_orchestrator/run_tests.py
+          {
+            python3 -m unittest tests/agent-runtime-e2e/test_hosted_rt03.py
+            python3 tests/engineering_orchestrator/run_tests.py
+          } 2>&1 | tee "$RUNNER_TEMP/rt03-preflight.log"
 
       - name: Run isolated RT03 Agent-Sensor-Core-Kafka qualification
+        id: rt03_run
         env:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -160,8 +179,45 @@ jobs:
           fi
           python3 tests/agent-runtime-e2e/hosted_rt03.py "${args[@]}"
 
+      - name: Export bounded non-secret preflight failure receipt
+        if: failure()
+        env:
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PROVENANCE_OUTCOME: ${{ steps.provenance.outcome }}
+          COMPOSE_OUTCOME: ${{ steps.compose.outcome }}
+          PREFLIGHT_OUTCOME: ${{ steps.preflight.outcome }}
+          RT03_RUN_OUTCOME: ${{ steps.rt03_run.outcome }}
+        run: |
+          set -euo pipefail
+          failure_stage="pre_admission_failure"
+          if [[ "$PROVENANCE_OUTCOME" == "failure" ]]; then
+            failure_stage="source_provenance"
+          elif [[ "$COMPOSE_OUTCOME" == "failure" ]]; then
+            failure_stage="docker_compose_install"
+          elif [[ "$PREFLIGHT_OUTCOME" == "failure" ]]; then
+            failure_stage="offline_preflight"
+          elif [[ "$RT03_RUN_OUTCOME" == "failure" ]]; then
+            failure_stage="runtime_admission_or_execution"
+          fi
+          args=(
+            preflight-failure
+            --export-dir "$RUNNER_TEMP/rt03-export"
+            --source-sha "$SOURCE_SHA"
+            --run-id "$RUN_ID"
+            --run-attempt "$RUN_ATTEMPT"
+            --failure-stage "$failure_stage"
+            --reason "RT03 hosted workflow failed at stage=$failure_stage before complete runtime evidence"
+            --only-if-missing
+          )
+          if [[ -f "$RUNNER_TEMP/rt03-preflight.log" && ! -L "$RUNNER_TEMP/rt03-preflight.log" ]]; then
+            args+=(--preflight-log "$RUNNER_TEMP/rt03-preflight.log")
+          fi
+          python3 tests/agent-runtime-e2e/hosted_rt03.py "${args[@]}"
+
       - name: Verify zero residual RT03 containers, volumes, and networks
-        if: always()
+        if: always() && steps.rt03_run.outcome != 'skipped'
         env:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
@@ -169,7 +225,8 @@ jobs:
           set -euo pipefail
           python3 tests/agent-runtime-e2e/hosted_rt03.py verify-clean \
             --run-id "$RUN_ID" \
-            --run-attempt "$RUN_ATTEMPT"
+            --run-attempt "$RUN_ATTEMPT" \
+            --export-dir "$RUNNER_TEMP/rt03-export"
           df -h
 
       - name: Upload bounded non-secret RT03 operational evidence

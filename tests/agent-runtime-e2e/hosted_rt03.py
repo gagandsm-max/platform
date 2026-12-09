@@ -896,6 +896,11 @@ def export_non_secret_evidence(
     owner_evidence: Path | None = None,
     run_dir: Path | None = None,
     observer_dir: Path | None = None,
+    preflight_log: Path | None = None,
+    preflight_failure: bool = False,
+    preflight_failure_stage: str | None = None,
+    preflight_failure_reason: str | None = None,
+    residuals_checked: bool = True,
     max_file_bytes: int = MAX_EVIDENCE_FILE_BYTES,
     max_bundle_bytes: int = MAX_EVIDENCE_BUNDLE_BYTES,
     receipt_reserve_bytes: int = RECEIPT_RESERVE_BYTES,
@@ -1018,6 +1023,9 @@ def export_non_secret_evidence(
                     continue
                 try_export(p, run_dir, Path("e2e-run/evidence") / rel_ev, mandatory=False)
 
+    if preflight_log is not None and (preflight_log.exists() or preflight_log.is_symlink()):
+        try_export(preflight_log, preflight_log.parent, Path("preflight/preflight-failure.log"), mandatory=False)
+
     # RT03-MASTER-01: Explicit owner cleanup & lease-release verification; preflight refusal separated cleanly.
     admitted = bool(budget.get("admitted"))
     owner_cleanup_verified: bool | None
@@ -1029,13 +1037,17 @@ def export_non_secret_evidence(
         owner_cleanup_verified = None
         owner_release_verified = None
         observer_cleanup_verified = None
-        preflight_residuals_absent = not residuals
+        preflight_residuals_absent = (not residuals) if residuals_checked else None
         cleanup_verified = False
         mandatory_evidence_ok = (
             len(excluded_mandatory_due_to_budget) == 0 and len(rejected_unsafe_references) == 0
         )
-        effective_rc = rc if (not residuals and mandatory_evidence_ok) else (rc or 1)
-        disposition = "REFUSED_PREFLIGHT" if (not residuals and mandatory_evidence_ok) else "FAIL"
+        if preflight_failure:
+            effective_rc = rc if rc != 0 else 1
+            disposition = "FAIL"
+        else:
+            effective_rc = rc if (not residuals and mandatory_evidence_ok) else (rc or 1)
+            disposition = "REFUSED_PREFLIGHT" if (not residuals and mandatory_evidence_ok) else "FAIL"
     else:
         preflight_residuals_absent = None
         owner_cleanup_verified = False
@@ -1121,10 +1133,12 @@ def export_non_secret_evidence(
             "project": project,
             "execution_admitted": admitted,
             "preflight_refused": not admitted,
+            "preflight_failure": preflight_failure,
             "preflight_residuals_absent": preflight_residuals_absent,
+            "residuals_checked": residuals_checked,
             "disposition": disposition,
             "exit_code": effective_rc,
-            "workload_exit_code": rc,
+            "workload_exit_code": rc if admitted else None,
             "budget": budget,
             "residuals_count": len(residuals_sanitized),
             "residuals": _slice(residuals_sanitized),
@@ -1150,6 +1164,10 @@ def export_non_secret_evidence(
             "exported_files_count": len(exported),
             "exported_files": _slice(exported),
         }
+        if preflight_failure_stage:
+            doc["preflight_failure_stage"] = _redact_text_inline(preflight_failure_stage)[:80]
+        if preflight_failure_reason:
+            doc["preflight_failure_reason"] = _redact_text_inline(preflight_failure_reason)[:240]
         if include_excluded_classes:
             doc["excluded_classes"] = [
                 "pki/", "agent-certs/", "*.key", "*.pem", "*.p12", "*.jks", ".env", "raw container-state env"
@@ -1183,6 +1201,9 @@ def export_non_secret_evidence(
             "source_sha": source_sha,
             "run_id": run_id,
             "project": project,
+            "execution_admitted": admitted,
+            "preflight_refused": not admitted,
+            "preflight_failure": preflight_failure,
             "disposition": disposition,
             "exit_code": effective_rc,
             "cleanup_verified": cleanup_verified,
@@ -1323,6 +1344,113 @@ def build_runtime_owner_requests(
     return "\n".join(lines) + "\n"
 
 
+def emit_preflight_failure_receipt(
+    export_dir: Path,
+    *,
+    source_sha: str,
+    run_id: str,
+    run_attempt: str = "1",
+    failure_stage: str = "offline_preflight",
+    reason: str = "Offline preflight failed before runtime admission",
+    preflight_log: Path | None = None,
+    only_if_missing: bool = False,
+    work_cutoff_epoch: int | None = None,
+    job_deadline_epoch: int | None = None,
+    now_epoch: float | None = None,
+    check_residuals: bool = False,
+    max_file_bytes: int = MAX_EVIDENCE_FILE_BYTES,
+    max_bundle_bytes: int = MAX_EVIDENCE_BUNDLE_BYTES,
+    receipt_reserve_bytes: int = RECEIPT_RESERVE_BYTES,
+    runner=subprocess.run,
+) -> Path:
+    """Emit a bounded non-secret failure receipt when execution fails before runtime admission."""
+    existing_receipt = export_dir / "qualification-receipt.json"
+    if only_if_missing and existing_receipt.exists() and not existing_receipt.is_symlink() and existing_receipt.is_file():
+        try:
+            existing_obj = json.loads(existing_receipt.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            existing_obj = None
+        if isinstance(existing_obj, dict) and existing_obj.get("disposition") and existing_obj.get("run_id"):
+            return existing_receipt
+
+    work_cutoff = _env_int("PLATFORM_CI_WORK_CUTOFF_EPOCH") if work_cutoff_epoch is None else work_cutoff_epoch
+    job_deadline = _env_int("PLATFORM_CI_JOB_DEADLINE_EPOCH") if job_deadline_epoch is None else job_deadline_epoch
+    budget = compute_remaining_budgets(work_cutoff, job_deadline, now_epoch=now_epoch)
+    budget["admitted"] = False
+    budget["reason"] = _redact_text_inline(reason)[:240]
+
+    project = make_project_name(run_id, run_attempt)
+    residuals = check_project_residuals(project, runner=runner) if check_residuals else []
+    receipt_path = export_non_secret_evidence(
+        export_dir,
+        source_sha=source_sha,
+        run_id=run_id,
+        run_attempt=run_attempt,
+        project=project,
+        rc=1,
+        residuals=residuals,
+        budget=budget,
+        preflight_log=preflight_log,
+        preflight_failure=True,
+        preflight_failure_stage=failure_stage,
+        preflight_failure_reason=reason,
+        residuals_checked=check_residuals,
+        max_file_bytes=max_file_bytes,
+        max_bundle_bytes=max_bundle_bytes,
+        receipt_reserve_bytes=receipt_reserve_bytes,
+    )
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    msg = (
+        f"## RT03 Hosted Qualification Failed Pre-Admission (`{project}`)\n"
+        f"- Stage: `{_redact_text_inline(failure_stage)[:80]}`\n"
+        f"- Reason: `{_redact_text_inline(reason)[:240]}`\n"
+        "- Cleanup: `NOT_APPLICABLE (execution_admitted=false, cleanup_verified=false)`\n"
+    )
+    if step_summary:
+        with Path(step_summary).open("a", encoding="utf-8") as fh:
+            fh.write(msg)
+    return receipt_path
+
+
+def verify_clean(
+    run_id: str,
+    run_attempt: str = "1",
+    *,
+    export_dir: Path | None = None,
+    runner=subprocess.run,
+) -> int:
+    """Verify cleanup only when runtime execution was actually admitted."""
+    project = make_project_name(run_id, run_attempt)
+    if export_dir is not None:
+        receipt_path = export_dir / "qualification-receipt.json"
+        if receipt_path.is_symlink():
+            print(f"::error::Refusing unsafe symlink qualification receipt: {receipt_path}", file=sys.stderr)
+            return 1
+        if receipt_path.is_file():
+            try:
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"::error::Failed to parse qualification receipt {receipt_path}: {exc}", file=sys.stderr)
+                return 1
+            if not isinstance(receipt, dict) or receipt.get("execution_admitted") is not True:
+                admitted_val = receipt.get("execution_admitted") if isinstance(receipt, dict) else None
+                cleanup_val = receipt.get("cleanup_verified") if isinstance(receipt, dict) else None
+                print(
+                    f"[NOT_ADMITTED] Workload for {project} was not admitted "
+                    f"(execution_admitted={admitted_val}, cleanup_verified={cleanup_val}); "
+                    "workload cleanup verification skipped."
+                )
+                return 0
+
+    residuals = check_project_residuals(project, runner=runner)
+    if residuals:
+        for item in residuals:
+            print(f"::error::Residual RT03 resource detected: {item}", file=sys.stderr)
+        return 1
+    print(f"[OK] Zero residual Docker & helper resources for {project}")
+    return 0
+
+
 def run_hosted_rt03(
     repo_root: Path,
     work_dir: Path,
@@ -1365,15 +1493,33 @@ def run_hosted_rt03(
             print(msg, file=sys.stderr)
         return 75
 
-    prepared = prepare_campaign(
-        repo_root,
-        work_dir,
-        run_id=run_id,
-        run_attempt=run_attempt,
-        command_timeout=int(budget["command_timeout"]),
-        session_timeout=int(budget["session_timeout"]),
-        cleanup_timeout=int(budget["cleanup_timeout"]),
-    )
+    try:
+        prepared = prepare_campaign(
+            repo_root,
+            work_dir,
+            run_id=run_id,
+            run_attempt=run_attempt,
+            command_timeout=int(budget["command_timeout"]),
+            session_timeout=int(budget["session_timeout"]),
+            cleanup_timeout=int(budget["cleanup_timeout"]),
+        )
+    except Exception as exc:
+        if export_dir is not None:
+            emit_preflight_failure_receipt(
+                export_dir,
+                source_sha=source_sha,
+                run_id=run_id,
+                run_attempt=run_attempt,
+                failure_stage="prepare_campaign",
+                reason=f"{type(exc).__name__}: {exc}",
+                work_cutoff_epoch=work_cutoff,
+                job_deadline_epoch=job_deadline,
+                now_epoch=now_epoch,
+                check_residuals=False,
+                runner=runner,
+            )
+        print(f"::error::RT03 campaign preparation failed pre-admission: {exc}", file=sys.stderr)
+        return 1
     campaign_path = prepared["campaign_path"]
     campaign = prepared["campaign"]
     owner_evidence = prepared["owner_evidence"]
@@ -1476,6 +1622,18 @@ def main() -> int:
     p_clean = sub.add_parser("verify-clean")
     p_clean.add_argument("--run-id", required=True)
     p_clean.add_argument("--run-attempt", default="1")
+    p_clean.add_argument("--export-dir", type=Path, default=None)
+
+    p_pre = sub.add_parser("preflight-failure")
+    p_pre.add_argument("--export-dir", type=Path, required=True)
+    p_pre.add_argument("--source-sha", default="")
+    p_pre.add_argument("--run-id", required=True)
+    p_pre.add_argument("--run-attempt", default="1")
+    p_pre.add_argument("--failure-stage", default="offline_preflight")
+    p_pre.add_argument("--reason", default="Offline preflight failed before runtime admission")
+    p_pre.add_argument("--preflight-log", type=Path, default=None)
+    p_pre.add_argument("--only-if-missing", action="store_true")
+    p_pre.add_argument("--check-residuals", action="store_true")
 
     args = parser.parse_args()
     if args.cmd == "run":
@@ -1501,14 +1659,20 @@ def main() -> int:
             work_cutoff_epoch=work_cutoff,
         )
         return 0
-    project = make_project_name(args.run_id, args.run_attempt)
-    residuals = check_project_residuals(project)
-    if residuals:
-        for item in residuals:
-            print(f"::error::Residual RT03 resource detected: {item}", file=sys.stderr)
-        return 1
-    print(f"[OK] Zero residual Docker & helper resources for {project}")
-    return 0
+    if args.cmd == "preflight-failure":
+        emit_preflight_failure_receipt(
+            args.export_dir,
+            source_sha=args.source_sha,
+            run_id=args.run_id,
+            run_attempt=args.run_attempt,
+            failure_stage=args.failure_stage,
+            reason=args.reason,
+            preflight_log=args.preflight_log,
+            only_if_missing=args.only_if_missing,
+            check_residuals=args.check_residuals,
+        )
+        return 0
+    return verify_clean(args.run_id, args.run_attempt, export_dir=args.export_dir)
 
 
 if __name__ == "__main__":
