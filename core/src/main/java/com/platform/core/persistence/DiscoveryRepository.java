@@ -265,7 +265,7 @@ public class DiscoveryRepository {
                      LIMIT 1
                 )
                 UPDATE platform.discovery_request r
-                   SET status='RUNNING', started_at=:startedAt, lease_expires_at=LEAST(:expiresAt,:startedAt + (r.timeout_ms::bigint*(r.max_retries+1)*GREATEST((SELECT count(*) FROM platform.discovery_target t WHERE t.tenant_id=r.tenant_id AND t.request_id=r.request_id),1)*GREATEST(jsonb_array_length(r.requested_methods),1)+30000)*interval '1 millisecond'), assignment_version=r.assignment_version+CASE WHEN r.status='RUNNING' THEN 1 ELSE 0 END
+                   SET status='RUNNING', started_at=:startedAt, lease_expires_at=LEAST(:expiresAt,CAST(:startedAt AS timestamptz) + (r.timeout_ms::bigint*(r.max_retries+1)*GREATEST((SELECT count(*) FROM platform.discovery_target t WHERE t.tenant_id=r.tenant_id AND t.request_id=r.request_id),1)*GREATEST(jsonb_array_length(r.requested_methods),1)+30000)*interval '1 millisecond'), assignment_version=r.assignment_version+CASE WHEN r.status='RUNNING' THEN 1 ELSE 0 END
                   FROM candidate c
                  WHERE r.request_id=c.request_id
                 RETURNING r.*
