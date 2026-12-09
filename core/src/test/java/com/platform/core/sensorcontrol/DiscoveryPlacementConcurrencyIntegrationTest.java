@@ -117,7 +117,7 @@ class DiscoveryPlacementConcurrencyIntegrationTest {
     }
 
     private void registerCredentialDependencies(AnnotationConfigApplicationContext context) {
-        context.registerBean(ObjectMapper.class, ObjectMapper::new);
+        context.registerBean(ObjectMapper.class, () -> new ObjectMapper());
         context.registerBean(CredentialProfileRepository.class,
                 () -> new CredentialProfileRepository(named, context.getBean(ObjectMapper.class)));
         // ICMP-only fixtures need no secret key; actual credential use remains fail-closed.
