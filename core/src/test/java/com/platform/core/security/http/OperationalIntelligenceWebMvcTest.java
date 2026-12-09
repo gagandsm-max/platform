@@ -442,6 +442,44 @@ class OperationalIntelligenceWebMvcTest {
                         .content("{\"reason\":\"stale retry\"}"))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.code").value("STALE_VERSION"));
+
+        // R2: prior pinned event snapshots nested in bundle.incidentEvents are stripped for caller without RCA_VIEW
+        com.platform.core.domain.incident.IncidentEvent rawPriorPin = new com.platform.core.domain.incident.IncidentEvent(
+                UUID.randomUUID(), TENANT_A, INC_1, 1L, IncidentFlightRecorderService.EVENT_PINNED,
+                "admin", "Pinned", Map.of(
+                        "evidenceWindowId", UUID.randomUUID().toString(),
+                        "manifestHash", "def",
+                        "snapshot", Map.of("latestRcaRevision", Map.of("outcome", "CONCLUDED"))
+                ), NOW);
+        IncidentFlightRecorderBundle bundleWithNestedSnapshot = new IncidentFlightRecorderBundle(
+                UUID.randomUUID(), TENANT_A, INC_1, "ON_DEMAND", SUBJECT_ADMIN.toString(),
+                NOW.minusSeconds(900), NOW.plusSeconds(900), "COMPLETE", 100, List.of(),
+                inc, List.of(rawPriorPin), List.of(), List.of(), List.of(), List.of(),
+                Map.of(), Map.of(), List.of(), null, List.of(), List.of(), List.of(), NOW);
+        when(flightRecorderService.captureIncidentWindow(
+                eq(TENANT_A), eq(INC_1), eq("ON_DEMAND"), eq(SUBJECT_INC_READ_ONLY.toString())))
+                .thenReturn(bundleWithNestedSnapshot);
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/flight-recorder")
+                        .header("Authorization", "Bearer " + signedJwt("incidents-read-only")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.bundle.incidentEvents[0].detail.snapshot").doesNotExist())
+                .andExpect(jsonPath("$.bundle.incidentEvents[0].detail.manifestHash").value("def"));
+
+        // R5: inner 501-event incident history triggers PARTIAL + incident_events_truncated
+        when(incidentRepository.listByTenant(eq(TENANT_A), any(), any(), any(), eq(com.platform.core.api.PageResult.MAX_LIMIT), eq(0L)))
+                .thenReturn(List.of(inc));
+        List<com.platform.core.domain.incident.IncidentEvent> over500Events = new java.util.ArrayList<>();
+        for (int i = 0; i < 501; i++) {
+            over500Events.add(new com.platform.core.domain.incident.IncidentEvent(
+                    UUID.randomUUID(), TENANT_A, INC_1, i + 1L, "NOTE", "admin", "e" + i, Map.of(), NOW));
+        }
+        when(incidentRepository.listEventsBounded(TENANT_A, INC_1, 501)).thenReturn(over500Events);
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/operational-intelligence/value-summary")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.state").value("PARTIAL"))
+                .andExpect(jsonPath("$.truncated").value(true))
+                .andExpect(jsonPath("$.truncationReasons[0]").value("incident_events_truncated"));
     }
 
     private static String signedJwt(String subject) throws Exception {

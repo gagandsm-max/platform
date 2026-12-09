@@ -20,15 +20,20 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
@@ -62,11 +67,15 @@ class ServiceImpactServiceTest {
     @Test
     void oi601_neverMonitoredMissingStaleClosedOnlyAndCollectorOnlyKeepRestorationUnverified() {
         ServiceDefinition svc = new ServiceDefinition(SVC_ID, TENANT, "Core Auth", "CRITICAL", 2, 1L, NOW, NOW);
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of(svc));
-        when(topologyRepo.listServiceMembers(TENANT, SVC_ID)).thenReturn(List.of(
-                new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW),
-                new ServiceMember(SVC_ID, TENANT, M2, "REDUNDANT", 1, NOW)
-        ));
+        when(topologyRepo.listServicesForEntitiesBounded(
+                eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1)))
+                .thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembersBounded(
+                TENANT, SVC_ID, ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(List.of(
+                        new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW),
+                        new ServiceMember(SVC_ID, TENANT, M2, "REDUNDANT", 1, NOW)
+                ));
 
         // Case A: never-monitored (no alerts, no collector record, no telemetry snapshots)
         when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), any(Integer.class), anyLong()))
@@ -146,12 +155,16 @@ class ServiceImpactServiceTest {
     @Test
     void oi602_distinguishesPossibleFromProvenInsufficiencyWithMixedFaultAndUnknownMembers() {
         ServiceDefinition quorumTwo = new ServiceDefinition(SVC_ID, TENANT, "Edge Pool", "HIGH", 2, 1L, NOW, NOW);
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of(quorumTwo));
-        when(topologyRepo.listServiceMembers(TENANT, SVC_ID)).thenReturn(List.of(
-                new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW),
-                new ServiceMember(SVC_ID, TENANT, M2, "PRIMARY", 1, NOW),
-                new ServiceMember(SVC_ID, TENANT, M3, "REDUNDANT", 1, NOW)
-        ));
+        when(topologyRepo.listServicesForEntitiesBounded(
+                eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1)))
+                .thenReturn(List.of(quorumTwo));
+        when(topologyRepo.listServiceMembersBounded(
+                TENANT, SVC_ID, ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(List.of(
+                        new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW),
+                        new ServiceMember(SVC_ID, TENANT, M2, "PRIMARY", 1, NOW),
+                        new ServiceMember(SVC_ID, TENANT, M3, "REDUNDANT", 1, NOW)
+                ));
 
         // Scenario 1: [M1=VERIFIED_HEALTHY, M2=DOWN, M3=UNKNOWN] with minHealthy=2
         // healthy=1, unevaluated=1 -> maxPossibleHealthy=2 >= 2 (unknown M3 may satisfy quorum!)
@@ -220,9 +233,13 @@ class ServiceImpactServiceTest {
                 topologyRepo, alertRepo, collectorPort, telemetryPort, policyRepo,
                 300L, Clock.fixed(NOW, ZoneOffset.UTC));
         ServiceDefinition svc = new ServiceDefinition(SVC_ID, TENANT, "Edge Core", "CRITICAL", 1, 1L, NOW, NOW);
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of(svc));
-        when(topologyRepo.listServiceMembers(TENANT, SVC_ID)).thenReturn(List.of(
-                new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW)));
+        when(topologyRepo.listServicesForEntitiesBounded(
+                eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1)))
+                .thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembersBounded(
+                TENANT, SVC_ID, ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(List.of(
+                        new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW)));
         when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(), any(Integer.class), anyLong()))
                 .thenReturn(List.of());
         when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
@@ -276,6 +293,41 @@ class ServiceImpactServiceTest {
         assertEquals(1, verifiedRes.get("healthyMembers"));
         assertEquals("HEALTHY", verifiedRes.get("redundancyStatus"));
         assertEquals(Boolean.TRUE, verifiedRes.get("restorationVerified"));
+    }
+
+    @Test
+    void r4_truncatedMembersPreventFalseProvenInsufficiencyAndUseBoundedDbQueries() {
+        ServiceDefinition largeSvc = new ServiceDefinition(SVC_ID, TENANT, "Zeta Core", "CRITICAL", 2, 1L, NOW, NOW);
+        List<ServiceMember> overMembers = new ArrayList<>();
+        overMembers.add(new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW));
+        for (int i = 1; i <= ServiceImpactService.MAX_MEMBERS_PER_SERVICE; i++) {
+            overMembers.add(new ServiceMember(SVC_ID, TENANT, UUID.randomUUID(), "PRIMARY", 1, NOW));
+        }
+        when(topologyRepo.listServicesForEntitiesBounded(
+                eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1)))
+                .thenReturn(List.of(largeSvc));
+        when(topologyRepo.listServiceMembersBounded(
+                TENANT, SVC_ID, ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(overMembers);
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of());
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of(alert(M1, "DOWN", "NEW")));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of());
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of()));
+
+        ServiceImpactService.ServiceImpactAssessmentResult bounded =
+                service.assessImpactedServicesBounded(TENANT, Set.of(M1), null);
+        verify(topologyRepo, never()).listServices(any());
+        verify(topologyRepo, never()).listServiceMembers(any(), any());
+        assertTrue(bounded.membersTruncated());
+        Map<String, Object> row = bounded.impactedServices().get(0);
+        // Even if evaluated subset alone were faulted/unevaluated, excluded >200 members forbid proven insufficiency
+        assertEquals(Boolean.TRUE, row.get("membersTruncated"));
+        assertEquals(Boolean.FALSE, row.get("serviceInsufficiencyProven"));
+        assertEquals(Boolean.FALSE, row.get("restorationVerified"));
+        assertEquals("MONITORING_DEGRADED", row.get("semanticState"));
     }
 
     private static AlertCurrent alert(UUID entityId, String semantic, String lifecycle) {

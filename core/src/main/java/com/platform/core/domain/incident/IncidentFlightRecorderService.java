@@ -160,7 +160,9 @@ public class IncidentFlightRecorderService {
 
         List<IncidentEvent> rawIncEvents = incidentRepo.listEventsBounded(tenantId, incidentId, MAX_EVIDENCE_ITEMS + 1);
         boolean incEventsTruncated = rawIncEvents != null && rawIncEvents.size() > MAX_EVIDENCE_ITEMS;
-        List<IncidentEvent> incEvents = boundedSlice(rawIncEvents, MAX_EVIDENCE_ITEMS);
+        List<IncidentEvent> incEvents = boundedSlice(rawIncEvents, MAX_EVIDENCE_ITEMS).stream()
+                .map(IncidentFlightRecorderService::stripEmbeddedSnapshot)
+                .toList();
         if (incEventsTruncated) {
             missingSources.add("evidence_truncated:incident_events");
         }
@@ -231,8 +233,11 @@ public class IncidentFlightRecorderService {
             }
         }
 
-        List<Map<String, Object>> impactedServices = serviceImpactService.assessImpactedServices(tenantId, entitySet);
-        boolean servicesTruncated = impactedServices.stream().anyMatch(m ->
+        ServiceImpactService.ServiceImpactAssessmentResult impactResult =
+                serviceImpactService.assessImpactedServicesBounded(tenantId, entitySet, null);
+        List<Map<String, Object>> impactedServices = impactResult.impactedServices();
+        boolean servicesTruncated = impactResult.servicesTruncated() || impactResult.membersTruncated()
+                || impactedServices.stream().anyMatch(m ->
                 Boolean.TRUE.equals(m.get("servicesTruncated")) || Boolean.TRUE.equals(m.get("membersTruncated")));
         if (servicesTruncated) {
             missingSources.add("evidence_truncated:impacted_services");
@@ -418,10 +423,12 @@ public class IncidentFlightRecorderService {
         tenants.requireExists(tenantId);
         incidentRepo.findByTenantAndId(tenantId, incidentId)
                 .orElseThrow(() -> new DomainException("INCIDENT_NOT_FOUND", "Incident not found"));
-        List<IncidentEvent> pinnedEvents = incidentRepo.listPinnedEventsBounded(
-                tenantId, incidentId, MAX_PINNED_WINDOWS);
-        if (pinnedEvents != null) {
-            for (IncidentEvent ev : pinnedEvents) {
+        Optional<IncidentEvent> directHit = incidentRepo.findPinnedEventByWindowId(
+                tenantId, incidentId, evidenceWindowId);
+        List<IncidentEvent> candidates = directHit.map(List::of).orElseGet(() ->
+                incidentRepo.listPinnedEventsBounded(tenantId, incidentId, MAX_PINNED_WINDOWS));
+        if (candidates != null) {
+            for (IncidentEvent ev : candidates) {
                 Map<String, Object> detail = ev.detail();
                 if (detail == null || !EVENT_PINNED.equals(ev.type())) {
                     continue;
@@ -462,6 +469,17 @@ public class IncidentFlightRecorderService {
             }
         }
         throw new DomainException("RESOURCE_NOT_FOUND", "Pinned flight recorder window not found");
+    }
+
+    public static IncidentEvent stripEmbeddedSnapshot(IncidentEvent ev) {
+        if (ev == null || ev.detail() == null || !ev.detail().containsKey("snapshot")) {
+            return ev;
+        }
+        Map<String, Object> stripped = new LinkedHashMap<>(ev.detail());
+        stripped.remove("snapshot");
+        return new IncidentEvent(
+                ev.eventId(), ev.tenantId(), ev.incidentId(), ev.seq(),
+                ev.type(), ev.actor(), ev.reason(), Map.copyOf(stripped), ev.occurredAt());
     }
 
     public List<IncidentEvent> listPinnedWindows(UUID tenantId, UUID incidentId) {

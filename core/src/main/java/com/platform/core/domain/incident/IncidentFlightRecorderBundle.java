@@ -16,7 +16,7 @@ import java.util.UUID;
  * Missing optional telemetry/change/packet feeds degrade {@link #state()} to {@code PARTIAL}
  * with explicit {@link #missingSources()} rather than fabricating completeness.
  */
-public record IncidentFlightRecorderBundle @JsonCreator(mode = JsonCreator.Mode.PROPERTIES) (
+public record IncidentFlightRecorderBundle(
         UUID evidenceWindowId,
         UUID tenantId,
         UUID incidentId,
@@ -42,6 +42,9 @@ public record IncidentFlightRecorderBundle @JsonCreator(mode = JsonCreator.Mode.
         List<TimelineEntry> timeline,
         Instant capturedAt
 ) {
+    @JsonCreator(mode = JsonCreator.Mode.PROPERTIES)
+    public IncidentFlightRecorderBundle {
+    }
     public IncidentFlightRecorderBundle(
             UUID evidenceWindowId,
             UUID tenantId,

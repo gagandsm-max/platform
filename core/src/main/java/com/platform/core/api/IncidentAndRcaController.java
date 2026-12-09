@@ -364,14 +364,19 @@ public class IncidentAndRcaController {
                 || (bundle.rcaFeedback() != null && !bundle.rcaFeedback().isEmpty())
                 || (bundle.timeline() != null && bundle.timeline().stream()
                 .anyMatch(e -> "RCA_REVISION".equals(e.stream())));
-        if (!hasProtectedRca) {
+        List<IncidentEvent> safeEvents = bundle.incidentEvents() == null ? List.of() : bundle.incidentEvents().stream()
+                .map(IncidentFlightRecorderService::stripEmbeddedSnapshot)
+                .toList();
+        boolean hadEmbeddedSnapshots = bundle.incidentEvents() != null && bundle.incidentEvents().stream()
+                .anyMatch(e -> e != null && e.detail() != null && e.detail().containsKey("snapshot"));
+        if (!hasProtectedRca && !hadEmbeddedSnapshots) {
             return bundle;
         }
         List<IncidentFlightRecorderBundle.TimelineEntry> filteredTimeline = bundle.timeline().stream()
                 .filter(e -> !"RCA_REVISION".equals(e.stream()))
                 .toList();
         List<String> updatedMissing = new java.util.ArrayList<>(bundle.missingSources());
-        if (!updatedMissing.contains("rca:REDACTED_REQUIRES_RCA_VIEW")) {
+        if (hasProtectedRca && !updatedMissing.contains("rca:REDACTED_REQUIRES_RCA_VIEW")) {
             updatedMissing.add("rca:REDACTED_REQUIRES_RCA_VIEW");
         }
         return new IncidentFlightRecorderBundle(
@@ -386,7 +391,7 @@ public class IncidentAndRcaController {
                 bundle.completenessScore(),
                 List.copyOf(updatedMissing),
                 bundle.incident(),
-                bundle.incidentEvents(),
+                safeEvents,
                 bundle.linkedAlerts(),
                 bundle.alertLifecycleEvents(),
                 bundle.freshTopologyEdges(),

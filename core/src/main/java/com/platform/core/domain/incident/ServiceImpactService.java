@@ -141,16 +141,24 @@ public class ServiceImpactService {
     ) {
     }
 
+    public record ServiceImpactAssessmentResult(
+            List<Map<String, Object>> impactedServices,
+            boolean servicesTruncated,
+            boolean membersTruncated
+    ) {
+    }
+
     public PrefetchedServiceImpactEvidence prefetchImpactEvidence(UUID tenantId, Instant asOf) {
         Instant now = asOf == null ? Instant.now(clock) : asOf;
-        List<ServiceDefinition> services = topologyRepo.listServices(tenantId);
+        List<ServiceDefinition> services = topologyRepo.listServicesBounded(tenantId, MAX_IMPACTED_SERVICES + 1);
         if (services == null || services.isEmpty()) {
             return new PrefetchedServiceImpactEvidence(Set.of(), Map.of(), new TelemetryEvidenceBatch(true, Map.of()));
         }
         Set<UUID> memberIds = new LinkedHashSet<>();
         int svcCount = Math.min(MAX_IMPACTED_SERVICES, services.size());
         for (int i = 0; i < svcCount; i++) {
-            List<ServiceMember> rawMembers = topologyRepo.listServiceMembers(tenantId, services.get(i).serviceId());
+            List<ServiceMember> rawMembers = topologyRepo.listServiceMembersBounded(
+                    tenantId, services.get(i).serviceId(), MAX_MEMBERS_PER_SERVICE + 1);
             if (rawMembers == null) {
                 continue;
             }
@@ -181,27 +189,37 @@ public class ServiceImpactService {
             Set<UUID> affectedEntities,
             @Nullable PrefetchedServiceImpactEvidence prefetched
     ) {
+        return assessImpactedServicesBounded(tenantId, affectedEntities, prefetched).impactedServices();
+    }
+
+    public ServiceImpactAssessmentResult assessImpactedServicesBounded(
+            UUID tenantId,
+            Set<UUID> affectedEntities,
+            @Nullable PrefetchedServiceImpactEvidence prefetched
+    ) {
         if (affectedEntities == null || affectedEntities.isEmpty()) {
-            return List.of();
+            return new ServiceImpactAssessmentResult(List.of(), false, false);
         }
         Instant now = Instant.now(clock);
-        List<ServiceDefinition> services = topologyRepo.listServices(tenantId);
+        List<ServiceDefinition> services = topologyRepo.listServicesForEntitiesBounded(
+                tenantId, affectedEntities, MAX_IMPACTED_SERVICES + 1);
         List<Map<String, Object>> impacts = new ArrayList<>();
         boolean servicesTruncated = services != null && services.size() > MAX_IMPACTED_SERVICES;
+        boolean anyMembersTruncated = false;
         int svcLimit = services == null ? 0 : Math.min(MAX_IMPACTED_SERVICES, services.size());
 
         for (int sIdx = 0; sIdx < svcLimit; sIdx++) {
             ServiceDefinition svc = services.get(sIdx);
-            List<ServiceMember> rawMembers = topologyRepo.listServiceMembers(tenantId, svc.serviceId());
+            List<ServiceMember> rawMembers = topologyRepo.listServiceMembersBounded(
+                    tenantId, svc.serviceId(), MAX_MEMBERS_PER_SERVICE + 1);
             if (rawMembers == null || rawMembers.isEmpty()) {
                 continue;
             }
             boolean membersTruncated = rawMembers.size() > MAX_MEMBERS_PER_SERVICE;
-            List<ServiceMember> members = membersTruncated ? rawMembers.subList(0, MAX_MEMBERS_PER_SERVICE) : rawMembers;
-            boolean touchesService = rawMembers.stream().anyMatch(m -> affectedEntities.contains(m.entityId()));
-            if (!touchesService) {
-                continue;
+            if (membersTruncated) {
+                anyMembersTruncated = true;
             }
+            List<ServiceMember> members = membersTruncated ? rawMembers.subList(0, MAX_MEMBERS_PER_SERVICE) : rawMembers;
 
             List<UUID> memberIds = members.stream().map(ServiceMember::entityId).distinct().toList();
             Map<UUID, CollectorHealthAssessment> memberCollectors = Map.of();
@@ -332,7 +350,7 @@ public class ServiceImpactService {
 
             int maxPossibleHealthy = healthyCount + unevaluatedCount;
             boolean hasProvenFault = impactedPrimaryCount > 0 || impactedRedundantCount > 0;
-            boolean insufficiencyProven = maxPossibleHealthy < svc.minHealthyMembers();
+            boolean insufficiencyProven = !membersTruncated && maxPossibleHealthy < svc.minHealthyMembers();
             boolean insufficiencyPossible = healthyCount < svc.minHealthyMembers() && !insufficiencyProven;
             boolean hasRedundantMembers = members.stream().anyMatch(m -> "REDUNDANT".equals(m.role()));
 
@@ -354,7 +372,7 @@ public class ServiceImpactService {
                         : "MONITORING_DEGRADED";
                 serviceSemanticState = "MONITORING_DEGRADED";
             } else if (hasProvenFault) {
-                if (hasRedundantMembers && impactedRedundantCount == 0 && unevaluatedCount == 0) {
+                if (hasRedundantMembers && impactedRedundantCount == 0 && unevaluatedCount == 0 && !membersTruncated) {
                     redundancyStatus = "COMPONENT_FAILURE_REDUNDANCY_HEALTHY";
                 } else if (hasRedundantMembers && impactedRedundantCount == 0) {
                     redundancyStatus = "COMPONENT_FAILURE_REDUNDANCY_UNVERIFIED";
@@ -362,7 +380,7 @@ public class ServiceImpactService {
                     redundancyStatus = "COMPONENT_FAILURE_REDUNDANCY_DEGRADED";
                 }
                 serviceSemanticState = "REDUNDANCY_LOST";
-            } else if (unevaluatedCount > 0) {
+            } else if (unevaluatedCount > 0 || membersTruncated) {
                 redundancyStatus = "MONITORING_DEGRADED_REDUNDANCY_UNVERIFIED";
                 serviceSemanticState = "MONITORING_DEGRADED";
             } else {
@@ -386,7 +404,7 @@ public class ServiceImpactService {
             item.put("impactedMembers", impactedPrimaryCount + impactedRedundantCount);
             item.put("unevaluatedMembers", unevaluatedCount);
             item.put("requiredMinHealthy", svc.minHealthyMembers());
-            item.put("maxPossibleHealthyMembers", maxPossibleHealthy);
+            item.put("maxPossibleHealthyMembers", membersTruncated ? null : maxPossibleHealthy);
             item.put("componentFaultsPresent", hasProvenFault);
             item.put("serviceInsufficiencyProven", insufficiencyProven);
             item.put("serviceInsufficiencyPossible", insufficiencyPossible);
@@ -397,7 +415,7 @@ public class ServiceImpactService {
             item.put("unevaluatedEntityIds", List.copyOf(unevaluatedEntityIds));
             impacts.add(item);
         }
-        return impacts;
+        return new ServiceImpactAssessmentResult(impacts, servicesTruncated, anyMembersTruncated);
     }
 
     private static Map<UUID, CollectorHealthAssessment> safeCollectorMap(Map<UUID, CollectorHealthAssessment> raw) {

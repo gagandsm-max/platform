@@ -167,8 +167,12 @@ class IncidentCorrelationAndRcaServiceTest {
                         STANDBY_ROUTER, new EntityTelemetrySnapshot(
                                 STANDBY_ROUTER, 2, NOW.minusSeconds(15), 1, "s1", "snmp",
                                 Map.of("cpu", 12.0), Map.of("cpu", 1)))));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of(svc));
-        when(topologyRepo.listServiceMembers(TENANT, SERVICE_ID)).thenReturn(members);
+        when(topologyRepo.listServicesForEntitiesBounded(
+                eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1)))
+                .thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembersBounded(
+                TENANT, SERVICE_ID, ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(members);
         when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(UPSTREAM_ROUTER), any(), any(), any(), any(Integer.class), anyLong()))
                 .thenReturn(List.of(rootAlert));
         when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(STANDBY_ROUTER), any(), any(), any(), any(Integer.class), anyLong()))
@@ -201,7 +205,7 @@ class IncidentCorrelationAndRcaServiceTest {
         when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
                 UPSTREAM_ROUTER, new CollectorHealthAssessment("OFFLINE", "SENSOR_WATERMARK_STALE", "s1", NOW.minusSeconds(900))
         ));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, incId)).thenReturn(Optional.empty());
         when(incidentRepo.updateIncidentStateWithVersionCheck(eq(TENANT), eq(incId), any(), any(), any(), any(), any(), any(), eq(1L), any()))
                 .thenReturn(1);
@@ -237,7 +241,7 @@ class IncidentCorrelationAndRcaServiceTest {
         when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
                 UPSTREAM_ROUTER, new CollectorHealthAssessment("DEGRADED", "WATERMARK_LAGGING", "s1", NOW.minusSeconds(120))
         ));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, incId)).thenReturn(Optional.empty());
         when(incidentRepo.updateIncidentStateWithVersionCheck(eq(TENANT), eq(incId), any(), any(), any(), any(), any(), any(), eq(1L), any()))
                 .thenReturn(1);
@@ -268,7 +272,7 @@ class IncidentCorrelationAndRcaServiceTest {
         when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
                 UPSTREAM_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
         ));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(incidentRepo.listByTenant(eq(TENANT), eq(null), eq(null), eq(null), eq(50), eq(0L)))
                 .thenReturn(List.of(inc, hist));
         when(incidentRepo.listLinkedAlertIds(TENANT, histId)).thenReturn(List.of());
@@ -288,11 +292,15 @@ class IncidentCorrelationAndRcaServiceTest {
 
         // ServiceImpactService separates MONITORING_DEGRADED member from HEALTHY and marks restorationVerified=false
         ServiceDefinition svc = new ServiceDefinition(SERVICE_ID, TENANT, "Payments WAN", "CRITICAL", 2, 1L, NOW, NOW);
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of(svc));
-        when(topologyRepo.listServiceMembers(TENANT, SERVICE_ID)).thenReturn(List.of(
-                new ServiceMember(SERVICE_ID, TENANT, UPSTREAM_ROUTER, "PRIMARY", 1, NOW),
-                new ServiceMember(SERVICE_ID, TENANT, STANDBY_ROUTER, "REDUNDANT", 1, NOW)
-        ));
+        when(topologyRepo.listServicesForEntitiesBounded(
+                eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1)))
+                .thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembersBounded(
+                TENANT, SERVICE_ID, ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(List.of(
+                        new ServiceMember(SERVICE_ID, TENANT, UPSTREAM_ROUTER, "PRIMARY", 1, NOW),
+                        new ServiceMember(SERVICE_ID, TENANT, STANDBY_ROUTER, "REDUNDANT", 1, NOW)
+                ));
         AlertCurrent monDegraded = alert(ALERT_DOWN, STANDBY_ROUTER, "MONITORING_DEGRADED", "WARNING", "LOW", "NEW", incId);
         when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(UPSTREAM_ROUTER), any(), any(), any(), any(Integer.class), anyLong()))
                 .thenReturn(List.of());
@@ -384,7 +392,7 @@ class IncidentCorrelationAndRcaServiceTest {
                                 STANDBY_ROUTER, 2, NOW.minusSeconds(15), 1, "s1", "snmp",
                                 Map.of("cpu", 12.0), Map.of("cpu", 1)))));
         when(changePort.findRelevantChanges(eq(TENANT), any(), any(), any(), eq(25))).thenReturn(List.of(ch));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(incidentRepo.listByTenant(eq(TENANT), eq(null), eq(null), eq(null), eq(50), eq(0L)))
                 .thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, invIncId)).thenReturn(Optional.empty());
@@ -421,7 +429,7 @@ class IncidentCorrelationAndRcaServiceTest {
                 DOWNSTREAM_SW, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
         ));
         when(changePort.findRelevantChanges(eq(TENANT), any(), any(), any(), eq(25))).thenReturn(List.of());
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(incidentRepo.listByTenant(eq(TENANT), eq(null), eq(null), eq(null), eq(50), eq(0L)))
                 .thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, biIncId)).thenReturn(Optional.empty());
@@ -453,7 +461,7 @@ class IncidentCorrelationAndRcaServiceTest {
                 UPSTREAM_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
         ));
         when(changePort.findRelevantChanges(eq(TENANT), any(), any(), any(), eq(25))).thenReturn(List.of(sparseChange));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(incidentRepo.listByTenant(eq(TENANT), eq(null), eq(null), eq(null), eq(50), eq(0L)))
                 .thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, nullChIncId)).thenReturn(Optional.empty());

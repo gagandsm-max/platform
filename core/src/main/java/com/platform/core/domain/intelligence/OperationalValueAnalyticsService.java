@@ -94,8 +94,7 @@ public class OperationalValueAnalyticsService {
         List<Incident> safeIncidents = rawIncidents.stream()
                 .filter(inc -> overlapsWindow(
                         inc.openedAt(),
-                        inc.closedAt() != null ? inc.closedAt()
-                                : (inc.resolvedAt() != null ? inc.resolvedAt() : inc.openedAt()),
+                        inc.closedAt() != null ? inc.closedAt() : inc.resolvedAt(),
                         from, to))
                 .toList();
 

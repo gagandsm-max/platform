@@ -259,7 +259,9 @@ public class IncidentCorrelationService {
     public List<IncidentEvent> listEvents(UUID tenantId, UUID incidentId) {
         tenants.requireExists(tenantId);
         get(tenantId, incidentId);
-        return incidentRepo.listEvents(tenantId, incidentId);
+        return incidentRepo.listEvents(tenantId, incidentId).stream()
+                .map(IncidentFlightRecorderService::stripEmbeddedSnapshot)
+                .toList();
     }
 
     @Transactional

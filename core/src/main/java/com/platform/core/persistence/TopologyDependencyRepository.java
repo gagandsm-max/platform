@@ -196,6 +196,44 @@ public class TopologyDependencyRepository {
                 Map.of("tenantId", tenantId), SVC_MAPPER);
     }
 
+    public List<ServiceDefinition> listServicesBounded(UUID tenantId, int limit) {
+        return jdbc.query("""
+                SELECT * FROM platform.service_definition
+                 WHERE tenant_id = :tenantId
+                 ORDER BY name ASC
+                 LIMIT :limit
+                """,
+                Map.of("tenantId", tenantId, "limit", Math.max(1, limit)), SVC_MAPPER);
+    }
+
+    public List<ServiceDefinition> listServicesForEntitiesBounded(
+            UUID tenantId,
+            Collection<UUID> entityIds,
+            int limit
+    ) {
+        if (entityIds == null || entityIds.isEmpty()) {
+            return List.of();
+        }
+        return jdbc.query("""
+                SELECT s.*
+                  FROM platform.service_definition s
+                 WHERE s.tenant_id = :tenantId
+                   AND EXISTS (
+                       SELECT 1 FROM platform.service_member m
+                        WHERE m.tenant_id = s.tenant_id
+                          AND m.service_id = s.service_id
+                          AND m.entity_id IN (:entityIds)
+                   )
+                 ORDER BY s.name ASC
+                 LIMIT :limit
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("entityIds", entityIds)
+                        .addValue("limit", Math.max(1, limit)),
+                SVC_MAPPER);
+    }
+
     public Optional<ServiceDefinition> findService(UUID tenantId, UUID serviceId) {
         return jdbc.query("""
                 SELECT * FROM platform.service_definition
@@ -211,5 +249,15 @@ public class TopologyDependencyRepository {
                  ORDER BY entity_id ASC
                 """,
                 Map.of("tenantId", tenantId, "serviceId", serviceId), MEMBER_MAPPER);
+    }
+
+    public List<ServiceMember> listServiceMembersBounded(UUID tenantId, UUID serviceId, int limit) {
+        return jdbc.query("""
+                SELECT * FROM platform.service_member
+                 WHERE tenant_id = :tenantId AND service_id = :serviceId
+                 ORDER BY entity_id ASC
+                 LIMIT :limit
+                """,
+                Map.of("tenantId", tenantId, "serviceId", serviceId, "limit", Math.max(1, limit)), MEMBER_MAPPER);
     }
 }

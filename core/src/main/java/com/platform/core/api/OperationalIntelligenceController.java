@@ -145,9 +145,19 @@ public class OperationalIntelligenceController {
                 truncationReasons.add("incident_events_truncated");
             }
             int cap = Math.min(50, incidents.size());
+            boolean innerIncEventsTruncated = false;
             for (int i = 0; i < cap; i++) {
                 UUID incId = incidents.get(i).incidentId();
-                incEvents.put(incId, incidentRepo.listEventsBounded(tenantId, incId, 500));
+                List<IncidentEvent> rawEvs = incidentRepo.listEventsBounded(tenantId, incId, 501);
+                if (rawEvs != null && rawEvs.size() > 500) {
+                    innerIncEventsTruncated = true;
+                    incEvents.put(incId, rawEvs.subList(0, 500));
+                } else {
+                    incEvents.put(incId, rawEvs == null ? List.of() : rawEvs);
+                }
+            }
+            if (innerIncEventsTruncated && !truncationReasons.contains("incident_events_truncated")) {
+                truncationReasons.add("incident_events_truncated");
             }
         }
         List<RcaInvestigation> rawInvestigations = rcaRepo == null
@@ -166,10 +176,30 @@ public class OperationalIntelligenceController {
                 truncationReasons.add("rca_histories_truncated");
             }
             int cap = Math.min(50, investigations.size());
+            boolean revsTruncated = false;
+            boolean feedbackTruncated = false;
             for (int i = 0; i < cap; i++) {
                 UUID rcaId = investigations.get(i).rcaId();
-                revs.put(rcaId, rcaRepo.listRevisionsBounded(tenantId, rcaId, 100));
-                feedbacks.put(rcaId, rcaRepo.listFeedbackBounded(tenantId, rcaId, 100));
+                List<RcaRevision> rawRevs = rcaRepo.listRevisionsBounded(tenantId, rcaId, 101);
+                if (rawRevs != null && rawRevs.size() > 100) {
+                    revsTruncated = true;
+                    revs.put(rcaId, rawRevs.subList(0, 100));
+                } else {
+                    revs.put(rcaId, rawRevs == null ? List.of() : rawRevs);
+                }
+                List<RcaFeedback> rawFeedback = rcaRepo.listFeedbackBounded(tenantId, rcaId, 101);
+                if (rawFeedback != null && rawFeedback.size() > 100) {
+                    feedbackTruncated = true;
+                    feedbacks.put(rcaId, rawFeedback.subList(0, 100));
+                } else {
+                    feedbacks.put(rcaId, rawFeedback == null ? List.of() : rawFeedback);
+                }
+            }
+            if (revsTruncated) {
+                truncationReasons.add("rca_revisions_truncated");
+            }
+            if (feedbackTruncated) {
+                truncationReasons.add("rca_feedback_truncated");
             }
         }
         ValueSnapshot snapshot = engine.compute(

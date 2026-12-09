@@ -164,5 +164,17 @@ class OperationalValueAnalyticsServiceTest {
         assertEquals(0, emptyHistorical.correlatedIncidentCount());
         assertEquals("INSUFFICIENT_COHORT", emptyHistorical.alertMtta().status());
         assertEquals("UNEVALUATED", emptyHistorical.signalToAlertCompression());
+
+        // R5: Open/unresolved incident started before [from, to] must stay inside overlapping cohort
+        UUID incOpenId = UUID.randomUUID();
+        Incident openEarlierIncident = new Incident(
+                incOpenId, TENANT, "root:open", "Ongoing outage", "OPEN", "P1",
+                "alice", Map.of(), "PENDING", "NONE", BASE.minusSeconds(3600), null, null, null,
+                1L, BASE.minusSeconds(3600), BASE.minusSeconds(3600));
+        ValueSnapshot overlapOpen = analytics.compute(
+                List.of(), List.of(), List.of(openEarlierIncident), Map.of(),
+                List.of(), Map.of(), Map.of(),
+                BASE.minusSeconds(600), BASE.plusSeconds(600));
+        assertEquals(1, overlapOpen.correlatedIncidentCount());
     }
 }

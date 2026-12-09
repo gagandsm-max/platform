@@ -131,7 +131,7 @@ class IncidentFlightRecorderServiceTest {
                         ENTITY_ID, new EntityTelemetrySnapshot(
                                 ENTITY_ID, 2, NOW.minusSeconds(30), 1, "s1", "snmp",
                                 Map.of("cpu", 92.0), Map.of("cpu", 1)))));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.of(inv));
         when(rcaRepo.listRevisionsBounded(TENANT, RCA_ID, IncidentFlightRecorderService.MAX_RCA_REVISIONS + 1))
                 .thenReturn(List.of(rev));
@@ -174,7 +174,7 @@ class IncidentFlightRecorderServiceTest {
         when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
                 ENTITY_ID, new CollectorHealthAssessment("OFFLINE", "WATERMARK_STALE", "s1", NOW.minusSeconds(600))
         ));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.empty());
 
         IncidentFlightRecorderBundle partial = partialNoChangePortService.captureIncidentWindow(
@@ -228,7 +228,7 @@ class IncidentFlightRecorderServiceTest {
                         ENTITY_ID, new EntityTelemetrySnapshot(
                                 ENTITY_ID, 1, NOW.minusSeconds(15), 1, "s1", "snmp",
                                 Map.of("cpu", 91.0), Map.of("cpu", 1)))));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.empty());
         when(changePort.findRelevantChanges(
                 eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
@@ -289,7 +289,7 @@ class IncidentFlightRecorderServiceTest {
                         ENTITY_ID, new EntityTelemetrySnapshot(
                                 ENTITY_ID, 1, NOW.minusSeconds(15), 1, "s1", "snmp",
                                 Map.of("cpu", 95.0), Map.of("cpu", 1)))));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.of(
                 new RcaInvestigation(RCA_ID, TENANT, INC_ID, "CONCLUDED", 1, 1L, NOW, NOW)));
         when(rcaRepo.listRevisionsBounded(TENANT, RCA_ID, IncidentFlightRecorderService.MAX_RCA_REVISIONS + 1))
@@ -329,7 +329,7 @@ class IncidentFlightRecorderServiceTest {
         when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
                 ENTITY_ID, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
         ));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.empty());
         when(changePort.findRelevantChanges(
                 eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
@@ -406,7 +406,7 @@ class IncidentFlightRecorderServiceTest {
                         ENTITY_ID, new EntityTelemetrySnapshot(
                                 ENTITY_ID, 1, NOW.minusSeconds(10), 1, "s1", "snmp",
                                 Map.of("cpu", 90.0), Map.of("cpu", 1)))));
-        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.empty());
         when(changePort.findRelevantChanges(
                 eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
@@ -420,5 +420,65 @@ class IncidentFlightRecorderServiceTest {
         verify(rcaRepo, never()).listFeedback(any(), any());
         assertEquals("PARTIAL", bundle.state());
         assertTrue(bundle.missingSources().contains("evidence_truncated:incident_events"));
+    }
+
+    @Test
+    void oiR2R3_stripsPriorPinSnapshotsFromSubsequentBundlesAndResolvesOlderThan50ViaDirectLookup() {
+        Incident inc = new Incident(INC_ID, TENANT, "root:" + ENTITY_ID, "Recursive pin test",
+                "OPEN", "P1", null, Map.of("rootEntityId", ENTITY_ID.toString()), "CONCLUDED", "NONE",
+                NOW.minusSeconds(300), null, null, null, 1L, NOW.minusSeconds(300), NOW);
+        UUID oldWindowId = UUID.randomUUID();
+        IncidentEvent priorPinWithSnapshot = new IncidentEvent(
+                UUID.randomUUID(), TENANT, INC_ID, 1L, IncidentFlightRecorderService.EVENT_PINNED,
+                "alice", "Pinned earlier",
+                Map.of(
+                        "evidenceWindowId", oldWindowId.toString(),
+                        "manifestHash", "abc",
+                        "snapshot", Map.of("latestRcaRevision", Map.of("outcome", "CONCLUDED"))
+                ),
+                NOW.minusSeconds(120));
+        when(incidentRepo.findByTenantAndId(TENANT, INC_ID)).thenReturn(Optional.of(inc));
+        when(incidentRepo.listEventsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1))
+                .thenReturn(List.of(priorPinWithSnapshot));
+        when(incidentRepo.listLinkedAlertIdsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_LINKED_ALERTS + 1))
+                .thenReturn(List.of());
+        when(topologyRepo.listActiveEdgesForEntities(
+                eq(TENANT), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
+                .thenReturn(List.of());
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                ENTITY_ID, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(
+                        ENTITY_ID, new EntityTelemetrySnapshot(
+                                ENTITY_ID, 1, NOW.minusSeconds(10), 1, "s1", "snmp",
+                                Map.of("cpu", 90.0), Map.of("cpu", 1)))));
+        when(topologyRepo.listServicesForEntitiesBounded(
+                eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1)))
+                .thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.empty());
+        when(changePort.findRelevantChanges(
+                eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
+                .thenReturn(List.of());
+
+        IncidentFlightRecorderBundle bundle = completeService.captureIncidentWindow(TENANT, INC_ID, "ON_DEMAND", "alice");
+        assertEquals(1, bundle.incidentEvents().size());
+        assertFalse(bundle.incidentEvents().get(0).detail().containsKey("snapshot"));
+        assertEquals(oldWindowId.toString(), bundle.incidentEvents().get(0).detail().get("evidenceWindowId"));
+
+        // Direct lookup finds an older pinned snapshot even when listPinnedEventsBounded omits it (e.g. >50 pins later)
+        when(incidentRepo.nextSeqForIncident(TENANT, INC_ID)).thenReturn(2L);
+        List<IncidentEvent> pinnedLog = new ArrayList<>();
+        org.mockito.Mockito.doAnswer(inv -> {
+            pinnedLog.add(inv.getArgument(0));
+            return null;
+        }).when(incidentRepo).appendEvent(any());
+        IncidentFlightRecorderBundle.PinnedManifest pOld = completeService.pinIncidentWindow(TENANT, INC_ID, "PINNED", "alice");
+        when(incidentRepo.findPinnedEventByWindowId(TENANT, INC_ID, pOld.evidenceWindowId()))
+                .thenReturn(Optional.of(pinnedLog.get(0)));
+        IncidentFlightRecorderBundle.PinnedManifest directRecalled = completeService.getPinnedWindow(
+                TENANT, INC_ID, pOld.evidenceWindowId());
+        assertEquals(pOld.manifestHash(), directRecalled.manifestHash());
+        verify(incidentRepo, never()).listPinnedEventsBounded(TENANT, INC_ID, IncidentFlightRecorderService.MAX_PINNED_WINDOWS);
     }
 }

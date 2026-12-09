@@ -314,6 +314,21 @@ public class IncidentRepository {
                 eventMapper);
     }
 
+    public Optional<IncidentEvent> findPinnedEventByWindowId(UUID tenantId, UUID incidentId, UUID evidenceWindowId) {
+        return jdbc.query("""
+                SELECT * FROM platform.incident_event
+                 WHERE tenant_id = :tenantId
+                   AND incident_id = :incidentId
+                   AND type = 'FLIGHT_RECORDER_PINNED'
+                   AND detail->>'evidenceWindowId' = :windowId
+                 ORDER BY seq DESC
+                 LIMIT 1
+                """,
+                Map.of("tenantId", tenantId, "incidentId", incidentId,
+                        "windowId", evidenceWindowId.toString()),
+                eventMapper).stream().findFirst();
+    }
+
     private Map<String, Object> parseMap(String json) {
         if (json == null || json.isBlank()) {
             return Map.of();
