@@ -18,6 +18,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,12 +38,13 @@ MIN_CLEANUP_BUDGET_SECONDS = 60
 TEARDOWN_RESERVE_SECONDS = 360
 MAX_EVIDENCE_FILE_BYTES = 512 * 1024
 MAX_EVIDENCE_BUNDLE_BYTES = 10 * 1024 * 1024
+RECEIPT_RESERVE_BYTES = 64 * 1024
 
-SECRET_DIR_PARTS = {"pki", "agent-certs", "certs", "secrets", "keys"}
-SECRET_FILE_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".truststore", ".crt", ".csr")
+SECRET_DIR_PARTS = {"pki", "agent-certs", "certs", "secrets", "keys", "private", "credentials"}
+SECRET_FILE_SUFFIXES = (".key", ".pem", ".p12", ".pfx", ".jks", ".keystore", ".truststore", ".crt", ".csr", ".env")
 SECRET_VALUE_RE = re.compile(
     r"(?im)(Authorization\s*:\s*Bearer\s+\S+|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
-    r"\b(?:CLIENT_SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN)\s*[=:]\s*\S+)"
+    r"[\"']?\b(?:CLIENT_SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_TOKEN|REFRESH_TOKEN|BEARER_TOKEN|SECRET_KEY)\b[\"']?\s*[=:]\s*[\"']?[^\s,;}\"']+)"
 )
 SECRET_ENV_KEY_RE = re.compile(r"(?:SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE_KEY|CREDENTIAL|API_KEY)", re.IGNORECASE)
 
@@ -66,6 +68,31 @@ ALLOWED_OWNER_FILES = {
 }
 ALLOWED_OWNER_PREFIXES = ("initial-", "cleanup-")
 EXCLUDED_OWNER_FILES = {"cleanup-mount-inventory.stdout"}
+EXCLUDED_RUN_FILES = {"rendered-original.json", "source.diff"}
+MANDATORY_OWNER_RECEIPTS = (
+    "cleanup-result.json",
+    "lease-released.json",
+    "command-ledger.json",
+    "runtime-journal.jsonl",
+    "lease-acquired.json",
+    "preflight-refused.json",
+    "session-timeout.json",
+    "custody-hold.json",
+    "runtime-wait-blocker.json",
+)
+MANDATORY_OBSERVER_RECEIPTS = (
+    ("observer-lifecycle.json", Path("observer/observer-lifecycle.json")),
+    ("classes/build.json", Path("observer/build.json")),
+)
+MANDATORY_RUN_RECEIPTS = (
+    "source-head.txt",
+    "source-status.txt",
+    "exits.txt",
+    "identity-profile.txt",
+    "remaining-containers.txt",
+    "remaining-volumes.txt",
+    "remaining-networks.txt",
+)
 ALLOWED_RUN_DIR_FILES = {
     "source-head.txt",
     "source-status.txt",
@@ -527,20 +554,85 @@ def check_project_residuals(project: str, runner=subprocess.run) -> list[str]:
     return residuals
 
 
-def _redact_text(text: str) -> str:
+def _redact_text(text: str, *, max_file_bytes: int = MAX_EVIDENCE_FILE_BYTES) -> str:
     redacted = SECRET_VALUE_RE.sub("[REDACTED]", text)
     encoded = redacted.encode("utf-8")
-    if len(encoded) > MAX_EVIDENCE_FILE_BYTES:
-        head_budget = 64 * 1024
-        tail_budget = MAX_EVIDENCE_FILE_BYTES - head_budget - 64
+    if len(encoded) > max_file_bytes:
+        marker = "\n...[TRUNCATED_BOUNDED_RETENTION]...\n"
+        marker_len = len(marker.encode("utf-8"))
+        if max_file_bytes <= marker_len + 16:
+            return encoded[:max_file_bytes].decode("utf-8", errors="ignore")
+        avail = max_file_bytes - marker_len
+        head_budget = min(64 * 1024, avail // 2)
+        tail_budget = avail - head_budget
         head = encoded[:head_budget].decode("utf-8", errors="ignore")
-        tail = encoded[-tail_budget:].decode("utf-8", errors="ignore")
-        redacted = f"{head}\n...[TRUNCATED_BOUNDED_RETENTION]...\n{tail}"
+        tail = encoded[-tail_budget:].decode("utf-8", errors="ignore") if tail_budget > 0 else ""
+        redacted = f"{head}{marker}{tail}"
     return redacted
 
 
-def _sanitize_compose_graph(compose_path: Path) -> dict | None:
-    if not compose_path.is_file():
+def _is_secret_or_restricted(rel: Path) -> bool:
+    parts_lower = {part.lower() for part in rel.parts}
+    if parts_lower & SECRET_DIR_PARTS:
+        return True
+    name_lower = rel.name.lower()
+    if name_lower.startswith(".env") or name_lower.endswith(SECRET_FILE_SUFFIXES):
+        return True
+    if ".." in rel.parts or rel.is_absolute():
+        return True
+    return False
+
+
+def _inspect_safe_file(path: Path, root: Path) -> tuple[bool, str]:
+    """Ensure path is a non-symlink regular file strictly confined inside non-symlink root."""
+    try:
+        if root.is_symlink():
+            return False, "unsafe_root_symlink"
+        root_resolved = root.resolve(strict=True)
+    except OSError:
+        return False, "unsafe_root_missing"
+
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        return False, "unsafe_outside_root"
+    if ".." in rel.parts:
+        return False, "unsafe_parent_traversal"
+
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False, "unsafe_symlink_rejected"
+
+    try:
+        st = path.lstat()
+    except OSError:
+        return False, "unsafe_unstatable"
+    if not stat.S_ISREG(st.st_mode):
+        return False, "unsafe_non_regular_file"
+
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False, "unsafe_unresolvable"
+    if not resolved.is_relative_to(root_resolved):
+        return False, "unsafe_path_escape"
+    return True, "ok"
+
+
+def _sanitize_compose_graph(
+    compose_path: Path,
+    run_dir: Path,
+    *,
+    rejected_unsafe: list[dict[str, str]] | None = None,
+) -> dict | None:
+    if not compose_path.exists() and not compose_path.is_symlink():
+        return None
+    safe, reason = _inspect_safe_file(compose_path, run_dir)
+    if not safe:
+        if rejected_unsafe is not None:
+            rejected_unsafe.append({"path": "e2e-run/compose.json", "reason": reason})
         return None
     raw = json.loads(compose_path.read_text(encoding="utf-8", errors="replace"))
     services_out = {}
@@ -549,10 +641,20 @@ def _sanitize_compose_graph(compose_path: Path) -> dict | None:
             continue
         env_raw = svc.get("environment") or {}
         if isinstance(env_raw, dict):
-            env_safe = {
+            env_safe: dict[str, object] | list[str] = {
                 k: ("[REDACTED]" if SECRET_ENV_KEY_RE.search(str(k)) else v)
                 for k, v in env_raw.items()
             }
+        elif isinstance(env_raw, list):
+            env_list: list[str] = []
+            for item in env_raw:
+                s = str(item)
+                key = s.split("=", 1)[0]
+                if SECRET_ENV_KEY_RE.search(key):
+                    env_list.append(f"{key}=[REDACTED]" if "=" in s else "[REDACTED]")
+                else:
+                    env_list.append(_redact_text(s))
+            env_safe = env_list
         else:
             env_safe = []
         services_out[name] = {
@@ -573,18 +675,37 @@ def _sanitize_compose_graph(compose_path: Path) -> dict | None:
     }
 
 
-def _copy_allowlisted_text(src: Path, dst: Path, remaining_budget: list[int]) -> bool:
-    if not src.is_file() or remaining_budget[0] <= 0:
-        return False
+def _copy_allowlisted_text(
+    src: Path,
+    dst: Path,
+    remaining_budget: list[int],
+    *,
+    max_file_bytes: int = MAX_EVIDENCE_FILE_BYTES,
+) -> tuple[bool, str]:
+    if remaining_budget[0] <= 0:
+        return False, "budget_exhausted"
     raw = src.read_text(encoding="utf-8", errors="replace")
-    sanitized = _redact_text(raw)
+    sanitized = _redact_text(raw, max_file_bytes=max_file_bytes)
     data = sanitized.encode("utf-8")
     if len(data) > remaining_budget[0]:
-        return False
+        return False, "budget_exceeded"
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(data)
     remaining_budget[0] -= len(data)
-    return True
+    return True, "exported"
+
+
+def _read_safe_json_dict(path: Path, root: Path) -> tuple[dict | None, str]:
+    safe, reason = _inspect_safe_file(path, root)
+    if not safe:
+        return None, reason
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None, "malformed_json"
+    if not isinstance(parsed, dict):
+        return None, "invalid_json_type"
+    return parsed, "ok"
 
 
 def export_non_secret_evidence(
@@ -600,88 +721,251 @@ def export_non_secret_evidence(
     owner_evidence: Path | None = None,
     run_dir: Path | None = None,
     observer_dir: Path | None = None,
+    max_file_bytes: int = MAX_EVIDENCE_FILE_BYTES,
+    max_bundle_bytes: int = MAX_EVIDENCE_BUNDLE_BYTES,
+    receipt_reserve_bytes: int = RECEIPT_RESERVE_BYTES,
 ) -> Path:
     """Export bounded allowlisted non-secret operational receipts, logs, sanitized graph, and cleanup proof."""
+    if max_bundle_bytes < 4096:
+        raise ValueError(f"max_bundle_bytes too small to hold receipt: {max_bundle_bytes}")
+    effective_reserve = min(receipt_reserve_bytes, max_bundle_bytes // 2)
     if export_dir.exists():
         shutil.rmtree(export_dir)
     export_dir.mkdir(parents=True, exist_ok=True)
-    remaining_budget = [MAX_EVIDENCE_BUNDLE_BYTES]
-    exported: list[str] = []
+    export_root_resolved = export_dir.resolve(strict=True)
 
+    content_cap = max_bundle_bytes - effective_reserve
+    remaining_budget = [content_cap]
+    exported: list[str] = []
+    exported_set: set[str] = set()
+    excluded_mandatory_due_to_budget: list[str] = []
+    missing_mandatory: list[str] = []
+    rejected_unsafe_references: list[dict[str, str]] = []
+    skipped_optional_budget: list[str] = []
+    excluded_secret_count = 0
+
+    def try_export(src: Path, src_root: Path, rel: Path, *, mandatory: bool) -> None:
+        nonlocal excluded_secret_count
+        if _is_secret_or_restricted(rel) or _is_secret_or_restricted(Path(src.name)):
+            excluded_secret_count += 1
+            return
+        safe, reason = _inspect_safe_file(src, src_root)
+        if not safe:
+            rejected_unsafe_references.append({"path": str(rel), "reason": reason})
+            return
+        dst = export_dir / rel
+        if not dst.resolve(strict=False).is_relative_to(export_root_resolved):
+            rejected_unsafe_references.append({"path": str(rel), "reason": "unsafe_dest_escape"})
+            return
+        if str(rel) in exported_set:
+            return
+        ok, copy_reason = _copy_allowlisted_text(
+            src, dst, remaining_budget, max_file_bytes=max_file_bytes
+        )
+        if ok:
+            exported.append(str(rel))
+            exported_set.add(str(rel))
+        elif mandatory:
+            excluded_mandatory_due_to_budget.append(f"{rel}:{copy_reason}")
+        else:
+            skipped_optional_budget.append(str(rel))
+
+    # Pass 1: Mandatory operational receipts FIRST inside reserved priority before optional logs/artifacts.
     if owner_evidence and owner_evidence.is_dir():
-        for p in sorted(owner_evidence.iterdir()):
-            if not p.is_file() or p.name in EXCLUDED_OWNER_FILES:
-                continue
-            if p.name in ALLOWED_OWNER_FILES or p.name.startswith(ALLOWED_OWNER_PREFIXES):
-                rel = Path("runtime-owner") / p.name
-                if _copy_allowlisted_text(p, export_dir / rel, remaining_budget):
-                    exported.append(str(rel))
+        for name in MANDATORY_OWNER_RECEIPTS:
+            cand = owner_evidence / name
+            if cand.exists() or cand.is_symlink():
+                try_export(cand, owner_evidence, Path("runtime-owner") / name, mandatory=True)
 
     if observer_dir and observer_dir.is_dir():
-        for src, rel in (
-            (observer_dir / "classes" / "build.json", Path("observer/build.json")),
-            (observer_dir / "observer-lifecycle.json", Path("observer/observer-lifecycle.json")),
-        ):
-            if _copy_allowlisted_text(src, export_dir / rel, remaining_budget):
-                exported.append(str(rel))
+        for rel_src, rel_dst in MANDATORY_OBSERVER_RECEIPTS:
+            cand = observer_dir / rel_src
+            if cand.exists() or cand.is_symlink():
+                try_export(cand, observer_dir, rel_dst, mandatory=True)
+
+    if run_dir and run_dir.is_dir():
+        for name in MANDATORY_RUN_RECEIPTS:
+            cand = run_dir / name
+            if cand.exists() or cand.is_symlink():
+                try_export(cand, run_dir, Path("e2e-run") / name, mandatory=True)
+
+    # Pass 2: Optional non-secret logs, sanitized compose graph, and evidence directory using remaining budget.
+    if owner_evidence and owner_evidence.is_dir():
+        for p in sorted(owner_evidence.iterdir()):
+            if p.name in EXCLUDED_OWNER_FILES:
+                excluded_secret_count += 1
+                continue
+            if p.name in MANDATORY_OWNER_RECEIPTS:
+                continue
+            if not p.is_file() and not p.is_symlink():
+                continue
+            if p.name in ALLOWED_OWNER_FILES or p.name.startswith(ALLOWED_OWNER_PREFIXES):
+                try_export(p, owner_evidence, Path("runtime-owner") / p.name, mandatory=False)
 
     if run_dir and run_dir.is_dir():
         for p in sorted(run_dir.iterdir()):
-            if not p.is_file():
+            if p.name in EXCLUDED_RUN_FILES or p.name.lower().endswith(SECRET_FILE_SUFFIXES):
+                excluded_secret_count += 1
+                continue
+            if p.name in MANDATORY_RUN_RECEIPTS:
+                continue
+            if not p.is_file() and not p.is_symlink():
                 continue
             if p.name in ALLOWED_RUN_DIR_FILES or (p.name.startswith("build-") and p.name.endswith(".log")):
-                rel = Path("e2e-run") / p.name
-                if _copy_allowlisted_text(p, export_dir / rel, remaining_budget):
-                    exported.append(str(rel))
+                try_export(p, run_dir, Path("e2e-run") / p.name, mandatory=False)
 
-        sanitized_graph = _sanitize_compose_graph(run_dir / "compose.json")
+        sanitized_graph = _sanitize_compose_graph(
+            run_dir / "compose.json", run_dir, rejected_unsafe=rejected_unsafe_references
+        )
         if sanitized_graph is not None:
             graph_bytes = (json.dumps(sanitized_graph, indent=2) + "\n").encode("utf-8")
-            if len(graph_bytes) <= remaining_budget[0]:
+            if len(graph_bytes) <= max_file_bytes and len(graph_bytes) <= remaining_budget[0]:
                 out = export_dir / "e2e-run" / "compose-sanitized.json"
                 out.parent.mkdir(parents=True, exist_ok=True)
                 out.write_bytes(graph_bytes)
                 remaining_budget[0] -= len(graph_bytes)
                 exported.append("e2e-run/compose-sanitized.json")
+                exported_set.add("e2e-run/compose-sanitized.json")
+            else:
+                skipped_optional_budget.append("e2e-run/compose-sanitized.json")
 
         ev_dir = run_dir / "evidence"
-        if ev_dir.is_dir():
+        if ev_dir.is_symlink():
+            rejected_unsafe_references.append({"path": "e2e-run/evidence", "reason": "unsafe_symlink_rejected"})
+        elif ev_dir.is_dir():
             for p in sorted(ev_dir.rglob("*")):
-                if not p.is_file():
+                rel_ev = p.relative_to(ev_dir)
+                if _is_secret_or_restricted(rel_ev) or p.suffix.lower() not in ALLOWED_EVIDENCE_SUFFIXES:
+                    if p.is_file() or p.is_symlink():
+                        excluded_secret_count += 1
                     continue
-                if any(part in SECRET_DIR_PARTS for part in p.parts):
+                if p.is_dir() and not p.is_symlink():
                     continue
-                if p.name.endswith(SECRET_FILE_SUFFIXES) or p.suffix.lower() not in ALLOWED_EVIDENCE_SUFFIXES:
-                    continue
-                rel = Path("e2e-run/evidence") / p.relative_to(ev_dir)
-                if _copy_allowlisted_text(p, export_dir / rel, remaining_budget):
-                    exported.append(str(rel))
+                try_export(p, run_dir, Path("e2e-run/evidence") / rel_ev, mandatory=False)
 
-    owner_cleanup_verified = None
-    if owner_evidence and (owner_evidence / "cleanup-result.json").is_file():
-        try:
-            owner_cleanup_verified = json.loads(
-                (owner_evidence / "cleanup-result.json").read_text(encoding="utf-8")
-            ).get("cleanup_verified")
-        except Exception:
-            owner_cleanup_verified = False
+    # RT03-MASTER-01: Explicit owner cleanup & lease-release verification; preflight refusal separated cleanly.
+    admitted = bool(budget.get("admitted"))
+    owner_cleanup_verified: bool | None
+    owner_release_verified: bool | None
+    observer_cleanup_verified: bool | None
+    preflight_residuals_absent: bool | None
 
+    if not admitted:
+        owner_cleanup_verified = None
+        owner_release_verified = None
+        observer_cleanup_verified = None
+        preflight_residuals_absent = not residuals
+        cleanup_verified = False
+        mandatory_evidence_ok = (
+            len(excluded_mandatory_due_to_budget) == 0 and len(rejected_unsafe_references) == 0
+        )
+        effective_rc = rc if (not residuals and mandatory_evidence_ok) else (rc or 1)
+        disposition = "REFUSED_PREFLIGHT" if (not residuals and mandatory_evidence_ok) else "FAIL"
+    else:
+        preflight_residuals_absent = None
+        owner_cleanup_verified = False
+        owner_release_verified = False
+        observer_cleanup_verified = None
+
+        if owner_evidence is None or not owner_evidence.is_dir():
+            missing_mandatory.extend(["runtime-owner/cleanup-result.json", "runtime-owner/lease-released.json"])
+        else:
+            cleanup_path = owner_evidence / "cleanup-result.json"
+            if not cleanup_path.exists() and not cleanup_path.is_symlink():
+                missing_mandatory.append("runtime-owner/cleanup-result.json")
+            else:
+                cleanup_obj, _ = _read_safe_json_dict(cleanup_path, owner_evidence)
+                if cleanup_obj is not None:
+                    status_val = cleanup_obj.get("status")
+                    owner_cleanup_verified = (
+                        cleanup_obj.get("cleanup_verified") is True
+                        and status_val in (None, "RELEASE_READY")
+                    )
+
+            release_path = owner_evidence / "lease-released.json"
+            if not release_path.exists() and not release_path.is_symlink():
+                missing_mandatory.append("runtime-owner/lease-released.json")
+            else:
+                release_obj, _ = _read_safe_json_dict(release_path, owner_evidence)
+                if release_obj is not None:
+                    event_val = release_obj.get("event")
+                    owner_release_verified = (
+                        release_obj.get("cleanup_verified") is True
+                        and release_obj.get("status") == "RELEASED"
+                        and event_val in (None, "RUNTIME_RELEASED")
+                    )
+
+        if observer_dir is not None and (
+            (observer_dir / "observer-lifecycle.json").exists()
+            or (observer_dir / "observer-lifecycle.json").is_symlink()
+        ):
+            obs_obj, _ = _read_safe_json_dict(observer_dir / "observer-lifecycle.json", observer_dir)
+            observer_cleanup_verified = (obs_obj is not None and obs_obj.get("cleanup_verified") is True)
+
+        if "runtime-owner/cleanup-result.json" not in exported_set and "runtime-owner/cleanup-result.json" not in missing_mandatory:
+            missing_mandatory.append("runtime-owner/cleanup-result.json")
+        if "runtime-owner/lease-released.json" not in exported_set and "runtime-owner/lease-released.json" not in missing_mandatory:
+            missing_mandatory.append("runtime-owner/lease-released.json")
+
+        cleanup_verified = (
+            not residuals
+            and owner_cleanup_verified is True
+            and owner_release_verified is True
+            and (observer_cleanup_verified is not False)
+        )
+        mandatory_evidence_ok = (
+            len(excluded_mandatory_due_to_budget) == 0
+            and len(missing_mandatory) == 0
+            and len(rejected_unsafe_references) == 0
+        )
+        effective_rc = 1 if (rc == 0 and (not cleanup_verified or not mandatory_evidence_ok)) else rc
+        disposition = "PASS" if (effective_rc == 0 and cleanup_verified and mandatory_evidence_ok) else "FAIL"
+
+    content_bytes_used = content_cap - remaining_budget[0]
     receipt = {
         "source_sha": source_sha,
         "run_id": run_id,
         "run_attempt": run_attempt,
         "project": project,
-        "exit_code": rc,
+        "execution_admitted": admitted,
+        "preflight_refused": not admitted,
+        "preflight_residuals_absent": preflight_residuals_absent,
+        "disposition": disposition,
+        "exit_code": effective_rc,
+        "workload_exit_code": rc,
         "budget": budget,
         "residuals": residuals,
         "owner_cleanup_verified": owner_cleanup_verified,
-        "cleanup_verified": (not residuals) and (owner_cleanup_verified is not False),
+        "owner_release_verified": owner_release_verified,
+        "observer_cleanup_verified": observer_cleanup_verified,
+        "cleanup_verified": cleanup_verified,
+        "mandatory_evidence_ok": mandatory_evidence_ok,
+        "missing_mandatory": missing_mandatory,
+        "excluded_mandatory_due_to_budget": excluded_mandatory_due_to_budget,
+        "rejected_unsafe_references": rejected_unsafe_references,
+        "excluded_secret_count": excluded_secret_count,
+        "skipped_optional_due_to_budget_count": len(skipped_optional_budget),
+        "skipped_optional_due_to_budget": skipped_optional_budget[:50],
         "retention_days": 7,
-        "excluded_classes": ["pki/", "agent-certs/", "*.key", "*.pem", "*.p12", "*.jks", "raw container-state env"],
+        "file_bytes_limit": max_file_bytes,
+        "bundle_bytes_limit": max_bundle_bytes,
+        "receipt_reserve_bytes": effective_reserve,
+        "exported_content_bytes": content_bytes_used,
+        "excluded_classes": ["pki/", "agent-certs/", "*.key", "*.pem", "*.p12", "*.jks", ".env", "raw container-state env"],
         "exported_files": exported,
     }
     receipt_path = export_dir / "qualification-receipt.json"
-    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    receipt_budget = max_bundle_bytes - content_bytes_used
+    receipt_bytes = (json.dumps(receipt, indent=2) + "\n").encode("utf-8")
+    if len(receipt_bytes) > receipt_budget:
+        receipt["exported_files_truncated"] = len(exported)
+        receipt["exported_files"] = exported[:25]
+        receipt["skipped_optional_due_to_budget"] = []
+        receipt_bytes = (json.dumps(receipt, indent=2) + "\n").encode("utf-8")
+    if len(receipt_bytes) > receipt_budget:
+        receipt["exported_files"] = []
+        receipt_bytes = (json.dumps(receipt, separators=(",", ":")) + "\n").encode("utf-8")
+    receipt_path.write_bytes(receipt_bytes)
     return receipt_path
 
 
@@ -854,7 +1138,7 @@ def run_hosted_rt03(
         else:
             print(summary)
         if export_dir is not None:
-            export_non_secret_evidence(
+            receipt_path = export_non_secret_evidence(
                 export_dir,
                 source_sha=source_sha,
                 run_id=run_id,
@@ -867,6 +1151,9 @@ def run_hosted_rt03(
                 run_dir=run_dir,
                 observer_dir=observer_dir,
             )
+            exported_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            if exported_receipt.get("disposition") != "PASS" and rc == 0:
+                rc = int(exported_receipt.get("exit_code") or 1)
         if lock_path.exists():
             lock_path.unlink()
 
