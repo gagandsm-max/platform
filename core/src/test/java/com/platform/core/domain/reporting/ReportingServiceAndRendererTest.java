@@ -406,4 +406,57 @@ class ReportingServiceAndRendererTest {
         assertTrue(csv.contains("completeness=85%"));
         assertEquals(1, exec.run().quality().get("flightRecorderIncidentCount"));
     }
+
+    @Test
+    void marksPartialAndTruncatedWhenFlightRecorderExceedsTenIncidentCap() {
+        IncidentFlightRecorderService frMock = org.mockito.Mockito.mock(IncidentFlightRecorderService.class);
+        ReportingService wiredService = new ReportingService(
+                tenants, reportRepo, healthQueries, alertRepo, alertEventRepo, policyRepo,
+                incidentRepo, rcaRepo, new OperationalValueAnalyticsService(), frMock,
+                Clock.fixed(NOW, ZoneOffset.UTC));
+        ReportDefinition def = wiredService.createDefinition(
+                TENANT, "Exec Cap Test", "OPERATIONAL_EXECUTIVE", Map.of(), Map.of(), "CSV", null);
+        when(reportRepo.findDefinition(TENANT, def.reportDefId())).thenReturn(Optional.of(def));
+        when(healthQueries.summary(eq(TENANT), any(), any(), any(), any(), any()))
+                .thenReturn(new HealthSummaryDto(
+                        TENANT.toString(), "UP", Map.of("UP", 1L), List.of(),
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+        when(healthQueries.grid(eq(TENANT), any(), any(), any(), any(), any(), any(), anyInt(), any()))
+                .thenReturn(new HealthGridPage(List.of(), null, PageResult.MAX_LIMIT, false,
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+        when(policyRepo.listPolicies(eq(TENANT), eq("ACTIVE"), anyInt(), anyLong())).thenReturn(List.of());
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), anyInt(), anyLong()))
+                .thenReturn(List.of());
+
+        java.util.List<Incident> twelveIncidents = new java.util.ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            UUID incId = UUID.randomUUID();
+            Incident inc = new Incident(
+                    incId, TENANT, "root:" + ENTITY_1 + ":" + i, "Incident " + i, "RESOLVED", "P2",
+                    "alice", Map.of(), "CONCLUDED", "NONE", NOW.minusSeconds(600), NOW.minusSeconds(120),
+                    null, null, 2L, NOW.minusSeconds(600), NOW.minusSeconds(120));
+            twelveIncidents.add(inc);
+            when(incidentRepo.listEvents(TENANT, incId)).thenReturn(List.of());
+            if (i < 10) {
+                when(frMock.captureIncidentWindow(TENANT, incId, "REPORT", "reporting-service"))
+                        .thenReturn(new IncidentFlightRecorderBundle(
+                                UUID.randomUUID(), TENANT, incId, "REPORT", "reporting-service",
+                                NOW.minusSeconds(1500), NOW.plusSeconds(780), "COMPLETE", 100, List.of(),
+                                inc, List.of(), List.of(), List.of(), List.of(), List.of(),
+                                Map.of(), List.of(), null, List.of(), List.of(), List.of(), NOW));
+            }
+        }
+        when(incidentRepo.listByTenant(eq(TENANT), any(), any(), any(), anyInt(), anyLong()))
+                .thenReturn(twelveIncidents);
+        when(rcaRepo.listInvestigations(eq(TENANT), anyInt())).thenReturn(List.of());
+        when(alertEventRepo.listByTenant(eq(TENANT), anyInt())).thenReturn(List.of());
+
+        ReportingService.ReportRunExecution exec = wiredService.executeRun(
+                TENANT, def.reportDefId(), 1, NOW.minusSeconds(3600), NOW, null, null, null, "alice");
+        assertEquals("PARTIAL", exec.run().state());
+        assertEquals(Boolean.TRUE, exec.run().quality().get("truncated"));
+        assertEquals(Boolean.TRUE, exec.run().quality().get("dataTruncated"));
+        assertEquals(10, exec.run().quality().get("flightRecorderIncidentCount"));
+        assertEquals(Boolean.TRUE, exec.run().quality().get("flightRecorderTruncated"));
+    }
 }

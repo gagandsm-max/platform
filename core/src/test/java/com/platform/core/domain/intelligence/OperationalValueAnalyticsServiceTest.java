@@ -99,4 +99,46 @@ class OperationalValueAnalyticsServiceTest {
         assertNull(empty.incidentMttr().p50Seconds());
         assertEquals("UNEVALUATED", empty.reopenRate());
     }
+
+    @Test
+    void oi703_excludesInconclusiveRevisionWithoutCandidateAndFiltersFeedbackOutsideWindow() {
+        UUID incId = UUID.randomUUID();
+        UUID rcaId = UUID.randomUUID();
+        Incident inc = new Incident(incId, TENANT, "root:r1", "Uncertain then localized",
+                "RESOLVED", "P2", null, Map.of(), "CONCLUDED", "NONE",
+                BASE, BASE.plusSeconds(180), null, null, 2L, BASE, BASE.plusSeconds(180));
+        RcaInvestigation inv = new RcaInvestigation(rcaId, TENANT, incId, "CONCLUDED", 2, 2L, BASE, BASE.plusSeconds(120));
+        RcaRevision noCandidateInconclusive = new RcaRevision(
+                rcaId, TENANT, 1, "INCONCLUSIVE", null, "LOW",
+                List.of(), List.of(), List.of(), List.of(), List.of(),
+                "m", "v1", new byte[]{1}, BASE.plusSeconds(10));
+        RcaRevision resolvedCandidate = new RcaRevision(
+                rcaId, TENANT, 2, "CONCLUDED", Map.of("entityId", "e1"), "HIGH",
+                List.of(), List.of("ev:1"), List.of(), List.of(), List.of(),
+                "m", "v1", new byte[]{2}, BASE.plusSeconds(75));
+        RcaFeedback inWindowAccepted = new RcaFeedback(
+                UUID.randomUUID(), TENANT, rcaId, 2, "ACCEPTED", "alice", "Good", BASE.plusSeconds(90));
+        RcaFeedback outOfWindowRejected = new RcaFeedback(
+                UUID.randomUUID(), TENANT, rcaId, 2, "REJECTED", "bob", "Late", BASE.plusSeconds(500));
+
+        // 1. Only INCONCLUSIVE revision without candidate -> timeToRootCandidate stays INSUFFICIENT_COHORT
+        ValueSnapshot onlyNoCandidate = analytics.compute(
+                List.of(), List.of(), List.of(inc), Map.of(),
+                List.of(inv), Map.of(rcaId, List.of(noCandidateInconclusive)),
+                Map.of(rcaId, List.of(inWindowAccepted, outOfWindowRejected)),
+                BASE, BASE.plusSeconds(200));
+        assertEquals("INSUFFICIENT_COHORT", onlyNoCandidate.timeToRootCandidate().status());
+        assertEquals("UNEVALUATED", onlyNoCandidate.timeToRootCandidate().formattedMean());
+        assertEquals(1, onlyNoCandidate.rcaFeedbackAcceptedCount());
+        assertEquals(0, onlyNoCandidate.rcaFeedbackRejectedCount());
+
+        // 2. When qualifying later revision exists, latency uses revision 2 (+75s), not revision 1 (+10s)
+        ValueSnapshot withLaterCandidate = analytics.compute(
+                List.of(), List.of(), List.of(inc), Map.of(),
+                List.of(inv), Map.of(rcaId, List.of(noCandidateInconclusive, resolvedCandidate)),
+                Map.of(rcaId, List.of(inWindowAccepted, outOfWindowRejected)),
+                BASE, BASE.plusSeconds(200));
+        assertEquals("EVALUATED", withLaterCandidate.timeToRootCandidate().status());
+        assertEquals(75L, withLaterCandidate.timeToRootCandidate().p50Seconds());
+    }
 }

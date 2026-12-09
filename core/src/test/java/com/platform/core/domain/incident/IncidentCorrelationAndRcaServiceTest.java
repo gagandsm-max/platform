@@ -434,6 +434,44 @@ class IncidentCorrelationAndRcaServiceTest {
         assertTrue(biRev.contradictingRefs().stream().anyMatch(r -> r.startsWith("topology:bidirectional_dependency:")));
     }
 
+    @Test
+    void oi704_toleratesNullableMetadataInExternalChangeFactsWithoutNpe() {
+        UUID nullChIncId = UUID.fromString("018f0e0a-0000-7000-8000-00000000d013");
+        Incident inc = new Incident(nullChIncId, TENANT, "root:" + UPSTREAM_ROUTER, "Nullable change fact",
+                "OPEN", "P1", null, Map.of(), "PENDING", "NONE", NOW.minusSeconds(200), null, null, null, 1L, NOW, NOW);
+        ExternalChangeFact sparseChange = new ExternalChangeFact(
+                UUID.randomUUID(), TENANT, null, null, null, null,
+                null, Set.of(UPSTREAM_ROUTER), Set.of(), null, null,
+                null, null, null, null, null, null);
+
+        when(incidentRepo.findByTenantAndIdForUpdate(TENANT, nullChIncId)).thenReturn(Optional.of(inc));
+        when(incidentRepo.listLinkedAlertIds(TENANT, nullChIncId)).thenReturn(List.of(ALERT_UP));
+        when(alertRepo.findByTenantAndId(TENANT, ALERT_UP)).thenReturn(Optional.of(
+                alert(ALERT_UP, UPSTREAM_ROUTER, "DOWN", "CRITICAL", "HIGH", "NEW", nullChIncId)));
+        when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of());
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                UPSTREAM_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        when(changePort.findRelevantChanges(eq(TENANT), any(), any(), any(), eq(25))).thenReturn(List.of(sparseChange));
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(incidentRepo.listByTenant(eq(TENANT), eq(null), eq(null), eq(null), eq(50), eq(0L)))
+                .thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT, nullChIncId)).thenReturn(Optional.empty());
+        when(incidentRepo.updateIncidentStateWithVersionCheck(
+                eq(TENANT), eq(nullChIncId), eq(null), eq(null), eq(null), any(), eq(null), eq(null), eq(1L), any()))
+                .thenReturn(1);
+
+        RcaRevision rev = rcaService.evaluateIncidentRca(TENANT, nullChIncId, "rca-engine");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> changeFacts = (List<Map<String, Object>>) rev.likelyCause().get("supportingChangeFacts");
+        assertNotNull(changeFacts);
+        assertEquals(1, changeFacts.size());
+        assertEquals("UNKNOWN", changeFacts.get(0).get("sourceType"));
+        assertEquals("UNKNOWN", changeFacts.get(0).get("changeType"));
+        assertEquals("UNKNOWN", changeFacts.get(0).get("result"));
+        assertEquals(Boolean.FALSE, changeFacts.get(0).get("causalProof"));
+    }
+
     private static AlertCurrent alert(
             UUID id, UUID entityId, String semantic, String severity, String confidence, String lifecycle, UUID incId
     ) {

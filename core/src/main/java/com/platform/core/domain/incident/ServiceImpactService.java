@@ -1,12 +1,15 @@
 package com.platform.core.domain.incident;
 
 import com.platform.core.domain.alert.AlertCurrent;
+import com.platform.core.domain.alert.EvalStateSnapshot;
+import com.platform.core.domain.alert.TriState;
 import com.platform.core.domain.health.CollectorHealthAssessment;
 import com.platform.core.domain.health.CollectorHealthPort;
 import com.platform.core.domain.health.EntityTelemetrySnapshot;
 import com.platform.core.domain.health.TelemetryEvidenceBatch;
 import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.persistence.AlertCurrentRepository;
+import com.platform.core.persistence.AlertPolicyRepository;
 import com.platform.core.persistence.TopologyDependencyRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -28,8 +31,9 @@ import java.util.UUID;
  * restoration per Platform_22 §15.8:
  * <ul>
  *   <li>OI6-01: Absence of open alerts (including never-monitored or closed-alert-only entities)
- *       never counts as healthy or verified restoration; requires collector {@code HEALTHY} PLUS
- *       fresh, good-quality telemetry evidence.</li>
+ *       never counts as healthy or verified restoration; requires collector {@code HEALTHY},
+ *       fresh GOOD telemetry with actual monitored metric values (never empty snapshots), and
+ *       no active policy {@code TRUE}/{@code UNKNOWN}/stale evaluation states.</li>
  *   <li>OI6-02: Distinguishes proven service insufficiency ({@code healthy + unevaluated < minHealthy})
  *       from possible insufficiency ({@code healthy < minHealthy <= healthy + unevaluated}) while
  *       preserving proven component faults separately.</li>
@@ -45,6 +49,7 @@ public class ServiceImpactService {
     private final AlertCurrentRepository alertRepo;
     private final CollectorHealthPort collectorPort;
     private final TelemetryHealthEvidencePort telemetryPort;
+    private final AlertPolicyRepository policyRepo;
     private final Duration freshnessThreshold;
     private final Clock clock;
 
@@ -52,7 +57,7 @@ public class ServiceImpactService {
             TopologyDependencyRepository topologyRepo,
             AlertCurrentRepository alertRepo
     ) {
-        this(topologyRepo, alertRepo, null, null, DEFAULT_FRESHNESS_SECONDS, Clock.systemUTC());
+        this(topologyRepo, alertRepo, null, null, null, DEFAULT_FRESHNESS_SECONDS, Clock.systemUTC());
     }
 
     public ServiceImpactService(
@@ -60,7 +65,7 @@ public class ServiceImpactService {
             AlertCurrentRepository alertRepo,
             @Nullable CollectorHealthPort collectorPort
     ) {
-        this(topologyRepo, alertRepo, collectorPort, null, DEFAULT_FRESHNESS_SECONDS, Clock.systemUTC());
+        this(topologyRepo, alertRepo, collectorPort, null, null, DEFAULT_FRESHNESS_SECONDS, Clock.systemUTC());
     }
 
     public ServiceImpactService(
@@ -69,7 +74,7 @@ public class ServiceImpactService {
             @Nullable CollectorHealthPort collectorPort,
             @Nullable TelemetryHealthEvidencePort telemetryPort
     ) {
-        this(topologyRepo, alertRepo, collectorPort, telemetryPort, DEFAULT_FRESHNESS_SECONDS, Clock.systemUTC());
+        this(topologyRepo, alertRepo, collectorPort, telemetryPort, null, DEFAULT_FRESHNESS_SECONDS, Clock.systemUTC());
     }
 
     @Autowired
@@ -78,9 +83,10 @@ public class ServiceImpactService {
             AlertCurrentRepository alertRepo,
             @Nullable CollectorHealthPort collectorPort,
             @Nullable TelemetryHealthEvidencePort telemetryPort,
+            @Nullable AlertPolicyRepository policyRepo,
             @Value("${platform.telemetry.read.freshness-threshold-seconds:300}") long freshnessSeconds
     ) {
-        this(topologyRepo, alertRepo, collectorPort, telemetryPort, freshnessSeconds, Clock.systemUTC());
+        this(topologyRepo, alertRepo, collectorPort, telemetryPort, policyRepo, freshnessSeconds, Clock.systemUTC());
     }
 
     ServiceImpactService(
@@ -89,7 +95,7 @@ public class ServiceImpactService {
             @Nullable CollectorHealthPort collectorPort,
             Clock clock
     ) {
-        this(topologyRepo, alertRepo, collectorPort, null, DEFAULT_FRESHNESS_SECONDS, clock);
+        this(topologyRepo, alertRepo, collectorPort, null, null, DEFAULT_FRESHNESS_SECONDS, clock);
     }
 
     ServiceImpactService(
@@ -100,10 +106,23 @@ public class ServiceImpactService {
             long freshnessSeconds,
             Clock clock
     ) {
+        this(topologyRepo, alertRepo, collectorPort, telemetryPort, null, freshnessSeconds, clock);
+    }
+
+    ServiceImpactService(
+            TopologyDependencyRepository topologyRepo,
+            AlertCurrentRepository alertRepo,
+            @Nullable CollectorHealthPort collectorPort,
+            @Nullable TelemetryHealthEvidencePort telemetryPort,
+            @Nullable AlertPolicyRepository policyRepo,
+            long freshnessSeconds,
+            Clock clock
+    ) {
         this.topologyRepo = topologyRepo;
         this.alertRepo = alertRepo;
         this.collectorPort = collectorPort;
         this.telemetryPort = telemetryPort;
+        this.policyRepo = policyRepo;
         this.freshnessThreshold = Duration.ofSeconds(Math.max(1L, freshnessSeconds));
         this.clock = clock == null ? Clock.systemUTC() : clock;
     }
@@ -143,6 +162,10 @@ public class ServiceImpactService {
                     ? telemetryBatch.snapshotsByEntity()
                     : Map.of();
 
+            Map<UUID, List<EvalStateSnapshot>> activeEvalStates = policyRepo == null
+                    ? Map.of()
+                    : safeEvalMap(policyRepo.listActivePolicyEvalStatesByEntity(tenantId, memberIds));
+
             int healthyCount = 0;
             int unevaluatedCount = 0;
             int expectedStateCount = 0;
@@ -172,7 +195,7 @@ public class ServiceImpactService {
                 boolean expectedStateActive = !impaired && !monitoringGapAlert && memberAlerts.stream().anyMatch(a ->
                         !"CLOSED".equalsIgnoreCase(a.lifecycleState())
                         && !"RESOLVED".equalsIgnoreCase(a.lifecycleState())
-                        && "EXPECTED_STATE".equalsIgnoreCase(a.semanticState()));
+                        && "EXPECTED_STATE".equals(a.semanticState()));
 
                 if (impaired) {
                     impactedEntityIds.add(member.entityId().toString());
@@ -197,22 +220,44 @@ public class ServiceImpactService {
                     continue;
                 }
 
-                // OI6-01: absence of alerts (or closed/resolved alerts alone) is never sufficient;
-                // require collector HEALTHY AND positive fresh GOOD telemetry snapshot.
+                // OI6-01 & "Good quality != healthy values":
+                // Require collector HEALTHY, fresh GOOD telemetry WITH actual monitored metric values,
+                // and no active policy evaluation showing TRUE (breaching) or UNKNOWN/stale.
                 CollectorHealthAssessment ch = memberCollectors.get(member.entityId());
                 boolean collectorHealthy = collectorPort != null
                         && ch != null
                         && CollectorHealthAssessment.HEALTHY.equals(ch.status());
                 EntityTelemetrySnapshot snapshot = snapshots.get(member.entityId());
+                boolean hasMonitoredValues = snapshot != null
+                        && (!snapshot.numericMetrics().isEmpty() || !snapshot.counterMetrics().isEmpty());
+                boolean allMetricQualitiesGood = snapshot != null
+                        && snapshot.metricQualities().values().stream().allMatch(q -> q != null && q == 1);
                 boolean telemetryFreshAndGood = telemetryStoreAvailable
                         && snapshot != null
                         && snapshot.sampleCount() > 0
+                        && hasMonitoredValues
+                        && allMetricQualitiesGood
                         && snapshot.latestTimestamp() != null
                         && !snapshot.latestTimestamp().isAfter(now)
                         && Duration.between(snapshot.latestTimestamp(), now).compareTo(freshnessThreshold) <= 0
                         && snapshot.worstQuality() == 1;
 
-                if (collectorHealthy && telemetryFreshAndGood) {
+                List<EvalStateSnapshot> memberEvals = activeEvalStates.getOrDefault(member.entityId(), List.of());
+                boolean anyPolicyBreached = memberEvals.stream()
+                        .anyMatch(es -> es.lastEvalResult() == TriState.TRUE);
+                boolean anyPolicyUnverified = snapshot != null && memberEvals.stream()
+                        .anyMatch(es -> es.lastEvalResult() == TriState.UNKNOWN
+                                || es.lastObservedAt() == null
+                                || es.lastObservedAt().isBefore(snapshot.latestTimestamp()));
+
+                if (anyPolicyBreached) {
+                    impactedEntityIds.add(member.entityId().toString());
+                    if ("REDUNDANT".equals(member.role())) {
+                        impactedRedundantCount++;
+                    } else {
+                        impactedPrimaryCount++;
+                    }
+                } else if (collectorHealthy && telemetryFreshAndGood && !anyPolicyUnverified) {
                     healthyCount++;
                 } else {
                     unevaluatedCount++;
@@ -239,8 +284,6 @@ public class ServiceImpactService {
                     serviceSemanticState = "MONITORING_DEGRADED";
                 }
             } else if (insufficiencyPossible) {
-                // OI6-02: unknown/unevaluated members could satisfy minHealthyMembers; preserve proven
-                // component faults without falsely asserting SLA_DEGRADED / SERVICE_IMPACT.
                 redundancyStatus = hasProvenFault
                         ? "COMPONENT_FAILURE_SERVICE_IMPACT_UNVERIFIED"
                         : "MONITORING_DEGRADED";
@@ -286,5 +329,9 @@ public class ServiceImpactService {
             impacts.add(item);
         }
         return impacts;
+    }
+
+    private static Map<UUID, List<EvalStateSnapshot>> safeEvalMap(Map<UUID, List<EvalStateSnapshot>> raw) {
+        return raw == null ? Map.of() : raw;
     }
 }

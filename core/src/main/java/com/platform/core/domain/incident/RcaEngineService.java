@@ -552,13 +552,19 @@ public class RcaEngineService {
     private static List<Map<String, Object>> summarizeChanges(List<ExternalChangeFact> changes) {
         List<Map<String, Object>> out = new ArrayList<>();
         for (ExternalChangeFact ch : changes) {
+            if (ch == null || ch.changeId() == null) {
+                continue;
+            }
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("changeId", ch.changeId().toString());
-            row.put("sourceType", ch.sourceType());
-            row.put("changeType", ch.changeType());
-            row.put("result", ch.result());
+            row.put("sourceType", ch.sourceType() != null && !ch.sourceType().isBlank() ? ch.sourceType() : "EXTERNAL");
+            row.put("changeType", ch.changeType() != null && !ch.changeType().isBlank() ? ch.changeType() : "UNKNOWN");
+            row.put("result", ch.result() != null && !ch.result().isBlank() ? ch.result() : "UNKNOWN");
             if (ch.eventTime() != null) {
                 row.put("eventTime", ch.eventTime().toString());
+            }
+            if (ch.quality() != null && !ch.quality().isBlank()) {
+                row.put("quality", ch.quality());
             }
             row.put("temporalCorrelationOnly", true);
             row.put("causalProof", false);

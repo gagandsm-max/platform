@@ -173,7 +173,7 @@ public class OperationalValueAnalyticsService {
                         ? List.of()
                         : revisionsByRca.getOrDefault(inv.rcaId(), List.of());
                 RcaRevision latestAsOf = null;
-                Instant earliestRevAt = null;
+                Instant earliestCandidateAt = null;
                 for (RcaRevision rev : revs) {
                     if (to != null && rev.createdAt() != null && rev.createdAt().isAfter(to)) {
                         continue;
@@ -181,8 +181,10 @@ public class OperationalValueAnalyticsService {
                     if (latestAsOf == null || rev.revisionNo() > latestAsOf.revisionNo()) {
                         latestAsOf = rev;
                     }
-                    if (rev.createdAt() != null && (earliestRevAt == null || rev.createdAt().isBefore(earliestRevAt))) {
-                        earliestRevAt = rev.createdAt();
+                    if (rev.createdAt() != null
+                            && hasQualifyingRootCandidate(rev)
+                            && (earliestCandidateAt == null || rev.createdAt().isBefore(earliestCandidateAt))) {
+                        earliestCandidateAt = rev.createdAt();
                     }
                 }
                 if (latestAsOf != null) {
@@ -192,11 +194,15 @@ public class OperationalValueAnalyticsService {
                         rcaInconclusive++;
                     }
                 }
-                if (earliestRevAt != null && !earliestRevAt.isBefore(inc.openedAt())) {
-                    rootCandidateSamples.add(Duration.between(inc.openedAt(), earliestRevAt).getSeconds());
+                if (earliestCandidateAt != null && !earliestCandidateAt.isBefore(inc.openedAt())) {
+                    rootCandidateSamples.add(Duration.between(inc.openedAt(), earliestCandidateAt).getSeconds());
                 }
                 if (feedbackByRca != null) {
                     for (RcaFeedback fb : feedbackByRca.getOrDefault(inv.rcaId(), List.of())) {
+                        if (fb.createdAt() != null && ((from != null && fb.createdAt().isBefore(from))
+                                || (to != null && fb.createdAt().isAfter(to)))) {
+                            continue;
+                        }
                         if ("ACCEPT".equalsIgnoreCase(fb.verdict())) {
                             fbAccept++;
                         } else if ("REJECT".equalsIgnoreCase(fb.verdict())) {
@@ -260,6 +266,25 @@ public class OperationalValueAnalyticsService {
                 percentile(sorted, 75),
                 percentile(sorted, 90)
         );
+    }
+
+    private static boolean hasQualifyingRootCandidate(RcaRevision rev) {
+        if (rev == null || rev.revisionNo() < 1) {
+            return false;
+        }
+        Map<String, Object> lc = rev.likelyCause();
+        if (lc != null && lc.get("entityId") != null && !"MONITORING_FAILURE".equals(lc.get("causalRole"))) {
+            return true;
+        }
+        if (rev.hypotheses() != null) {
+            for (Map<String, Object> h : rev.hypotheses()) {
+                if (h != null && h.get("candidateEntityId") != null
+                        && !"MONITORING_FAILURE".equals(h.get("causalRole"))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static long percentile(List<Long> sorted, int pct) {

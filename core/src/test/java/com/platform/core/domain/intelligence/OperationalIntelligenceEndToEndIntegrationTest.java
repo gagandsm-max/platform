@@ -24,9 +24,13 @@ import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.domain.incident.EntityDependencyEdge;
 import com.platform.core.domain.incident.Incident;
 import com.platform.core.domain.incident.IncidentCorrelationService;
+import com.platform.core.domain.incident.IncidentFlightRecorderBundle;
+import com.platform.core.domain.incident.IncidentFlightRecorderService;
 import com.platform.core.domain.incident.RcaEngineService;
 import com.platform.core.domain.incident.RcaRevision;
+import com.platform.core.domain.incident.ServiceDefinition;
 import com.platform.core.domain.incident.ServiceImpactService;
+import com.platform.core.domain.incident.ServiceMember;
 import com.platform.core.domain.inventory.Entity;
 import com.platform.core.domain.inventory.EntityGroupService;
 import com.platform.core.domain.inventory.EntityService;
@@ -131,6 +135,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
     private static AlertLifecycleService lifecycleService;
     private static IncidentCorrelationService incidentService;
     private static ServiceImpactService serviceImpactService;
+    private static IncidentFlightRecorderService flightRecorder;
     private static ReportingService reportingService;
 
     private static final AtomicReference<Map<UUID, Double>> SIMULATED_CPU = new AtomicReference<>(Map.of());
@@ -214,13 +219,20 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         lifecycleService = new AlertLifecycleService(
                 tenants, alertRepo, alertEventRepo, muteRepo, maintenanceRepo, txManager);
         incidentService = new IncidentCorrelationService(tenants, alertRepo, incidentRepo, topologyRepo);
-        serviceImpactService = new ServiceImpactService(topologyRepo, alertRepo, collectorPort, telemetryPort);
+        serviceImpactService = new ServiceImpactService(
+                topologyRepo, alertRepo, collectorPort, telemetryPort, policyRepo, 300L);
         rcaEngine = new RcaEngineService(
                 tenants, incidentRepo, alertRepo, rcaRepo, topologyRepo, collectorPort, serviceImpactService);
+        flightRecorder = new IncidentFlightRecorderService(
+                tenants, incidentRepo, alertRepo, alertEventRepo, topologyRepo, rcaRepo,
+                collectorPort, telemetryPort, serviceImpactService, (t, ids, from, to, lim) -> List.of(),
+                Clock.systemUTC());
         healthQueries = new HealthQueryService(
-                tenants, entities, alertRepo, telemetryPort, collectorPort, membershipRepo, 300L);
+                tenants, entities, alertRepo, telemetryPort, collectorPort, membershipRepo,
+                topologyRepo, policyRepo, 300L);
         reportingService = new ReportingService(
-                tenants, reportRepo, healthQueries, alertRepo, alertEventRepo, policyRepo, incidentRepo, rcaRepo);
+                tenants, reportRepo, healthQueries, alertRepo, alertEventRepo, policyRepo, incidentRepo, rcaRepo,
+                new OperationalValueAnalyticsService(), flightRecorder);
         pipeline = new OperationalIntelligencePipelineService(
                 tenants, pipelineRepo, alertGeneration, incidentService, incidentRepo,
                 rcaEngine, healthQueries, reportRepo, reportingService,
@@ -263,10 +275,16 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         Entity entityOtherSite = reqNewTx.execute(s -> entities.create(tenantA, "server", "west-app-01", null, null,
                 LifecycleState.ACTIVE, siteOther.siteId(), null, null, null, null, "pg-test", List.of()));
 
-        // Topology edge: sw DEPENDS_ON router
+        // Topology edge: sw DEPENDS_ON router + ServiceDefinition over [router, sw]
+        UUID edgeId = UUID.randomUUID();
         topologyRepo.upsertEdge(new EntityDependencyEdge(
-                UUID.randomUUID(), tenantA, sw.entityId(), router.entityId(),
+                edgeId, tenantA, sw.entityId(), router.entityId(),
                 "DEPENDS_ON", "LLDP", "HIGH", Instant.now(), 3600, true, 1L, Instant.now(), Instant.now()));
+        UUID coreSvcId = UUID.randomUUID();
+        topologyRepo.insertService(new ServiceDefinition(
+                coreSvcId, tenantA, "Core Switching", "CRITICAL", 1, 1L, Instant.now(), Instant.now()));
+        topologyRepo.addServiceMember(new ServiceMember(coreSvcId, tenantA, router.entityId(), "PRIMARY", 1, Instant.now()));
+        topologyRepo.addServiceMember(new ServiceMember(coreSvcId, tenantA, sw.entityId(), "REDUNDANT", 1, Instant.now()));
 
         // Create & promote CPU alert policy to ACTIVE (DRAFT -> BACKTEST -> SHADOW -> ACTIVE)
         AlertPolicyDefinitionV1 def = new AlertPolicyDefinitionV1(
@@ -301,6 +319,21 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         AlertPolicyVersion v2 = reqNewTx.execute(s -> policyService.createVersion(tenantA, policy.policyId(), 4L, defV2));
         assertEquals("DRAFT", v2.stateAtCreation());
         assertEquals(1, policyRepo.findPolicy(tenantA, policy.policyId()).orElseThrow().currentVersionNo());
+
+        // 0. Verified healthy baseline (never UP while NO_DATA; UP + restorationVerified once clear telemetry evaluated)
+        assertFalse("UP".equals(healthQueries.summary(tenantA, null, null, null, null, null).semanticState()));
+        SIMULATED_CPU.set(Map.of(router.entityId(), 22.0, sw.entityId(), 20.0));
+        SIMULATED_COLLECTOR.set(Map.of(
+                router.entityId(), CollectorHealthAssessment.HEALTHY,
+                sw.entityId(), CollectorHealthAssessment.HEALTHY));
+        reqNewTx.execute(s -> alertGeneration.evaluatePolicy(
+                tenantA, policy.policyId(), Instant.now(), null, null, null, "baseline-eval"));
+        assertEquals("UP", healthQueries.summary(tenantA, siteA.siteId().toString(), null, null, null, null).semanticState());
+        assertEquals("UP", healthQueries.summary(tenantA, null, null, coreSvcId.toString(), null, null).semanticState());
+        Map<String, Object> baselineSvc = serviceImpactService.assessImpactedServices(
+                tenantA, java.util.Set.of(router.entityId(), sw.entityId())).get(0);
+        assertEquals("HEALTHY", baselineSvc.get("redundancyStatus"));
+        assertEquals(Boolean.TRUE, baselineSvc.get("restorationVerified"));
 
         // 1. Concurrent alert generation under real PostgreSQL uq_alert_current_open_key & transaction lock
         SIMULATED_CPU.set(Map.of(router.entityId(), 96.0, sw.entityId(), 94.0, entityOtherSite.entityId(), 99.0));
@@ -419,17 +452,26 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         DomainException revokedEx = assertThrows(DomainException.class, () -> reportingService.downloadArtifact(tenantA, art.runId()));
         assertEquals("ARTIFACT_EXPIRED", revokedEx.getCode());
 
-        // 6. Automatic alert recovery (CPU drops below clear threshold <= 75) -> alert RESOLVED, then incident resolve + reopen clears timestamps!
+        // 6. Automatic alert recovery (CPU drops below clear threshold <= 75) -> alert RESOLVED + verified restoration + pin Flight Recorder
         SIMULATED_CPU.set(Map.of(router.entityId(), 35.0, sw.entityId(), 30.0));
         reqNewTx.execute(s -> pipeline.runTenantCycle(tenantA, true));
         for (AlertCurrent a : alertRepo.listFiltered(tenantA, null, null, null, null, null, null, null, 50, 0L)) {
             assertEquals("RESOLVED", a.lifecycleState());
             assertEquals("UP", a.semanticState());
         }
+        assertEquals("UP", healthQueries.summary(tenantA, siteA.siteId().toString(), null, null, null, null).semanticState());
+        Map<String, Object> restoredSvc = serviceImpactService.assessImpactedServices(
+                tenantA, java.util.Set.of(router.entityId(), sw.entityId())).get(0);
+        assertEquals("HEALTHY", restoredSvc.get("redundancyStatus"));
+        assertEquals(Boolean.TRUE, restoredSvc.get("restorationVerified"));
         Incident beforeResolve = incidentRepo.findByTenantAndId(tenantA, incAfterRecovery.incidentId()).orElseThrow();
         Incident resolvedInc = reqNewTx.execute(s -> incidentService.resolve(
                 tenantA, beforeResolve.incidentId(), beforeResolve.version(), "alice", "recovered", false, List.of()));
         assertNotNull(resolvedInc.resolvedAt());
+        IncidentFlightRecorderBundle.PinnedManifest pinned = flightRecorder.pinIncidentWindow(
+                tenantA, resolvedInc.incidentId(), "POST_INCIDENT_REVIEW", "alice");
+        assertEquals(64, pinned.manifestHash().length());
+        assertEquals(1, topologyRepo.deactivateEdgeWithVersionCheck(tenantA, edgeId, 1L, Instant.now()));
         Incident reopenedInc = reqNewTx.execute(s -> incidentService.reopen(
                 tenantA, resolvedInc.incidentId(), resolvedInc.version(), "alice", "verification reopen"));
         assertNull(reopenedInc.resolvedAt());

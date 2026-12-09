@@ -1,12 +1,15 @@
 package com.platform.core.domain.incident;
 
 import com.platform.core.domain.alert.AlertCurrent;
+import com.platform.core.domain.alert.EvalStateSnapshot;
+import com.platform.core.domain.alert.TriState;
 import com.platform.core.domain.health.CollectorHealthAssessment;
 import com.platform.core.domain.health.CollectorHealthPort;
 import com.platform.core.domain.health.EntityTelemetrySnapshot;
 import com.platform.core.domain.health.TelemetryEvidenceBatch;
 import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.persistence.AlertCurrentRepository;
+import com.platform.core.persistence.AlertPolicyRepository;
 import com.platform.core.persistence.TopologyDependencyRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -208,6 +211,71 @@ class ServiceImpactServiceTest {
         assertEquals("REDUNDANCY_LOST", quorumMetRedundancyDegraded.get("semanticState"));
         assertEquals(Boolean.FALSE, quorumMetRedundancyDegraded.get("serviceInsufficiencyProven"));
         assertEquals(Boolean.FALSE, quorumMetRedundancyDegraded.get("restorationVerified"));
+    }
+
+    @Test
+    void requiresMonitoredValuesAndClearActivePolicyEvalBeforeVerifiedHealthyOrRestored() {
+        AlertPolicyRepository policyRepo = org.mockito.Mockito.mock(AlertPolicyRepository.class);
+        ServiceImpactService guardedService = new ServiceImpactService(
+                topologyRepo, alertRepo, collectorPort, telemetryPort, policyRepo,
+                300L, Clock.fixed(NOW, ZoneOffset.UTC));
+        ServiceDefinition svc = new ServiceDefinition(SVC_ID, TENANT, "Edge Core", "CRITICAL", 1, 1L, NOW, NOW);
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembers(TENANT, SVC_ID)).thenReturn(List.of(
+                new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW)));
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(), any(Integer.class), anyLong()))
+                .thenReturn(List.of());
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                M1, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)));
+
+        // Case 1: worstQuality=1 with empty numeric/counter maps -> NOT verified healthy
+        EntityTelemetrySnapshot emptyMetricsSnap = new EntityTelemetrySnapshot(
+                M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp", Map.of(), Map.of(), Map.of());
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, emptyMetricsSnap)));
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any())).thenReturn(Map.of());
+        Map<String, Object> emptyRes = guardedService.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(0, emptyRes.get("healthyMembers"));
+        assertEquals(1, emptyRes.get("unevaluatedMembers"));
+        assertEquals(Boolean.FALSE, emptyRes.get("restorationVerified"));
+
+        // Case 2: worstQuality=1 and monitored value present (cpu=98), but active policy eval is TRUE -> impacted, NOT healthy
+        EntityTelemetrySnapshot highCpuSnap = new EntityTelemetrySnapshot(
+                M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp", Map.of("cpu", 98.0), Map.of(), Map.of("cpu", 1));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, highCpuSnap)));
+        EvalStateSnapshot breached = new EvalStateSnapshot(
+                2, 0, NOW.minusSeconds(60), null, TriState.TRUE, NOW.minusSeconds(5), null, 98.0, 0, null, false);
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, List.of(breached)));
+        Map<String, Object> breachedRes = guardedService.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(0, breachedRes.get("healthyMembers"));
+        assertEquals(1, breachedRes.get("impactedMembers"));
+        assertEquals(Boolean.FALSE, breachedRes.get("restorationVerified"));
+
+        // Case 3: active policy eval UNKNOWN or stale behind telemetry -> NOT verified healthy
+        EvalStateSnapshot unknownEval = new EvalStateSnapshot(
+                0, 0, null, NOW.minusSeconds(5), TriState.UNKNOWN, NOW.minusSeconds(30), null, null, 0, null, false);
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, List.of(unknownEval)));
+        Map<String, Object> unknownRes = guardedService.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(0, unknownRes.get("healthyMembers"));
+        assertEquals(1, unknownRes.get("unevaluatedMembers"));
+        assertEquals(Boolean.FALSE, unknownRes.get("restorationVerified"));
+
+        // Case 4: healthy collector + fresh good cpu=18 + up-to-date clear FALSE eval -> restorationVerified=true
+        EvalStateSnapshot clearEval = new EvalStateSnapshot(
+                0, 2, null, null, TriState.FALSE, NOW.minusSeconds(5), null, 18.0, 0, null, false);
+        EntityTelemetrySnapshot healthyCpuSnap = new EntityTelemetrySnapshot(
+                M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp", Map.of("cpu", 18.0), Map.of(), Map.of("cpu", 1));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, healthyCpuSnap)));
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, List.of(clearEval)));
+        Map<String, Object> verifiedRes = guardedService.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(1, verifiedRes.get("healthyMembers"));
+        assertEquals("HEALTHY", verifiedRes.get("redundancyStatus"));
+        assertEquals(Boolean.TRUE, verifiedRes.get("restorationVerified"));
     }
 
     private static AlertCurrent alert(UUID entityId, String semantic, String lifecycle) {

@@ -877,7 +877,11 @@ public class ReportingService {
                     "concluded=" + concluded + ",inconclusive=" + inconclusive,
                     dataTruncated ? "truncated_at_cap=true" : ""));
             if (flightRecorder != null && !allIncidents.isEmpty()) {
-                int frLimit = Math.min(25, allIncidents.size());
+                int frLimit = Math.min(10, allIncidents.size());
+                if (allIncidents.size() > frLimit) {
+                    dataTruncated = true;
+                    partial = true;
+                }
                 for (int idx = 0; idx < frLimit; idx++) {
                     Incident inc = allIncidents.get(idx);
                     IncidentFlightRecorderBundle bundle = flightRecorder.captureIncidentWindow(
@@ -890,6 +894,7 @@ public class ReportingService {
                             bundle.missingSources().isEmpty() ? "NONE" : String.join("|", bundle.missingSources())));
                 }
                 quality.put("flightRecorderIncidentCount", frLimit);
+                quality.put("flightRecorderTruncated", allIncidents.size() > frLimit);
             }
             quality.put("rcaInvestigationCount", investigations.size());
         }
@@ -903,6 +908,10 @@ public class ReportingService {
             Map<UUID, List<IncidentEvent>> incEventsByInc = new HashMap<>();
             java.util.Set<UUID> scopedIncidentIds = new java.util.HashSet<>();
             int incEventFetchCap = Math.min(50, allIncidents.size());
+            if (allIncidents.size() > incEventFetchCap) {
+                dataTruncated = true;
+                partial = true;
+            }
             for (int i = 0; i < incEventFetchCap; i++) {
                 UUID incId = allIncidents.get(i).incidentId();
                 scopedIncidentIds.add(incId);
@@ -920,10 +929,18 @@ public class ReportingService {
             if (!scopedIncidentIds.isEmpty()) {
                 List<RcaInvestigation> fetchedInvs = rcaRepo.listInvestigations(tenantId, MAX_FETCH_RECORDS);
                 if (fetchedInvs != null) {
+                    if (fetchedInvs.size() >= MAX_FETCH_RECORDS) {
+                        dataTruncated = true;
+                        partial = true;
+                    }
                     scopedInvs = fetchedInvs.stream()
                             .filter(inv -> scopedIncidentIds.contains(inv.incidentId()))
                             .toList();
                     int rcaCap = Math.min(50, scopedInvs.size());
+                    if (scopedInvs.size() > rcaCap) {
+                        dataTruncated = true;
+                        partial = true;
+                    }
                     for (int i = 0; i < rcaCap; i++) {
                         UUID rcaId = scopedInvs.get(i).rcaId();
                         List<RcaRevision> revs = rcaRepo.listRevisions(tenantId, rcaId);

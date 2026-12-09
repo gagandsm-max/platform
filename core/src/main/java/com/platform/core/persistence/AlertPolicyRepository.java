@@ -13,6 +13,8 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import java.time.Instant;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -314,6 +316,51 @@ public class AlertPolicyRepository {
                 Map.of("tenantId", tenantId, "policyId", policyId),
                 (rs, rowNum) -> JdbcTime.instant(rs.getTimestamp("max_ts"))
         ).stream().filter(java.util.Objects::nonNull).findFirst();
+    }
+
+    /**
+     * Loads ACTIVE policy evaluation states grouped by entity so health/restoration checks
+     * never assume good telemetry quality implies healthy monitored values when a policy evaluated
+     * UNKNOWN or TRUE.
+     */
+    public Map<UUID, List<EvalStateSnapshot>> listActivePolicyEvalStatesByEntity(
+            UUID tenantId,
+            Collection<UUID> entityIds
+    ) {
+        if (entityIds == null || entityIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<UUID, List<EvalStateSnapshot>> byEntity = new HashMap<>();
+        jdbc.query("""
+                SELECT s.*
+                  FROM platform.alert_policy_eval_state s
+                  JOIN platform.alert_policy p
+                    ON p.tenant_id = s.tenant_id AND p.policy_id = s.policy_id
+                 WHERE s.tenant_id = :tenantId
+                   AND p.lifecycle_state = 'ACTIVE'
+                   AND s.entity_id IN (:entityIds)
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("entityIds", entityIds),
+                rs -> {
+                    UUID entityId = rs.getObject("entity_id", UUID.class);
+                    EvalStateSnapshot snap = new EvalStateSnapshot(
+                            rs.getInt("consecutive_true_count"),
+                            rs.getInt("consecutive_clear_count"),
+                            JdbcTime.instant(rs.getTimestamp("condition_started_at")),
+                            JdbcTime.instant(rs.getTimestamp("last_unknown_at")),
+                            TriState.valueOf(rs.getString("last_eval_result")),
+                            JdbcTime.instant(rs.getTimestamp("last_observed_at")),
+                            rs.getString("last_counter_value"),
+                            (Double) rs.getObject("last_numeric_value"),
+                            rs.getInt("flap_transitions"),
+                            JdbcTime.instant(rs.getTimestamp("flap_window_started_at")),
+                            rs.getBoolean("flapping")
+                    );
+                    byEntity.computeIfAbsent(entityId, k -> new java.util.ArrayList<>()).add(snap);
+                });
+        return byEntity;
     }
 
     private String writeJson(Object obj) {

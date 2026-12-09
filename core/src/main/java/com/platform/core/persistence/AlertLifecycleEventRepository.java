@@ -8,6 +8,8 @@ import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -109,6 +111,35 @@ public class AlertLifecycleEventRepository {
                  LIMIT :limit
                 """,
                 Map.of("tenantId", tenantId, "limit", Math.max(1, Math.min(limit, 5000))),
+                rowMapper);
+    }
+
+    /** OI7-01: Scoped bounded query so unrelated tenant events never evict an older incident's history. */
+    public List<AlertLifecycleEvent> listForAlertsInWindow(
+            UUID tenantId,
+            Collection<UUID> alertIds,
+            Instant fromInclusive,
+            Instant toInclusive,
+            int limit
+    ) {
+        if (alertIds == null || alertIds.isEmpty()) {
+            return List.of();
+        }
+        return jdbc.query("""
+                SELECT * FROM platform.alert_lifecycle_event
+                 WHERE tenant_id = :tenantId
+                   AND alert_id IN (:alertIds)
+                   AND occurred_at >= :fromTs
+                   AND occurred_at <= :toTs
+                 ORDER BY occurred_at ASC, seq ASC
+                 LIMIT :limit
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("alertIds", alertIds)
+                        .addValue("fromTs", JdbcTime.ts(fromInclusive))
+                        .addValue("toTs", JdbcTime.ts(toInclusive))
+                        .addValue("limit", Math.max(1, Math.min(limit, 5000))),
                 rowMapper);
     }
 }

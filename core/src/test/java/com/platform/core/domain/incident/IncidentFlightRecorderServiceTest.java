@@ -23,6 +23,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -30,11 +31,15 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -110,9 +115,12 @@ class IncidentFlightRecorderServiceTest {
         when(incidentRepo.listEvents(TENANT, INC_ID)).thenReturn(List.of(incEv));
         when(incidentRepo.listLinkedAlertIds(TENANT, INC_ID)).thenReturn(List.of(ALERT_ID));
         when(alertRepo.findByTenantAndId(TENANT, ALERT_ID)).thenReturn(Optional.of(alert));
-        when(alertEventRepo.listByTenant(eq(TENANT), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS)))
+        when(alertEventRepo.listForAlertsInWindow(
+                eq(TENANT), eq(List.of(ALERT_ID)), any(), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
                 .thenReturn(List.of(alertEv));
-        when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of(freshEdge));
+        when(topologyRepo.listActiveEdgesForEntities(
+                eq(TENANT), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
+                .thenReturn(List.of(freshEdge));
         when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
                 ENTITY_ID, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
         ));
@@ -125,7 +133,8 @@ class IncidentFlightRecorderServiceTest {
         when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.of(inv));
         when(rcaRepo.listRevisions(TENANT, RCA_ID)).thenReturn(List.of(rev));
         when(rcaRepo.listFeedback(TENANT, RCA_ID)).thenReturn(List.of());
-        when(changePort.findRelevantChanges(eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS)))
+        when(changePort.findRelevantChanges(
+                eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
                 .thenReturn(List.of(change));
         when(incidentRepo.nextSeqForIncident(TENANT, INC_ID)).thenReturn(2L);
 
@@ -153,7 +162,9 @@ class IncidentFlightRecorderServiceTest {
         when(incidentRepo.findByTenantAndId(TENANT, INC_ID)).thenReturn(Optional.of(inc));
         when(incidentRepo.listEvents(TENANT, INC_ID)).thenReturn(List.of());
         when(incidentRepo.listLinkedAlertIds(TENANT, INC_ID)).thenReturn(List.of());
-        when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of());
+        when(topologyRepo.listActiveEdgesForEntities(
+                eq(TENANT), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
+                .thenReturn(List.of());
         when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
                 ENTITY_ID, new CollectorHealthAssessment("OFFLINE", "WATERMARK_STALE", "s1", NOW.minusSeconds(600))
         ));
@@ -173,5 +184,120 @@ class IncidentFlightRecorderServiceTest {
         DomainException notFound = assertThrows(DomainException.class,
                 () -> partialNoChangePortService.captureIncidentWindow(TENANT, missingInc, "ON_DEMAND", "alice"));
         assertEquals("INCIDENT_NOT_FOUND", notFound.getCode());
+    }
+
+    @Test
+    void oi701_usesScopedAlertEventAndTopologyQueriesIgnoringUnrelatedTenantNoise() {
+        Incident inc = new Incident(INC_ID, TENANT, "root:" + ENTITY_ID, "Scoped test",
+                "OPEN", "P1", null, Map.of("rootEntityId", ENTITY_ID.toString()), "CONCLUDED", "NONE",
+                NOW.minusSeconds(300), null, null, null, 1L, NOW.minusSeconds(300), NOW);
+        AlertCurrent alert = new AlertCurrent(
+                ALERT_ID, TENANT, "k", ENTITY_ID, UUID.randomUUID(), 1,
+                "DOWN", "CRITICAL", "HIGH", "NEW", null, null, null,
+                List.of(), 1, NOW.minusSeconds(250), NOW, "ev:1", INC_ID, 1L, NOW.minusSeconds(250), NOW);
+        AlertLifecycleEvent scopedEvent = new AlertLifecycleEvent(
+                UUID.randomUUID(), TENANT, ALERT_ID, 1L, "NONE", "NEW", "SYSTEM", "eval",
+                "Opened", Map.of(), NOW.minusSeconds(240));
+        EntityDependencyEdge scopedEdge = new EntityDependencyEdge(
+                UUID.randomUUID(), TENANT, DST_ID, ENTITY_ID, "DEPENDS_ON", "LLDP", "HIGH",
+                NOW.minusSeconds(60), 3600, true, 1L, NOW.minusSeconds(60), NOW.minusSeconds(60));
+
+        when(incidentRepo.findByTenantAndId(TENANT, INC_ID)).thenReturn(Optional.of(inc));
+        when(incidentRepo.listEvents(TENANT, INC_ID)).thenReturn(List.of());
+        when(incidentRepo.listLinkedAlertIds(TENANT, INC_ID)).thenReturn(List.of(ALERT_ID));
+        when(alertRepo.findByTenantAndId(TENANT, ALERT_ID)).thenReturn(Optional.of(alert));
+        when(alertEventRepo.listForAlertsInWindow(
+                eq(TENANT), eq(List.of(ALERT_ID)), any(), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
+                .thenReturn(List.of(scopedEvent));
+        when(topologyRepo.listActiveEdgesForEntities(
+                eq(TENANT), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
+                .thenReturn(List.of(scopedEdge));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                ENTITY_ID, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(
+                        ENTITY_ID, new EntityTelemetrySnapshot(
+                                ENTITY_ID, 1, NOW.minusSeconds(15), 1, "s1", "snmp",
+                                Map.of("cpu", 91.0), Map.of("cpu", 1)))));
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.empty());
+        when(changePort.findRelevantChanges(
+                eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
+                .thenReturn(List.of());
+
+        IncidentFlightRecorderBundle bundle = completeService.captureIncidentWindow(
+                TENANT, INC_ID, "ON_DEMAND", "alice");
+
+        verify(alertEventRepo, never()).listByTenant(any(), anyInt());
+        verify(topologyRepo, never()).listActiveEdges(any());
+        verify(alertEventRepo).listForAlertsInWindow(
+                eq(TENANT), eq(List.of(ALERT_ID)), any(), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1));
+        assertTrue(bundle.timeline().stream().anyMatch(ev -> "ALERT_LIFECYCLE".equals(ev.stream())));
+        assertEquals(1, bundle.freshTopologyEdges().size());
+    }
+
+    @Test
+    void oi702_truncationBeyondCapsMarksPartialAndAppendsTruncationMarkers() {
+        Incident inc = new Incident(INC_ID, TENANT, "root:" + ENTITY_ID, "Large blast radius",
+                "OPEN", "P1", null, Map.of("rootEntityId", ENTITY_ID.toString()), "CONCLUDED", "NONE",
+                NOW.minusSeconds(300), null, null, null, 1L, NOW.minusSeconds(300), NOW);
+        List<UUID> overAlerts = new ArrayList<>();
+        for (int i = 0; i < IncidentFlightRecorderService.MAX_LINKED_ALERTS + 5; i++) {
+            UUID aid = UUID.randomUUID();
+            overAlerts.add(aid);
+            if (i < IncidentFlightRecorderService.MAX_LINKED_ALERTS) {
+                when(alertRepo.findByTenantAndId(TENANT, aid)).thenReturn(Optional.of(new AlertCurrent(
+                        aid, TENANT, "k-" + i, ENTITY_ID, UUID.randomUUID(), 1,
+                        "DOWN", "CRITICAL", "HIGH", "NEW", null, null, null,
+                        List.of(), 1, NOW.minusSeconds(200), NOW, "ev:" + i, INC_ID, 1L, NOW.minusSeconds(200), NOW)));
+            }
+        }
+        List<EntityDependencyEdge> overEdges = new ArrayList<>();
+        for (int i = 0; i < IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1; i++) {
+            overEdges.add(new EntityDependencyEdge(
+                    UUID.randomUUID(), TENANT, DST_ID, ENTITY_ID, "DEPENDS_ON", "LLDP", "HIGH",
+                    NOW.minusSeconds(30), 3600, true, 1L, NOW.minusSeconds(30), NOW.minusSeconds(30)));
+        }
+
+        when(incidentRepo.findByTenantAndId(TENANT, INC_ID)).thenReturn(Optional.of(inc));
+        when(incidentRepo.listEvents(TENANT, INC_ID)).thenReturn(List.of());
+        when(incidentRepo.listLinkedAlertIds(TENANT, INC_ID)).thenReturn(overAlerts);
+        when(alertEventRepo.listForAlertsInWindow(
+                eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
+                .thenReturn(List.of(new AlertLifecycleEvent(
+                        UUID.randomUUID(), TENANT, overAlerts.get(0), 1L, "NONE", "NEW", "SYSTEM", "eval",
+                        "Opened", Map.of(), NOW.minusSeconds(200))));
+        when(topologyRepo.listActiveEdgesForEntities(
+                eq(TENANT), any(), eq(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS + 1)))
+                .thenReturn(overEdges);
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                ENTITY_ID, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
+        ));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(
+                        ENTITY_ID, new EntityTelemetrySnapshot(
+                                ENTITY_ID, 1, NOW.minusSeconds(15), 1, "s1", "snmp",
+                                Map.of("cpu", 95.0), Map.of("cpu", 1)))));
+        when(topologyRepo.listServices(TENANT)).thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.of(
+                new RcaInvestigation(RCA_ID, TENANT, INC_ID, "CONCLUDED", 1, 1L, NOW, NOW)));
+        when(rcaRepo.listRevisions(TENANT, RCA_ID)).thenReturn(List.of(
+                new RcaRevision(RCA_ID, TENANT, 1, "CONCLUDED", Map.of("entityId", ENTITY_ID.toString()), "HIGH",
+                        List.of(), List.of("ev:1"), List.of(), List.of(), List.of(),
+                        "ag-deterministic-rca-1.0", "rules-p22-v1", new byte[]{1}, NOW.minusSeconds(100))));
+        when(rcaRepo.listFeedback(TENANT, RCA_ID)).thenReturn(List.of());
+        when(changePort.findRelevantChanges(
+                eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
+                .thenReturn(List.of());
+
+        IncidentFlightRecorderBundle bundle = completeService.captureIncidentWindow(
+                TENANT, INC_ID, "ON_DEMAND", "alice");
+
+        assertEquals("PARTIAL", bundle.state());
+        assertFalse(bundle.completenessScore() == 100);
+        assertTrue(bundle.missingSources().contains("evidence_truncated:linked_alerts"));
+        assertTrue(bundle.missingSources().contains("evidence_truncated:topology_edges"));
+        assertEquals(IncidentFlightRecorderService.MAX_EVIDENCE_ITEMS, bundle.freshTopologyEdges().size());
     }
 }

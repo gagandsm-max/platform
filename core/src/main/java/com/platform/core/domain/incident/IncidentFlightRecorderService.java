@@ -38,15 +38,24 @@ import java.util.UUID;
 
 /**
  * Bounded Incident Flight Recorder assembler & durable manifest pinner per Platform_19 §3.6, §5 & §17.1.
- * Collects tenant-scoped incident events, alert lifecycle history, temporal topology, collector posture,
- * ClickHouse telemetry snapshots, service impact, latest RCA revision + feedback, and optional external
- * change facts without duplicating canonical storage or exposing secrets.
+ * <p>
+ * OI7-01 / OI7-02 hardening:
+ * <ul>
+ *   <li>Queries alert lifecycle events scoped strictly to incident alerts within {@code [windowStart, windowEnd]}
+ *       via {@link AlertLifecycleEventRepository#listForAlertsInWindow} rather than a global tenant slice.</li>
+ *   <li>Queries topology edges scoped strictly to incident entities via
+ *       {@link TopologyDependencyRepository#listActiveEdgesForEntities} with an explicit budget.</li>
+ *   <li>Caps linked alerts, events, edges, feedback, changes, and timeline deterministically; any overflow sets
+ *       {@code state = "PARTIAL"} with explicit {@code evidence_truncated:*} entries in {@code missingSources}.</li>
+ * </ul>
  */
 @Service
 public class IncidentFlightRecorderService {
 
     public static final int MAX_EVIDENCE_ITEMS = 500;
+    public static final int MAX_LINKED_ALERTS = 200;
     public static final int MAX_CHANGE_FACTS = 50;
+    public static final int MAX_FEEDBACK_ITEMS = 100;
     public static final String EVENT_PINNED = "FLIGHT_RECORDER_PINNED";
     private static final Duration DEFAULT_PRE_WINDOW = Duration.ofMinutes(15);
     private static final Duration DEFAULT_POST_WINDOW = Duration.ofMinutes(15);
@@ -137,13 +146,25 @@ public class IncidentFlightRecorderService {
         Instant baselineEnd = incident.resolvedAt() != null ? incident.resolvedAt() : now;
         Instant windowEnd = baselineEnd.plus(DEFAULT_POST_WINDOW);
 
-        List<IncidentEvent> incEvents = boundedSlice(incidentRepo.listEvents(tenantId, incidentId), MAX_EVIDENCE_ITEMS);
-        List<UUID> linkedAlertIds = incidentRepo.listLinkedAlertIds(tenantId, incidentId);
+        List<String> missingSources = new ArrayList<>();
+
+        List<IncidentEvent> rawIncEvents = incidentRepo.listEvents(tenantId, incidentId);
+        boolean incEventsTruncated = rawIncEvents != null && rawIncEvents.size() > MAX_EVIDENCE_ITEMS;
+        List<IncidentEvent> incEvents = boundedSlice(rawIncEvents, MAX_EVIDENCE_ITEMS);
+        if (incEventsTruncated) {
+            missingSources.add("evidence_truncated:incident_events");
+        }
+
+        List<UUID> rawAlertIds = incidentRepo.listLinkedAlertIds(tenantId, incidentId);
+        boolean alertsTruncated = rawAlertIds != null && rawAlertIds.size() > MAX_LINKED_ALERTS;
+        List<UUID> boundedAlertIds = boundedSlice(rawAlertIds, MAX_LINKED_ALERTS);
+        if (alertsTruncated) {
+            missingSources.add("evidence_truncated:linked_alerts");
+        }
+
         List<AlertCurrent> linkedAlerts = new ArrayList<>();
-        Set<UUID> linkedAlertIdSet = new HashSet<>();
         Set<UUID> entitySet = new HashSet<>();
-        for (UUID aid : linkedAlertIds) {
-            linkedAlertIdSet.add(aid);
+        for (UUID aid : boundedAlertIds) {
             alertRepo.findByTenantAndId(tenantId, aid).ifPresent(a -> {
                 linkedAlerts.add(a);
                 entitySet.add(a.entityId());
@@ -156,27 +177,28 @@ public class IncidentFlightRecorderService {
             }
         }
 
-        List<AlertLifecycleEvent> alertEvents = new ArrayList<>();
-        if (!linkedAlertIdSet.isEmpty() && alertEventRepo != null) {
-            for (AlertLifecycleEvent ev : alertEventRepo.listByTenant(tenantId, MAX_EVIDENCE_ITEMS)) {
-                if (linkedAlertIdSet.contains(ev.alertId())
-                        && !ev.occurredAt().isBefore(windowStart)
-                        && !ev.occurredAt().isAfter(windowEnd)) {
-                    alertEvents.add(ev);
+        List<AlertLifecycleEvent> alertEvents = List.of();
+        if (!boundedAlertIds.isEmpty() && alertEventRepo != null) {
+            List<AlertLifecycleEvent> queriedEvents = alertEventRepo.listForAlertsInWindow(
+                    tenantId, boundedAlertIds, windowStart, windowEnd, MAX_EVIDENCE_ITEMS + 1);
+            if (queriedEvents != null) {
+                if (queriedEvents.size() > MAX_EVIDENCE_ITEMS) {
+                    missingSources.add("evidence_truncated:alert_lifecycle_events");
                 }
+                alertEvents = boundedSlice(queriedEvents, MAX_EVIDENCE_ITEMS);
             }
         }
 
-        List<EntityDependencyEdge> allEdges = topologyRepo.listActiveEdges(tenantId);
+        List<EntityDependencyEdge> rawEdges = entitySet.isEmpty()
+                ? List.of()
+                : topologyRepo.listActiveEdgesForEntities(tenantId, entitySet, MAX_EVIDENCE_ITEMS + 1);
+        if (rawEdges != null && rawEdges.size() > MAX_EVIDENCE_ITEMS) {
+            missingSources.add("evidence_truncated:topology_edges");
+        }
+        List<EntityDependencyEdge> boundedEdges = boundedSlice(rawEdges, MAX_EVIDENCE_ITEMS);
         List<EntityDependencyEdge> freshEdges = new ArrayList<>();
         List<EntityDependencyEdge> staleEdges = new ArrayList<>();
-        for (EntityDependencyEdge e : allEdges) {
-            boolean touches = entitySet.isEmpty()
-                    || entitySet.contains(e.srcEntityId())
-                    || entitySet.contains(e.dstEntityId());
-            if (!touches) {
-                continue;
-            }
+        for (EntityDependencyEdge e : boundedEdges) {
             if (e.isFreshAt(baselineEnd) && !"LOW".equalsIgnoreCase(e.confidence())) {
                 freshEdges.add(e);
             } else {
@@ -209,23 +231,31 @@ public class IncidentFlightRecorderService {
             if (!revs.isEmpty()) {
                 latestRevision = revs.get(0);
             }
-            feedback = boundedSlice(rcaRepo.listFeedback(tenantId, invOpt.get().rcaId()), 100);
+            List<RcaFeedback> rawFeedback = rcaRepo.listFeedback(tenantId, invOpt.get().rcaId());
+            if (rawFeedback != null && rawFeedback.size() > MAX_FEEDBACK_ITEMS) {
+                missingSources.add("evidence_truncated:rca_feedback");
+            }
+            feedback = boundedSlice(rawFeedback, MAX_FEEDBACK_ITEMS);
         }
 
-        List<String> missingSources = new ArrayList<>();
         List<ExternalChangeFact> changes = List.of();
         if (changePort == null) {
             missingSources.add("external_change_intelligence:PORT_UNATTACHED");
         } else {
             List<ExternalChangeFact> queried = changePort.findRelevantChanges(
-                    tenantId, entitySet, windowStart, windowEnd, MAX_CHANGE_FACTS);
-            changes = queried == null ? List.of() : boundedSlice(queried, MAX_CHANGE_FACTS);
+                    tenantId, entitySet, windowStart, windowEnd, MAX_CHANGE_FACTS + 1);
+            if (queried != null && queried.size() > MAX_CHANGE_FACTS) {
+                missingSources.add("evidence_truncated:change_facts");
+            }
+            changes = boundedSlice(queried, MAX_CHANGE_FACTS);
         }
         if (telemetryPort == null || (!entitySet.isEmpty() && !telemetryAvailable)) {
             missingSources.add("telemetry_health_port:UNAVAILABLE");
         }
         if (linkedAlerts.isEmpty()) {
             missingSources.add("alerts:NONE_LINKED");
+        } else if (alertEvents.isEmpty() && alertEventRepo != null) {
+            missingSources.add("alert_lifecycle_events:NONE_IN_WINDOW");
         }
         if (!staleEdges.isEmpty()) {
             missingSources.add("topology:STALE_OR_LOW_CONFIDENCE_EDGES:" + staleEdges.size());
@@ -239,8 +269,10 @@ public class IncidentFlightRecorderService {
             missingSources.add("rca:NO_REVISION_EVALUATED");
         }
 
-        List<IncidentFlightRecorderBundle.TimelineEntry> timeline = buildTimeline(
-                incEvents, alertEvents, changes, latestRevision);
+        TimelineBuild timelineResult = buildTimeline(incEvents, alertEvents, changes, latestRevision);
+        if (timelineResult.truncated()) {
+            missingSources.add("evidence_truncated:timeline");
+        }
 
         int penalty = 0;
         if (changePort == null) {
@@ -251,6 +283,8 @@ public class IncidentFlightRecorderService {
         }
         if (linkedAlerts.isEmpty()) {
             penalty += 25;
+        } else if (alertEvents.isEmpty()) {
+            penalty += 5;
         }
         if (!staleEdges.isEmpty()) {
             penalty += 10;
@@ -259,6 +293,10 @@ public class IncidentFlightRecorderService {
             penalty += 20;
         }
         if (latestRevision == null) {
+            penalty += 15;
+        }
+        boolean anyTruncated = missingSources.stream().anyMatch(m -> m.startsWith("evidence_truncated:"));
+        if (anyTruncated) {
             penalty += 15;
         }
         int completenessScore = Math.max(0, 100 - penalty);
@@ -288,7 +326,7 @@ public class IncidentFlightRecorderService {
                 latestRevision,
                 feedback,
                 changes,
-                timeline,
+                timelineResult.entries(),
                 now
         );
     }
@@ -356,7 +394,10 @@ public class IncidentFlightRecorderService {
                 .toList();
     }
 
-    private static List<IncidentFlightRecorderBundle.TimelineEntry> buildTimeline(
+    private record TimelineBuild(List<IncidentFlightRecorderBundle.TimelineEntry> entries, boolean truncated) {
+    }
+
+    private static TimelineBuild buildTimeline(
             List<IncidentEvent> incEvents,
             List<AlertLifecycleEvent> alertEvents,
             List<ExternalChangeFact> changes,
@@ -389,8 +430,10 @@ public class IncidentFlightRecorderService {
                     ch.eventTime() != null ? ch.eventTime() : ch.ingestTime(),
                     "EXTERNAL_CHANGE",
                     ch.normalizedEvidenceRef(),
-                    ch.changeType() + " result=" + ch.result() + " (temporal context only)",
-                    ch.provenance() == null ? ch.sourceType() : ch.provenance(),
+                    (ch.changeType() == null ? "CHANGE" : ch.changeType())
+                            + " result=" + (ch.result() == null ? "UNKNOWN" : ch.result())
+                            + " (temporal context only)",
+                    ch.provenance() == null ? (ch.sourceType() == null ? "EXTERNAL" : ch.sourceType()) : ch.provenance(),
                     ch.quality() == null ? "UNKNOWN" : ch.quality()
             ));
         }
@@ -408,7 +451,8 @@ public class IncidentFlightRecorderService {
                 IncidentFlightRecorderBundle.TimelineEntry::occurredAt,
                 Comparator.nullsLast(Comparator.naturalOrder())
         ).thenComparing(IncidentFlightRecorderBundle.TimelineEntry::sourceRef));
-        return boundedSlice(entries, MAX_EVIDENCE_ITEMS);
+        boolean truncated = entries.size() > MAX_EVIDENCE_ITEMS;
+        return new TimelineBuild(boundedSlice(entries, MAX_EVIDENCE_ITEMS), truncated);
     }
 
     private static <T> List<T> boundedSlice(List<T> items, int max) {

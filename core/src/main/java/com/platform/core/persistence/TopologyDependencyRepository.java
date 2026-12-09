@@ -9,6 +9,7 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -102,6 +103,30 @@ public class TopologyDependencyRepository {
                  ORDER BY edge_id ASC
                 """,
                 Map.of("tenantId", tenantId), EDGE_MAPPER);
+    }
+
+    /** OI7-02: Bounded entity-scoped edge query avoiding tenant-wide topology materialization. */
+    public List<EntityDependencyEdge> listActiveEdgesForEntities(
+            UUID tenantId,
+            Collection<UUID> entityIds,
+            int limit
+    ) {
+        if (entityIds == null || entityIds.isEmpty()) {
+            return List.of();
+        }
+        return jdbc.query("""
+                SELECT * FROM platform.entity_dependency_edge
+                 WHERE tenant_id = :tenantId
+                   AND active = TRUE
+                   AND (src_entity_id IN (:entityIds) OR dst_entity_id IN (:entityIds))
+                 ORDER BY edge_id ASC
+                 LIMIT :limit
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("entityIds", entityIds)
+                        .addValue("limit", Math.max(1, Math.min(limit, 5000))),
+                EDGE_MAPPER);
     }
 
     public Optional<EntityDependencyEdge> findEdgeById(UUID tenantId, UUID edgeId) {
