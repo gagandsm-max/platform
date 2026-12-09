@@ -90,7 +90,7 @@ class AsyncBulkOnboardingIntegrationTest {
     @Test void beforeCommitReauthorizationPreventsLateChildCommit(){var queued=submit(request(1),"commit-revoke");child.action=()->TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization(){@Override public void beforeCommit(boolean readOnly){authorized.set(false);}});assertThrows(DomainException.class,service::tick);assertEquals(0,effects());assertEquals("QUEUED",get(queued).state());service.tick();assertEquals("FAILED",get(queued).state());assertEquals(1,child.calls.get());}
     @Test void heldAsyncRowCannotBeClaimedBySecondExecutor()throws Exception{
         var queued=submit(request(1),"lock");var locked=new CountDownLatch(1);var release=new CountDownLatch(1);var executor=Executors.newSingleThreadExecutor();
-        try{var future=executor.submit(()->new TransactionTemplate(manager).executeWithoutResult(tx->{pg.jdbc().queryForObject("SELECT revision FROM platform.async_operation WHERE tenant_id=? AND operation_id=? FOR UPDATE",Long.class,tenant,queued.operationId());locked.countDown();try{if(!release.await(5,TimeUnit.SECONDS))throw new AssertionError("release timeout");}catch(InterruptedException ex){Thread.currentThread().interrupt();throw new IllegalStateException(ex);}}));assertTrue(locked.await(5,TimeUnit.SECONDS));assertEquals("QUEUED",get(queued).state());service.tick();assertEquals(0,child.calls.get());release.countDown();future.get(5,TimeUnit.SECONDS);service.tick();assertEquals("SUCCEEDED",get(queued).state());}finally{release.countDown();executor.shutdownNow();}
+        try{var future=executor.submit(()->new TransactionTemplate(manager).executeWithoutResult(tx->{pg.jdbc().queryForObject("SELECT version FROM platform.async_operation WHERE tenant_id=? AND operation_id=? FOR UPDATE",Long.class,tenant,queued.operationId());locked.countDown();try{if(!release.await(5,TimeUnit.SECONDS))throw new AssertionError("release timeout");}catch(InterruptedException ex){Thread.currentThread().interrupt();throw new IllegalStateException(ex);}}));assertTrue(locked.await(5,TimeUnit.SECONDS));assertEquals("QUEUED",get(queued).state());service.tick();assertEquals(0,child.calls.get());release.countDown();future.get(5,TimeUnit.SECONDS);service.tick();assertEquals("SUCCEEDED",get(queued).state());}finally{release.countDown();executor.shutdownNow();}
     }
     @Test void tenantScopeAndIdempotencyMismatchCannotReadOrReplaceJob(){var queued=submit(request(1),"key");assertThrows(DomainException.class,()->submit(request(1),"key"));UUID other=UUID.randomUUID();assertThrows(DomainException.class,()->service.get(other,queued.operationId(),actor));assertEquals(0,effects());}
     @Test void disabledExecutorAndUnboundedAuthenticationCannotAdmit(){var disabled=new AsyncBulkOnboardingService(pg.namedJdbc(),new ObjectMapper(),mock(BulkOnboardingService.class),directory,manager,false);assertEquals("ASYNC_EXECUTOR_UNAVAILABLE",assertThrows(DomainException.class,()->disabled.submit(tenant,request(1),"disabled",token(Instant.now().plusSeconds(60)))).getCode());assertEquals("AUTHENTICATION_EXPIRY_REQUIRED",assertThrows(DomainException.class,()->service.submit(tenant,request(1),"unbounded",token(null))).getCode());}
@@ -99,6 +99,12 @@ class AsyncBulkOnboardingIntegrationTest {
         service.tick();assertEquals("RUNNING",get(first).state());assertEquals("QUEUED",get(second).state());
         service.tick();assertEquals("SUCCEEDED",get(second).state());assertEquals("RUNNING",get(first).state());assertEquals(2,effects());
         service.tick();assertEquals("SUCCEEDED",get(first).state());assertEquals(3,effects());
+    }
+
+    @Test void acceptedOperationPreservesExistingNonUuidCoreCorrelation(){
+        org.slf4j.MDC.put(com.platform.core.logging.CorrelationIdFilter.MDC_CORRELATION_ID_KEY,"review-batch:customer-42");
+        try{var queued=submit(request(1),"correlation");assertEquals("review-batch:customer-42",queued.correlationId());assertEquals(queued.correlationId(),get(queued).correlationId());}
+        finally{org.slf4j.MDC.remove(com.platform.core.logging.CorrelationIdFilter.MDC_CORRELATION_ID_KEY);}
     }
 
 }

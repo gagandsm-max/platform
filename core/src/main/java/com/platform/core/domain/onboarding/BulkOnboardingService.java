@@ -16,8 +16,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.*;
 
-/** Internal bounded bulk coordination ONLY; no customer API or AsyncOperation admission claim.
- * A governed durable AsyncOperation executor/authorization integration is still required.
+/** Internal bounded bulk coordination; this class itself does not admit asynchronous work.
+ * AsyncBulkOnboardingService owns the governed decision-only admission/executor path.
  * No executor, new identity authority or giant batch transaction.
  * Parent/item receipt and the existing child service writes share EACH item transaction.
  */

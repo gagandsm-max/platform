@@ -21,7 +21,7 @@ class AsyncBulkOnboardingControllerTest {
     final Request input=new Request(List.of(new Candidate(UUID.randomUUID(),1)),"REJECT","Explicit review",null);
     @BeforeEach void authenticate(){when(token.principalContext()).thenReturn(actor);SecurityContextHolder.getContext().setAuthentication(token);}
     @AfterEach void clear(){SecurityContextHolder.clearContext();}
-    Status status(String state,boolean cancel){return new Status(id,2,state,correlation,"/api/v1/tenants/"+tenant+"/operations/"+id,cancel,1,"SUCCEEDED".equals(state)?1:0,0,0,null,List.of());}
+    Status status(String state,boolean cancel){return new Status(id,2,state,correlation.toString(),"/api/v1/tenants/"+tenant+"/operations/"+id,cancel,1,"SUCCEEDED".equals(state)?1:0,0,0,null,List.of());}
     @Test void newAdmissionReturnsQueued202LocationVersionAndNoStore(){
         var queued=status("QUEUED",false);when(service.submit(tenant,input,"key",token)).thenReturn(queued);
         var response=controller.submit(tenant,input,"key");assertEquals(202,response.getStatusCode().value());assertEquals(queued.statusUrl(),response.getHeaders().getLocation().toString());assertEquals("\"2\"",response.getHeaders().getETag());assertEquals("no-store",response.getHeaders().getCacheControl());
@@ -42,4 +42,9 @@ class AsyncBulkOnboardingControllerTest {
     @Test void malformedCancelRevisionNeverReachesService(){
         for(String match:Arrays.asList(null,"*","2","W/\"2\"","\"0\""))assertEquals("STALE_VERSION",assertThrows(DomainException.class,()->controller.cancel(tenant,id,new Cancel("Stop"),"key",match)).getCode());verifyNoInteractions(service);
     }
+    @Test void operationWireUsesGovernedVersionAndCorrelationFields()throws Exception{
+        var body=new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(status("QUEUED",false));
+        assertEquals(2,body.get("version").asInt());assertFalse(body.has("revision"));assertEquals(correlation.toString(),body.get("correlation_id").asText());
+    }
+
 }

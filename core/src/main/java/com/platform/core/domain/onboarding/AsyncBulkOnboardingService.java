@@ -29,11 +29,11 @@ public class AsyncBulkOnboardingService {
     public record Cancel(String reason) {}
     public record ItemStatus(int index,@JsonProperty("candidate_id") UUID candidateId,String result,
         @JsonProperty("error_code") String errorCode,@JsonProperty("after_revision") Long afterRevision,JsonNode detail) {}
-    public record Status(@JsonProperty("operation_id") UUID operationId,long revision,String state,
-        @JsonProperty("correlation_id") UUID correlationId,@JsonProperty("status_url") String statusUrl,
+    public record Status(@JsonProperty("operation_id") UUID operationId,@JsonProperty("version") long revision,String state,
+        @JsonProperty("correlation_id") String correlationId,@JsonProperty("status_url") String statusUrl,
         @JsonProperty("cancel_requested") boolean cancelRequested,@JsonProperty("total_count") int total,@JsonProperty("success_count") int succeeded,@JsonProperty("failed_count") int failed,@JsonProperty("skipped_count") int skipped,
         @JsonProperty("error_code") String errorCode,@JsonProperty("results") List<ItemStatus> items) {}
-    private record Row(UUID tenant,UUID id,String actor,String state,boolean cancel,Instant expires,long revision,UUID correlation,int total,int success,int failed,int skipped,String error) {}
+    private record Row(UUID tenant,UUID id,String actor,String state,boolean cancel,Instant expires,long revision,String correlation,int total,int success,int failed,int skipped,String error) {}
     private record Pending(int index,BulkOnboardingService.Item item) {}
     private final NamedParameterJdbcTemplate jdbc;
     private final ObjectMapper json;
@@ -75,10 +75,14 @@ public class AsyncBulkOnboardingService {
                 var item=input.items().get(i);p.addValue("index",i).addValue("candidate",item.candidateId()).addValue("item",encode(item));
                 jdbc.update("INSERT INTO platform.bulk_onboarding_item(tenant_id,request_id,item_index,candidate_id,operation,input,state) VALUES(:tenant,:id,:index,:candidate,'DECIDE',CAST(:item AS jsonb),'PENDING')",p);
             }
-            p.addValue("expires",java.sql.Timestamp.from(deadline)).addValue("correlation",UUID.randomUUID()).addValue("ref",url(tenant,id));
-            jdbc.update("INSERT INTO platform.async_operation(tenant_id,operation_id,kind,requested_by,resource_scope,total_count,result_ref,correlation_id,expires_at) VALUES(:tenant,:id,'ONBOARDING_BULK_DECIDE',:actor,jsonb_build_object('batch_id',CAST(:id AS text)),:count,:ref,:correlation,:expires)",p);
+            p.addValue("expires",java.sql.Timestamp.from(deadline)).addValue("correlation",requestCorrelation()).addValue("ref",url(tenant,id));
+            jdbc.update("INSERT INTO platform.async_operation(tenant_id,operation_id,kind,requested_by,created_by,updated_by,resource_scope,total_count,result_ref,correlation_id,expires_at) VALUES(:tenant,:id,'ONBOARDING_BULK_DECIDE',:actor,:actor,:actor,jsonb_build_object('batch_id',CAST(:id AS text)),:count,:ref,:correlation,:expires)",p);
             return status(row(tenant,id,true));
         });
+    }
+    static String requestCorrelation(){
+        String value=org.slf4j.MDC.get(com.platform.core.logging.CorrelationIdFilter.MDC_CORRELATION_ID_KEY);
+        return value==null?UUID.randomUUID().toString():new com.platform.core.security.audit.CorrelationId(value).value();
     }
     static boolean strictEnabled(String value){
         if("true".equalsIgnoreCase(value))return true;
@@ -104,7 +108,7 @@ public class AsyncBulkOnboardingService {
             if(!previous.isEmpty()){if(!previous.get(0).equals(p.getValue("hash")))throw error("IDEMPOTENCY_CONFLICT");return status(r);}
             if(r.revision()!=revision)throw error("STALE_VERSION");if(!active(r))throw error("INVALID_STATE_TRANSITION");
             jdbc.update("INSERT INTO platform.bulk_onboarding_control(tenant_id,request_id,idempotency_key,request_sha256,action,expected_revision,actor_id,reason) VALUES(:tenant,:id,:key,:hash,'CANCEL',:revision,:actor,:reason)",p);
-            jdbc.update("UPDATE platform.async_operation SET cancel_requested=true,revision=revision+1,updated_at=clock_timestamp() WHERE tenant_id=:tenant AND operation_id=:id",p);
+            jdbc.update("UPDATE platform.async_operation SET cancel_requested=true,version=version+1,updated_at=clock_timestamp(),updated_by=:actor WHERE tenant_id=:tenant AND operation_id=:id",p);
             return status(row(tenant,id,true));
         });
     }
@@ -144,14 +148,14 @@ public class AsyncBulkOnboardingService {
         var p=params(r).addValue("actor",r.actor()).addValue("code",code).addValue("state",state);
         jdbc.update("UPDATE platform.bulk_onboarding_item SET state='CANCELLED_NOT_STARTED',error_code=:code,executed_by=:actor,finished_at=clock_timestamp() WHERE tenant_id=:tenant AND request_id=:id AND state='PENDING'",p);
         summarize(r);
-        jdbc.update("UPDATE platform.async_operation SET state=:state,error_code=:code,ended_at=clock_timestamp(),revision=revision+1,updated_at=clock_timestamp() WHERE tenant_id=:tenant AND operation_id=:id AND state IN('QUEUED','RUNNING','FAILED','PARTIAL')",p);
+        jdbc.update("UPDATE platform.async_operation SET state=:state,error_code=:code,ended_at=clock_timestamp(),version=version+1,updated_at=clock_timestamp(),updated_by=:actor WHERE tenant_id=:tenant AND operation_id=:id AND state IN('QUEUED','RUNNING','FAILED','PARTIAL')",p);
         jdbc.update("UPDATE platform.bulk_onboarding_request SET state=:state,revision=revision+1,updated_at=clock_timestamp() WHERE tenant_id=:tenant AND request_id=:id",p.addValue("state","TIMED_OUT".equals(state)?"FAILED":state));
     }
     private void summarize(Row r){var p=params(r);jdbc.update("""
         UPDATE platform.async_operation a SET success_count=c.ok,failed_count=c.bad,skipped_count=c.skip,
          state=CASE WHEN c.pending>0 THEN 'RUNNING' WHEN c.ok=a.total_count THEN 'SUCCEEDED' WHEN c.ok>0 THEN 'PARTIAL' ELSE 'FAILED' END,
          started_at=coalesce(started_at,clock_timestamp()),ended_at=CASE WHEN c.pending=0 THEN clock_timestamp() ELSE NULL END,
-         cursor=jsonb_build_object('processed',c.ok+c.bad+c.skip),revision=revision+1,updated_at=clock_timestamp()
+         cursor=jsonb_build_object('processed',c.ok+c.bad+c.skip),version=version+1,updated_at=clock_timestamp(),updated_by=a.requested_by
         FROM (SELECT count(*) FILTER(WHERE state='APPLIED')::int ok,count(*) FILTER(WHERE state IN('FAILED','CONFLICT'))::int bad,
          count(*) FILTER(WHERE state IN('SKIPPED','CANCELLED_NOT_STARTED'))::int skip,count(*) FILTER(WHERE state='PENDING')::int pending
          FROM platform.bulk_onboarding_item WHERE tenant_id=:tenant AND request_id=:id) c
@@ -159,7 +163,7 @@ public class AsyncBulkOnboardingService {
         """,p);
         jdbc.update("UPDATE platform.bulk_onboarding_request b SET state=a.state,revision=b.revision+1,updated_at=clock_timestamp() FROM platform.async_operation a WHERE b.tenant_id=:tenant AND b.request_id=:id AND a.tenant_id=b.tenant_id AND a.operation_id=b.request_id",p);
     }
-    private Row row(UUID tenant,UUID id,boolean lock){var rows=jdbc.query("SELECT tenant_id,operation_id,requested_by,state,cancel_requested,expires_at,revision,correlation_id,total_count,success_count,failed_count,skipped_count,error_code FROM platform.async_operation WHERE tenant_id=:tenant AND operation_id=:id AND kind='ONBOARDING_BULK_DECIDE'"+(lock?" FOR UPDATE":""),new MapSqlParameterSource("tenant",tenant).addValue("id",id),(rs,n)->new Row(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getString(3),rs.getString(4),rs.getBoolean(5),rs.getTimestamp(6).toInstant(),rs.getLong(7),rs.getObject(8,UUID.class),rs.getInt(9),rs.getInt(10),rs.getInt(11),rs.getInt(12),rs.getString(13)));if(rows.isEmpty())throw error("RESOURCE_NOT_FOUND");return rows.get(0);}
+    private Row row(UUID tenant,UUID id,boolean lock){var rows=jdbc.query("SELECT tenant_id,operation_id,requested_by,state,cancel_requested,expires_at,version,correlation_id,total_count,success_count,failed_count,skipped_count,error_code FROM platform.async_operation WHERE tenant_id=:tenant AND operation_id=:id AND kind='ONBOARDING_BULK_DECIDE'"+(lock?" FOR UPDATE":""),new MapSqlParameterSource("tenant",tenant).addValue("id",id),(rs,n)->new Row(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getString(3),rs.getString(4),rs.getBoolean(5),rs.getTimestamp(6).toInstant(),rs.getLong(7),rs.getString(8),rs.getInt(9),rs.getInt(10),rs.getInt(11),rs.getInt(12),rs.getString(13)));if(rows.isEmpty())throw error("RESOURCE_NOT_FOUND");return rows.get(0);}
     private Status status(Row r){
         var items=jdbc.query("SELECT item_index,candidate_id,state,error_code,result::text FROM platform.bulk_onboarding_item WHERE tenant_id=:tenant AND request_id=:id AND state<>'PENDING' ORDER BY item_index",params(r),(rs,n)->{
             JsonNode detail=rs.getString(5)==null?null:decode(rs.getString(5),JsonNode.class);
