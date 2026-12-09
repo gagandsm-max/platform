@@ -108,6 +108,8 @@ public class AuthorizationRouteMapper {
         boolean isPost = HttpMethod.POST.matches(method);
         boolean isPut = HttpMethod.PUT.matches(method);
 
+        if(remainder.equals("/licence"))return isGet?PlatformPermissions.LICENCE_READ:isPost?PlatformPermissions.LICENCE_MANAGE:null;
+        if(remainder.equals("/licence:reconcile"))return isPost?PlatformPermissions.LICENCE_MANAGE:null;
         String profileUuid="[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
         if(remainder.matches("/monitoring-profiles/"+profileUuid+"/versions/[1-9][0-9]{0,9}"))
             return isGet ? PlatformPermissions.PROFILE_READ : isPut ? PlatformPermissions.PROFILE_MANAGE : null;

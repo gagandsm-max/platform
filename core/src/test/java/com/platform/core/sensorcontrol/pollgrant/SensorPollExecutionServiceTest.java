@@ -64,4 +64,11 @@ class SensorPollExecutionServiceTest {
   org.mockito.Mockito.lenient().doThrow(new com.platform.core.domain.DomainException("LICENCE_TRUST_UNAVAILABLE","missing")).when(licensing).lockAuthority();
   assertEquals("CANCELLED",service.cancel(authority,leaseId,proof()).status());verifyNoInteractions(licensing);
  }
+ @Test void admissionObservationNeverAcquiresExecutionWriteLocksOrGrantsAuthority(){
+  when(leases.heldObservations(tenant,sensor,101)).thenReturn(List.of());
+  var status=service.admissionStatus(tenant,sensor);assertEquals("CORE_LEASE_REQUIRED",status.get("state"));
+  verify(leases).requireTenant(tenant);verify(leases,never()).lockTenant(any());
+  verifyNoInteractions(issuer,bound,incarnations,licensing);verify(leases,never()).insert(any());
+ }
+
 }

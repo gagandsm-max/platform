@@ -83,8 +83,8 @@ public class SensorPollExecutionService {
   if(authority==null||leaseId==null)throw refused();var scope=authority.scope();licensing.lockAuthority();leases.lockTenant(scope.tenantId());var row=leases.find(scope.tenantId(),scope.sensorId(),leaseId).orElseThrow(SensorPollExecutionService::refused);
   var admitted=authorize(authority,row.grantId(),leaseId,proof);var grant=admitted.bound().grant();return new SensorPollLeaseController.View(row.leaseId(),row.grantId(),row.ownerId(),row.token(),row.fence(),row.slotDue(),row.expiresAt(),leases.now(),admitted.bound().assignment().assignmentId(),grant.assignmentGeneration(),admitted.bound().planChecksum(),row.tenantId(),row.sensorId(),row.entityId(),row.protocol(),grant.issuedAddress(),row.executionState(leases.now()));
  }
- @Transactional("transactionManager") public java.util.Map<String,Object> admissionStatus(UUID tenant,String sensor){
-  leases.lockTenant(tenant);
+ @Transactional(value="transactionManager",readOnly=true) public java.util.Map<String,Object> admissionStatus(UUID tenant,String sensor){
+  leases.requireTenant(tenant);
   var observations=leases.heldObservations(tenant,sensor,101);
   return java.util.Map.of("state","CORE_LEASE_REQUIRED","provider","POSTGRESQL",
    "observedAt",leases.now(),"unexpiredLeaseRecords",leases.countActive(tenant,sensor),

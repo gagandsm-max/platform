@@ -37,7 +37,7 @@ public class ProductionProvisioningAuthority implements ProvisioningAuthority {
     public Reservation inspect(OnboardingCandidate candidate,Selection selection){
         MonitoringProfileService.ProfileSnapshot profile;
         try {profile=profiles.lockedProfile(candidate.tenantId(),selection.profileId(),selection.profileVersion());}
-        catch(DomainException ex){if("PROFILE_UNAVAILABLE".equals(ex.getCode()))throw new Blocked(Requirement.MONITORING_PROFILE,ex.getCode());throw ex;}
+        catch(DomainException ex){if("PROFILE_UNAVAILABLE".equals(ex.getCode())||Set.of("WORKLOAD_MODEL_UNAVAILABLE","WORKLOAD_PLAN_UNQUALIFIED","WORKLOAD_MEASUREMENT_STALE").contains(ex.getCode()))throw new Blocked(Requirement.MONITORING_PROFILE,ex.getCode());throw ex;}
         var endpoint=endpoints.findActivePrimary(candidate.tenantId(),candidate.entityId())
                 .orElseThrow(()->new Blocked(Requirement.DEVICE_PREFLIGHT,"ENDPOINT_UNAVAILABLE"));
         endpoint=endpoints.findByTenantEntityAndIdForShare(candidate.tenantId(),candidate.entityId(),endpoint.endpointId())
@@ -52,7 +52,7 @@ public class ProductionProvisioningAuthority implements ProvisioningAuthority {
         coreProbe.refresh(candidate.tenantId(),selection.sensorId(),profile);
         ProvisioningCapacityService.CapacityReservation technical;
         try {technical=capacity.preview(candidate.tenantId(),candidate.entityId(),selection.sensorId(),profile,"provisioning-preflight");}
-        catch(DomainException ex){if(ex.getCode().startsWith("CAPACITY_"))throw new Blocked(Requirement.SENSOR_CAPACITY,ex.getCode());throw ex;}
+        catch(DomainException ex){if(ex.getCode().startsWith("CAPACITY_")||Set.of("WORKLOAD_MODEL_UNAVAILABLE","WORKLOAD_PLAN_UNQUALIFIED","WORKLOAD_MEASUREMENT_STALE","WORKLOAD_MEASUREMENT_REQUIRED").contains(ex.getCode()))throw new Blocked(Requirement.SENSOR_CAPACITY,ex.getCode());throw ex;}
         Instant until=List.of(proof.validUntil(),technical.validUntil(),entitlement.validUntil()).stream().min(Instant::compareTo).orElseThrow();
         var evidence=new ArrayList<Evidence>();
         for(var requirement:Requirement.values()){

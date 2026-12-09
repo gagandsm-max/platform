@@ -11,14 +11,17 @@ class MonitoringJourneyAuthorizationTest {
     }
     @Test void dedicatedPermissionsAuthorizeOnlyTheirTenantAndOperation() {
         var mapper = new AuthorizationRouteMapper();
-        var operations = Map.of(
-            "POST /discovery/requests", PlatformPermissions.DISCOVERY_RUN,
-            "GET /monitoring-profiles/"+id+"/versions/1", PlatformPermissions.PROFILE_READ,
-            "PUT /monitoring-profiles/"+id+"/versions/1", PlatformPermissions.PROFILE_MANAGE,
-            "GET /onboarding/candidates", PlatformPermissions.ONBOARDING_REVIEW,
-            "POST /onboarding/candidates/" + id + ":decide", PlatformPermissions.ONBOARDING_REVIEW,
-            "GET /sensors/" + id + "/recurring-assignments", PlatformPermissions.MONITORING_SCHEDULE_READ,
-            "PUT /sensors/" + id + "/recurring-assignments", PlatformPermissions.MONITORING_SCHEDULE_ASSIGN);
+        var operations = Map.ofEntries(
+            Map.entry("GET /licence", PlatformPermissions.LICENCE_READ),
+            Map.entry("POST /licence", PlatformPermissions.LICENCE_MANAGE),
+            Map.entry("POST /licence:reconcile", PlatformPermissions.LICENCE_MANAGE),
+            Map.entry("POST /discovery/requests", PlatformPermissions.DISCOVERY_RUN),
+            Map.entry("GET /monitoring-profiles/"+id+"/versions/1", PlatformPermissions.PROFILE_READ),
+            Map.entry("PUT /monitoring-profiles/"+id+"/versions/1", PlatformPermissions.PROFILE_MANAGE),
+            Map.entry("GET /onboarding/candidates", PlatformPermissions.ONBOARDING_REVIEW),
+            Map.entry("POST /onboarding/candidates/" + id + ":decide", PlatformPermissions.ONBOARDING_REVIEW),
+            Map.entry("GET /sensors/" + id + "/recurring-assignments", PlatformPermissions.MONITORING_SCHEDULE_READ),
+            Map.entry("PUT /sensors/" + id + "/recurring-assignments", PlatformPermissions.MONITORING_SCHEDULE_ASSIGN));
         operations.forEach((operation, permission) -> {
             String[] parts = operation.split(" ");
             assertTrue(mapper.evaluate(principal(permission),parts[0],"/api/v1/tenants/"+tenant+parts[1]).orElseThrow().allowed(), operation);
@@ -45,6 +48,21 @@ class MonitoringJourneyAuthorizationTest {
         assertNull(BrowserApiPaths.target("PUT",path,"force=true"));
         assertNull(BrowserApiPaths.target("PUT",path+"/unexpected",null));
         assertNull(BrowserApiPaths.target("PUT",path.substring(0,path.length()-1)+"0",null));
+    }
+
+    @Test void licenceBrowserRoutesAreMethodSpecificAndRejectQueryOverrides(){
+        String root="/browser/api/v1/tenants/"+tenant+"/licence";
+        assertNotNull(BrowserApiPaths.target("GET",root,null));
+        assertNotNull(BrowserApiPaths.target("POST",root,null));
+        assertNotNull(BrowserApiPaths.target("POST",root+":reconcile",null));
+        for(String method:List.of("PUT","PATCH","DELETE"))assertNull(BrowserApiPaths.target(method,root,null));
+        assertNull(BrowserApiPaths.target("GET",root+":reconcile",null));
+        assertNull(BrowserApiPaths.target("POST",root,"tenant=other"));
+        assertNull(BrowserApiPaths.target("POST",root+"/unexpected",null));
+    }
+    @Test void browserNeverExposesSensorResourceObservationWrites(){
+        assertNull(BrowserApiPaths.target("POST","/browser/api/v1/sensor/provisioning/resource-observations",null));
+        assertNull(BrowserApiPaths.target("POST","/browser/api/v1/tenants/"+tenant+"/sensor/provisioning/resource-observations",null));
     }
 
 }

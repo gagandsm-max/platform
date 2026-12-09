@@ -13,6 +13,10 @@ public class ProvisioningRuntimeSettings {
     private Map<String,String> coreVolumes=new HashMap<>();
     private Duration observationTtl=Duration.ofSeconds(30);
     private List<SensorEnvelope> sensorEnvelopes=new ArrayList<>();
+    private List<QualifiedArtifact> qualifiedArtifacts=new ArrayList<>();
+    public record QualifiedArtifact(String path,String sha256,String approvalReference) {}
+    public List<QualifiedArtifact> getQualifiedArtifacts(){return qualifiedArtifacts;}
+    public void setQualifiedArtifacts(List<QualifiedArtifact> values){qualifiedArtifacts=List.copyOf(values);}
     public record SensorEnvelope(UUID tenantId,String sensorId,String modelVersion,BigDecimal capacity,String certificationReference,Instant validUntil) {}
     public Map<String,String> getCoreVolumes(){return coreVolumes;}
     public void setCoreVolumes(Map<String,String> values){coreVolumes=Map.copyOf(values);}

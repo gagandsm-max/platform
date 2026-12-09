@@ -47,7 +47,7 @@ public class ProvisioningPreflightService {
         else {
             try {
                 reservation=authority.inspect(candidate,input.selection());
-                blockers.addAll(validateReservation(candidate,input.selection(),reservation,Instant.now()));
+                blockers.addAll(validateReservation(candidate,input.selection(),reservation,repository.now()));
             } catch(ProvisioningAuthority.Blocked unavailable) {
                 blockers.addAll(unavailable.blockerCodes());
             }
@@ -57,7 +57,7 @@ public class ProvisioningPreflightService {
             repository.stageEntity(candidate);
             authority.install(candidate,input.selection(),reservation);
             // Revalidate freshness after installation before changing lifecycle state.
-            if(!validateReservation(candidate,input.selection(),reservation,Instant.now()).isEmpty())
+            if(!validateReservation(candidate,input.selection(),reservation,repository.now()).isEmpty())
                 throw new DomainException("PREFLIGHT_AUTHORITY_EXPIRED","Provisioning authority expired during installation");
             repository.activate(candidate,input.selection(),reservation);
         }

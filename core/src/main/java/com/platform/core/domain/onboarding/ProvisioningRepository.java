@@ -16,6 +16,7 @@ public class ProvisioningRepository {
     private final NamedParameterJdbcTemplate jdbc;
     private final ObjectMapper json;
     public ProvisioningRepository(NamedParameterJdbcTemplate jdbc,ObjectMapper json){this.jdbc=jdbc;this.json=json.copy().findAndRegisterModules().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);}
+    public Instant now(){return jdbc.queryForObject("SELECT clock_timestamp()",Map.of(),java.sql.Timestamp.class).toInstant();}
     public record Saved(String hash,ProvisioningPreflightService.Result result) {}
     public Optional<Saved> find(UUID tenant,String key){
         return jdbc.query("SELECT * FROM platform.provisioning_request WHERE tenant_id=:tenant AND idempotency_key=:key",Map.of("tenant",tenant,"key",key),(rs,n)->{

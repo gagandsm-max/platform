@@ -7,6 +7,7 @@ import org.springframework.jdbc.datasource.init.ScriptUtils;
 import java.util.*;
 import java.util.concurrent.*;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 /** Actual PostgreSQL obligations. NOT_RUN until separately admitted isolated runtime qualification. */
 @Tag("postgres")
 class EntitlementAdmissionIntegrationTest {
@@ -70,5 +71,52 @@ class EntitlementAdmissionIntegrationTest {
  @Test void repeatedDisposalIsIdempotentWithoutDuplicateReleaseAudit(){var r=disposableReservation();pg.tx().executeWithoutResult(tx->service.release(r,"fixture-disposal"));pg.tx().executeWithoutResult(tx->service.release(r,"fixture-disposal"));assertEquals(1L,pg.jdbc().queryForObject("SELECT count(*) FROM platform.licence_state_history WHERE tenant_id=? AND entity_id=? AND action='RELEASED'",Long.class,f.tenant,entity));}
 
  @Test void sameTransactionAssignmentAfterReleaseRollsBackDisposal(){var r=disposableReservation();assertThrows(DomainException.class,()->pg.tx().executeWithoutResult(tx->{service.release(r,"fixture-disposal");retainedAssignment();}));assertEquals("RESERVED",pg.jdbc().queryForObject("SELECT state FROM platform.licence_usage_reservation WHERE reservation_id=?",String.class,r.id()));assertEquals(0L,pg.jdbc().queryForObject("SELECT count(*) FROM platform.licence_state_history WHERE tenant_id=? AND entity_id=? AND action='RELEASED'",Long.class,f.tenant,entity));}
+
+ LicenceLifecycleService lifecycle(){return new LicenceLifecycleService(service,pg.namedJdbc(),mock(com.platform.core.domain.provisioningprofile.MonitoringProfileService.class),mock(com.platform.core.domain.provisioningprofile.ProvisioningCapacityService.class),pg.tx().getTransactionManager());}
+ String tenantArtifact(){return pg.jdbc().queryForObject("SELECT compact_jws FROM platform.licence_entitlement WHERE tenant_id=?",String.class,f.tenant);}
+ com.fasterxml.jackson.databind.node.ObjectNode renewal(String original,long revision)throws Exception{
+  var payload=(com.fasterxml.jackson.databind.node.ObjectNode)LicenceFixtures.JSON.readTree(java.util.Base64.getUrlDecoder().decode(original.split("\\.")[1]));
+  long old=Long.parseLong(payload.get("scope_grant_revision").asText());
+  payload.put("artifact_id",UUID.randomUUID().toString());payload.put("scope_grant_revision",Long.toString(revision));
+  payload.put("predecessor_revision",Long.toString(old));payload.put("predecessor_artifact_hash",EffectiveGrantVerifier.sha256(original));return payload;
+ }
+ @Test void signedReleasedPredecessorAllowsUnreleasedRevisionGaps()throws Exception{
+  String old=tenantArtifact(),next=f.sign(renewal(old,4));
+  pg.tx().executeWithoutResult(tx->service.importEffective(next,"fixture-renewal"));
+  assertEquals(4L,pg.jdbc().queryForObject("SELECT accepted_revision FROM platform.licence_entitlement WHERE tenant_id=?",Long.class,f.tenant));
+  assertEquals(3L,pg.jdbc().queryForObject("SELECT count(*) FROM platform.licence_artifact",Long.class));
+ }
+ @Test void renewalCannotSubstitutePredecessorHash()throws Exception{
+  var payload=renewal(tenantArtifact(),4);payload.put("predecessor_artifact_hash","f".repeat(64));
+  assertEquals("LICENCE_REVISION_INVALID",assertThrows(DomainException.class,()->pg.tx().executeWithoutResult(tx->service.importEffective(f.sign(payload),"fixture"))).getCode());
+  assertEquals(1L,pg.jdbc().queryForObject("SELECT accepted_revision FROM platform.licence_entitlement WHERE tenant_id=?",Long.class,f.tenant));
+ }
+ @Test void customerRenewalImportsVerifiedTenantGrantAndRetainsHistoricalArtifact()throws Exception{
+  var lifecycle=lifecycle();var before=lifecycle.get(f.tenant);String next=f.sign(renewal(tenantArtifact(),2));
+  var after=lifecycle.load(f.tenant,next,before.version(),"fixture-browser-actor");assertNotEquals(before.version(),after.version());
+  assertEquals(1L,pg.jdbc().queryForObject("SELECT count(*) FROM platform.licence_import_receipt WHERE tenant_id=? AND outcome='ACCEPTED'",Long.class,f.tenant));
+  assertEquals(3L,pg.jdbc().queryForObject("SELECT count(*) FROM platform.licence_artifact",Long.class));
+ }
+ @Test void rejectedSignatureHasDurableReceiptWithoutChangingEffectiveAuthority(){
+  var lifecycle=lifecycle();var before=lifecycle.get(f.tenant);
+  assertThrows(DomainException.class,()->lifecycle.load(f.tenant,"not.a.valid-signature",before.version(),"fixture-browser-actor"));
+  assertEquals(before.version(),lifecycle.get(f.tenant).version());
+  assertEquals(1L,pg.jdbc().queryForObject("SELECT count(*) FROM platform.licence_import_receipt WHERE tenant_id=? AND outcome='REJECTED'",Long.class,f.tenant));
+  assertEquals(2L,pg.jdbc().queryForObject("SELECT count(*) FROM platform.licence_artifact",Long.class));
+ }
+ @Test void customerCannotImportDeploymentOrForeignTenantAuthority(){
+  var lifecycle=lifecycle();var before=lifecycle.get(f.tenant);
+  for(UUID scope:java.util.Arrays.asList(null,UUID.randomUUID()))assertEquals("LICENCE_SCOPE_INVALID",assertThrows(DomainException.class,()->lifecycle.load(f.tenant,f.sign(f.payload(scope,1)),before.version(),"fixture-browser-actor")).getCode());
+  assertEquals(before.version(),lifecycle.get(f.tenant).version());
+ }
+ @Test void staleCustomerVersionCannotReplaceEffectiveGrant()throws Exception{
+  var lifecycle=lifecycle();var before=lifecycle.get(f.tenant);String next=f.sign(renewal(tenantArtifact(),2));
+  assertEquals("STALE_VERSION",assertThrows(DomainException.class,()->lifecycle.load(f.tenant,next,"f".repeat(64),"fixture-browser-actor")).getCode());
+  assertEquals(before.version(),lifecycle.get(f.tenant).version());
+ }
+ @Test void tenantUsageReadDoesNotAggregateAnotherTenant(){
+  activeUsage();var view=lifecycle().get(f.tenant);assertEquals(1L,view.meters().getFirst().used());
+  assertEquals(f.tenant,view.tenantId());assertEquals(0L,view.unreconciledEntities());
+ }
 
 }

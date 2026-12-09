@@ -18,7 +18,7 @@ class ProvisioningPreflightServiceTest {
  private OnboardingCandidate candidate(){return new OnboardingCandidate(id,tenant,"NETWORK_DISCOVERY","serial:1","key",UUID.randomUUID(),"192.0.2.1",entity,"PROVISIONING","NONE","router",null,null,2,Instant.now(),Instant.now());}
  private ProvisioningPreflightService.Request input(){return new ProvisioningPreflightService.Request(2,"Approve actual monitoring",selection);}
  private ProvisioningAuthority.Reservation verified(){return new ProvisioningAuthority.Reservation(tenant,entity,"sensor-1",3,Arrays.stream(ProvisioningAuthority.Requirement.values()).map(r->new ProvisioningAuthority.Evidence(tenant,entity,r,"immutable-authority-ref:"+r,Instant.now().plusSeconds(60))).toList());}
- @BeforeEach void setup(){when(onboarding.find(tenant,id,true)).thenReturn(Optional.of(candidate()));when(repository.hash(id,input())).thenReturn("hash");}
+ @BeforeEach void setup(){when(repository.now()).thenAnswer(i->Instant.now());when(onboarding.find(tenant,id,true)).thenReturn(Optional.of(candidate()));when(repository.hash(id,input())).thenReturn("hash");}
  @Test void absentAuthorityPersistsBlockerWithoutActivating(){var result=service.activate(tenant,id,input(),"key","reviewer");assertEquals("PREFLIGHT",result.state());assertEquals(List.of("PROVISIONING_AUTHORITY_UNAVAILABLE"),result.blockers());verify(repository,never()).activate(any(),any(),any());verify(repository).save(eq(tenant),any(),any(),eq("key"),eq("hash"),eq("reviewer"),eq(result),isNull());}
  @Test void incompleteProductionAuthorityPersistsExactBlockersWithoutStagingOrInstallation(){
   when(providers.getIfUnique()).thenReturn(authority);
@@ -59,4 +59,11 @@ class ProvisioningPreflightServiceTest {
   protected void doCommit(org.springframework.transaction.support.DefaultTransactionStatus status){committed++;}
   protected void doRollback(org.springframework.transaction.support.DefaultTransactionStatus status){staged=false;rolledBack++;}
  }
+ @Test void databaseExpiryControlsAdmissionEvenWhenJvmEvidenceAppearsFresh(){
+  when(providers.getIfUnique()).thenReturn(authority);when(authority.inspect(any(),any())).thenReturn(verified());
+  when(repository.now()).thenReturn(Instant.parse("2199-01-01T00:00:00Z"));
+  var result=service.activate(tenant,id,input(),"db-clock-key","reviewer");
+  assertEquals("PREFLIGHT",result.state());assertEquals(8,result.blockers().size());verify(authority,never()).install(any(),any(),any());verify(repository,never()).stageEntity(any());
+ }
+
 }

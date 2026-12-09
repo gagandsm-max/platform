@@ -135,7 +135,7 @@ public class EntitlementAdmissionService {
             ||!jdbc.query("SELECT lease_id FROM platform.sensor_poll_execution_lease WHERE tenant_id=:tenant AND entity_id=:entity AND status='HELD' FOR SHARE",p,(r,n)->r.getObject(1,UUID.class)).isEmpty())throw deny("LICENCE_RELEASE_EXECUTION_RETAINED");
     }
     /** Called only by an authenticated licence-import authority. Immediate effective snapshots only;
-     * staged renewal/bridge/identity transitions cannot bypass this strict sequential CAS boundary. */
+     * staged renewal/bridge/identity transitions cannot bypass this strict signed-predecessor CAS boundary. */
     public void importEffective(String compact,String actor){
         requireActor(actor);Current c=lockDeployment();var g=verify(compact,c);
         if(!g.newActivationPermitted(c.now()))throw deny("LICENCE_NOT_EFFECTIVE");
@@ -147,12 +147,56 @@ public class EntitlementAdmissionService {
         if(previous.isEmpty()){if(g.revision()!=1||g.predecessorRevision()!=null)throw deny("LICENCE_REVISION_INVALID");}
         else {if(previous.size()!=1)throw deny("LICENCE_SCOPE_INVALID");Stored old=previous.getFirst();id=old.id();
             if(g.artifactHash().equals(old.hash()))return;
-            if(!g.scopeId().equals(old.scope())||!Objects.equals(g.tenantId(),old.tenant())||!g.lineageId().equals(old.lineage())||g.predecessorRevision()==null||g.predecessorRevision()!=old.revision()||g.revision()!=Math.addExact(old.revision(),1)||!old.hash().equals(g.predecessorHash()))throw deny("LICENCE_REVISION_INVALID");
+            if(!g.scopeId().equals(old.scope())||!Objects.equals(g.tenantId(),old.tenant())||!g.lineageId().equals(old.lineage())||g.predecessorRevision()==null||g.predecessorRevision()!=old.revision()||g.revision()<=old.revision()||!old.hash().equals(g.predecessorHash()))throw deny("LICENCE_REVISION_INVALID");
         }
         p.addValue("id",id).addValue("kind",g.tenantId()==null?"DEPLOYMENT":"TENANT").addValue("lineage",g.lineageId()).addValue("revision",g.revision()).addValue("hash",g.artifactHash()).addValue("jws",compact).addValue("issued",java.sql.Timestamp.from(g.issuedAt())).addValue("from",java.sql.Timestamp.from(g.validFrom())).addValue("expiry",g.expiresAt()==null?null:java.sql.Timestamp.from(g.expiresAt())).addValue("payload",g.payload()).addValue("trust",c.installation().trustRevision());
         jdbc.update("INSERT INTO platform.licence_artifact(artifact_hash,scope_id,grant_revision,compact_jws,imported_by,imported_at) VALUES(:hash,:scope,:revision,:jws,:actor,CURRENT_TIMESTAMP)",p.addValue("actor",actor));
         jdbc.update("INSERT INTO platform.licence_entitlement(licence_id,deployment_id,scope_id,scope_type,tenant_id,lineage_id,accepted_revision,artifact_hash,compact_jws,signature_state,issued_at,valid_from,expires_at,entitlements,trust_revision) VALUES(:id,:deployment,:scope,:kind,:tenant,:lineage,:revision,:hash,:jws,'VALID',:issued,:from,:expiry,CAST(:payload AS jsonb),:trust) ON CONFLICT(licence_id) DO UPDATE SET accepted_revision=EXCLUDED.accepted_revision,artifact_hash=EXCLUDED.artifact_hash,compact_jws=EXCLUDED.compact_jws,issued_at=EXCLUDED.issued_at,valid_from=EXCLUDED.valid_from,expires_at=EXCLUDED.expires_at,entitlements=EXCLUDED.entitlements,trust_revision=EXCLUDED.trust_revision",p);
         jdbc.update("INSERT INTO platform.licence_state_history(event_id,deployment_id,tenant_id,scope_id,action,artifact_hash,actor_id,occurred_at,evidence) VALUES(:event,:deployment,:tenant,:scope,'EFFECTIVE',:hash,:actor,CURRENT_TIMESTAMP,jsonb_build_object('revision',CAST(:revision AS bigint)))",p.addValue("event",UUID.randomUUID()).addValue("actor",actor));
+    }
+    public record MeterUsage(String meterKey,String unit,Long licensed,boolean unlimited,long used) {}
+    public record LicenceView(UUID tenantId,String state,String version,Instant expiryAt,Instant graceUntil,
+            boolean withinActivationValidity,boolean withinPollingValidity,List<MeterUsage> meters,long unreconciledEntities,String authorityCode) {
+        public LicenceView {meters=List.copyOf(meters);}
+    }
+    /** Tenant read model never discloses another tenant's usage or the signed artifact bytes. */
+    @Transactional(value="transactionManager",propagation=Propagation.MANDATORY,noRollbackFor=DomainException.class)
+    public LicenceView tenantView(UUID tenant){
+        Current c=lockDeployment();var p=new MapSqlParameterSource("deployment",c.installation().deploymentId()).addValue("tenant",tenant);
+        var rows=jdbc.query("SELECT licence_id,compact_jws,artifact_hash,accepted_revision,scope_id,lineage_id,tenant_id FROM platform.licence_entitlement WHERE deployment_id=:deployment AND (scope_type='DEPLOYMENT' OR tenant_id=:tenant) ORDER BY scope_type FOR SHARE",p,(r,n)->stored(r));
+        String version=EffectiveGrantVerifier.sha256(rows.stream().map(Stored::hash).reduce("",(a,b)->a+"|"+b));
+        long unresolved=Objects.requireNonNull(jdbc.queryForObject("SELECT count(DISTINCT e.entity_id) FROM platform.entity e JOIN platform.sensor_recurring_assignment a ON a.tenant_id=e.tenant_id AND a.entity_id=e.entity_id::text WHERE e.tenant_id=:tenant AND e.lifecycle_state='ACTIVE' AND NOT EXISTS(SELECT 1 FROM platform.licence_usage_reservation u WHERE u.deployment_id=:deployment AND u.tenant_id=e.tenant_id AND u.entity_id=e.entity_id AND u.state='ACTIVE')",p,Long.class));
+        if(rows.size()!=2||rows.stream().filter(x->x.tenant()==null).count()!=1)
+            return new LicenceView(tenant,"LICENCE_MISSING",version,null,null,false,false,List.of(),unresolved,"LICENCE_MISSING");
+        var grants=rows.stream().map(x->verifiedBound(x,c).grant()).toList();
+        var local=grants.stream().filter(g->tenant.equals(g.tenantId())).findFirst().orElseThrow(()->deny("LICENCE_SCOPE_INVALID"));
+        Instant expiry=grants.stream().map(EffectiveGrantVerifier.Grant::expiresAt).filter(Objects::nonNull).min(Instant::compareTo).orElse(null);
+        String state=expiryState(c.now(),expiry);
+        var meters=new ArrayList<MeterUsage>();
+        for(var entry:new TreeMap<>(local.meters()).entrySet()){
+            var meter=entry.getValue();long used=Objects.requireNonNull(jdbc.queryForObject("SELECT count(*) FROM platform.licence_usage_reservation WHERE deployment_id=:deployment AND tenant_id=:tenant AND meter_key=:meter AND state IN('RESERVED','ACTIVE')",p.addValue("meter",entry.getKey()),Long.class));
+            meters.add(new MeterUsage(entry.getKey(),meter.unit(),meter.limit(),meter.unlimited(),used));
+        }
+        boolean activation=grants.stream().allMatch(g->g.newActivationPermitted(c.now()));
+        boolean polling=grants.stream().allMatch(g->g.pollingPermitted(c.now()));
+        return new LicenceView(tenant,state,version,expiry,expiry==null?null:expiry.plus(Duration.ofDays(15)),activation,polling,meters,unresolved,null);
+    }
+    /** Customer tenant API cannot import a deployment or foreign tenant grant. Deployment bootstrap
+     * remains with its governed deployment authority; no new global privilege is inferred here. */
+    public LicenceView importTenant(UUID tenant,String compact,String expectedVersion,String actor){
+        Current c=lockDeployment();var grant=verify(compact,c);
+        if(!tenant.equals(grant.tenantId()))throw deny("LICENCE_SCOPE_INVALID");
+        var before=tenantView(tenant);
+        if(expectedVersion==null||!expectedVersion.equals(before.version()))throw deny("STALE_VERSION");
+        importEffective(compact,actor);return tenantView(tenant);
+    }
+    static String expiryState(Instant now,Instant expiry){
+        if(expiry==null)return "VALID";
+        if(!now.isBefore(expiry.plus(Duration.ofDays(15))))return "POLLING_SUSPENDED";
+        if(!now.isBefore(expiry))return "EXPIRED_GRACE_15D";
+        if(!now.isBefore(expiry.minus(Duration.ofDays(7))))return "EXPIRING_7D_BANNER";
+        if(!now.isBefore(expiry.minus(Duration.ofDays(30))))return "EXPIRING_30D";
+        return "VALID";
     }
     private void guardBeforeCommit(Admission expected){
         if(!TransactionSynchronizationManager.isActualTransactionActive()||!TransactionSynchronizationManager.isSynchronizationActive())throw deny("LICENCE_TRANSACTION_REQUIRED");

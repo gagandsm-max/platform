@@ -33,3 +33,6 @@ V032__discovery_execution_leases.sql|Durable discovery claims, historical result
 V033__op_intel_schedule_state.sql|Operational intelligence automatic evaluation scheduler durable lease and status state
 V034__provisioning_profiles_capacity.sql|Immutable monitoring profiles, explicit profile assignment and physical resource reservations
 V035__licence_admission.sql|Verified effective licence authority and canonical entity entitlement reservations
+V036__qualified_workload_models.sql|Immutable qualified workload models and measured Sensor execution fences
+V037__licence_lifecycle_receipts.sql|Customer licence lifecycle audit and reconciliation receipts
+V038__bulk_onboarding_requests.sql|Durable internal per-item onboarding coordination

@@ -2,6 +2,7 @@ package com.platform.core.controller;
 
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.provisioningprofile.ProvisioningResourceBudgetService;
+import com.platform.core.domain.provisioningprofile.QualifiedWorkloadModelService.SchedulerObservation;
 import com.platform.core.ingestion.IngestionException;
 import com.platform.core.ingestion.authority.*;
 import org.junit.jupiter.api.Test;
@@ -24,7 +25,7 @@ class ProvisioningResourceObservationControllerTest {
     final Instant observed=Instant.parse("2026-12-08T00:00:00Z"),until=observed.plusSeconds(60);
     MockHttpServletRequest authenticated(){var request=new MockHttpServletRequest();request.setAttribute("jakarta.servlet.request.X509Certificate",new X509Certificate[]{certificate});doReturn(authority).when(resolver).resolveAuthority(certificate);return request;}
     ProvisioningResourceObservationController.Observation storage(){return new ProvisioningResourceObservationController.Observation("SENSOR_STORAGE","actual-volume",100L,50L,null,null,observed,until);}
-    ProvisioningResourceObservationController.Observation capacity(){return new ProvisioningResourceObservationController.Observation("SENSOR_CAPACITY",null,null,null,"measured-model",new BigDecimal("2.25"),observed,until);}
+    ProvisioningResourceObservationController.Observation capacity(){return new ProvisioningResourceObservationController.Observation("SENSOR_CAPACITY",null,null,null,"measured-model",null,observed,until,2L,"recurring-checksum",3L,"control-checksum",new SchedulerObservation("RUNNING",1,0,1,1,2,10));}
     @Test void missingWrongTypeAndEmptyCertificateChainReturn401BeforeProviders(){
         var requests=new ArrayList<MockHttpServletRequest>();requests.add(new MockHttpServletRequest());
         var wrong=new MockHttpServletRequest();wrong.setAttribute("jakarta.servlet.request.X509Certificate","asserted-certificate");requests.add(wrong);
@@ -35,7 +36,7 @@ class ProvisioningResourceObservationControllerTest {
     @Test void storageUsesOnlyResolvedAuthorityAndReturnsNonCacheable204(){var request=authenticated();request.addHeader("X-Tenant-Id",UUID.randomUUID().toString());request.addHeader("X-Sensor-Id","forged-sensor");var result=controller.record(storage(),request);assertEquals(204,result.getStatusCode().value());assertNull(result.getBody());assertEquals("no-store",result.getHeaders().getCacheControl());verify(resolver).resolveAuthority(certificate);verify(budgets).recordSensorStorage(same(authority),eq("actual-volume"),eq(100L),eq(50L),eq(observed),eq(until));verifyNoMoreInteractions(budgets);}
     @Test void capacityCannotSupplyTenantSensorOrCapacityEnvelope(){
         var result=controller.record(capacity(),authenticated());assertEquals(204,result.getStatusCode().value());assertEquals("no-store",result.getHeaders().getCacheControl());
-        verify(budgets).recordSensorCapacity(same(authority),eq("measured-model"),eq(new BigDecimal("2.25")),eq(observed),eq(until));
+        verify(budgets).recordMeasuredSensorCapacity(same(authority),eq("measured-model"),eq(2L),eq("recurring-checksum"),eq(3L),eq("control-checksum"),eq(capacity().scheduler()),eq(observed),eq(until));
         var componentNames=Arrays.stream(ProvisioningResourceObservationController.Observation.class.getRecordComponents()).map(java.lang.reflect.RecordComponent::getName).toList();
         assertFalse(componentNames.contains("tenantId"));assertFalse(componentNames.contains("sensorId"));assertFalse(componentNames.contains("capacity"));
     }
@@ -55,6 +56,16 @@ class ProvisioningResourceObservationControllerTest {
             new ProvisioningResourceObservationController.Observation("SENSOR_STORAGE","volume",100L,1L,"model",null,observed,until),
             new ProvisioningResourceObservationController.Observation("SENSOR_STORAGE","volume",100L,1L,null,BigDecimal.ONE,observed,until));
         for(var item:invalid)assertEquals("VALIDATION_FAILED",assertThrows(DomainException.class,()->controller.record(item,authenticated())).getCode());verifyNoInteractions(budgets);
+    }
+    @Test void legacySelfDeclaredExecutionUnitsAreRefused(){
+        var legacy=new ProvisioningResourceObservationController.Observation("SENSOR_CAPACITY",null,null,null,"measured-model",BigDecimal.ONE,observed,until);
+        assertEquals("VALIDATION_FAILED",assertThrows(DomainException.class,()->controller.record(legacy,authenticated())).getCode());
+        verifyNoInteractions(budgets);
+    }
+    @Test void storageCannotSmuggleExecutionFences(){
+        var mixed=new ProvisioningResourceObservationController.Observation("SENSOR_STORAGE","volume",100L,1L,null,null,observed,until,0L,"",1L,"checksum",capacity().scheduler());
+        assertEquals("VALIDATION_FAILED",assertThrows(DomainException.class,()->controller.record(mixed,authenticated())).getCode());
+        verifyNoInteractions(budgets);
     }
     @Test void unknownAndMissingKindAreDenied(){for(String kind:Arrays.asList("CORE_STORAGE","sensor_storage","UNRECOGNIZED",null)){var input=new ProvisioningResourceObservationController.Observation(kind,"volume",100L,1L,null,null,observed,until);assertEquals("VALIDATION_FAILED",assertThrows(DomainException.class,()->controller.record(input,authenticated())).getCode());}verifyNoInteractions(budgets);}
     @Test void nullObservationIsValidationFailureWithoutCallingResolver(){assertEquals("VALIDATION_FAILED",assertThrows(DomainException.class,()->controller.record(null,authenticated())).getCode());verifyNoInteractions(resolver,budgets);}

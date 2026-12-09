@@ -31,7 +31,8 @@ class ProductionProvisioningTransactionIntegrationTest {
     @TempDir Path testVolume;
     LicenceFixtures signed;
     UUID entity,candidateId,profileId;
-    String sensor,coreResource;
+    String sensor,coreResource,modelVersion;
+    QualifiedWorkloadModelService.Qualified qualified;
     MonitoringProfileService profiles;
     ProvisioningCapacityService capacity;
     EntitlementAdmissionService licensing;
@@ -55,6 +56,7 @@ class ProductionProvisioningTransactionIntegrationTest {
 
     @BeforeEach void fixture(){
         signed=new LicenceFixtures();entity=UUID.randomUUID();candidateId=UUID.randomUUID();profileId=UUID.randomUUID();
+        modelVersion="fixture-cost-"+UUID.randomUUID();
         sensor="aggregate-"+UUID.randomUUID();coreResource="fixture-core-"+UUID.randomUUID();
         pg.jdbc().update("UPDATE platform.licence_deployment SET active=false WHERE active");
         pg.jdbc().update("INSERT INTO platform.tenant VALUES (?,'Aggregate engineering fixture','SINGLE','ACTIVE','UTC',now(),now())",signed.tenant);
@@ -66,15 +68,17 @@ class ProductionProvisioningTransactionIntegrationTest {
         pg.jdbc().update("INSERT INTO platform.licence_deployment VALUES (?,1,?,'1.0.0',?,1,now()+interval '1 hour','isolated-engineering-fixture',true)",signed.deployment,"a".repeat(64),EffectiveGrantVerifier.PROFILE);
         pg.jdbc().update("INSERT INTO platform.licence_trust_key VALUES (?,'fixture-only','fixture-issuer','issuer.grant',?,1,false,now()-interval '1 hour',now()+interval '1 hour',false,'isolated-engineering-fixture')",signed.deployment,signed.keys.getPublic().getEncoded());
         pg.jdbc().update("INSERT INTO platform.licence_catalogue VALUES (?,?,'COUNT','CANONICAL_ENTITY_COUNT',1,true,'isolated-engineering-fixture') ON CONFLICT DO NOTHING",LicenceFixtures.MODULE,LicenceFixtures.METER);
-        profiles=new MonitoringProfileService(pg.namedJdbc(),new ObjectMapper());capacity=new ProvisioningCapacityService(pg.namedJdbc());licensing=new EntitlementAdmissionService(pg.namedJdbc());
-        var definition=new MonitoringProfileService.ProfileDefinition(List.of(new MonitoringProfileService.MonitorTemplate("fixture-icmp","LIVENESS","NETWORK_POLL",1000,1000,1,1000,"ICMP",null,new MonitoringProfileService.IcmpTemplate(4,1,100))),new MonitoringProfileService.Demand(coreResource,1,"fixture-sensor-volume",1,BigDecimal.ONE,"fixture-cost-v1",new BigDecimal("1.20")),60_000);
+        profiles=QualifiedWorkloadFixtures.profiles(pg.namedJdbc(),new ObjectMapper());capacity=QualifiedWorkloadFixtures.capacities(pg.namedJdbc(),new ObjectMapper());licensing=new EntitlementAdmissionService(pg.namedJdbc());
+        var definition=new MonitoringProfileService.ProfileDefinition(List.of(new MonitoringProfileService.MonitorTemplate("fixture-icmp","LIVENESS","NETWORK_POLL",1000,1000,1,1000,"ICMP",null,new MonitoringProfileService.IcmpTemplate(4,1,100))),new MonitoringProfileService.Demand(coreResource,1,"fixture-sensor-volume",1,BigDecimal.ONE,modelVersion,new BigDecimal("1.20")),60_000);
         pg.tx().executeWithoutResult(tx->{
             licensing.importEffective(signed.sign(signed.payload(null,1)),"fixture-import");
             licensing.importEffective(signed.sign(signed.payload(signed.tenant,1)),"fixture-import");
+            qualified=QualifiedWorkloadFixtures.seed(pg.namedJdbc(),new ObjectMapper(),definition);
             profiles.publish(signed.tenant,profileId,1,definition,"fixture","Explicit synthetic resource model");
         });
         pg.jdbc().update("INSERT INTO platform.licence_profile_binding VALUES (?,?,1,?,?,'isolated-engineering-fixture')",signed.tenant,profileId,LicenceFixtures.MODULE,LicenceFixtures.METER);
-        sensorBudget("SENSOR_STORAGE","fixture-sensor-volume","BYTES");sensorBudget("SENSOR_CAPACITY","fixture-cost-v1","fixture-cost-v1");
+        sensorBudget("SENSOR_STORAGE","fixture-sensor-volume","BYTES");sensorBudget("SENSOR_CAPACITY",modelVersion,modelVersion);
+        pg.tx().executeWithoutResult(tx->QualifiedWorkloadFixtures.bindSensorObservation(pg.namedJdbc(),signed.tenant,sensor,qualified));
         var settings=new ProvisioningRuntimeSettings();settings.setCoreVolumes(Map.of(coreResource,testVolume.toAbsolutePath().toString()));settings.setObservationTtl(Duration.ofMinutes(5));
         var budgetService=new ProvisioningResourceBudgetService(pg.namedJdbc(),new SensorControlRepository(pg.namedJdbc()),Duration.ofHours(1));
         var actualCoreProbe=new CoreProvisioningResourceProbe(settings,budgetService,pg.namedJdbc());
