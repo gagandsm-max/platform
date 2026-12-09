@@ -221,8 +221,23 @@ class OperationalIntelligenceFullLifecycleTest {
 
         lenient().when(topologyRepo.listActiveEdges(TENANT_A)).thenReturn(List.of(edge));
         lenient().when(topologyRepo.listActiveEdgesForEntities(eq(TENANT_A), any(), anyInt())).thenReturn(List.of(edge));
-        lenient().when(topologyRepo.listServices(TENANT_A)).thenReturn(List.of(coreSvc));
-        lenient().when(topologyRepo.listServiceMembers(TENANT_A, SERVICE_ID)).thenReturn(members);
+        lenient().when(topologyRepo.listServicesBounded(eq(TENANT_A), anyInt())).thenAnswer(inv -> {
+            int limit = inv.getArgument(1);
+            return limit <= 0 ? List.of() : List.of(coreSvc);
+        });
+        lenient().when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT_A), any(), anyInt())).thenAnswer(inv -> {
+            @SuppressWarnings("unchecked")
+            Collection<UUID> entityIds = inv.getArgument(1);
+            int limit = inv.getArgument(2);
+            if (limit <= 0 || entityIds == null || (!entityIds.contains(ROUTER_ID) && !entityIds.contains(SWITCH_ID))) {
+                return List.of();
+            }
+            return List.of(coreSvc);
+        });
+        lenient().when(topologyRepo.listServiceMembersBounded(eq(TENANT_A), eq(SERVICE_ID), anyInt())).thenAnswer(inv -> {
+            int limit = inv.getArgument(2);
+            return members.size() <= limit ? members : members.subList(0, limit);
+        });
 
         lenient().when(incidentRepo.findOpenByCorrelationKeyForUpdate(any(), any())).thenAnswer(inv -> {
             UUID tid = inv.getArgument(0);
@@ -613,6 +628,8 @@ class OperationalIntelligenceFullLifecycleTest {
         DomainException tenantFrEx = assertThrows(DomainException.class,
                 () -> flightRecorderService.captureIncidentWindow(TENANT_B, resolvedInc.incidentId(), "ON_DEMAND", "mallory"));
         assertEquals("INCIDENT_NOT_FOUND", tenantFrEx.getCode());
+        verify(topologyRepo, never()).listServices(any());
+        verify(topologyRepo, never()).listServiceMembers(any(), any());
         assertNotNull(resolvedInc.resolvedAt());
     }
 }

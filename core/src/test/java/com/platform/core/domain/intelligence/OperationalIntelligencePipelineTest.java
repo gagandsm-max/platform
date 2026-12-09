@@ -410,10 +410,19 @@ class OperationalIntelligencePipelineTest {
                             ENTITY_1, 1, NOW.minusSeconds(5), 1, "s1", "snmp",
                             Map.of("cpu", 95.0), Map.of(), Map.of("cpu", 1))));
         });
-        when(topologyRepo.listServices(TENANT_A)).thenReturn(List.of(
-                new com.platform.core.domain.incident.ServiceDefinition(svcId, TENANT_A, "Edge", "CRITICAL", 1, 1L, NOW, NOW)));
-        when(topologyRepo.listServiceMembers(TENANT_A, svcId)).thenReturn(List.of(
-                new com.platform.core.domain.incident.ServiceMember(svcId, TENANT_A, ENTITY_1, "PRIMARY", 1, NOW)));
+        var svcDef = new com.platform.core.domain.incident.ServiceDefinition(
+                svcId, TENANT_A, "Edge", "CRITICAL", 1, 1L, NOW, NOW);
+        var svcMembers = List.of(
+                new com.platform.core.domain.incident.ServiceMember(svcId, TENANT_A, ENTITY_1, "PRIMARY", 1, NOW));
+        when(topologyRepo.listServicesBounded(
+                TENANT_A, com.platform.core.domain.incident.ServiceImpactService.MAX_IMPACTED_SERVICES + 1))
+                .thenReturn(List.of(svcDef));
+        when(topologyRepo.listServicesForEntitiesBounded(
+                eq(TENANT_A), any(), eq(com.platform.core.domain.incident.ServiceImpactService.MAX_IMPACTED_SERVICES + 1)))
+                .thenReturn(List.of(svcDef));
+        when(topologyRepo.listServiceMembersBounded(
+                TENANT_A, svcId, com.platform.core.domain.incident.ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(svcMembers);
         when(collectorPort.assessEntities(eq(TENANT_A), any(), any())).thenReturn(Map.of(
                 ENTITY_1, new com.platform.core.domain.health.CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)));
         when(alertGeneration.prefetchTenantTelemetry(TENANT_A, NOW, 50, false))
@@ -446,6 +455,8 @@ class OperationalIntelligencePipelineTest {
         PipelineCycleResult res = fencedPipeline.runTenantCycle(TENANT_A, true);
         assertEquals(1, res.rcaEvaluated());
         verify(telemetryPort).readLatestForEntities(eq(TENANT_A), any(), any(), any());
+        verify(topologyRepo, never()).listServices(any());
+        verify(topologyRepo, never()).listServiceMembers(any(), any());
     }
 
     private static final class DirectExecutorService extends AbstractExecutorService {
