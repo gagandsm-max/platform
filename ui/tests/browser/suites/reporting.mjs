@@ -64,11 +64,19 @@ export default ({ assert, open, waitFor, evaluate, text, clickText, fill, pressK
       await fill('#reporting-definition-name', 'Monthly response (fixture)');
       await fill('#reporting-definition-type', 'RESPONSE_RESOLUTION');
       await evaluate('document.getElementById("reporting-definition-format-CSV").click()');
+      await waitFor('document.querySelector("[data-testid=reporting-definition-site-pick-018f0e0a-0000-7000-8000-0000000000c8]")', 'site inventory pick');
+      await evaluate('document.querySelector("[data-testid=reporting-definition-site-pick-018f0e0a-0000-7000-8000-0000000000c8]").click()');
+      await waitFor('document.querySelector("#reporting-definition-site")?.value === "018f0e0a-0000-7000-8000-0000000000c8"', 'site id filled');
       await clickText('button', 'Create report');
       await waitFor('document.activeElement?.dataset?.testid === "reporting-definition-outcome"', 'focus on outcome');
       assert.match(await text(), /Report "Monthly response \(fixture\)" was created as a CSV/);
       const post = await evaluate('JSON.stringify(window.__reportingCalls.post[0].body)');
-      assert.deepEqual(JSON.parse(post), { name: 'Monthly response (fixture)', type: 'RESPONSE_RESOLUTION', format: 'CSV', scope: {} });
+      assert.deepEqual(JSON.parse(post), {
+        name: 'Monthly response (fixture)',
+        type: 'RESPONSE_RESOLUTION',
+        format: 'CSV',
+        scope: { siteId: '018f0e0a-0000-7000-8000-0000000000c8' },
+      });
     }],
     ['[reporting] run now completes synchronously, shows unevaluated MTTR as not evaluated and downloads a checksum-verified file', async () => {
       await openReports();

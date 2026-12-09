@@ -146,7 +146,11 @@ async function readHealth(session: MonitoringSession, tenantId: string): Promise
     }
     const body = asRecord(await readJson(response));
     const quality = asRecord(body?.dataQuality);
-    if (!body || typeof body.semanticState !== 'string' || isDeviceDownFabrication(body.semanticState)) {
+    if (!body || typeof body.semanticState !== 'string') {
+      return { state: 'unavailable', reason: 'Health summary response was not usable.' };
+    }
+    if (isDeviceDownFabrication(body.semanticState)) {
+      // Fabricated DEVICE_DOWN / HOST_DOWN only — Core DOWN remains usable.
       return { state: 'unavailable', reason: 'Health summary response was not usable.' };
     }
     return {

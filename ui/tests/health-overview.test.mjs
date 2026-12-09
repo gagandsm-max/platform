@@ -134,7 +134,7 @@ test('test fixtures may supply structural rows without UP/DOWN fabrication', () 
   assert.equal(infra.presentationState, 'unknown');
   assert.equal(infra.rows[0].status, 'UNKNOWN');
   assert.equal(isDeviceDownFabrication('DEVICE_DOWN'), true);
-  assert.equal(isDeviceDownFabrication('DOWN'), true);
+  assert.equal(isDeviceDownFabrication('DOWN'), false);
   assert.equal(isDeviceDownFabrication('UNKNOWN'), false);
 });
 

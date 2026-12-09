@@ -157,7 +157,11 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
             onLocationSearchChange={onLocationSearchChange}
           />
         ) : reportsSession ? (
-          <ReportingWorkflow session={reportsSession} />
+          <ReportingWorkflow
+            session={reportsSession}
+            locationSearch={locationSearch}
+            onLocationSearchChange={onLocationSearchChange}
+          />
         ) : (
           <PageState
             kind="source-unavailable"

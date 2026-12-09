@@ -180,6 +180,39 @@ export function discoveryEvidencePath(tenantId: string, requestId: string, page:
   return `${discoveryRequestPath(tenantId, requestId)}/evidence?${pageQuery(page, limit)}`;
 }
 
+/**
+ * Browser cancel uses the allowlisted `/discovery/{id}/cancel` shape (not `/requests/…/cancel`).
+ * Matches BrowserApiPaths coreWrite at Codex 62e93ac.
+ */
+export function discoveryCancelPath(tenantId: string, requestId: string): string {
+  requireUuid('requestId', requestId);
+  return `${tenantRoot(tenantId)}/discovery/${encodeURIComponent(requestId)}/cancel`;
+}
+
+export const DISCOVERY_CANCEL_REASON_MAX = 1000;
+
+export const DISCOVERY_CANCELABLE_STATUSES: readonly DiscoveryStatus[] = [
+  'PENDING',
+  'ASSIGNED',
+  'RUNNING',
+];
+
+export function discoveryCancelable(status: string): boolean {
+  return (DISCOVERY_CANCELABLE_STATUSES as readonly string[]).includes(status);
+}
+
+export type DiscoveryCancelResult =
+  | { readonly kind: 'cancelled'; readonly request: DiscoveryRequestRecord }
+  | CoreFailure;
+
+export function validateDiscoveryCancelReason(reason: string): string[] {
+  const issues: string[] = [];
+  if (typeof reason !== 'string' || reason.trim().length === 0 || reason.length > DISCOVERY_CANCEL_REASON_MAX) {
+    issues.push(`reason must contain 1..${DISCOVERY_CANCEL_REASON_MAX} characters`);
+  }
+  return issues;
+}
+
 function integerInRange(value: number | null | undefined, min: number, max: number): boolean {
   return value == null || (Number.isInteger(value) && value >= min && value <= max);
 }
@@ -395,6 +428,31 @@ export async function getDiscoveryRequest(
       return request;
     });
   return outcome.state === 'ok' ? { kind: 'ok', request: outcome.value } : outcome.failure;
+}
+
+export async function cancelDiscovery(
+  session: CoreApiSession,
+  tenantId: string,
+  requestId: string,
+  reason: string,
+  signal?: AbortSignal,
+): Promise<DiscoveryCancelResult> {
+  const issues = [
+    ...guardedInputIssues(tenantId, { requestId }),
+    ...validateDiscoveryCancelReason(reason),
+  ];
+  if (issues.length > 0) return invalidInput(issues);
+  const init = jsonMutationInit('POST', JSON.stringify({ reason: reason.trim() }), {}, signal);
+  const outcome = await readParsed(session, discoveryCancelPath(tenantId, requestId), init, 200, NO_STALE_CODES,
+    (raw) => {
+      const request = parseDiscoveryResponse(raw, tenantId);
+      requireSameId(request.requestId, requestId, 'discovery request');
+      if (request.status !== 'CANCELLED') {
+        malformed('cancel response status must be CANCELLED');
+      }
+      return request;
+    });
+  return outcome.state === 'ok' ? { kind: 'cancelled', request: outcome.value } : outcome.failure;
 }
 
 export async function listDiscoveryCandidates(

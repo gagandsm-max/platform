@@ -2,7 +2,10 @@ import React, { useEffect, useRef, useState } from 'react';
 import type { CoreApiSession, CoreFailure, Page } from '../../platform/core-api-http';
 import { codeLabel } from '../../platform/customer-labels';
 import {
+  DISCOVERY_CANCEL_REASON_MAX,
   DISCOVERY_INPUT_BOUNDS,
+  cancelDiscovery,
+  discoveryCancelable,
   getDiscoveryRequest,
   listDiscoveryCandidates,
   listDiscoveryEvidence,
@@ -13,8 +16,11 @@ import {
   type DiscoveryRequestRecord,
 } from '../../platform/discovery-client';
 import { listCredentialProfiles, type CredentialProfileRecord } from '../../platform/credential-profile-client';
+import { listSites, type SiteRecord } from '../../platform/sites-client';
 import {
   EMPTY_DISCOVERY_DRAFT,
+  discoveryCancelFailure,
+  discoveryCancelMessage,
   discoveryFailure,
   discoveryFormIssues,
   discoveryInputFromDraft,
@@ -60,7 +66,13 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
   const [profiles, setProfiles] = useState<{ loading: boolean; profiles: readonly CredentialProfileRecord[] | null }>(
     { loading: false, profiles: null },
   );
+  const [sites, setSites] = useState<{ loading: boolean; failure: CoreFailure | null; items: readonly SiteRecord[] | null }>(
+    { loading: false, failure: null, items: null },
+  );
   const [submitting, setSubmitting] = useState(false);
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancelIssue, setCancelIssue] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const [outcome, setOutcome] = useState<{ tone: 'success' | 'error'; title?: string; message: string; technical: string | null } | null>(null);
   const idempotency = useRef<{ fingerprint: string; key: string } | null>(null);
   const openButtonRef = useRef<HTMLButtonElement>(null);
@@ -83,6 +95,8 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
     const controller = new AbortController();
     const detailWindow = { page: 1, limit: DETAIL_LIMIT };
     setDetail({ loading: true, failure: null, request: null });
+    setCancelReason('');
+    setCancelIssue(null);
     setCandidates(LOADING);
     setEvidence(LOADING);
     getDiscoveryRequest(session, tenantId, selectedId, controller.signal).then((next) => {
@@ -104,9 +118,16 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
     if (!formOpen) return undefined;
     const controller = new AbortController();
     setProfiles({ loading: true, profiles: null });
+    setSites({ loading: true, failure: null, items: null });
     listCredentialProfiles(session, tenantId, { limit: 100, offset: 0 }, controller.signal).then((next) => {
       if (controller.signal.aborted) return;
       setProfiles({ loading: false, profiles: next.kind === 'ok' ? next.profiles : null });
+    });
+    listSites(session, tenantId, { page: 1, limit: 50 }, controller.signal).then((next) => {
+      if (controller.signal.aborted) return;
+      setSites(next.kind === 'ok'
+        ? { loading: false, failure: null, items: next.page.items }
+        : { loading: false, failure: next, items: null });
     });
     formHeadingRef.current?.focus();
     return () => controller.abort();
@@ -166,6 +187,35 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
       setDetailKey((key) => key + 1);
     } else {
       const customer = discoveryFailure(result);
+      setOutcome({ tone: 'error', title: customer.title, message: customer.message, technical: technicalSummary(result) });
+    }
+    setFocusOutcome((count) => count + 1);
+  };
+
+  const cancelSelected = async () => {
+    if (!selectedId || cancelling || !detail.request || !discoveryCancelable(detail.request.status)) return;
+    const trimmed = cancelReason.trim();
+    if (trimmed.length === 0 || trimmed.length > DISCOVERY_CANCEL_REASON_MAX) {
+      setCancelIssue(`Enter a cancellation reason (1–${DISCOVERY_CANCEL_REASON_MAX} characters).`);
+      document.getElementById('provisioning-discovery-cancel-reason')?.focus();
+      return;
+    }
+    setCancelIssue(null);
+    setCancelling(true);
+    setOutcome(null);
+    const result = await cancelDiscovery(session, tenantId, selectedId, trimmed);
+    setCancelling(false);
+    if (result.kind === 'cancelled') {
+      setOutcome({
+        tone: 'success',
+        message: discoveryCancelMessage(result.request),
+        technical: `request ${result.request.requestId} · status ${result.request.status}${result.request.failureReason ? ` · ${result.request.failureReason}` : ''}`,
+      });
+      setCancelReason('');
+      setListKey((key) => key + 1);
+      setDetailKey((key) => key + 1);
+    } else {
+      const customer = discoveryCancelFailure(result);
       setOutcome({ tone: 'error', title: customer.title, message: customer.message, technical: technicalSummary(result) });
     }
     setFocusOutcome((count) => count + 1);
@@ -316,16 +366,47 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                 {fieldError('maxRetries')}
               </div>
             </div>
-            <details className="provisioning__advanced" open={Boolean(issues.siteId || issues.sensorPoolId)}>
-              <summary>Advanced: site ID / sensor pool ID (optional)</summary>
+            <details className="provisioning__advanced" open={Boolean(issues.siteId || issues.sensorPoolId || draft.siteId)}>
+              <summary>Advanced: site / sensor pool (optional)</summary>
               <p className="provisioning__hint">
-                Site and Sensor pool pickers are not available yet because the server does not offer these lists to the browser.
-                Leave both blank to let the server choose an eligible Sensor.
+                Choose a site from the authorized inventory when placement should prefer that site. Sensor pool lists are not
+                browser-allowlisted yet — leave the pool blank to let the server choose an eligible Sensor.
               </p>
               <div className="provisioning__field">
                 <label htmlFor="provisioning-discovery-siteId">Site ID</label>
                 <input id="provisioning-discovery-siteId" type="text" value={draft.siteId} aria-invalid={issues.siteId ? true : undefined}
-                  aria-describedby={describedBy('siteId')} onChange={(event) => update({ siteId: event.target.value })} />
+                  aria-describedby={describedBy('siteId', 'provisioning-discovery-site-hint')} onChange={(event) => update({ siteId: event.target.value })} />
+                <span id="provisioning-discovery-site-hint" className="provisioning__hint">
+                  {sites.loading
+                    ? 'Loading sites…'
+                    : sites.failure
+                      ? 'Site inventory could not be loaded. Paste a site UUID if required.'
+                      : sites.items && sites.items.length > 0
+                        ? 'Select a site below, or paste a site UUID.'
+                        : 'No sites were returned for this tenant; paste a site UUID if required.'}
+                </span>
+                {sites.failure ? (
+                  <p className="provisioning__hint" role="status" data-testid="provisioning-discovery-site-inventory-unavailable">
+                    Site inventory could not be loaded for this browser session.
+                  </p>
+                ) : null}
+                {sites.items && sites.items.length > 0 ? (
+                  <ul className="provisioning__row-actions" data-testid="provisioning-discovery-site-results">
+                    {sites.items.slice(0, 12).map((site) => (
+                      <li key={site.siteId}>
+                        <button
+                          type="button"
+                          className="provisioning__row-link"
+                          aria-pressed={draft.siteId === site.siteId}
+                          data-testid={`provisioning-discovery-site-pick-${site.siteId}`}
+                          onClick={() => update({ siteId: draft.siteId === site.siteId ? '' : site.siteId })}
+                        >
+                          {draft.siteId === site.siteId ? `Selected · ${site.name}` : site.name}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
                 {fieldError('siteId')}
               </div>
               <div className="provisioning__field">
@@ -411,6 +492,40 @@ export const DiscoveryPanel: React.FC<DiscoveryPanelProps> = ({ session, tenantI
                 <div><dt>Completed</dt><dd>{when(detail.request.completedAt)}</dd></div>
               </dl>
               <TechnicalDetails summary={`request ${detail.request.requestId} · status ${detail.request.status}${detail.request.failureReason ? ` · ${detail.request.failureReason}` : ''}${detail.request.assignedSensorId ? ` · sensor ${detail.request.assignedSensorId}` : ''}${detail.request.correlationId ? ` · correlation ${detail.request.correlationId}` : ''}`} />
+
+              {discoveryCancelable(detail.request.status) ? (
+                <div className="provisioning__cancel" data-testid="provisioning-discovery-cancel">
+                  <h3 id="provisioning-discovery-cancel-heading">Cancel discovery</h3>
+                  <p className="provisioning__hint">Stops further placement and probes for this request. Completed or failed discoveries cannot be cancelled.</p>
+                  <label htmlFor="provisioning-discovery-cancel-reason">Cancellation reason</label>
+                  <textarea
+                    id="provisioning-discovery-cancel-reason"
+                    data-testid="provisioning-discovery-cancel-reason"
+                    value={cancelReason}
+                    maxLength={DISCOVERY_CANCEL_REASON_MAX}
+                    rows={2}
+                    disabled={cancelling}
+                    aria-invalid={cancelIssue ? true : undefined}
+                    aria-describedby={cancelIssue ? 'provisioning-discovery-cancel-reason-error' : undefined}
+                    onChange={(event) => {
+                      setCancelReason(event.target.value);
+                      setCancelIssue(null);
+                    }}
+                  />
+                  {cancelIssue ? (
+                    <span id="provisioning-discovery-cancel-reason-error" className="provisioning__field-error">{cancelIssue}</span>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="provisioning__button provisioning__button--danger"
+                    data-testid="provisioning-discovery-cancel-submit"
+                    disabled={cancelling}
+                    onClick={() => { void cancelSelected(); }}
+                  >
+                    {cancelling ? 'Cancelling…' : 'Cancel discovery'}
+                  </button>
+                </div>
+              ) : null}
 
               <h3>Found devices</h3>
               <ReadStatus state={candidateState} failure={candidates.failure} scope="collection" loadingTitle="Loading found devices"

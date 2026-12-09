@@ -17,9 +17,12 @@ import {
   type ExecutionAdmissionRecord,
 } from '../../platform/execution-admission-client';
 import {
+  getSensor,
   listSensors,
+  preferSensorsWithCapability,
   selectableSensors,
   sensorLabel,
+  sensorSupportsProtocol,
   type SensorSummaryRecord,
 } from '../../platform/sensor-inventory-client';
 import {
@@ -117,6 +120,12 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
     | { readonly state: 'ready'; readonly sensorId: string; readonly admission: ExecutionAdmissionRecord }
     | { readonly state: 'unavailable'; readonly sensorId: string }
   >({ state: 'idle' });
+  const [sensorDetail, setSensorDetail] = useState<
+    | { readonly state: 'idle' }
+    | { readonly state: 'loading'; readonly sensorId: string }
+    | { readonly state: 'ready'; readonly sensorId: string; readonly sensor: SensorSummaryRecord }
+    | { readonly state: 'unavailable'; readonly sensorId: string }
+  >({ state: 'idle' });
   const [profiles, setProfiles] = useState<{ loading: boolean; list: readonly CredentialProfileRecord[] | null; truncated: boolean }>(
     { loading: true, list: null, truncated: false },
   );
@@ -199,7 +208,7 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
       }
       setInventory({
         loading: false,
-        items: selectableSensors(result.page.items),
+        items: preferSensorsWithCapability(selectableSensors(result.page.items), 'ICMP'),
         failure: null,
         total: result.page.total,
       });
@@ -210,11 +219,26 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
   useEffect(() => {
     if (!loaded?.sensorId) {
       setAdmission({ state: 'idle' });
+      setSensorDetail({ state: 'idle' });
       return;
     }
     const sensorId = loaded.sensorId;
+    const fromInventory = inventory.items?.find((sensor) => sensor.sensorId === sensorId) ?? null;
     const controller = new AbortController();
     setAdmission({ state: 'loading', sensorId });
+    if (fromInventory) {
+      setSensorDetail({ state: 'ready', sensorId, sensor: fromInventory });
+    } else {
+      setSensorDetail({ state: 'loading', sensorId });
+      void getSensor(session, tenantId, sensorId, controller.signal).then((result) => {
+        if (controller.signal.aborted) return;
+        if (result.kind !== 'ok') {
+          setSensorDetail({ state: 'unavailable', sensorId });
+          return;
+        }
+        setSensorDetail({ state: 'ready', sensorId, sensor: result.sensor });
+      });
+    }
     void getExecutionAdmission(session, tenantId, sensorId, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
       if (result.kind !== 'ok') {
@@ -224,7 +248,7 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
       setAdmission({ state: 'ready', sensorId, admission: result.admission });
     });
     return () => controller.abort();
-  }, [session, tenantId, loaded?.sensorId]);
+  }, [session, tenantId, loaded?.sensorId, inventory.items]);
 
   useEffect(() => () => {
     readAbort.current?.abort();
@@ -560,17 +584,29 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
   const noProfileReason = sensorId ? noEligibleProfileReason(profiles.loading ? [] : profiles.list, sensorId) : null;
   const executionNotice = (() => {
     if (admission.state === 'ready') {
+      const a = admission.admission;
+      const held = a.heldLeaseRecords.length;
+      const truncated = a.heldLeaseRecordsTruncated ? ' (page truncated at 100)' : '';
+      const outcome = a.executionOutcome ? ` Outcome: ${a.executionOutcome}.` : '';
+      const observed = a.observedAt ? ` Observed at ${a.observedAt}.` : '';
       return {
         ...knownBoundary('recurring-execution'),
-        detail: `Core reports ${admission.admission.state} (${admission.admission.provider}). `
-          + `Unexpired leases: ${admission.admission.unexpiredLeaseRecords}; unresolved prior custody: ${admission.admission.unresolvedPriorExecutionCustody}. `
+        detail: `Core reports ${a.state} (${a.provider}). `
+          + `Unexpired leases: ${a.unexpiredLeaseRecords}; unresolved prior custody: ${a.unresolvedPriorExecutionCustody}; `
+          + `held lease observations: ${held}${truncated}.${observed}${outcome} `
           + 'Execution admission is not authorized, so scheduled collection is not running. No collected values are shown in its place.',
-        code: admission.admission.state,
+        code: a.state,
       };
     }
     return knownBoundary('recurring-execution');
   })();
   const f = form?.form;
+  const selectedSensor = sensorDetail.state === 'ready' && loaded && sensorDetail.sensorId === loaded.sensorId
+    ? sensorDetail.sensor
+    : null;
+  const protocolCompat = f && selectedSensor
+    ? sensorSupportsProtocol(selectedSensor, f.protocol)
+    : null;
   const entityOptions: { id: string; label: string }[] = [];
   if (f?.entityId && !search.results?.some((e) => e.entityId.toLowerCase() === f.entityId.toLowerCase())) {
     const entry = names[f.entityId.toLowerCase()];
@@ -595,7 +631,7 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
       return 'No primary ACTIVE management address is recorded for this device (or the browser cannot read it yet). Leave the target blank or type it manually; Core still checks the exact primary when you save.';
     }
     if (endpointAutofill.state === 'unavailable') {
-      return 'The browser cannot read the management endpoint for this device yet. Leave the target blank or type it manually; Core still checks the exact primary when you save.';
+      return 'The primary management endpoint could not be read for this device (permission, session, or Core). Leave the target blank or type it manually; Core still checks the exact primary when you save.';
     }
     return 'Choose a device to fill the target from its primary ACTIVE management address. Until then, type the address manually; Core checks the exact primary when you save.';
   })();
@@ -630,7 +666,7 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
           <>
             <FeatureAvailabilityNotice status={availabilityFromRead('Sensor inventory', inventory.failure)} />
             <p className="provisioning__note" data-testid="recurring-sensor-inventory-obligation" id="recurring-sensor-inventory-obligation">
-              Sensor inventory could not be read for this browser session. You can still type a Sensor ID. Management-endpoint autofill remains separate and may still be unavailable until Core allowlists those GETs.
+              Sensor inventory could not be read for this browser session. You can still type a Sensor ID. Primary management-endpoint autofill still runs per device when that GET is authorized.
             </p>
           </>
         ) : (inventory.items?.length ?? 0) === 0 ? (
@@ -639,7 +675,7 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
           </p>
         ) : (
           <p className="provisioning__note" data-testid="recurring-sensor-inventory-ready" id="recurring-sensor-inventory-obligation">
-            Select an ACTIVE Sensor from the authorized inventory (Codex 62e93ac). Capability is shown as reported and does not mean collection is running.
+            Select an ACTIVE Sensor from the authorized inventory. Role capabilities are enrolled compatibility only and do not mean collection is running or verified.
             {inventory.total > (inventory.items?.length ?? 0) ? ` Showing ${inventory.items?.length} of ${inventory.total}.` : ''}
           </p>
         )}
@@ -754,6 +790,17 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
       {loaded && sync ? (
         <section aria-labelledby="recurring-assignments-heading" className="provisioning__stack">
           <h3 id="recurring-assignments-heading" ref={assignmentsHeadingRef} tabIndex={-1}>Assignments for Sensor {loaded.sensorId}</h3>
+          {selectedSensor ? (
+            <p className="provisioning__hint" data-testid="recurring-sensor-compat">
+              Enrolled compatibility: {selectedSensor.roleCapabilities.length > 0
+                ? selectedSensor.roleCapabilities.join(', ')
+                : 'not reported on this Core tip'}.
+              Runtime capability remains {selectedSensor.capabilityState}
+              {selectedSensor.executionCapabilityVerified ? ' (verified)' : ' (unverified)'}.
+            </p>
+          ) : sensorDetail.state === 'loading' ? (
+            <p className="provisioning__hint" data-testid="recurring-sensor-compat-loading">Reading Sensor compatibility from Core…</p>
+          ) : null}
           <div className="provisioning__panel" data-testid="recurring-sync" data-sync-state={sync.state}>
             <dl className="provisioning__facts">
               <div><dt>Sensor sync</dt><dd><span className="status-pill status-pill--pending" data-testid="recurring-sync-pill">{sync.label}</span></dd></div>
@@ -840,10 +887,16 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
                 <div className="provisioning__field">
                   <label htmlFor={FIELD_LABEL_ID('protocol')}>Protocol</label>
                   <select value={f.protocol} {...a11y('protocol', true)}
+                    aria-describedby={protocolCompat === false ? 'recurring-protocol-compat' : undefined}
                     onChange={(event) => updateForm({ protocol: event.target.value === 'SNMP' ? 'SNMP' : 'ICMP' })}>
                     <option value="ICMP">{PROTOCOL_LABELS.ICMP}</option>
                     <option value="SNMP">{PROTOCOL_LABELS.SNMP}</option>
                   </select>
+                  {protocolCompat === false ? (
+                    <p id="recurring-protocol-compat" className="provisioning__field-error" role="status" data-testid="recurring-protocol-compat">
+                      This Sensor’s enrolled role capabilities do not include {f.protocol}. Core will reject the save with ERR_RECURRING_PROTOCOL_NOT_ALLOWED unless you choose a compatible Sensor or protocol.
+                    </p>
+                  ) : null}
                   {errorOf('protocol')}
                 </div>
 

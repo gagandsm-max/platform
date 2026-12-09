@@ -238,15 +238,19 @@ export default (h) => {
       await clickText('.maintenance-ops__windows form button', 'Create window');
       await waitFor('document.getElementById("mw-reason-error")', 'reason required');
       assert.equal(await evaluate('document.activeElement?.id'), 'mw-reason');
+      await fill('#mw-scopeKind', 'SITE');
+      await waitFor('document.querySelector("[data-testid=mw-site-pick-018f0e0a-0000-7000-8000-0000000000c8]")', 'site inventory pick');
+      await evaluate('document.querySelector("[data-testid=mw-site-pick-018f0e0a-0000-7000-8000-0000000000c8]").click()');
+      await waitFor('document.querySelector("#mw-scopeId")?.value === "018f0e0a-0000-7000-8000-0000000000c8"', 'site id filled');
       await clickText('.maintenance-ops__windows form button', 'Preview affected entities');
-      await waitFor('document.querySelector("[data-testid=mw-preview]").textContent.includes("3 entities")', 'preview count');
+      await waitFor('document.querySelector("[data-testid=mw-preview]").textContent.includes("1 entity")', 'preview count');
       await fill('#mw-reason', 'Branch router swap (fixture)');
       await fill('#mw-ticketRef', 'CHG-2002');
       await fill('#mw-effect', 'EXPECTED_STATE');
       await clickText('.maintenance-ops__windows form button', 'Create window');
       await waitFor('document.activeElement?.dataset?.testid === "mw-outcome"', 'create outcome');
       const [create] = await opsCalls('^POST .*/maintenance-windows$');
-      assert.deepEqual(create.body.scope, { scopeKind: 'TENANT' });
+      assert.deepEqual(create.body.scope, { scopeKind: 'SITE', scopeId: '018f0e0a-0000-7000-8000-0000000000c8' });
       assert.equal(create.body.effect, 'EXPECTED_STATE');
       assert.equal(create.body.ticketRef, 'CHG-2002');
       assert.match(create.body.startsAt, /Z$/);
@@ -255,6 +259,13 @@ export default (h) => {
       await clickText('[role=tab]', 'Scheduled');
       await waitFor('document.querySelector(".maintenance-ops__windows tbody")?.innerText.includes("Branch router swap (fixture)")', 'scheduled tab shows new window');
       await shot('alerts-ops-09-maintenance');
+      await clickText('.maintenance-ops__windows button', 'New maintenance window');
+      await waitFor('document.activeElement?.id === "mw-scopeKind"', 'entity form focused');
+      await fill('#mw-scopeKind', 'ENTITY');
+      await waitFor('document.querySelector("[data-testid=mw-entity-pick-018f0e0a-0000-7000-8000-0000000000e1]")', 'entity inventory pick');
+      await evaluate('document.querySelector("[data-testid=mw-entity-pick-018f0e0a-0000-7000-8000-0000000000e1]").click()');
+      await waitFor('document.querySelector("#mw-scopeId")?.value === "018f0e0a-0000-7000-8000-0000000000e1"', 'entity id filled');
+      await clickText('.maintenance-ops__windows form button', 'Cancel');
       await clickText('[role=tab]', 'Recurring');
       await waitFor('document.querySelector(".maintenance-ops [data-availability=blocked]")', 'recurring blocked notice');
     }],

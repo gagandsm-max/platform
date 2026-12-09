@@ -8,7 +8,7 @@
   const names = ['edge-sw-1 (fixture)', 'core-rtr-1 (fixture)', 'linux-app-01 (fixture)'];
   const calls = (globalThis.__fixtureCalls = { total: 0, byPath: {} });
   const json = (b, s = 200) => new Response(JSON.stringify(b), { status: s, headers: { 'content-type': 'application/json' } });
-  const entity = (i) => ({ entityId: E[i], tenantId: T, entityType: i === 2 ? 'HOST' : 'NETWORK_DEVICE', displayName: names[i], description: null, lifecycleState: 'ACTIVE', siteId: null, criticality: i === 1 ? 'HIGH' : null });
+  const entity = (i) => ({ entityId: E[i], tenantId: T, entityType: i === 2 ? 'HOST' : 'NETWORK_DEVICE', displayName: names[i], description: null, lifecycleState: 'ACTIVE', siteId: i === 0 ? SITE : null, criticality: i === 1 ? 'HIGH' : null });
   const alert = (n, i, sev, conf, sem) => ({ alertId: '018f0e0a-0000-7000-8000-0000000000c' + n, alertKey: 'fixture-alert-' + n, entityId: E[i], policyId: 'fixture-policy-' + n, semanticState: sem, severity: sev, confidence: conf, lifecycleState: 'NEW', assigneeRef: null, overlayFlags: [], firstFiredAt: '2026-12-07T08:00:00Z', lastEvaluatedAt: '2026-12-07T08:05:00Z', evidenceRef: 'fixture://evidence/' + n, incidentId: null, sourceKind: 'ALERT_CURRENT', version: 1 });
   const alerts = [alert(1, 1, 'CRITICAL', 'HIGH', 'REDUNDANCY_LOST'), alert(2, 0, 'MAJOR', 'MEDIUM', 'SLA_DEGRADED'), alert(3, 2, 'WARNING', 'LOW', 'MONITORING_DEGRADED')];
   const alertQuality = { coverage: 'UNEVALUATED', reason: 'STORAGE_ONLY_NO_EVALUATION', evaluatedAt: '2026-12-07T08:05:00Z', freshness: 'FRESH', correlationAvailable: false, sourceEventStoreAvailable: false, storeAvailable: true };
@@ -20,7 +20,16 @@
   const SITE = '018f0e0a-0000-7000-8000-0000000000c8';
   const ENTITY_PROV = '018f0e0a-0000-7000-8000-0000000000e8';
   const sites = [{ siteId: SITE, tenantId: T, parentSiteId: null, name: 'Lab rack 4 (fixture)', description: null, timezone: 'UTC', createdAt: now, updatedAt: now }];
-  const sensors = [{ sensorId: 'fixture-sensor-1', tenantId: T, siteId: SITE, role: 'NETWORK', status: 'ACTIVE', capabilityState: 'NOT_REPORTED' }];
+  const sensors = [{
+    sensorId: 'fixture-sensor-1',
+    tenantId: T,
+    siteId: SITE,
+    role: 'NETWORK',
+    status: 'ACTIVE',
+    capabilityState: 'NOT_REPORTED',
+    roleCapabilities: ['DISCOVERY', 'FLOW', 'GNMI', 'ICMP', 'NETCONF', 'REST', 'SNMP', 'SNMP_TRAP', 'SSH', 'SYSLOG'],
+    executionCapabilityVerified: false,
+  }];
   const candidates = [
     { candidateId: '018f0e0a-0000-7000-8000-0000000000b1', discoveredName: 'edge-sw-9 (fixture)', lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'NONE', revision: 1 },
     { candidateId: '018f0e0a-0000-7000-8000-0000000000b2', discoveredName: 'branch-fw-2 (fixture)', lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'HOSTNAME_COLLISION', revision: 3 },
@@ -29,9 +38,12 @@
     ...(mode === 'manypages' ? Array.from({ length: 30 }, (_, i) => ({ candidateId: `018f0e0a-0000-7000-8000-0000000001${String(i).padStart(2, '0')}`, discoveredName: `bulk-host-${i} (fixture)`, lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'NONE', revision: 1 })) : []),
   ].map((c) => ({ tenantId: T, sourceType: 'NETWORK_DISCOVERY', sourceRef: null, entityId: null, proposedDisplayName: null, proposedSiteId: null, firstSeenAt: now, lastSeenAt: now, ...c }));
   const discoveryRecord = (o) => ({ tenantId: T, correlationId: 'fixture-corr', idempotencyKey: null, siteId: null, sensorPoolId: null, assignedSensorId: null, requestedMethods: ['ICMP'], credentialProfileRef: null, snmpPort: 161, timeoutMs: 1000, maxRetries: 1, createdBy: null, createdAt: now, startedAt: null, completedAt: null, summary: {}, failureReason: null, ...o });
-  const discoveries = [discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d7', name: 'Lab sweep (fixture)', status: 'COMPLETED', assignedSensorId: 'fixture-sensor-1', startedAt: now, completedAt: now })];
+  const discoveries = [
+    discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d6', name: 'Pending lab sweep (fixture)', status: 'PENDING', failureReason: 'ERR_NO_ELIGIBLE_SENSOR' }),
+    discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d7', name: 'Lab sweep (fixture)', status: 'COMPLETED', assignedSensorId: 'fixture-sensor-1', startedAt: now, completedAt: now }),
+  ];
   const profiles = [{ profileId: '018f0e0a-0000-7000-8000-0000000000f1', tenantId: T, type: 'SNMP', displayName: 'Core SNMPv3 (fixture)', status: 'ACTIVE', revision: 1, allowedSensorIds: ['fixture-sensor-1'], nonsecretParameters: { version: '3', legacyAcknowledged: false, username: 'fixture-ops', securityLevel: 'AUTH_PRIV', authProtocol: 'SHA256', privacyProtocol: 'AES', contextName: null }, createdBy: null, updatedAt: now }];
-  const prov = (calls.provisioning = { decide: [], discovery: [], activate: [] });
+  const prov = (calls.provisioning = { decide: [], discovery: [], activate: [], discoveryCancel: [] });
   const headerOf = (init, name) => (init && init.headers ? init.headers[name] ?? null : null);
   const page = (items, url) => {
     const pg = Number(url.searchParams.get('page'));
@@ -78,6 +90,8 @@
     const siteMatch = sites.find((s) => p === `${TR}/sites/${s.siteId}`);
     if (siteMatch) return json(siteMatch);
     if (p === `${TR}/sensors`) return page(sensors, url);
+    const sensorMatch = sensors.find((s) => p === `${TR}/sensors/${s.sensorId}`);
+    if (sensorMatch) return json(sensorMatch);
     const candidate = candidates.find((c) => p === `${TR}/onboarding/candidates/${c.candidateId}`);
     if (candidate) return new Response(JSON.stringify(candidate), { status: 200, headers: { 'content-type': 'application/json', etag: `"${candidate.revision}"` } });
     if (p === `${TR}/discovery/requests` && method === 'POST') {
@@ -86,6 +100,24 @@
       const record = discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d8', name: body.name, status: 'PENDING', requestedMethods: body.requestedMethods, credentialProfileRef: body.credentialProfileRef ?? null, failureReason: 'ERR_NO_ELIGIBLE_SENSOR' });
       discoveries.unshift(record);
       return json(record, 202);
+    }
+    // BrowserApiPaths cancel is /discovery/{id}/cancel (not under /requests/).
+    const cancel = /\/discovery\/([0-9a-f-]+)\/cancel$/.exec(p);
+    if (cancel && method === 'POST') {
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      prov.discoveryCancel.push({ requestId: cancel[1], body });
+      const d = discoveries.find((x) => x.requestId === cancel[1]);
+      if (!d) return json({ code: 'RESOURCE_NOT_FOUND' }, 404);
+      if (d.status === 'COMPLETED' || d.status === 'FAILED') {
+        return json({ code: 'INVALID_STATE_TRANSITION', message: 'Terminal discovery request cannot be cancelled' }, 409);
+      }
+      if (!body.reason || typeof body.reason !== 'string' || body.reason.trim().length === 0) {
+        return json({ code: 'VALIDATION_FAILED', fieldErrors: { reason: 'required' } }, 400);
+      }
+      d.status = 'CANCELLED';
+      d.completedAt = now;
+      d.failureReason = String(body.reason).trim().slice(0, 1000);
+      return json(d);
     }
     if (p === `${TR}/discovery/requests`) return page(discoveries, url);
     for (const d of discoveries) {
@@ -131,10 +163,27 @@
     if (p === '/api/v1/tenants') return json({ items: [{ tenantId: T, name: 'Fixture tenant', mode: 'SINGLE', status: 'ACTIVE', timezone: 'UTC' }], page: 1, limit: Number(url.searchParams.get('limit')), total: 1, hasMore: false });
     if (p === `/api/v1/tenants/${T}/entities`) {
       const limit = Number(url.searchParams.get('limit'));
-      return json({ items: [0, 1, 2].slice(0, limit).map(entity), page: 1, limit, total: 3, hasMore: limit < 3 });
+      const siteFilter = url.searchParams.get('siteId');
+      const all = [0, 1, 2].map(entity).filter((row) => !siteFilter || row.siteId === siteFilter);
+      return json({ items: all.slice(0, limit), page: 1, limit, total: all.length, hasMore: limit < all.length });
     }
     for (let i = 0; i < 3; i++) {
       if (p === `/api/v1/tenants/${T}/entities/${E[i]}`) return json(entity(i));
+      if (p === `/api/v1/tenants/${T}/entities/${E[i]}/typed-evidence`) {
+        const family = url.searchParams.get('family');
+        if (family !== 'ICMP') return json({ code: 'SCOPE_NOT_AUTHORIZED' }, 403);
+        // CONTROLLED FIXTURE: empty ICMP history is NO_DATA, never DEVICE_DOWN.
+        return json({
+          tenantId: T,
+          entityId: E[i],
+          family: 'ICMP',
+          from: url.searchParams.get('from'),
+          to: url.searchParams.get('to'),
+          limit: Number(url.searchParams.get('limit') || 50),
+          state: 'NO_DATA',
+          observations: [],
+        });
+      }
     }
     if (p === `/api/v1/tenants/${T}/alerts`) {
       if (mode === 'flaky' && calls.byPath[p] === 1) return json({ code: 'INTERNAL' }, 500);

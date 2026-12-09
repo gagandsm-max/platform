@@ -12,6 +12,8 @@ import {
   EntityMonitoringController,
   EntityMonitoringView,
 } from '../../platform/entity-monitoring-state';
+import { listSites, type SiteRecord } from '../../platform/sites-client';
+import { IcmpTypedEvidencePanel } from './IcmpTypedEvidencePanel';
 
 interface EntityMonitoringWorkflowProps {
   session: MonitoringSession;
@@ -24,6 +26,8 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
   const [view, setView] = useState<EntityMonitoringView>(() => controller.getView());
   const [searchDraft, setSearchDraft] = useState('');
   const [lifecycleDraft, setLifecycleDraft] = useState('');
+  const [siteDraft, setSiteDraft] = useState('');
+  const [sites, setSites] = useState<readonly SiteRecord[] | null>(null);
   const [optionIndex, setOptionIndex] = useState(0);
   const [instanceDraft, setInstanceDraft] = useState('1');
   const [instanceError, setInstanceError] = useState<string | null>(null);
@@ -44,7 +48,21 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
   useEffect(() => {
     setSearchDraft(view.entityFilters.q ?? '');
     setLifecycleDraft(view.entityFilters.lifecycleState ?? '');
-  }, [view.entityFilters.q, view.entityFilters.lifecycleState]);
+    setSiteDraft(view.entityFilters.siteId ?? '');
+  }, [view.entityFilters.q, view.entityFilters.lifecycleState, view.entityFilters.siteId]);
+
+  useEffect(() => {
+    if (!view.selectedTenantId) {
+      setSites(null);
+      return undefined;
+    }
+    const controller = new AbortController();
+    void listSites(session, view.selectedTenantId, { page: 1, limit: 50 }, controller.signal).then((next) => {
+      if (controller.signal.aborted) return;
+      setSites(next.kind === 'ok' ? next.page.items : null);
+    });
+    return () => controller.abort();
+  }, [session, view.selectedTenantId]);
 
   const applyMetric = (index: number, instance: string) => {
     const option = METRIC_SELECTOR_OPTIONS[index];
@@ -99,7 +117,7 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
     controller.setEntityFilters({
       q: searchDraft.trim() || undefined,
       lifecycleState: lifecycleDraft || undefined,
-      siteId: view.entityFilters.siteId,
+      siteId: siteDraft.trim() || undefined,
     });
   };
 
@@ -188,6 +206,22 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
               ))}
             </select>
           </label>
+          <label htmlFor="entity-site-filter">
+            Site
+            <select
+              id="entity-site-filter"
+              name="siteId"
+              value={siteDraft}
+              disabled={!view.selectedTenantId}
+              data-testid="entity-site-filter"
+              onChange={(event) => setSiteDraft(event.target.value)}
+            >
+              <option value="">Any site</option>
+              {(sites ?? []).map((site) => (
+                <option key={site.siteId} value={site.siteId}>{site.name}</option>
+              ))}
+            </select>
+          </label>
           <button type="submit" disabled={!view.selectedTenantId}>Apply filters</button>
           <button
             type="button"
@@ -195,6 +229,7 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
             onClick={() => {
               setSearchDraft('');
               setLifecycleDraft('');
+              setSiteDraft('');
               controller.setEntityFilters({});
             }}
           >
@@ -413,6 +448,14 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
           </tbody>
         </table>
       ) : null}
+
+      <IcmpTypedEvidencePanel
+        session={session}
+        tenantId={view.selectedTenantId}
+        entityId={view.selectedEntityId}
+        from={view.draft.from}
+        to={view.draft.to}
+      />
     </section>
   );
 };

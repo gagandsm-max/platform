@@ -3,13 +3,12 @@
  * Paths match EntityManagementEndpointController in Codex Core; DTOs carry addressType,
  * address, state, primary and provenance — never secrets.
  *
- * BrowserApiPaths at Codex b9ebf393 allowlists entities and recurring-assignments but NOT
- * management-endpoints. Live browser sessions therefore 404 until Codex allowlists these
- * GETs; fixture sessions exercise the happy path. Never invent addresses from entity names
- * or discovery candidates.
+ * BrowserApiPaths at Codex successor d94ccb9f exactly allowlists
+ * GET …/entities/{id}/management-endpoints and …/primary (entity.read).
+ * Base 62e93ac did not; live sessions against that tip still 404. Never invent addresses
+ * from entity names or discovery candidates.
  *
- * Integration obligation (CUR-to-CODEX-004): searchable Sensor selection remains blocked
- * until Codex publishes a browser-authorized Sensor inventory; this module does not invent one.
+ * Sensor inventory selection is separate (sensor-inventory-client).
  */
 
 import { isUuid } from './metric-observations.js';

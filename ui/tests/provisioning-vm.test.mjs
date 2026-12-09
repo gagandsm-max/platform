@@ -24,6 +24,8 @@ import {
   decisionResultMessage,
   discoveryFormIssues,
   discoveryInputFromDraft,
+  discoveryCancelFailure,
+  discoveryCancelMessage,
   discoveryStatusView,
   discoverySubmitMessage,
   lifecycleLabel,
@@ -213,6 +215,12 @@ test('placement deferral is accepted-and-waiting, never running or completed', (
   assert.equal(discoveryStatusView({ status: 'RUNNING', failureReason: null, assignedSensorId: 's1' }).label, 'Running');
   assert.match(discoveryStatusView({ status: 'FAILED', failureReason: 'SNMP_TIMEOUT', assignedSensorId: 's1' }).detail, /Snmp timeout/);
   assert.match(discoverySubmitMessage({ kind: 'accepted-placed', request: { status: 'ASSIGNED', failureReason: null, assignedSensorId: 's1' } }), /assigned to a Sensor/);
+  assert.equal(discoveryStatusView({ status: 'CANCELLED', failureReason: 'Operator stopped', assignedSensorId: null }).label, 'Cancelled');
+  assert.match(discoveryCancelMessage({ name: 'Branch scan' }), /was cancelled/);
+  assert.match(
+    discoveryCancelFailure(fail('rejected', { code: 'INVALID_STATE_TRANSITION' })).message,
+    /Completed or failed/,
+  );
 });
 
 test('credential input sends only the material fields for the chosen version and level', () => {

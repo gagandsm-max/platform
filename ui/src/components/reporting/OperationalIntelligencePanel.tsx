@@ -207,6 +207,28 @@ export const OperationalIntelligencePanel: React.FC<OperationalIntelligencePanel
         <div><dt>Reports executed</dt><dd>{status.reportsExecuted}</dd></div>
       </dl>
 
+      {(status.selfObservability.cyclesStarted != null
+        || status.selfObservability.catchupDeferredCount != null
+        || status.selfObservability.prefetchDriftRetries != null) ? (
+        <section className="oi-status__self-obs" aria-labelledby="oi-self-obs-heading" data-testid="oi-self-observability">
+          <h3 id="oi-self-obs-heading">Pipeline self-observability</h3>
+          <p className="provisioning__hint">
+            Process counters from Core. Zero or missing values mean the counter was not recorded — not a claim of health.
+          </p>
+          <dl className="oi-status__grid">
+            {status.selfObservability.cyclesStarted != null ? <div><dt>Cycles started</dt><dd>{status.selfObservability.cyclesStarted}</dd></div> : null}
+            {status.selfObservability.cyclesSucceeded != null ? <div><dt>Cycles succeeded</dt><dd>{status.selfObservability.cyclesSucceeded}</dd></div> : null}
+            {status.selfObservability.cyclesPartial != null ? <div><dt>Cycles partial</dt><dd>{status.selfObservability.cyclesPartial}</dd></div> : null}
+            {status.selfObservability.cyclesFailed != null ? <div><dt>Cycles failed</dt><dd>{status.selfObservability.cyclesFailed}</dd></div> : null}
+            {status.selfObservability.catchupDeferredCount != null ? <div><dt>Catch-up deferred</dt><dd>{status.selfObservability.catchupDeferredCount}</dd></div> : null}
+            {status.selfObservability.prefetchDriftRetries != null ? <div><dt>Prefetch drift retries</dt><dd>{status.selfObservability.prefetchDriftRetries}</dd></div> : null}
+            {status.selfObservability.droppedOverflowEvents != null ? <div><dt>Dropped overflow events</dt><dd>{status.selfObservability.droppedOverflowEvents}</dd></div> : null}
+            {status.selfObservability.overflowTelemetryTriggers != null ? <div><dt>Overflow telemetry triggers</dt><dd>{status.selfObservability.overflowTelemetryTriggers}</dd></div> : null}
+            {status.selfObservability.lastCycleDurationMs != null ? <div><dt>Last cycle duration (ms)</dt><dd>{status.selfObservability.lastCycleDurationMs}</dd></div> : null}
+          </dl>
+        </section>
+      ) : null}
+
       <div className="provisioning__actions">
         <button type="button" className="button button--secondary" onClick={reload} disabled={busy}>Refresh status</button>
         <button

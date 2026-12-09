@@ -38,6 +38,24 @@ test('status parse treats empty Core strings as null and keeps zero counters', (
   assert.equal(s.lastErrorCode, null);
   assert.equal(s.policiesEvaluated, 0);
   assert.equal(s.leaseActive, false);
+  assert.equal(s.selfObservability.cyclesStarted, null);
+});
+
+test('status parse surfaces Inc6 self-observability counters when present', () => {
+  const s = parseOperationalIntelligenceStatus(statusBody({
+    cyclesStarted: 4,
+    cyclesSucceeded: 2,
+    cyclesPartial: 1,
+    cyclesFailed: 1,
+    catchupDeferredCount: 3,
+    prefetchDriftRetries: 1,
+    droppedOverflowEvents: 0,
+    overflowTelemetryTriggers: 2,
+    lastCycleDurationMs: 120,
+  }), T);
+  assert.equal(s.selfObservability.cyclesStarted, 4);
+  assert.equal(s.selfObservability.catchupDeferredCount, 3);
+  assert.equal(s.selfObservability.lastCycleDurationMs, 120);
 });
 
 test('status parse rejects foreign tenant', () => {
@@ -84,16 +102,28 @@ test('getOperationalIntelligenceStatus maps concealed 404 to not-found', async (
   assert.equal(result.kind, 'not-found');
 });
 
-test('runOperationalIntelligenceNow sends bypassCadence query and maps lease 409 to stale', async () => {
+test('runOperationalIntelligenceNow omits bypassCadence query and maps lease 409 to stale', async () => {
   let seen = null;
   const result = await runOperationalIntelligenceNow(session((path, init) => {
     seen = { path, method: init.method };
     return json({ code: 'STALE_VERSION', message: 'lease held' }, 409);
   }), T, true);
-  assert.match(seen.path, /operational-intelligence:run\?bypassCadence=true$/);
+  assert.match(seen.path, /operational-intelligence:run$/);
+  assert.equal(seen.path.includes('?'), false);
   assert.equal(seen.method, 'POST');
   assert.equal(isOiFailure(result), true);
   assert.equal(result.kind, 'stale');
+});
+
+test('runOperationalIntelligenceNow refuses bypassCadence=false on browser path', async () => {
+  let called = false;
+  const result = await runOperationalIntelligenceNow(session(() => {
+    called = true;
+    return json({}, 200);
+  }), T, false);
+  assert.equal(called, false);
+  assert.equal(isOiFailure(result), true);
+  assert.equal(result.kind, 'invalid-input');
 });
 
 test('runOperationalIntelligenceNow returns cycle counters on 200', async () => {

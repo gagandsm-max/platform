@@ -13,6 +13,9 @@ import { fileURLToPath } from 'node:url';
 import {
   DISCOVERY_METHODS,
   buildDiscoveryRequestBody,
+  cancelDiscovery,
+  discoveryCancelPath,
+  discoveryCancelable,
   discoveryCandidatesPath,
   discoveryEvidencePath,
   discoveryRequestListPath,
@@ -23,6 +26,7 @@ import {
   listDiscoveryEvidence,
   listDiscoveryRequests,
   submitDiscovery,
+  validateDiscoveryCancelReason,
   validateDiscoveryInput,
 } from '../.test-dist/platform/discovery-client.js';
 import {
@@ -327,11 +331,51 @@ test('discovery path builders are exact, tenant-scoped and reject non-UUID ident
     discoveryEvidencePath(TENANT, REQUEST, 1, 200),
     `/api/v1/tenants/${TENANT}/discovery/requests/${REQUEST}/evidence?page=1&limit=200`,
   );
+  assert.equal(discoveryCancelPath(TENANT, REQUEST), `/api/v1/tenants/${TENANT}/discovery/${REQUEST}/cancel`);
+  assert.throws(() => discoveryCancelPath(TENANT, '../x'));
   assert.throws(() => discoveryRequestsPath('not-a-uuid'));
   assert.throws(() => discoveryRequestPath(TENANT, '../x'));
   assert.throws(() => discoveryRequestListPath(TENANT, 0, 50));
   assert.throws(() => discoveryRequestListPath(TENANT, 1, 201));
   assert.deepEqual([...DISCOVERY_METHODS], ['ICMP', 'SNMP']);
+  assert.equal(discoveryCancelable('PENDING'), true);
+  assert.equal(discoveryCancelable('RUNNING'), true);
+  assert.equal(discoveryCancelable('CANCELLED'), false);
+  assert.equal(discoveryCancelable('COMPLETED'), false);
+  assert.equal(discoveryCancelable('FAILED'), false);
+});
+
+test('cancelDiscovery posts allowlisted /discovery/{id}/cancel with reason and requires CANCELLED', async () => {
+  const { session, calls } = recorder(() => json(discoveryResponse({ status: 'CANCELLED', failureReason: 'Operator stopped scan' })));
+  const result = await cancelDiscovery(session, TENANT, REQUEST, 'Operator stopped scan');
+  assert.equal(result.kind, 'cancelled');
+  assert.equal(result.request.status, 'CANCELLED');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, `/api/v1/tenants/${TENANT}/discovery/${REQUEST}/cancel`);
+  assert.equal(calls[0].init.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[0].init.body), { reason: 'Operator stopped scan' });
+  assert.ok(!calls[0].path.includes('/requests/'));
+
+  const empty = await cancelDiscovery(recorder(() => json(discoveryResponse({ status: 'CANCELLED' }))).session, TENANT, REQUEST, '  ');
+  assert.equal(empty.kind, 'invalid-input');
+  assert.deepEqual(validateDiscoveryCancelReason(''), ['reason must contain 1..1000 characters']);
+
+  const notCancelled = await cancelDiscovery(
+    recorder(() => json(discoveryResponse({ status: 'PENDING' }))).session,
+    TENANT,
+    REQUEST,
+    'stop',
+  );
+  assert.equal(notCancelled.kind, 'invalid-response');
+
+  const terminal = await cancelDiscovery(
+    recorder(() => coreError('INVALID_STATE_TRANSITION', 409)).session,
+    TENANT,
+    REQUEST,
+    'too late',
+  );
+  assert.equal(terminal.kind, 'rejected');
+  assert.equal(terminal.code, 'INVALID_STATE_TRANSITION');
 });
 
 test('submitDiscovery posts the allowlisted body with Idempotency-Key and no query string', async () => {
@@ -897,7 +941,15 @@ test('client modules never log and never call non-allowlisted legacy discovery m
   for (const file of ['discovery-client.ts', 'onboarding-client.ts', 'credential-profile-client.ts', 'recurring-assignment-client.ts', 'core-api-http.ts']) {
     const source = readFileSync(join(here, '..', 'src', 'platform', file), 'utf8');
     assert.ok(!/\bconsole\./.test(source), `${file} must not log`);
-    assert.ok(!source.includes('/cancel'), `${file} must not call legacy cancel`);
+    // Codex 62e93ac BrowserApiPaths allowlists POST /discovery/{uuid}/cancel only.
+    assert.ok(!source.includes(':cancel'), `${file} must not call colon-cancel`);
+    assert.ok(!/discovery\/requests\/[^"'`\s]+\/cancel/.test(source), `${file} must not cancel under /requests/`);
+    if (file === 'discovery-client.ts') {
+      assert.match(source, /\/discovery\/\$\{encodeURIComponent\(requestId\)\}\/cancel/, 'discovery-client must wire allowlisted cancel');
+      assert.ok(!/discovery\/requests\/\$\{[^}]+\}\/cancel/.test(source), 'discovery cancel must not nest under /requests/');
+    } else {
+      assert.ok(!source.includes('/cancel'), `${file} must not call cancel`);
+    }
     assert.ok(!/localStorage|sessionStorage/.test(source), `${file} must not persist data`);
   }
 });

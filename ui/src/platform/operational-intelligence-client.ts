@@ -1,8 +1,9 @@
 /**
  * Operational Intelligence pipeline status and governed run-now
- * (AG 1c33f20d OperationalIntelligenceController).
+ * (AG / Codex OperationalIntelligenceController).
  * Permissions: health.read (status), policy.manage (run).
- * Browser gateway allowlist is Codex-owned; concealed 404 → unavailable.
+ * Browser allowlist on Codex successor d94ccb9f: GET …/operational-intelligence/status
+ * and POST …/operational-intelligence:run (CSRF). Concealed 404 on older tips → unavailable.
  */
 
 import { isUuid } from './metric-observations.js';
@@ -24,6 +25,19 @@ import {
 
 const STALE_CODES: ReadonlySet<string> = new Set(['STALE_VERSION']);
 
+/** Bounded pipeline self-observability counters (Inc6); null when Core omits them. */
+export interface PipelineSelfObservability {
+  readonly cyclesStarted: number | null;
+  readonly cyclesSucceeded: number | null;
+  readonly cyclesPartial: number | null;
+  readonly cyclesFailed: number | null;
+  readonly catchupDeferredCount: number | null;
+  readonly prefetchDriftRetries: number | null;
+  readonly droppedOverflowEvents: number | null;
+  readonly overflowTelemetryTriggers: number | null;
+  readonly lastCycleDurationMs: number | null;
+}
+
 export interface OperationalIntelligenceStatus {
   readonly tenantId: string;
   readonly lastStatus: string;
@@ -37,6 +51,7 @@ export interface OperationalIntelligenceStatus {
   readonly reportsExecuted: number;
   readonly leaseActive: boolean;
   readonly pendingTelemetryTriggers: number;
+  readonly selfObservability: PipelineSelfObservability;
 }
 
 export interface PipelineCycleResult {
@@ -64,6 +79,11 @@ function coreEmptyString(raw: Record<string, unknown>, field: string): string | 
   return value.length === 0 ? null : value;
 }
 
+function optionalCounter(raw: Record<string, unknown>, field: string): number | null {
+  if (!(field in raw) || raw[field] === null || raw[field] === undefined) return null;
+  return reqInteger(raw, field, 0);
+}
+
 export function parseOperationalIntelligenceStatus(raw: unknown, expectedTenantId: string): OperationalIntelligenceStatus {
   const r = asRecord(raw, 'operational-intelligence status');
   const tenantId = requireSameTenant(r, expectedTenantId);
@@ -80,6 +100,17 @@ export function parseOperationalIntelligenceStatus(raw: unknown, expectedTenantI
     reportsExecuted: reqInteger(r, 'reportsExecuted', 0),
     leaseActive: reqBoolean(r, 'leaseActive'),
     pendingTelemetryTriggers: reqInteger(r, 'pendingTelemetryTriggers', 0),
+    selfObservability: {
+      cyclesStarted: optionalCounter(r, 'cyclesStarted'),
+      cyclesSucceeded: optionalCounter(r, 'cyclesSucceeded'),
+      cyclesPartial: optionalCounter(r, 'cyclesPartial'),
+      cyclesFailed: optionalCounter(r, 'cyclesFailed'),
+      catchupDeferredCount: optionalCounter(r, 'catchupDeferredCount'),
+      prefetchDriftRetries: optionalCounter(r, 'prefetchDriftRetries'),
+      droppedOverflowEvents: optionalCounter(r, 'droppedOverflowEvents'),
+      overflowTelemetryTriggers: optionalCounter(r, 'overflowTelemetryTriggers'),
+      lastCycleDurationMs: optionalCounter(r, 'lastCycleDurationMs'),
+    },
   };
 }
 
@@ -102,9 +133,12 @@ function statusPath(tenantId: string): string {
   return `${tenantRoot(tenantId)}/operational-intelligence/status`;
 }
 
-function runPath(tenantId: string, bypassCadence: boolean): string {
-  const q = bypassCadence ? 'bypassCadence=true' : 'bypassCadence=false';
-  return `${tenantRoot(tenantId)}/operational-intelligence:run?${q}`;
+/**
+ * Browser write allowlist (`BrowserApiPaths.coreWrite`) rejects any non-empty query.
+ * Core defaults bypassCadence=true when the query is absent — omit it for browser POSTs.
+ */
+function runPath(tenantId: string): string {
+  return `${tenantRoot(tenantId)}/operational-intelligence:run`;
 }
 
 export async function getOperationalIntelligenceStatus(
@@ -121,7 +155,7 @@ export async function getOperationalIntelligenceStatus(
 
 /**
  * Triggers a lease-fenced tenant cycle. Core returns 409 STALE_VERSION when another node holds the lease.
- * Query string is part of the Java contract; browser write allowlist may still reject until Codex admits it.
+ * Browser POSTs omit bypassCadence query (Core default true) — FE-OI-01 / BrowserApiPaths.coreWrite.
  */
 export async function runOperationalIntelligenceNow(
   session: CoreApiSession,
@@ -130,9 +164,14 @@ export async function runOperationalIntelligenceNow(
   signal?: AbortSignal,
 ): Promise<OiResult<PipelineCycleResult>> {
   if (!isUuid(tenantId)) return invalidInput(['tenantId must be a canonical UUID']);
+  if (!bypassCadence) {
+    return invalidInput([
+      'bypassCadence=false is not browser-allowlisted; omit query (Core default true) or use a non-browser lane',
+    ]);
+  }
   const outcome = await readParsed(
     session,
-    runPath(tenantId, bypassCadence),
+    runPath(tenantId),
     jsonMutationInit('POST', undefined, {}, signal),
     200,
     STALE_CODES,

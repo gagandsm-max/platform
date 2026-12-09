@@ -127,12 +127,37 @@
         role: index === 0 ? 'NETWORK' : 'INFRASTRUCTURE',
         status: 'ACTIVE',
         capabilityState: 'NOT_REPORTED',
+        roleCapabilities: index === 0
+          ? ['DISCOVERY', 'FLOW', 'GNMI', 'ICMP', 'NETCONF', 'REST', 'SNMP', 'SNMP_TRAP', 'SSH', 'SYSLOG']
+          : ['AGENT_INGRESS', 'DATABASE', 'INFRA', 'KUBERNETES', 'OTEL', 'REDFISH', 'REST', 'SSH', 'VMWARE', 'WINRM'],
+        executionCapabilityVerified: false,
       }));
       if (mode === 'ma-sensors-404') return err(json, 'RESOURCE_NOT_FOUND', 'Resource not found', 404);
       if (mode === 'ma-sensors-empty') {
         return json({ items: [], page, limit, total: 0, hasMore: false });
       }
       return json({ items, page, limit, total: items.length, hasMore: false });
+    }
+    const sensorDetail = new RegExp(`^/api/v1/tenants/${T}/sensors/([^/]+)$`).exec(p);
+    if (sensorDetail) {
+      const s = init(ctx);
+      calls.recurring = s;
+      if (method !== 'GET') return err(json, 'METHOD_NOT_ALLOWED', 'HTTP method is not supported for this resource', 405);
+      const sensorId = decodeURIComponent(sensorDetail[1]);
+      if (!s.sensors[sensorId]) return err(json, 'SENSOR_NOT_FOUND', 'Sensor not found', 404);
+      const index = Object.keys(s.sensors).indexOf(sensorId);
+      return json({
+        sensorId,
+        tenantId: T,
+        siteId: index === 0 ? '018f0e0a-0000-7000-8000-0000000000b1' : null,
+        role: index === 0 ? 'NETWORK' : 'INFRASTRUCTURE',
+        status: 'ACTIVE',
+        capabilityState: 'NOT_REPORTED',
+        roleCapabilities: index === 0
+          ? ['DISCOVERY', 'FLOW', 'GNMI', 'ICMP', 'NETCONF', 'REST', 'SNMP', 'SNMP_TRAP', 'SSH', 'SYSLOG']
+          : ['AGENT_INGRESS', 'DATABASE', 'INFRA', 'KUBERNETES', 'OTEL', 'REDFISH', 'REST', 'SSH', 'VMWARE', 'WINRM'],
+        executionCapabilityVerified: false,
+      });
     }
     const admission = new RegExp(`^/api/v1/tenants/${T}/sensors/([^/]+)/recurring-assignments/execution-admission$`).exec(p);
     if (admission) {
@@ -144,8 +169,12 @@
       return json({
         state: 'CORE_LEASE_REQUIRED',
         provider: 'POSTGRESQL',
+        observedAt: '2026-12-08T06:50:28.740716Z',
         unexpiredLeaseRecords: 0,
         unresolvedPriorExecutionCustody: 0,
+        heldLeaseRecords: [],
+        heldLeaseRecordsTruncated: false,
+        executionOutcome: 'NOT_ESTABLISHED_BY_LEASE_RECORDS',
         executionAdmissionAuthorized: false,
       });
     }

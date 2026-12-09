@@ -246,6 +246,30 @@ const ACTIVATION_BLOCKER_LABELS: Readonly<Record<string, string>> = {
   PREFLIGHT_CREDENTIAL_UNVERIFIED: 'Credential authority could not be verified.',
   PREFLIGHT_SENSOR_ASSIGNMENT_UNVERIFIED: 'Sensor assignment could not be verified.',
   PREFLIGHT_DEVICE_PREFLIGHT_UNVERIFIED: 'Device preflight checks could not be verified.',
+  // Licence-class denials (commercial) — distinct from technical capacity.
+  PREFLIGHT_ENTITLEMENT_LICENCE_EXPIRED:
+    'Licence is expired for new activation. Existing polling may continue only within grace; this activation was not applied.',
+  PREFLIGHT_ENTITLEMENT_LICENCE_TRUST_UNAVAILABLE:
+    'Commercial licence trust is not configured. Activation stays blocked until an authorized grant is admitted.',
+  PREFLIGHT_ENTITLEMENT_LICENCE_GRANT_REPLACED:
+    'The effective licence grant changed during preflight. Reload and retry activation.',
+  PREFLIGHT_ENTITLEMENT_LICENCE_COUNT_EXHAUSTED:
+    'Licence count is exhausted for this module/meter. Free capacity or obtain entitlement before retrying.',
+  // Technical capacity / evidence (independent of licence).
+  PREFLIGHT_SENSOR_CAPACITY_CAPACITY_ENVELOPE_UNAVAILABLE:
+    'No current certified Sensor execution envelope for the profile cost-model version. Technical capacity cannot be admitted.',
+  PREFLIGHT_SENSOR_CAPACITY_CAPACITY_INSUFFICIENT:
+    'Measured technical capacity is insufficient for this profile demand. Reduce demand or free Sensor resources.',
+  PREFLIGHT_CORE_STORAGE_CAPACITY_INSUFFICIENT:
+    'Core storage admission failed (80% protection). Free Core volume capacity before retrying.',
+  PREFLIGHT_SENSOR_STORAGE_CAPACITY_STALE:
+    'Sensor storage observation is missing or stale. Wait for a fresh Sensor report, then retry.',
+  PREFLIGHT_DEVICE_PREFLIGHT_ENDPOINT_UNAVAILABLE:
+    'No active primary management endpoint is bound for this entity. Complete discovery evidence first.',
+  PREFLIGHT_DEVICE_PREFLIGHT_ENDPOINT_CHANGED:
+    'Management endpoint evidence changed. Reload the candidate and confirm discovery before retrying.',
+  PREFLIGHT_MONITORING_PROFILE_PROFILE_UNAVAILABLE:
+    'Exact monitoring profile version was not found. Publish or select a known immutable version.',
 };
 
 export function activationBlockerLabel(code: string): string {
@@ -333,11 +357,7 @@ export function activationFailure(failure: CoreFailure): CustomerFailure {
       return {
         state: 'error',
         title: 'Activation rejected',
-        message: failure.code === 'INVALID_STATE_TRANSITION'
-          ? 'Core requires an approved, conflict-free candidate with provisioned inventory before activation.'
-          : failure.code === 'PROVISIONING_AUTHORITY_UNAVAILABLE'
-            ? 'Provisioning authority is unavailable on Core. Nothing was activated.'
-            : 'Core rejected the activation request. Check the selection and try again.',
+        message: activationRejectedMessage(failure.code),
         action: 'none',
       };
     case 'invalid-response':
@@ -349,6 +369,32 @@ export function activationFailure(failure: CoreFailure): CustomerFailure {
         message: 'Activation could not be completed. Reload the candidate before trying again.',
         action: 'reload',
       };
+  }
+}
+
+function activationRejectedMessage(code: string | null): string {
+  switch (code) {
+    case 'INVALID_STATE_TRANSITION':
+      return 'Core requires an approved, conflict-free candidate with provisioned inventory before activation.';
+    case 'PROFILE_UNAVAILABLE':
+      return 'The exact monitoring profile version was not found. Nothing was activated.';
+    case 'PROFILE_VERSION_CONFLICT':
+      return 'That immutable profile version already exists with different content. Choose another version or reuse the published digest.';
+    case 'PREFLIGHT_AUTHORITY_EXPIRED':
+    case 'PREFLIGHT_PROFILE_CHANGED':
+      return 'Activation prerequisites expired or the profile evidence changed before commit. Reload and retry.';
+    case 'LICENCE_GRANT_REPLACED':
+      return 'Licence grant evidence changed during activation. Reload and retry; nothing was left half-applied.';
+    case 'PROVISIONING_AUTHORITY_UNAVAILABLE':
+      return 'Provisioning authority is unavailable on Core. Nothing was activated.';
+    default:
+      if (code?.startsWith('LICENCE_')) {
+        return 'Commercial licence admission denied this activation. Technical capacity was not used as a substitute.';
+      }
+      if (code?.startsWith('CAPACITY_')) {
+        return 'Technical capacity admission denied this activation. Licence entitlement was not used as a substitute.';
+      }
+      return 'Core rejected the activation request. Check the selection and try again.';
   }
 }
 
@@ -583,6 +629,53 @@ export function discoverySubmitMessage(result: AcceptedSubmit): string {
   }
   const view = discoveryStatusView(result.request);
   return `${view.label}. ${view.detail}`;
+}
+
+export function discoveryCancelMessage(request: { readonly name: string }): string {
+  return `Discovery “${request.name}” was cancelled. It will not run further probes.`;
+}
+
+export function discoveryCancelFailure(failure: CoreFailure): CustomerFailure {
+  switch (failure.kind) {
+    case 'forbidden':
+    case 'not-found':
+      return {
+        state: 'permission-restricted',
+        title: 'Cancellation not allowed',
+        message: 'Your role does not allow cancelling this discovery, or it no longer exists for your tenant. Nothing was changed.',
+        action: 'none',
+      };
+    case 'unauthenticated':
+      return sessionExpired();
+    case 'unavailable':
+      return {
+        state: 'source-unavailable',
+        title: 'Server not reachable',
+        message: 'The server could not be reached, so cancellation may not have been recorded. Try again without changing the reason.',
+        action: 'retry',
+      };
+    case 'validation':
+    case 'invalid-input':
+    case 'conflict':
+    case 'rejected':
+      return {
+        state: 'error',
+        title: 'Cancellation rejected',
+        message: failure.code === 'INVALID_STATE_TRANSITION'
+          ? 'Completed or failed discoveries cannot be cancelled.'
+          : 'Core rejected the cancellation. Reload the request and try again.',
+        action: 'reload',
+      };
+    case 'invalid-response':
+      return unverifiedOutcome('discovery request');
+    default:
+      return {
+        state: 'error',
+        title: 'Cancellation failed',
+        message: 'Cancellation could not be completed. Reload the request before trying again.',
+        action: 'reload',
+      };
+  }
 }
 
 export function discoveryFailure(failure: CoreFailure): CustomerFailure {

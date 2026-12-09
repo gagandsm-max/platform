@@ -5,6 +5,7 @@ import { ReadStatus } from '../provisioning/ProvisioningStatus';
 import { evidenceLabel, type MonitoringSession } from '../../platform/entity-monitoring';
 import type { CoreFailure, Page } from '../../platform/core-api-http';
 import { availabilityFromRead } from '../../platform/feature-availability';
+import { reportingTabFromSearch, type ReportingTabId } from '../../platform/home-journeys';
 import { readTenantScopes } from '../../platform/home-overview-client';
 import { readDataState } from '../../platform/provisioning-vm';
 import {
@@ -24,8 +25,10 @@ const TABS = [
   { id: 'runs', label: 'Runs and downloads' },
   { id: 'schedules', label: 'Schedules' },
   { id: 'pipeline', label: 'Pipeline status' },
-] as const;
-type TabId = (typeof TABS)[number]['id'];
+] as const satisfies readonly { readonly id: ReportingTabId; readonly label: string }[];
+type TabId = ReportingTabId;
+
+const initialTab = (): TabId => reportingTabFromSearch(window.location.search) ?? 'reports';
 
 export interface DefinitionsState {
   readonly loading: boolean;
@@ -35,6 +38,9 @@ export interface DefinitionsState {
 
 interface ReportingWorkflowProps {
   session: MonitoringSession;
+  /** App-owned `location.search` so same-pathname query navigations re-sync the tab. */
+  locationSearch?: string;
+  onLocationSearchChange?: (search: string) => void;
 }
 
 /**
@@ -42,17 +48,22 @@ interface ReportingWorkflowProps {
  * a concealed 404 means reporting is not exposed to this browser session or not permitted, and
  * nothing is shown in its place.
  */
-export const ReportingWorkflow: React.FC<ReportingWorkflowProps> = ({ session }) => {
+export const ReportingWorkflow: React.FC<ReportingWorkflowProps> = ({
+  session,
+  locationSearch,
+  onLocationSearchChange,
+}) => {
   const [tenant, setTenant] = useState<{ loading: boolean; tenantId: string | null; count: number }>({ loading: true, tenantId: null, count: 0 });
   const [tenantKey, setTenantKey] = useState(0);
   const [defPage, setDefPage] = useState(1);
   const [defKey, setDefKey] = useState(0);
   const [defs, setDefs] = useState<DefinitionsState>({ loading: true, failure: null, page: null });
   const [everLoaded, setEverLoaded] = useState(false);
-  const [active, setActive] = useState<TabId>('reports');
-  const [visited, setVisited] = useState<ReadonlySet<TabId>>(() => new Set<TabId>(['reports']));
+  const [active, setActive] = useState<TabId>(initialTab);
+  const [visited, setVisited] = useState<ReadonlySet<TabId>>(() => new Set<TabId>([initialTab()]));
   const [runRequest, setRunRequest] = useState<{ definitionId: string; nonce: number } | null>(null);
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
+  const searchSignal = locationSearch ?? window.location.search;
 
   useEffect(() => {
     let cancelled = false;
@@ -85,9 +96,24 @@ export const ReportingWorkflow: React.FC<ReportingWorkflowProps> = ({ session })
 
   const reloadDefinitions = useCallback(() => setDefKey((key) => key + 1), []);
 
+  useEffect(() => {
+    const tab = reportingTabFromSearch(searchSignal) ?? 'reports';
+    setActive(tab);
+    setVisited((current) => (current.has(tab) ? current : new Set([...current, tab])));
+  }, [searchSignal]);
+
   const selectTab = (id: TabId, focus: boolean) => {
     setActive(id);
     setVisited((current) => (current.has(id) ? current : new Set([...current, id])));
+    const url = new URL(window.location.href);
+    if (id === 'reports') url.searchParams.delete('tab');
+    else url.searchParams.set('tab', id);
+    const nextSearch = url.search || '';
+    const href = `${url.pathname}${nextSearch}${url.hash}`;
+    if (href !== `${window.location.pathname}${window.location.search}${window.location.hash}`) {
+      window.history.replaceState(window.history.state, '', href);
+    }
+    onLocationSearchChange?.(nextSearch);
     if (focus) tabRefs.current[id]?.focus();
   };
 

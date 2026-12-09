@@ -14,11 +14,18 @@ import {
   type CredentialProfileRecord,
 } from '../../platform/credential-profile-client';
 import {
+  listSensors,
+  selectableSensors,
+  sensorLabel,
+  type SensorSummaryRecord,
+} from '../../platform/sensor-inventory-client';
+import {
   EMPTY_CREDENTIAL_DRAFT,
   clearCredentialSecrets,
   credentialFailure,
   credentialFieldIssues,
   credentialInputFromDraft,
+  parseListText,
   readDataState,
   technicalSummary,
   type CredentialFormDraft,
@@ -59,6 +66,9 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
   const [fieldIssues, setFieldIssues] = useState<Readonly<Record<string, string>>>({});
   const [revoking, setRevoking] = useState<CredentialProfileRecord | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sensors, setSensors] = useState<{ loading: boolean; failure: CoreFailure | null; items: readonly SensorSummaryRecord[] | null }>(
+    { loading: false, failure: null, items: null },
+  );
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const formHeadingRef = useRef<HTMLHeadingElement>(null);
@@ -82,6 +92,22 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
   useEffect(() => {
     if (mode) formHeadingRef.current?.focus();
   }, [mode]);
+
+  useEffect(() => {
+    if (!mode) {
+      setSensors({ loading: false, failure: null, items: null });
+      return undefined;
+    }
+    const controller = new AbortController();
+    setSensors({ loading: true, failure: null, items: null });
+    void listSensors(session, tenantId, { page: 1, limit: 50 }, controller.signal).then((next) => {
+      if (controller.signal.aborted) return;
+      setSensors(next.kind === 'ok'
+        ? { loading: false, failure: null, items: selectableSensors(next.page.items) }
+        : { loading: false, failure: next, items: null });
+    });
+    return () => controller.abort();
+  }, [session, tenantId, mode]);
 
   useEffect(() => {
     if (revoking) confirmHeadingRef.current?.focus();
@@ -112,6 +138,13 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
   const update = (patch: Partial<CredentialFormDraft>) => {
     setDraft((current) => ({ ...current, ...patch }));
     setFieldIssues({});
+  };
+
+  const toggleAllowedSensor = (sensorId: string) => {
+    const current = new Set(parseListText(draft.sensorIdsText));
+    if (current.has(sensorId)) current.delete(sensorId);
+    else current.add(sensorId);
+    update({ sensorIdsText: [...current].join('\n') });
   };
 
   const finish = (next: Outcome, keepFormOpen: boolean) => {
@@ -266,9 +299,35 @@ export const CredentialProfilesPanel: React.FC<CredentialProfilesPanelProps> = (
               <textarea id="provisioning-credential-sensors" rows={2} value={draft.sensorIdsText}
                 {...fieldA11y('sensors', true, 'provisioning-credential-sensors-hint')} onChange={(event) => update({ sensorIdsText: event.target.value })} />
               <span id="provisioning-credential-sensors-hint" className="provisioning__hint">
-                One Sensor ID per line or separated by commas. A Sensor picker is not available yet because the server does not offer a
-                Sensor list to the browser.
+                Choose ACTIVE Sensors from the authorized inventory, or enter Sensor IDs one per line / comma-separated.
+                Capability is shown as reported and does not mean collection is running.
               </span>
+              {sensors.loading ? <p className="provisioning__hint" role="status">Loading Sensor inventory…</p> : null}
+              {sensors.failure ? (
+                <p className="provisioning__hint" role="status" data-testid="provisioning-credential-sensor-inventory-unavailable">
+                  Sensor inventory could not be loaded. Enter Sensor IDs manually.
+                </p>
+              ) : null}
+              {sensors.items && sensors.items.length > 0 ? (
+                <ul className="provisioning__row-actions" data-testid="provisioning-credential-sensor-results">
+                  {sensors.items.slice(0, 12).map((sensor) => {
+                    const selected = parseListText(draft.sensorIdsText).includes(sensor.sensorId);
+                    return (
+                      <li key={sensor.sensorId}>
+                        <button
+                          type="button"
+                          className="provisioning__row-link"
+                          aria-pressed={selected}
+                          data-testid={`provisioning-credential-sensor-pick-${sensor.sensorId}`}
+                          onClick={() => toggleAllowedSensor(sensor.sensorId)}
+                        >
+                          {selected ? `Selected · ${sensorLabel(sensor)}` : sensorLabel(sensor)}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : null}
               {fieldError('sensors')}
             </div>
             <div className="provisioning__field">

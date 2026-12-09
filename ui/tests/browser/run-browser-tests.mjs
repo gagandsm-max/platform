@@ -310,6 +310,7 @@ const tests = [
     assert.match(await evaluate('document.querySelector("[data-testid=provisioning-activate-blockers]").innerText'), /Provisioning authority is not available/);
     const [sent] = await evaluate('globalThis.__fixtureCalls.provisioning.activate');
     assert.equal(sent.ifMatch, '"4"');
+    assert.match(sent.idempotencyKey, UUID);
     assert.equal(sent.body.selection.sensorId, 'fixture-sensor-1');
     assert.equal(sent.body.selection.profileVersion, 1);
     await shot('p02b-activate-preflight-blockers');
@@ -365,6 +366,10 @@ const tests = [
     await clickText('button', 'New discovery');
     await waitFor('document.activeElement?.id === "provisioning-discovery-form-heading"', 'focus on form heading');
     await waitFor('!document.body.innerText.includes("Loading credential profiles")', 'profiles loaded');
+    await evaluate('document.querySelector(".provisioning__advanced")?.setAttribute("open", "")');
+    await waitFor('document.querySelector("[data-testid=provisioning-discovery-site-pick-018f0e0a-0000-7000-8000-0000000000c8]")', 'site inventory pick');
+    await evaluate('document.querySelector("[data-testid=provisioning-discovery-site-pick-018f0e0a-0000-7000-8000-0000000000c8]").click()');
+    await waitFor('document.querySelector("#provisioning-discovery-siteId")?.value === "018f0e0a-0000-7000-8000-0000000000c8"', 'site id filled');
     await fill('#provisioning-discovery-name', 'Branch 12 sweep');
     await fill('#provisioning-discovery-targets', '192.0.2.0/29\n192.0.2.20');
     await clickText('button', 'Start discovery');
@@ -375,10 +380,49 @@ const tests = [
     assert.equal(await evaluate('document.activeElement?.dataset?.testid'), 'provisioning-discovery-outcome');
     const [sent] = await evaluate('globalThis.__fixtureCalls.provisioning.discovery');
     assert.match(sent.idempotencyKey, UUID);
-    assert.deepEqual(sent.body, { name: 'Branch 12 sweep', targets: ['192.0.2.0/29', '192.0.2.20'], requestedMethods: ['ICMP'] });
+    assert.deepEqual(sent.body, {
+      name: 'Branch 12 sweep',
+      targets: ['192.0.2.0/29', '192.0.2.20'],
+      requestedMethods: ['ICMP'],
+      siteId: '018f0e0a-0000-7000-8000-0000000000c8',
+    });
     await waitFor('document.querySelector("[data-testid=provisioning-discovery-status]")?.innerText === "Accepted, waiting for an eligible Sensor"', 'request detail status');
     assert.doesNotMatch(await evaluate('document.querySelector("tr[data-status=PENDING]").innerText'), /Running|Completed/);
     await shot('p04-discovery-waiting-for-sensor');
+  }],
+  ['provisioning discovery: cancel posts /discovery/{id}/cancel and shows CANCELLED', async () => {
+    await open({ ...FIXTURE, route: '/provisioning' });
+    await waitFor('document.querySelector("[role=tab]")', 'tabs');
+    await clickText('[role=tab]', 'Discovery');
+    await waitFor('document.body.innerText.includes("Pending lab sweep (fixture)")', 'pending discovery list');
+    await clickText('button.provisioning__row-link', 'Pending lab sweep (fixture)');
+    await waitFor('document.querySelector("[data-testid=provisioning-discovery-cancel]")', 'cancel panel');
+    await fill('#provisioning-discovery-cancel-reason', 'Operator stopped pending scan');
+    await clickText('[data-testid=provisioning-discovery-cancel-submit]', 'Cancel discovery');
+    await waitFor('document.querySelector("[data-testid=provisioning-discovery-outcome]")', 'cancel outcome');
+    const outcome = await evaluate('document.querySelector("[data-testid=provisioning-discovery-outcome] p").innerText');
+    assert.match(outcome, /was cancelled/);
+    await waitFor('document.querySelector("[data-testid=provisioning-discovery-status]")?.innerText === "Cancelled"', 'cancelled status');
+    const [cancelCall] = await evaluate('globalThis.__fixtureCalls.provisioning.discoveryCancel');
+    assert.equal(cancelCall.requestId, '018f0e0a-0000-7000-8000-0000000000d6');
+    assert.deepEqual(cancelCall.body, { reason: 'Operator stopped pending scan' });
+    assert.equal(await evaluate('!!document.querySelector("[data-testid=provisioning-discovery-cancel]")'), false);
+    await shot('p04b-discovery-cancelled');
+  }],
+  ['inventory: ICMP typed evidence NO_DATA is never device down', async () => {
+    await open({ ...FIXTURE, route: '/inventory' });
+    await waitFor('document.body.innerText.includes("Fixture tenant")', 'tenant list');
+    await clickText('button', 'Fixture tenant');
+    await waitFor('document.body.innerText.includes("edge-sw-1 (fixture)")', 'entity list');
+    await clickText('button', 'edge-sw-1 (fixture)');
+    await waitFor('document.querySelector("[data-testid=icmp-typed-evidence-state]")', 'typed evidence state');
+    const copy = await evaluate('document.querySelector("[data-testid=icmp-typed-evidence-state]").innerText');
+    assert.match(copy, /No ICMP typed evidence/);
+    assert.match(copy, /not device down/i);
+    assert.doesNotMatch(copy, /DEVICE_DOWN/);
+    assert.equal(await evaluate('document.querySelector("[data-testid=icmp-typed-evidence]").getAttribute("data-state")'), 'ok');
+    assert.equal(await evaluate('document.querySelector("[data-testid=icmp-typed-evidence-state]").getAttribute("data-evidence-state")'), 'NO_DATA');
+    await shot('inv01-icmp-typed-evidence-no-data');
   }],
   ['provisioning credential profile create sends secrets once and never shows them again', async () => {
     await open({ ...FIXTURE, route: '/provisioning' });
@@ -388,7 +432,9 @@ const tests = [
     await clickText('button', 'New credential profile');
     await waitFor('document.activeElement?.id === "provisioning-credential-form-heading"', 'focus on form heading');
     await fill('#provisioning-credential-name', 'Branch SNMPv3');
-    await fill('#provisioning-credential-sensors', 'fixture-sensor-1');
+    await waitFor('document.querySelector("[data-testid=provisioning-credential-sensor-pick-fixture-sensor-1]")', 'sensor inventory pick');
+    await evaluate('document.querySelector("[data-testid=provisioning-credential-sensor-pick-fixture-sensor-1]").click()');
+    await waitFor('document.querySelector("#provisioning-credential-sensors")?.value.includes("fixture-sensor-1")', 'sensor id filled from inventory');
     await fill('#provisioning-credential-username', 'branch-ops');
     await fill('#provisioning-credential-auth-secret', 'fixture-auth-pass');
     await fill('#provisioning-credential-privacy-secret', 'fixture-priv-pass');

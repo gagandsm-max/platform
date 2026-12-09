@@ -48,7 +48,10 @@ export default (h) => {
       assert.match(body, /Credential profiles/);
       assert.match(body, /Device inventory/);
       assert.match(body, /Alert console/);
+      assert.match(body, /Incident console/);
+      assert.match(body, /Business service health/);
       assert.match(body, /False-alert policies/);
+      assert.match(body, /Maintenance and suppression/);
       assert.match(body, /Network health/);
       assert.match(body, /Infrastructure health/);
       assert.match(body, /Reports/);
@@ -59,7 +62,10 @@ export default (h) => {
         'credential-profiles',
         'device-inventory',
         'alert-console',
+        'incident-console',
+        'business-service-health',
         'false-alert-policies',
+        'maintenance-suppression',
         'network-health',
         'infrastructure-health',
         'reports',
@@ -82,11 +88,12 @@ export default (h) => {
       await shot('home-cx-01-estate-journeys');
     }],
 
-    ['[home-cx] Journey CTA navigates into provisioning without inventing a workspace', async () => {
+    ['[home-cx] Journey CTA navigates into provisioning Discovery tab without inventing a workspace', async () => {
       await open({ ...FIXTURE, route: '/' });
       await waitFor('document.querySelector("[data-testid=home-journey-discovery-onboarding]")', 'discovery CTA');
       await clickText('[data-testid=home-journey-discovery-onboarding]', 'Open provisioning');
-      await waitFor('location.pathname === "/provisioning"', 'provisioning route');
+      await waitFor('location.pathname === "/provisioning" && location.search.includes("tab=discovery")', 'discovery deep link');
+      await waitFor('document.getElementById("provisioning-tab-discovery")?.getAttribute("aria-selected") === "true"', 'discovery tab selected');
       await waitFor('document.querySelector("[data-primary-nav-id=provisioning]")', 'provisioning landing');
     }],
 
@@ -118,16 +125,31 @@ export default (h) => {
       assert.equal(await evaluate('document.getElementById("provisioning-tab-recurring")?.getAttribute("aria-selected")'), 'false');
     }],
 
-    ['[home-cx] Alert console and false-alert journey CTAs reach existing workspace paths', async () => {
+    ['[home-cx] Alert, incident, service-health, false-alert and maintenance journey CTAs reach existing workspace paths', async () => {
       await open({ ...FIXTURE, route: '/' });
       await waitFor('document.querySelector("[data-testid=home-journey-alert-console]")', 'alert CTA');
       await clickText('[data-testid=home-journey-alert-console]', 'Open alert console');
       await waitFor('location.pathname === "/alert-console"', 'alert console path');
 
       await open({ ...FIXTURE, route: '/' });
+      await waitFor('document.querySelector("[data-testid=home-journey-incident-console]")', 'incident CTA');
+      await clickText('[data-testid=home-journey-incident-console]', 'Open incidents');
+      await waitFor('location.pathname === "/incident-console"', 'incident console path');
+
+      await open({ ...FIXTURE, route: '/' });
+      await waitFor('document.querySelector("[data-testid=home-journey-business-service-health]")', 'service health CTA');
+      await clickText('[data-testid=home-journey-business-service-health]', 'Open service health');
+      await waitFor('location.pathname === "/business-service-health"', 'service health path');
+
+      await open({ ...FIXTURE, route: '/' });
       await waitFor('document.querySelector("[data-testid=home-journey-false-alert-policies]")', 'policy CTA');
       await clickText('[data-testid=home-journey-false-alert-policies]', 'Open false-alert policies');
       await waitFor('location.pathname === "/false-alert-qualification"', 'false-alert path');
+
+      await open({ ...FIXTURE, route: '/' });
+      await waitFor('document.querySelector("[data-testid=home-journey-maintenance-suppression]")', 'maintenance CTA');
+      await clickText('[data-testid=home-journey-maintenance-suppression]', 'Open maintenance');
+      await waitFor('location.pathname === "/maintenance-suppression"', 'maintenance path');
     }],
 
     ['[home-cx] Reports journey opens the primary /reports category landing', async () => {
@@ -145,6 +167,44 @@ export default (h) => {
       assert.equal(await evaluate('document.querySelector(".workspace-header__badges [data-capability]")?.dataset?.capability'), 'PENDING_BACKEND');
       assert.equal(await evaluate('document.querySelector(".page-state--empty") !== null'), false);
       await shot('home-cx-03-reports-landing');
+    }],
+
+    ['[home-cx] Operational intelligence journey deep-links /reports?tab=pipeline', async () => {
+      // Reporting + OI fixtures required so the workflow tabs mount (bare FIXTURE conceals report-definitions).
+      await open({
+        shims: 'fixture-data,fixture-reporting,fixture-oi-status,fixture-session',
+        route: '/',
+      });
+      await waitFor('document.querySelector("[data-testid=home-journey-operational-intelligence]")', 'OI CTA');
+      await clickText('[data-testid=home-journey-operational-intelligence]', 'Open pipeline status');
+      await waitFor('location.pathname === "/reports"', 'reports path');
+      await waitFor('location.search.includes("tab=pipeline")', 'pipeline query');
+      await waitFor('document.querySelector("[data-testid=reporting-workflow]")', 'reporting workflow');
+      await waitFor('document.querySelector("#reporting-tab-pipeline[aria-selected=\\"true\\"]")', 'pipeline tab selected');
+      await waitFor('document.querySelector("[data-testid=oi-status-panel], [data-testid=oi-status-unavailable]")', 'OI surface');
+      await shot('home-cx-03b-oi-pipeline');
+    }],
+
+    ['[home-cx] Device inventory journey reaches ICMP typed-evidence NO_DATA without device-down', async () => {
+      await open({ ...FIXTURE, route: '/' });
+      await waitFor('document.querySelector("[data-testid=home-journey-device-inventory]")', 'inventory CTA');
+      await clickText('[data-testid=home-journey-device-inventory]', 'Open inventory');
+      await waitFor('location.pathname === "/inventory"', 'inventory route');
+      await waitFor('document.body.innerText.includes("Fixture tenant")', 'tenant list');
+      await clickText('button', 'Fixture tenant');
+      await waitFor('document.body.innerText.includes("edge-sw-1 (fixture)")', 'entity list');
+      await waitFor('document.querySelector("[data-testid=entity-site-filter] option[value=\\"018f0e0a-0000-7000-8000-0000000000c8\\"]")', 'site filter options');
+      await evaluate('(() => { const s = document.querySelector("[data-testid=entity-site-filter]"); s.value = "018f0e0a-0000-7000-8000-0000000000c8"; s.dispatchEvent(new Event("change", { bubbles: true })); return s.value; })()');
+      await clickText('button', 'Apply filters');
+      await waitFor('document.body.innerText.includes("edge-sw-1 (fixture)") && !document.body.innerText.includes("core-rtr-1 (fixture)")', 'site-filtered entity list');
+      await clickText('button', 'edge-sw-1 (fixture)');
+      await waitFor('document.querySelector("[data-testid=icmp-typed-evidence-state]")', 'typed evidence');
+      const copy = await evaluate('document.querySelector("[data-testid=icmp-typed-evidence-state]").innerText');
+      assert.match(copy, /not device down/i);
+      assert.doesNotMatch(copy, /DEVICE_DOWN/);
+      assert.equal(await evaluate('document.querySelector("[data-testid=icmp-typed-evidence]").getAttribute("data-state")'), 'ok');
+      assert.equal(await evaluate('document.querySelector("[data-testid=icmp-typed-evidence-state]").getAttribute("data-evidence-state")'), 'NO_DATA');
+      await shot('home-cx-04-inventory-icmp-typed-evidence');
     }],
 
     ['[home-cx] Journey CTAs are keyboard-focusable and Home reflows at 320 CSS px', async () => {
