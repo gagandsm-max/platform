@@ -119,4 +119,22 @@ class EntitlementAdmissionIntegrationTest {
   assertEquals(f.tenant,view.tenantId());assertEquals(0L,view.unreconciledEntities());
  }
 
+ @Test void firstReleasedGrantMayFollowNeverReleasedIssuerReservations(){
+  // A genuinely unactivated tenant scope has no accepted predecessor, regardless of
+  // abandoned issuer-internal numbers. Existing scope must never be reset this way.
+  pg.jdbc().update("DELETE FROM platform.licence_entitlement WHERE tenant_id=?",f.tenant);
+  pg.jdbc().update("DELETE FROM platform.licence_state_history WHERE tenant_id=?",f.tenant);
+  pg.jdbc().update("DELETE FROM platform.licence_artifact WHERE scope_id NOT IN (SELECT scope_id FROM platform.licence_entitlement)");
+  var initial=f.payload(f.tenant,1);initial.put("scope_grant_revision","4");
+  pg.tx().executeWithoutResult(tx->service.importEffective(f.sign(initial),"fixture-initial-release"));
+  assertEquals(4L,pg.jdbc().queryForObject("SELECT accepted_revision FROM platform.licence_entitlement WHERE tenant_id=?",Long.class,f.tenant));
+ }
+ @Test void lostEffectivePointerCannotResetPreviouslyAcceptedScope(){
+  pg.jdbc().update("DELETE FROM platform.licence_entitlement WHERE tenant_id=?",f.tenant);
+  var reset=f.payload(f.tenant,1);
+  assertEquals("LICENCE_STATE_INCONSISTENT",assertThrows(DomainException.class,()->pg.tx().executeWithoutResult(tx->service.importEffective(f.sign(reset),"fixture-reset-attempt"))).getCode());
+  assertEquals(0L,pg.jdbc().queryForObject("SELECT count(*) FROM platform.licence_entitlement WHERE tenant_id=?",Long.class,f.tenant));
+  assertEquals(1L,pg.jdbc().queryForObject("SELECT count(*) FROM platform.licence_state_history WHERE tenant_id=? AND action='EFFECTIVE'",Long.class,f.tenant));
+ }
+
 }

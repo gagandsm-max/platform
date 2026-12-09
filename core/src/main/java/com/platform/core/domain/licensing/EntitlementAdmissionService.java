@@ -144,7 +144,20 @@ public class EntitlementAdmissionService {
         var p=new MapSqlParameterSource("deployment",c.installation().deploymentId()).addValue("scope",g.scopeId()).addValue("tenant",g.tenantId());
         List<Stored> previous=jdbc.query("SELECT licence_id,compact_jws,artifact_hash,accepted_revision,scope_id,lineage_id,tenant_id FROM platform.licence_entitlement WHERE deployment_id=:deployment AND (scope_id=:scope OR (scope_type='DEPLOYMENT' AND CAST(:tenant AS uuid) IS NULL) OR tenant_id=:tenant) FOR UPDATE",p,(r,n)->stored(r));
         UUID id=UUID.randomUUID();
-        if(previous.isEmpty()){if(g.revision()!=1||g.predecessorRevision()!=null)throw deny("LICENCE_REVISION_INVALID");}
+        if(previous.isEmpty()){
+            if(g.predecessorRevision()!=null)throw deny("LICENCE_REVISION_INVALID");
+            // Issuer-internal reserved numbers may never have been released. A null
+            // signed predecessor is valid only for a genuinely unactivated scope;
+            // absence of the effective pointer must not erase accepted history.
+            boolean accepted=Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(
+                    SELECT 1 FROM platform.licence_state_history
+                     WHERE deployment_id=:deployment AND action='EFFECTIVE'
+                       AND ((CAST(:tenant AS uuid) IS NULL AND tenant_id IS NULL) OR tenant_id=:tenant)
+                    UNION ALL SELECT 1 FROM platform.licence_artifact WHERE scope_id=:scope)
+                """,p,Boolean.class));
+            if(accepted)throw deny("LICENCE_STATE_INCONSISTENT");
+        }
         else {if(previous.size()!=1)throw deny("LICENCE_SCOPE_INVALID");Stored old=previous.getFirst();id=old.id();
             if(g.artifactHash().equals(old.hash()))return;
             if(!g.scopeId().equals(old.scope())||!Objects.equals(g.tenantId(),old.tenant())||!g.lineageId().equals(old.lineage())||g.predecessorRevision()==null||g.predecessorRevision()!=old.revision()||g.revision()<=old.revision()||!old.hash().equals(g.predecessorHash()))throw deny("LICENCE_REVISION_INVALID");
