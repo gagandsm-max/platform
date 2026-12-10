@@ -82,6 +82,8 @@ import java.util.UUID;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -214,13 +216,42 @@ class OperationalIntelligenceWebMvcTest {
                 RCA_1, TENANT_A, 2, "INCONCLUSIVE", Map.of("summary", "missing"), "UNKNOWN",
                 List.of(), List.of("ev:1"), List.of(), List.of("collector:1"), List.of(),
                 "ag-deterministic-rca-1.0", "rules-p22-v1", new byte[]{1, 2}, NOW);
-        when(rcaService.rerunByRcaId(eq(TENANT_A), eq(RCA_1), any())).thenReturn(rev);
+        RcaEngineService.ManualRcaPrefetch rerunPrefetch = new RcaEngineService.ManualRcaPrefetch(
+                INC_1, NOW, Set.of(), Map.of(), null, List.of());
+        when(rcaService.prefetchManualRcaByRcaId(TENANT_A, RCA_1)).thenReturn(rerunPrefetch);
+        when(rcaService.evaluateManualRcaWithPrefetched(eq(TENANT_A), eq(INC_1), any(), eq(rerunPrefetch)))
+                .thenReturn(rev);
 
         mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/rca/" + RCA_1 + ":rerun")
                         .header("Authorization", "Bearer " + signedJwt("admin")))
                 .andExpect(status().isAccepted())
                 .andExpect(header().string("ETag", "\"2\""))
                 .andExpect(jsonPath("$.outcome").value("INCONCLUSIVE"));
+
+        // OI-CUM-02 / OI14-R1: manual HTTP endpoints must use external prefetch + locked revalidation, never old in-lock entrypoints.
+        when(rcaService.prefetchManualIncidentRca(TENANT_A, INC_1)).thenReturn(rerunPrefetch);
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/rca:evaluate")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.outcome").value("INCONCLUSIVE"));
+
+        when(rcaService.prefetchManualIncidentRca(TENANT_A, INC_1))
+                .thenThrow(new DomainException("ALERT_STORE_UNAVAILABLE", "Telemetry store unavailable"));
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/rca:evaluate")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value("ALERT_STORE_UNAVAILABLE"));
+
+        when(rcaService.prefetchManualIncidentRca(TENANT_A, INC_1)).thenReturn(rerunPrefetch);
+        when(rcaService.evaluateManualRcaWithPrefetched(eq(TENANT_A), eq(INC_1), any(), eq(rerunPrefetch)))
+                .thenThrow(new DomainException("RESOURCE_CONFLICT", "Service membership changed after telemetry prefetch"));
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/rca:evaluate")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("RESOURCE_CONFLICT"));
+
+        verify(rcaService, never()).rerunByRcaId(any(), any(), any());
+        verify(rcaService, never()).evaluateIncidentRca(any(), any(), any());
 
         var rendered = ReportRenderer.render(
                 "PDF", "Executive Report", "OPERATIONAL_EXECUTIVE",
