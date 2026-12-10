@@ -11,8 +11,9 @@
 #    tables). That refusal is intentional — never treat it as clean-init success.
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-printf '[ch-migrate] running V002 → V003 → V004 (forward-only)\n'
+printf '[ch-migrate] running V002 → V003 → V004 → V005 (forward-only)\n'
 bash "${SCRIPT_DIR}/V002__metric_numeric_replay_identity.sh"
 bash "${SCRIPT_DIR}/V003__metric_counter_exact_uint64.sh"
 bash "${SCRIPT_DIR}/V004__metric_labels_map.sh"
+bash "${SCRIPT_DIR}/V005__metric_numeric_unit.sh"
 printf '[ch-migrate] PASS: migration sequence complete\n'

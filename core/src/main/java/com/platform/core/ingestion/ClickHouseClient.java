@@ -79,6 +79,7 @@ public class ClickHouseClient {
             row.put("sequence_id", obs.sequenceId());
             row.put("source_protocol", obs.sourceProtocol());
             row.put("labels", obs.labels() == null ? Map.of() : obs.labels());
+            row.put("unit", obs.unit());
 
             body.append(objectMapper.writeValueAsString(row)).append("\n");
         }

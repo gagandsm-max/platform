@@ -82,7 +82,8 @@ export const PRIMARY_NAV_DESTINATIONS: readonly PrimaryNavDestination[] = [
     presentationPermission: 'nav.inventory.view',
     sidebar: true,
     relatedWorkspaceIds: ['ui-009', 'ui-029', 'ui-030', 'ui-042'],
-    backendCapability: 'PENDING_BACKEND',
+    // Entity list/detail reads are bound via existing DAF-INV / EntityController clients.
+    backendCapability: 'INTEGRATED',
   },
   {
     // PRD §9 places Provisioning & Discovery under Inventory. §2.1 does not list it top-level.
