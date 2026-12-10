@@ -24,6 +24,6 @@ ALTER TABLE platform.provisioning_resource_budget
 
 -- Execution demand may truthfully exceed its qualified capacity; retain overload rather than
 -- dropping the observation and leaving a preceding low-load sample admissible. Storage remains bounded.
-ALTER TABLE platform.provisioning_resource_budget DROP CONSTRAINT provisioning_resource_budget_used_check;
+ALTER TABLE platform.provisioning_resource_budget DROP CONSTRAINT provisioning_resource_budget_check;
 ALTER TABLE platform.provisioning_resource_budget ADD CONSTRAINT provisioning_resource_budget_used_check
  CHECK(used>=0 AND (kind='SENSOR_CAPACITY' OR used<=capacity));
