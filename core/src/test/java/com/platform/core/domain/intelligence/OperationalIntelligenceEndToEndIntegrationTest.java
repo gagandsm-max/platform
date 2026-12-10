@@ -138,7 +138,16 @@ class OperationalIntelligenceEndToEndIntegrationTest {
     private static IncidentFlightRecorderService flightRecorder;
     private static ReportingService reportingService;
 
-    private static final AtomicReference<Map<UUID, Double>> SIMULATED_CPU = new AtomicReference<>(Map.of());
+    private record SimulatedTelemetry(Map<UUID, Double> values, Instant observedAt) {}
+
+    private static final AtomicReference<SimulatedTelemetry> SIMULATED_TELEMETRY =
+            new AtomicReference<>(new SimulatedTelemetry(Map.of(), Instant.EPOCH));
+
+    /** A read observes the retained sample; only publishing new fixture values advances its time. */
+    private static void observeCpu(Map<UUID, Double> values) {
+        SIMULATED_TELEMETRY.set(new SimulatedTelemetry(Map.copyOf(values),
+                Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS)));
+    }
     private static final AtomicReference<Map<UUID, String>> SIMULATED_COLLECTOR = new AtomicReference<>(Map.of());
 
     private static AlertGenerationService alertGeneration;
@@ -184,8 +193,9 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         pipelineRepo = new OperationalIntelligencePipelineRepository(namedJdbc, new TransactionTemplate(txManager));
 
         TelemetryHealthEvidencePort telemetryPort = (tenantId, entityIds, windowStart, windowEnd) -> {
-            Instant now = Instant.now();
-            Map<UUID, Double> values = SIMULATED_CPU.get();
+            SimulatedTelemetry observation = SIMULATED_TELEMETRY.get();
+            Instant now = observation.observedAt();
+            Map<UUID, Double> values = observation.values();
             Map<UUID, EntityTelemetrySnapshot> snaps = new java.util.HashMap<>();
             for (UUID eid : entityIds) {
                 Double val = values.get(eid);
@@ -321,7 +331,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
 
         // 0. Verified healthy baseline (never UP while NO_DATA or while active policy lacks eval_state row; UP + restorationVerified once all applicable active policies evaluated clear)
         assertFalse("UP".equals(healthQueries.summary(tenantA, null, null, null, null, null).semanticState()));
-        SIMULATED_CPU.set(Map.of(router.entityId(), 22.0, sw.entityId(), 20.0));
+        observeCpu(Map.of(router.entityId(), 22.0, sw.entityId(), 20.0));
         SIMULATED_COLLECTOR.set(Map.of(
                 router.entityId(), CollectorHealthAssessment.HEALTHY,
                 sw.entityId(), CollectorHealthAssessment.HEALTHY));
@@ -342,7 +352,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         assertEquals(Boolean.TRUE, baselineSvc.get("restorationVerified"));
 
         // 1. Concurrent alert generation under real PostgreSQL uq_alert_current_open_key & transaction lock
-        SIMULATED_CPU.set(Map.of(router.entityId(), 96.0, sw.entityId(), 94.0, entityOtherSite.entityId(), 99.0));
+        observeCpu(Map.of(router.entityId(), 96.0, sw.entityId(), 94.0, entityOtherSite.entityId(), 99.0));
         SIMULATED_COLLECTOR.set(Map.of(router.entityId(), CollectorHealthAssessment.OFFLINE));
 
         ExecutorService pool = Executors.newFixedThreadPool(3);
@@ -459,7 +469,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         assertEquals("ARTIFACT_EXPIRED", revokedEx.getCode());
 
         // 6. Automatic alert recovery (CPU drops below clear threshold <= 75) -> alert RESOLVED + verified restoration + pin Flight Recorder
-        SIMULATED_CPU.set(Map.of(router.entityId(), 35.0, sw.entityId(), 30.0));
+        observeCpu(Map.of(router.entityId(), 35.0, sw.entityId(), 30.0));
         reqNewTx.execute(s -> pipeline.runTenantCycle(tenantA, true));
         for (AlertCurrent a : alertRepo.listFiltered(tenantA, null, null, null, null, null, null, null, 50, 0L)) {
             assertEquals("RESOLVED", a.lifecycleState());
@@ -497,7 +507,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
                 tenantA, java.util.Set.of(router.entityId(), sw.entityId())).get(0);
         assertEquals(Boolean.FALSE, staleSvc.get("restorationVerified"));
 
-        SIMULATED_CPU.set(Map.of(router.entityId(), 22.0, sw.entityId(), 20.0));
+        observeCpu(Map.of(router.entityId(), 22.0, sw.entityId(), 20.0));
         Thread.sleep(5);
         reqNewTx.execute(s -> alertGeneration.evaluatePolicy(
                 tenantA, policy.policyId(), Instant.now(), null, null, null, "v2-reverify"));
@@ -614,7 +624,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
                 svcId, tenantCum, "Cum01 Service", "CRITICAL", 1, 1L, Instant.now(), Instant.now()));
         topologyRepo.addServiceMember(new ServiceMember(svcId, tenantCum, member.entityId(), "PRIMARY", 1, Instant.now()));
 
-        SIMULATED_CPU.set(Map.of(member.entityId(), 19.0, bystander.entityId(), 21.0));
+        observeCpu(Map.of(member.entityId(), 19.0, bystander.entityId(), 21.0));
         SIMULATED_COLLECTOR.set(Map.of(
                 member.entityId(), CollectorHealthAssessment.HEALTHY,
                 bystander.entityId(), CollectorHealthAssessment.HEALTHY));
@@ -683,6 +693,27 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         Map<String, Object> step3Svc = serviceImpactService.assessImpactedServices(tenantCum, java.util.Set.of(member.entityId())).get(0);
         assertEquals("HEALTHY", step3Svc.get("redundancyStatus"));
         assertEquals(Boolean.TRUE, step3Svc.get("restorationVerified"));
+
+        // Re-reading one persisted observation cannot fabricate a newer, unevaluated sample.
+        Instant evaluatedObservation = SIMULATED_TELEMETRY.get().observedAt();
+        assertEquals(evaluatedObservation,
+                policyRepo.loadEvalState(tenantCum, sitePolicyId, member.entityId()).lastObservedAt());
+        assertEquals(evaluatedObservation,
+                policyRepo.loadEvalState(tenantCum, svcPolicyId, member.entityId()).lastObservedAt());
+        assertEquals("UP", healthQueries.summary(tenantCum, null, null, svcId.toString(), null, null).semanticState());
+
+        // A genuinely new clear sample is UNKNOWN until every applicable policy evaluates it.
+        observeCpu(Map.of(member.entityId(), 19.0, bystander.entityId(), 21.0));
+        assertTrue(SIMULATED_TELEMETRY.get().observedAt().isAfter(evaluatedObservation));
+        assertEquals("UNKNOWN", healthQueries.summary(tenantCum, null, null, svcId.toString(), null, null).semanticState());
+        assertEquals(Boolean.FALSE, serviceImpactService.assessImpactedServices(
+                tenantCum, java.util.Set.of(member.entityId())).get(0).get("restorationVerified"));
+        reqNewTx.execute(s -> alertGeneration.evaluatePolicy(tenantCum, sitePolicyId, Instant.now(), null, null, null, "new-sample-site"));
+        assertEquals("UNKNOWN", healthQueries.summary(tenantCum, null, null, svcId.toString(), null, null).semanticState());
+        reqNewTx.execute(s -> alertGeneration.evaluatePolicy(tenantCum, svcPolicyId, Instant.now(), null, null, null, "new-sample-service"));
+        assertEquals("UP", healthQueries.summary(tenantCum, null, null, svcId.toString(), null, null).semanticState());
+        assertEquals(Boolean.TRUE, serviceImpactService.assessImpactedServices(
+                tenantCum, java.util.Set.of(member.entityId())).get(0).get("restorationVerified"));
     }
 
 }
