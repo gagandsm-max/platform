@@ -208,6 +208,7 @@ public final class ThresholdEvaluator {
         EvaluationDecision childDecision = evaluateNode(expr.child(), ctx);
         EvalStateSnapshot state = ctx.evalState();
         Instant now = ctx.evaluatedAt();
+        Instant observedAt = childDecision.nextState().lastObservedAt();
         long requiredSeconds = expr.durationSeconds();
 
         if (childDecision.outcome() == TriState.TRUE) {
@@ -216,7 +217,7 @@ public final class ThresholdEvaluator {
             long elapsed = Duration.between(startedAt, now).getSeconds();
             EvalStateSnapshot next = new EvalStateSnapshot(
                     state.consecutiveTrueCount() + 1, 0, startedAt, null, TriState.TRUE,
-                    now, state.lastCounterValue(), childDecision.measuredValue(),
+                    observedAt, state.lastCounterValue(), childDecision.measuredValue(),
                     state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
             if (elapsed >= requiredSeconds) {
                 return new EvaluationDecision(TriState.TRUE, childDecision.semanticState(), null, "HIGH",
@@ -237,21 +238,21 @@ public final class ThresholdEvaluator {
                 if (unknownElapsed <= grace) {
                     EvalStateSnapshot next = new EvalStateSnapshot(
                             state.consecutiveTrueCount(), 0, state.conditionStartedAt(), unknownSince,
-                            TriState.UNKNOWN, now, state.lastCounterValue(), state.lastNumericValue(),
+                            TriState.UNKNOWN, state.lastObservedAt(), state.lastCounterValue(), state.lastNumericValue(),
                             state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
                     return new EvaluationDecision(TriState.UNKNOWN, childDecision.semanticState(), null, "LOW",
                             null, "Duration PAUSED during bounded UNKNOWN grace", next, List.of(), false);
                 }
             }
             EvalStateSnapshot reset = new EvalStateSnapshot(
-                    0, 0, null, now, TriState.UNKNOWN, now,
+                    0, 0, null, now, TriState.UNKNOWN, state.lastObservedAt(),
                     state.lastCounterValue(), state.lastNumericValue(),
                     state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
             return new EvaluationDecision(TriState.UNKNOWN, childDecision.semanticState(), null, "LOW",
                     null, "Duration reset on UNKNOWN/expired grace", reset, List.of(), false);
         }
         EvalStateSnapshot cleared = new EvalStateSnapshot(
-                0, state.consecutiveClearCount() + 1, null, null, TriState.FALSE, now,
+                0, state.consecutiveClearCount() + 1, null, null, TriState.FALSE, observedAt,
                 state.lastCounterValue(), childDecision.measuredValue(),
                 state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
         return new EvaluationDecision(TriState.FALSE, "UP", null, "HIGH",
@@ -262,13 +263,14 @@ public final class ThresholdEvaluator {
         EvaluationDecision child = evaluateNode(expr.child(), ctx);
         EvalStateSnapshot state = ctx.evalState();
         Instant now = ctx.evaluatedAt();
+        Instant observedAt = child.nextState().lastObservedAt();
         int required = expr.requiredTrueCount();
 
         if (child.outcome() == TriState.TRUE) {
             int count = state.consecutiveTrueCount() + 1;
             EvalStateSnapshot next = new EvalStateSnapshot(
                     count, 0, state.conditionStartedAt() != null ? state.conditionStartedAt() : now, null,
-                    TriState.TRUE, now, state.lastCounterValue(), child.measuredValue(),
+                    TriState.TRUE, observedAt, state.lastCounterValue(), child.measuredValue(),
                     state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
             if (count >= required) {
                 return new EvaluationDecision(TriState.TRUE, child.semanticState(), null, "HIGH",
@@ -283,13 +285,13 @@ public final class ThresholdEvaluator {
             int preservedCount = "SKIP".equals(expr.unknownBehavior()) ? state.consecutiveTrueCount() : 0;
             EvalStateSnapshot next = new EvalStateSnapshot(
                     preservedCount, 0, "SKIP".equals(expr.unknownBehavior()) ? state.conditionStartedAt() : null,
-                    now, TriState.UNKNOWN, now, state.lastCounterValue(), state.lastNumericValue(),
+                    now, TriState.UNKNOWN, state.lastObservedAt(), state.lastCounterValue(), state.lastNumericValue(),
                     state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
             return new EvaluationDecision(TriState.UNKNOWN, child.semanticState(), null, "LOW",
                     null, "Consecutive UNKNOWN (" + expr.unknownBehavior() + ")", next, List.of(), false);
         }
         EvalStateSnapshot cleared = new EvalStateSnapshot(
-                0, state.consecutiveClearCount() + 1, null, null, TriState.FALSE, now,
+                0, state.consecutiveClearCount() + 1, null, null, TriState.FALSE, observedAt,
                 state.lastCounterValue(), child.measuredValue(),
                 state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
         return new EvaluationDecision(TriState.FALSE, "UP", null, "HIGH",

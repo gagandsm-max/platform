@@ -350,6 +350,51 @@ class AlertPolicyEvaluationEngineTest {
         assertEquals(observedAt, result.nextState().lastObservedAt());
     }
 
+    @Test
+    void temporalWrappersPreserveChildObservationTimeAndNeverMintItOnUnknown() {
+        ThresholdExprV1 leaf = ThresholdExprV1.staticExpr("cpu", "cpu.utilization",
+                ComparisonV1.simple("GT", 90.0, "%"), null);
+        for (ThresholdExprV1 expr : List.of(ThresholdExprV1.duration("duration", leaf, 120, "PAUSE", 60),
+                ThresholdExprV1.consecutive("consecutive", leaf, 3, "RESET"))) {
+            Instant observedAt = T0.minusSeconds(7);
+            EvaluationDecision first = ThresholdEvaluator.evaluateNode(expr,
+                    observationContext(95.0, 1, observedAt, EvalStateSnapshot.initial()));
+            assertEquals(observedAt, first.nextState().lastObservedAt());
+            EvaluationContext missing = new EvaluationContext(TENANT, ENTITY, T0.plusSeconds(30), Map.of(),
+                    new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", T0.plusSeconds(30)),
+                    null, first.nextState());
+            EvaluationDecision gap = ThresholdEvaluator.evaluateNode(expr, missing);
+            assertEquals(TriState.UNKNOWN, gap.outcome());
+            assertEquals(observedAt, gap.nextState().lastObservedAt(), "A missing sample cannot mint observation time");
+            assertFalse(gap.recoveryQualified());
+            EvaluationContext clearInput = observationContext(20.0, 1, T0.plusSeconds(45), gap.nextState());
+            EvaluationContext clearContext = new EvaluationContext(TENANT, ENTITY, T0.plusSeconds(60),
+                    clearInput.samples(), new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", T0.plusSeconds(60)),
+                    null, gap.nextState());
+            EvaluationDecision cleared = ThresholdEvaluator.evaluateNode(expr, clearContext);
+            assertEquals(TriState.FALSE, cleared.outcome());
+            assertEquals(T0.plusSeconds(45), cleared.nextState().lastObservedAt());
+        }
+    }
+
+    @Test
+    void repeatedQualifiedObservationIsNotMadeOutOfOrderByTemporalEvaluationTime() {
+        ThresholdExprV1 leaf = ThresholdExprV1.staticExpr("cpu", "cpu.utilization",
+                ComparisonV1.simple("GT", 90.0, "%"), null);
+        for (ThresholdExprV1 expr : List.of(ThresholdExprV1.duration("duration", leaf, 120, "PAUSE", 60),
+                ThresholdExprV1.consecutive("consecutive", leaf, 3, "RESET"))) {
+            Instant observedAt = T0.minusSeconds(7);
+            EvaluationDecision first = ThresholdEvaluator.evaluateNode(expr,
+                    observationContext(95.0, 1, observedAt, EvalStateSnapshot.initial()));
+            EvaluationContext input = observationContext(95.0, 1, observedAt, first.nextState());
+            EvaluationContext later = new EvaluationContext(TENANT, ENTITY, T0.plusSeconds(10), input.samples(),
+                    input.collectorHealth(), null, input.evalState());
+            EvaluationDecision repeated = ThresholdEvaluator.evaluateNode(expr, later);
+            assertFalse(repeated.outcome() == TriState.UNKNOWN);
+            assertEquals(observedAt, repeated.nextState().lastObservedAt());
+        }
+    }
+
     private static ThresholdExprV1 baselineObservationFixture() throws Exception {
         return new com.fasterxml.jackson.databind.ObjectMapper().readValue("""
                 {"expr_id":"baseline","kind":"BASELINE","input_ref":"cpu.utilization",
