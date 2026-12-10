@@ -54,6 +54,7 @@ import {
   RcaOutcomeSummary,
   RevisionList,
 } from './RcaPanels';
+import { FlightRecorderPanel } from './FlightRecorderPanel';
 import { navigateInApp, replaceQuery, useEntityNames } from './shared';
 import { ServiceImpactCheck, TopologyPanel } from './TopologyAndImpact';
 
@@ -506,7 +507,12 @@ const IncidentView: React.FC<{
         ));
         break;
       case 'Evidence':
-        body = withRca((revision) => <div className="incident-rca__stack">{revisionBanner}<EvidencePanels revision={revision} names={names} /></div>);
+        body = (
+          <div className="incident-rca__stack">
+            {withRca((revision) => <div className="incident-rca__stack">{revisionBanner}<EvidencePanels revision={revision} names={names} /></div>)}
+            <FlightRecorderPanel session={session} tenantId={tenantId} incidentId={incidentId} />
+          </div>
+        );
         break;
       case 'Causal Graph':
         body = withRca((revision) => (
@@ -588,7 +594,12 @@ const IncidentView: React.FC<{
         ));
         break;
       case 'Evidence':
-        body = withRca((revision) => <EvidencePanels revision={revision} names={names} />);
+        body = (
+          <div className="incident-rca__stack">
+            {withRca((revision) => <EvidencePanels revision={revision} names={names} />)}
+            <FlightRecorderPanel session={session} tenantId={tenantId} incidentId={incidentId} />
+          </div>
+        );
         break;
       case 'Correlated Alerts':
         body = (

@@ -120,7 +120,19 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
   }, [model]);
 
   useEffect(() => {
-    if (bulkOutcome) bulkOutcomeRef.current?.focus();
+    if (!bulkOutcome) return undefined;
+    // Double rAF: commit paints OutcomeNotice, then focus after layout. A sync focus
+    // on the same tick can miss the ref under suite load (alerts-ops bulk failure path).
+    let inner = 0;
+    const outer = requestAnimationFrame(() => {
+      inner = requestAnimationFrame(() => {
+        bulkOutcomeRef.current?.focus();
+      });
+    });
+    return () => {
+      cancelAnimationFrame(outer);
+      cancelAnimationFrame(inner);
+    };
   }, [bulkOutcome]);
 
   const rows = useMemo(() => view.rows.map((row) => {

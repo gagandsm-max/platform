@@ -13,6 +13,7 @@ import {
   correlateIncidents,
   evaluateIncidentRca,
   getIncident,
+  getIncidentFlightRecorder,
   getIncidentRca,
   getRcaRevision,
   getServiceImpact,
@@ -23,8 +24,10 @@ import {
   isFailure,
   listIncidentEvents,
   listIncidents,
+  parseFlightRecorderRead,
   parseRcaRevision,
   parseServiceImpact,
+  pinIncidentFlightRecorder,
   rerunRca,
   splitIncident,
   submitRcaFeedback,
@@ -481,4 +484,93 @@ test('drill-down context keeps incident, priority and owner and drops unsafe val
   const context = readIncidentContext(`?incident=${INCIDENT.toUpperCase()}&priority=P9&owner=%20noc-a%20`);
   assert.deepEqual(context, { incidentId: INCIDENT, priority: '', owner: 'noc-a' });
   assert.equal(readIncidentContext('?incident=../../etc').incidentId, null);
+});
+
+const WINDOW = '018f0e0a-0000-7000-8000-00000000f001';
+const EVENT = '018f0e0a-0000-7000-8000-00000000f002';
+
+test('flight-recorder parse keeps PARTIAL missing sources and timeline without inventing completeness', () => {
+  const read = parseFlightRecorderRead({
+    bundle: {
+      evidenceWindowId: WINDOW,
+      tenantId: TENANT,
+      incidentId: INCIDENT,
+      triggerType: 'ON_DEMAND',
+      requestedBy: 'noc@example',
+      windowStart: '2026-12-10T05:00:00Z',
+      windowEnd: '2026-12-10T05:15:00Z',
+      state: 'PARTIAL',
+      completenessScore: 40,
+      missingSources: ['PACKET_EVIDENCE'],
+      timeline: [{
+        occurredAt: '2026-12-10T05:01:00Z',
+        stream: 'ALERT',
+        sourceRef: 'alert:1',
+        summary: 'Alert opened',
+        provenance: 'CORE',
+        quality: 'OBSERVED',
+      }],
+      capturedAt: '2026-12-10T05:15:01Z',
+    },
+    pinnedManifests: [],
+  }, TENANT, INCIDENT);
+  assert.equal(read.bundle.state, 'PARTIAL');
+  assert.deepEqual(read.bundle.missingSources, ['PACKET_EVIDENCE']);
+  assert.equal(read.bundle.timeline.length, 1);
+});
+
+test('getIncidentFlightRecorder and pin use allowlisted paths; 404 stays not-found', async () => {
+  const getRec = recorder(() => json({
+    bundle: {
+      evidenceWindowId: WINDOW,
+      tenantId: TENANT,
+      incidentId: INCIDENT,
+      triggerType: 'ON_DEMAND',
+      requestedBy: 'system',
+      windowStart: null,
+      windowEnd: null,
+      state: 'COMPLETE',
+      completenessScore: 100,
+      missingSources: [],
+      timeline: [],
+      capturedAt: '2026-12-10T05:15:01Z',
+    },
+    pinnedManifests: [],
+  }));
+  const ok = await getIncidentFlightRecorder(getRec.session, TENANT, INCIDENT);
+  assert.match(getRec.calls[0].path, /\/incidents\/.+\/flight-recorder$/);
+  assert.equal(ok.kind, 'ok');
+
+  const missRec = recorder(() => new Response(null, { status: 404 }));
+  const missing = await getIncidentFlightRecorder(missRec.session, TENANT, INCIDENT);
+  assert.equal(missing.kind, 'not-found');
+
+  const pinRec = recorder((_path, init) => {
+    assert.equal(init.method, 'POST');
+    return json({
+      evidenceWindowId: WINDOW,
+      eventId: EVENT,
+      manifestHash: 'a'.repeat(64),
+      state: 'COMPLETE',
+      completenessScore: 100,
+      missingSources: [],
+      bundle: {
+        evidenceWindowId: WINDOW,
+        tenantId: TENANT,
+        incidentId: INCIDENT,
+        triggerType: 'PINNED',
+        requestedBy: 'noc',
+        windowStart: null,
+        windowEnd: null,
+        state: 'COMPLETE',
+        completenessScore: 100,
+        missingSources: [],
+        timeline: [],
+        capturedAt: '2026-12-10T05:16:00Z',
+      },
+    }, 201);
+  });
+  const pinned = await pinIncidentFlightRecorder(pinRec.session, TENANT, INCIDENT);
+  assert.match(pinRec.calls[0].path, /\/flight-recorder:pin$/);
+  assert.equal(pinned.kind, 'pinned');
 });

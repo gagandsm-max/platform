@@ -1,9 +1,9 @@
 /**
- * Operational Intelligence pipeline status and governed run-now
+ * Operational Intelligence pipeline status, value-summary and governed run-now
  * (AG / Codex OperationalIntelligenceController).
- * Permissions: health.read (status), policy.manage (run).
- * Browser allowlist on Codex successor d94ccb9f: GET …/operational-intelligence/status
- * and POST …/operational-intelligence:run (CSRF). Concealed 404 on older tips → unavailable.
+ * Permissions: health.read (status / value-summary), policy.manage (run).
+ * Browser allowlist: status/run on product heads since d94ccb9f; value-summary on
+ * OI composition / OperationalApiPaths (e.g. f017a9c3). Concealed 404 → unavailable.
  */
 
 import { isUuid } from './metric-observations.js';
@@ -176,6 +176,153 @@ export async function runOperationalIntelligenceNow(
     200,
     STALE_CODES,
     (raw) => parsePipelineCycleResult(raw, tenantId),
+  );
+  if (outcome.state !== 'ok') return outcome.failure;
+  return { kind: 'ok', value: outcome.value };
+}
+
+/** Cohort duration distribution — Core omits computed status/formattedMean methods over JSON. */
+export interface ValueDurationDistribution {
+  readonly sampleCount: number;
+  readonly eligiblePopulationCount: number;
+  readonly meanSeconds: number | null;
+  readonly p50Seconds: number | null;
+  readonly p75Seconds: number | null;
+  readonly p90Seconds: number | null;
+}
+
+export interface OperationalValueSnapshot {
+  readonly rawSignalOccurrences: number;
+  readonly qualifiedAlertCount: number;
+  readonly correlatedIncidentCount: number;
+  readonly expectedStateAlertCount: number;
+  readonly signalToAlertCompression: string;
+  readonly alertToIncidentCompression: string;
+  readonly alertMtta: ValueDurationDistribution;
+  readonly alertMttr: ValueDurationDistribution;
+  readonly incidentMtta: ValueDurationDistribution;
+  readonly incidentMttr: ValueDurationDistribution;
+  readonly timeToRootCandidate: ValueDurationDistribution;
+  readonly reopenedIncidentCount: number;
+  readonly reopenRate: string;
+  readonly rcaConcludedCount: number;
+  readonly rcaInconclusiveCount: number;
+  readonly rcaFeedbackAcceptedCount: number;
+  readonly rcaFeedbackRejectedCount: number;
+  readonly rcaFeedbackPartialCount: number;
+}
+
+export interface OperationalValueSummary {
+  readonly tenantId: string;
+  readonly state: 'COMPLETE' | 'PARTIAL';
+  readonly truncated: boolean;
+  readonly truncationReasons: readonly string[];
+  readonly methodology: string;
+  readonly value: OperationalValueSnapshot;
+}
+
+function optNullableInteger(raw: Record<string, unknown>, field: string): number | null {
+  if (!(field in raw) || raw[field] === null || raw[field] === undefined) return null;
+  return reqInteger(raw, field);
+}
+
+function parseDurationDistribution(raw: unknown, label: string): ValueDurationDistribution {
+  const r = asRecord(raw, label);
+  return {
+    sampleCount: reqInteger(r, 'sampleCount', 0),
+    eligiblePopulationCount: reqInteger(r, 'eligiblePopulationCount', 0),
+    meanSeconds: optNullableInteger(r, 'meanSeconds'),
+    p50Seconds: optNullableInteger(r, 'p50Seconds'),
+    p75Seconds: optNullableInteger(r, 'p75Seconds'),
+    p90Seconds: optNullableInteger(r, 'p90Seconds'),
+  };
+}
+
+export function formattedMeanSeconds(dist: ValueDurationDistribution): string {
+  if (dist.sampleCount === 0 || dist.meanSeconds === null) return 'Not evaluated';
+  return `${dist.meanSeconds}s`;
+}
+
+/** Cohort-aware duration label — sample/eligible counts are mandatory beside means (Platform_19 §3.10). */
+export function formatDurationWithCohort(dist: ValueDurationDistribution, label: string): string {
+  const mean = formattedMeanSeconds(dist);
+  const cohort = `${dist.sampleCount} sample${dist.sampleCount === 1 ? '' : 's'} / ${dist.eligiblePopulationCount} eligible`;
+  if (dist.sampleCount === 0) {
+    return `${label}: ${mean} (${cohort}; insufficient cohort)`;
+  }
+  if (dist.sampleCount < dist.eligiblePopulationCount) {
+    return `${label}: ${mean} (${cohort}; partial cohort)`;
+  }
+  return `${label}: ${mean} (${cohort})`;
+}
+
+export function parseOperationalValueSummary(raw: unknown, expectedTenantId: string): OperationalValueSummary {
+  const r = asRecord(raw, 'operational-intelligence value-summary');
+  const tenantId = requireSameTenant(r, expectedTenantId);
+  const state = reqString(r, 'state');
+  if (state !== 'COMPLETE' && state !== 'PARTIAL') malformed('state must be COMPLETE or PARTIAL');
+  const reasonsRaw = r.truncationReasons;
+  if (!Array.isArray(reasonsRaw)) malformed('truncationReasons must be an array');
+  const truncationReasons = reasonsRaw.map((item, index) => {
+    if (typeof item !== 'string') malformed(`truncationReasons[${index}] must be a string`);
+    return item;
+  });
+  const valueRaw = asRecord(r.value, 'value');
+  return {
+    tenantId,
+    state,
+    truncated: reqBoolean(r, 'truncated'),
+    truncationReasons,
+    methodology: reqString(r, 'methodology'),
+    value: {
+      rawSignalOccurrences: reqInteger(valueRaw, 'rawSignalOccurrences', 0),
+      qualifiedAlertCount: reqInteger(valueRaw, 'qualifiedAlertCount', 0),
+      correlatedIncidentCount: reqInteger(valueRaw, 'correlatedIncidentCount', 0),
+      expectedStateAlertCount: reqInteger(valueRaw, 'expectedStateAlertCount', 0),
+      signalToAlertCompression: reqString(valueRaw, 'signalToAlertCompression'),
+      alertToIncidentCompression: reqString(valueRaw, 'alertToIncidentCompression'),
+      alertMtta: parseDurationDistribution(valueRaw.alertMtta, 'alertMtta'),
+      alertMttr: parseDurationDistribution(valueRaw.alertMttr, 'alertMttr'),
+      incidentMtta: parseDurationDistribution(valueRaw.incidentMtta, 'incidentMtta'),
+      incidentMttr: parseDurationDistribution(valueRaw.incidentMttr, 'incidentMttr'),
+      timeToRootCandidate: parseDurationDistribution(valueRaw.timeToRootCandidate, 'timeToRootCandidate'),
+      reopenedIncidentCount: reqInteger(valueRaw, 'reopenedIncidentCount', 0),
+      reopenRate: reqString(valueRaw, 'reopenRate'),
+      rcaConcludedCount: reqInteger(valueRaw, 'rcaConcludedCount', 0),
+      rcaInconclusiveCount: reqInteger(valueRaw, 'rcaInconclusiveCount', 0),
+      rcaFeedbackAcceptedCount: reqInteger(valueRaw, 'rcaFeedbackAcceptedCount', 0),
+      rcaFeedbackRejectedCount: reqInteger(valueRaw, 'rcaFeedbackRejectedCount', 0),
+      rcaFeedbackPartialCount: reqInteger(valueRaw, 'rcaFeedbackPartialCount', 0),
+    },
+  };
+}
+
+function valueSummaryPath(tenantId: string, from?: string | null, to?: string | null): string {
+  const query = new URLSearchParams();
+  if (from) query.set('from', from);
+  if (to) query.set('to', to);
+  const suffix = query.toString();
+  return `${tenantRoot(tenantId)}/operational-intelligence/value-summary${suffix ? `?${suffix}` : ''}`;
+}
+
+/**
+ * GET …/operational-intelligence/value-summary (health.read).
+ * Present on OI composition allowlists; product heads without it return concealed 404 → unavailable.
+ */
+export async function getOperationalValueSummary(
+  session: CoreApiSession,
+  tenantId: string,
+  window?: { readonly from?: string | null; readonly to?: string | null },
+  signal?: AbortSignal,
+): Promise<OiResult<OperationalValueSummary>> {
+  if (!isUuid(tenantId)) return invalidInput(['tenantId must be a canonical UUID']);
+  const outcome = await readParsed(
+    session,
+    valueSummaryPath(tenantId, window?.from ?? null, window?.to ?? null),
+    getInit(signal),
+    200,
+    STALE_CODES,
+    (raw) => parseOperationalValueSummary(raw, tenantId),
   );
   if (outcome.state !== 'ok') return outcome.failure;
   return { kind: 'ok', value: outcome.value };

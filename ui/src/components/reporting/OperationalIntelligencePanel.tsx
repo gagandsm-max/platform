@@ -6,10 +6,13 @@ import type { CoreFailure } from '../../platform/core-api-http';
 import { availabilityFromRead } from '../../platform/feature-availability';
 import { readDataState, technicalSummary } from '../../platform/provisioning-vm';
 import {
+  formatDurationWithCohort,
   getOperationalIntelligenceStatus,
+  getOperationalValueSummary,
   isOiFailure,
   runOperationalIntelligenceNow,
   type OperationalIntelligenceStatus,
+  type OperationalValueSummary,
   type PipelineCycleResult,
 } from '../../platform/operational-intelligence-client';
 import { reportingFailure } from '../../platform/reporting-vm';
@@ -70,6 +73,8 @@ export const OperationalIntelligencePanel: React.FC<OperationalIntelligencePanel
   const [loading, setLoading] = useState(true);
   const [failure, setFailure] = useState<CoreFailure | null>(null);
   const [status, setStatus] = useState<OperationalIntelligenceStatus | null>(null);
+  const [valueSummary, setValueSummary] = useState<OperationalValueSummary | null>(null);
+  const [valueFailure, setValueFailure] = useState<CoreFailure | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [busy, setBusy] = useState(false);
   const [confirmRun, setConfirmRun] = useState(false);
@@ -88,6 +93,8 @@ export const OperationalIntelligencePanel: React.FC<OperationalIntelligencePanel
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
+    setValueSummary(null);
+    setValueFailure(null);
     setFailure(null);
     getOperationalIntelligenceStatus(session, tenantId, controller.signal).then((result) => {
       if (controller.signal.aborted) return;
@@ -100,6 +107,16 @@ export const OperationalIntelligencePanel: React.FC<OperationalIntelligencePanel
       setStatus(result.value);
       setFailure(null);
       setLoading(false);
+    });
+    getOperationalValueSummary(session, tenantId, undefined, controller.signal).then((result) => {
+      if (controller.signal.aborted) return;
+      if (isOiFailure(result)) {
+        setValueSummary(null);
+        setValueFailure(result);
+        return;
+      }
+      setValueSummary(result.value);
+      setValueFailure(null);
     });
     return () => controller.abort();
   }, [session, tenantId, reloadKey]);
@@ -228,6 +245,40 @@ export const OperationalIntelligencePanel: React.FC<OperationalIntelligencePanel
           </dl>
         </section>
       ) : null}
+
+      <section className="oi-status__value" aria-labelledby="oi-value-heading" data-testid="oi-value-summary">
+        <h3 id="oi-value-heading">Operational value summary</h3>
+        {valueFailure && (valueFailure.kind === 'not-found' || valueFailure.kind === 'forbidden' || valueFailure.kind === 'unauthenticated') ? (
+          <FeatureAvailabilityNotice status={availabilityFromRead('Operational value summary', valueFailure)} headingLevel={3} />
+        ) : valueFailure ? (
+          <p className="provisioning__hint" role="status">Value summary could not be read. {technicalSummary(valueFailure)}</p>
+        ) : !valueSummary ? (
+          <p className="provisioning__hint" role="status">Loading value summary…</p>
+        ) : (
+          <>
+            <p className="provisioning__hint">
+              Methodology: <code>{valueSummary.methodology}</code>.
+              {valueSummary.truncated
+                ? ` Snapshot is PARTIAL (${valueSummary.truncationReasons.join(', ') || 'truncated'}). Figures are not period-complete.`
+                : ' Snapshot reports COMPLETE for the returned cohorts — not a contractual SLA claim.'}
+            </p>
+            <dl className="oi-status__grid" data-testid="oi-value-grid">
+              <div><dt>Qualified alerts</dt><dd>{valueSummary.value.qualifiedAlertCount}</dd></div>
+              <div><dt>Correlated incidents</dt><dd>{valueSummary.value.correlatedIncidentCount}</dd></div>
+              <div><dt>Expected-state alerts</dt><dd>{valueSummary.value.expectedStateAlertCount}</dd></div>
+              <div><dt>Signal→alert compression</dt><dd>{valueSummary.value.signalToAlertCompression}</dd></div>
+              <div><dt>Alert→incident compression</dt><dd>{valueSummary.value.alertToIncidentCompression}</dd></div>
+              <div data-testid="oi-value-alert-mtta"><dt>Alert MTTA</dt><dd>{formatDurationWithCohort(valueSummary.value.alertMtta, 'mean')}</dd></div>
+              <div data-testid="oi-value-alert-mttr"><dt>Alert MTTR</dt><dd>{formatDurationWithCohort(valueSummary.value.alertMttr, 'mean')}</dd></div>
+              <div data-testid="oi-value-incident-mtta"><dt>Incident MTTA</dt><dd>{formatDurationWithCohort(valueSummary.value.incidentMtta, 'mean')}</dd></div>
+              <div data-testid="oi-value-incident-mttr"><dt>Incident MTTR</dt><dd>{formatDurationWithCohort(valueSummary.value.incidentMttr, 'mean')}</dd></div>
+              <div data-testid="oi-value-time-to-root"><dt>Time to root candidate</dt><dd>{formatDurationWithCohort(valueSummary.value.timeToRootCandidate, 'mean')}</dd></div>
+              <div><dt>Reopen rate</dt><dd>{valueSummary.value.reopenRate}</dd></div>
+              <div><dt>RCA concluded / inconclusive</dt><dd>{valueSummary.value.rcaConcludedCount} / {valueSummary.value.rcaInconclusiveCount}</dd></div>
+            </dl>
+          </>
+        )}
+      </section>
 
       <div className="provisioning__actions">
         <button type="button" className="button button--secondary" onClick={reload} disabled={busy}>Refresh status</button>

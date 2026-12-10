@@ -32,6 +32,7 @@ import {
   reqUuid,
   requireSameId,
   requireSameTenant,
+  stringArray,
   tenantRoot,
 } from './core-api-http.js';
 
@@ -954,4 +955,158 @@ export async function submitRcaFeedback(
     jsonMutationInit('POST', JSON.stringify(body), {}, signal), 200, STALE_CODES,
     (raw) => parseRcaFeedback(raw, tenantId, rcaId, revisionNo));
   return outcome.state === 'ok' ? { kind: 'recorded', feedback: outcome.value } : outcome.failure;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Incident Flight Recorder (OI composition OperationalApiPaths — e.g. f017a9c3)
+// GET/POST pin; product heads without allowlist → concealed 404 → unavailable.
+
+export interface FlightRecorderTimelineEntry {
+  readonly occurredAt: string | null;
+  readonly stream: string;
+  readonly sourceRef: string;
+  readonly summary: string;
+  readonly provenance: string;
+  readonly quality: string;
+}
+
+/** Bounded evidence-window summary — does not deep-parse nested alert/RCA payloads. */
+export interface FlightRecorderBundleSummary {
+  readonly evidenceWindowId: string;
+  readonly tenantId: string;
+  readonly incidentId: string;
+  readonly triggerType: string;
+  readonly requestedBy: string;
+  readonly windowStart: string | null;
+  readonly windowEnd: string | null;
+  readonly state: string;
+  readonly completenessScore: number;
+  readonly missingSources: readonly string[];
+  readonly timeline: readonly FlightRecorderTimelineEntry[];
+  readonly capturedAt: string | null;
+}
+
+export interface FlightRecorderRead {
+  readonly bundle: FlightRecorderBundleSummary;
+  readonly pinnedManifests: readonly IncidentEventRecord[];
+}
+
+export interface FlightRecorderPinnedManifest {
+  readonly evidenceWindowId: string;
+  readonly eventId: string;
+  readonly manifestHash: string;
+  readonly state: string;
+  readonly completenessScore: number;
+  readonly missingSources: readonly string[];
+  readonly bundle: FlightRecorderBundleSummary;
+}
+
+function parseTimelineEntry(raw: unknown, index: number): FlightRecorderTimelineEntry {
+  const r = asRecord(raw, `timeline[${index}]`);
+  return {
+    occurredAt: optString(r, 'occurredAt'),
+    stream: reqString(r, 'stream'),
+    sourceRef: reqString(r, 'sourceRef'),
+    summary: reqString(r, 'summary'),
+    provenance: reqString(r, 'provenance'),
+    quality: reqString(r, 'quality'),
+  };
+}
+
+export function parseFlightRecorderBundleSummary(
+  raw: unknown,
+  expectedTenantId: string,
+  expectedIncidentId: string,
+): FlightRecorderBundleSummary {
+  const r = asRecord(raw, 'flight-recorder bundle');
+  const tenantId = requireSameTenant(r, expectedTenantId);
+  const incidentId = reqUuid(r, 'incidentId');
+  requireSameId(incidentId, expectedIncidentId, 'flight-recorder incident');
+  const timelineRaw = r.timeline;
+  if (!Array.isArray(timelineRaw)) malformed('timeline must be an array');
+  return {
+    evidenceWindowId: reqUuid(r, 'evidenceWindowId'),
+    tenantId,
+    incidentId,
+    triggerType: reqString(r, 'triggerType'),
+    requestedBy: reqString(r, 'requestedBy'),
+    windowStart: optString(r, 'windowStart'),
+    windowEnd: optString(r, 'windowEnd'),
+    state: reqString(r, 'state'),
+    completenessScore: reqInteger(r, 'completenessScore', 0),
+    missingSources: stringArray(r, 'missingSources'),
+    timeline: timelineRaw.map((item, index) => parseTimelineEntry(item, index)),
+    capturedAt: optString(r, 'capturedAt'),
+  };
+}
+
+export function parseFlightRecorderRead(
+  raw: unknown,
+  expectedTenantId: string,
+  expectedIncidentId: string,
+): FlightRecorderRead {
+  const r = asRecord(raw, 'flight-recorder read');
+  const pinnedRaw = r.pinnedManifests;
+  if (!Array.isArray(pinnedRaw)) malformed('pinnedManifests must be an array');
+  return {
+    bundle: parseFlightRecorderBundleSummary(r.bundle, expectedTenantId, expectedIncidentId),
+    pinnedManifests: pinnedRaw.map((item) => parseIncidentEvent(item, expectedTenantId, expectedIncidentId)),
+  };
+}
+
+export function parseFlightRecorderPinnedManifest(
+  raw: unknown,
+  expectedTenantId: string,
+  expectedIncidentId: string,
+): FlightRecorderPinnedManifest {
+  const r = asRecord(raw, 'flight-recorder pin');
+  return {
+    evidenceWindowId: reqUuid(r, 'evidenceWindowId'),
+    eventId: reqUuid(r, 'eventId'),
+    manifestHash: reqString(r, 'manifestHash'),
+    state: reqString(r, 'state'),
+    completenessScore: reqInteger(r, 'completenessScore', 0),
+    missingSources: stringArray(r, 'missingSources'),
+    bundle: parseFlightRecorderBundleSummary(r.bundle, expectedTenantId, expectedIncidentId),
+  };
+}
+
+export async function getIncidentFlightRecorder(
+  session: CoreApiSession,
+  tenantId: string,
+  incidentId: string,
+  windowId?: string | null,
+  signal?: AbortSignal,
+): Promise<ClientResult<'ok', { readonly read: FlightRecorderRead }>> {
+  if (!isUuid(tenantId) || !isUuid(incidentId)) return invalidInput(['tenantId and incidentId must be canonical UUIDs']);
+  if (windowId != null && windowId !== '' && !isUuid(windowId)) return invalidInput(['windowId must be a canonical UUID']);
+  const query = windowId ? `?windowId=${encodeURIComponent(windowId)}` : '';
+  const outcome = await readParsed(
+    session,
+    `${incidentPath(tenantId, incidentId)}/flight-recorder${query}`,
+    getInit(signal),
+    200,
+    STALE_CODES,
+    (raw) => parseFlightRecorderRead(raw, tenantId, incidentId),
+  );
+  return outcome.state === 'ok' ? { kind: 'ok', read: outcome.value } : outcome.failure;
+}
+
+/** POST …/flight-recorder:pin → 201 PinnedManifest (incidents.manage). */
+export async function pinIncidentFlightRecorder(
+  session: CoreApiSession,
+  tenantId: string,
+  incidentId: string,
+  signal?: AbortSignal,
+): Promise<ClientResult<'pinned', { readonly manifest: FlightRecorderPinnedManifest }>> {
+  if (!isUuid(tenantId) || !isUuid(incidentId)) return invalidInput(['tenantId and incidentId must be canonical UUIDs']);
+  const outcome = await readParsed(
+    session,
+    `${incidentPath(tenantId, incidentId)}/flight-recorder:pin`,
+    jsonMutationInit('POST', undefined, {}, signal),
+    201,
+    STALE_CODES,
+    (raw) => parseFlightRecorderPinnedManifest(raw, tenantId, incidentId),
+  );
+  return outcome.state === 'ok' ? { kind: 'pinned', manifest: outcome.value } : outcome.failure;
 }

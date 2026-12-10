@@ -4,11 +4,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  parseOperationalIntelligenceStatus,
-  parsePipelineCycleResult,
+  formatDurationWithCohort,
+  formattedMeanSeconds,
   getOperationalIntelligenceStatus,
-  runOperationalIntelligenceNow,
+  getOperationalValueSummary,
   isOiFailure,
+  parseOperationalIntelligenceStatus,
+  parseOperationalValueSummary,
+  parsePipelineCycleResult,
+  runOperationalIntelligenceNow,
 } from '../.test-dist/platform/operational-intelligence-client.js';
 import { revokeReportArtifact } from '../.test-dist/platform/reporting-client.js';
 
@@ -166,4 +170,100 @@ test('PARTIAL cycle status is distinct from SUCCEEDED in the parsed result', () 
   }, T);
   assert.equal(cycle.status, 'PARTIAL');
   assert.notEqual(cycle.status, 'SUCCEEDED');
+});
+
+const emptyDist = () => ({
+  sampleCount: 0,
+  eligiblePopulationCount: 0,
+  meanSeconds: null,
+  p50Seconds: null,
+  p75Seconds: null,
+  p90Seconds: null,
+});
+
+test('value-summary parse keeps UNEVALUATED means and PARTIAL truncation reasons', () => {
+  const summary = parseOperationalValueSummary({
+    tenantId: T,
+    state: 'PARTIAL',
+    truncated: true,
+    truncationReasons: ['alerts_truncated'],
+    methodology: 'OBSERVED_TIMESTAMP_DELTAS_AND_REVISION_COUNTS_ONLY',
+    value: {
+      rawSignalOccurrences: 10,
+      qualifiedAlertCount: 2,
+      correlatedIncidentCount: 1,
+      expectedStateAlertCount: 0,
+      signalToAlertCompression: '5:1',
+      alertToIncidentCompression: '2:1',
+      alertMtta: emptyDist(),
+      alertMttr: { ...emptyDist(), sampleCount: 2, meanSeconds: 90 },
+      incidentMtta: emptyDist(),
+      incidentMttr: emptyDist(),
+      timeToRootCandidate: emptyDist(),
+      reopenedIncidentCount: 0,
+      reopenRate: '0%',
+      rcaConcludedCount: 1,
+      rcaInconclusiveCount: 0,
+      rcaFeedbackAcceptedCount: 0,
+      rcaFeedbackRejectedCount: 0,
+      rcaFeedbackPartialCount: 0,
+    },
+  }, T);
+  assert.equal(summary.state, 'PARTIAL');
+  assert.deepEqual(summary.truncationReasons, ['alerts_truncated']);
+  assert.equal(formattedMeanSeconds(summary.value.alertMtta), 'Not evaluated');
+  assert.equal(formattedMeanSeconds(summary.value.alertMttr), '90s');
+  assert.match(formatDurationWithCohort(summary.value.alertMtta, 'mean'), /0 samples \/ 0 eligible; insufficient cohort/);
+  assert.match(formatDurationWithCohort(summary.value.alertMttr, 'mean'), /2 samples \/ 0 eligible/);
+  assert.match(
+    formatDurationWithCohort({ sampleCount: 1, eligiblePopulationCount: 10, meanSeconds: 12, p50Seconds: 12, p75Seconds: null, p90Seconds: null }, 'mean'),
+    /1 sample \/ 10 eligible; partial cohort/,
+  );
+  assert.match(
+    formatDurationWithCohort({ sampleCount: 5, eligiblePopulationCount: 5, meanSeconds: 30, p50Seconds: 30, p75Seconds: null, p90Seconds: null }, 'mean'),
+    /5 samples \/ 5 eligible\)/,
+  );
+  assert.doesNotMatch(
+    formatDurationWithCohort({ sampleCount: 5, eligiblePopulationCount: 5, meanSeconds: 30, p50Seconds: 30, p75Seconds: null, p90Seconds: null }, 'mean'),
+    /partial cohort|insufficient cohort/,
+  );
+});
+
+test('getOperationalValueSummary GETs allowlisted path and maps 404 to not-found', async () => {
+  let path = null;
+  const ok = await getOperationalValueSummary(session((p) => {
+    path = p;
+    return json({
+      tenantId: T,
+      state: 'COMPLETE',
+      truncated: false,
+      truncationReasons: [],
+      methodology: 'OBSERVED_TIMESTAMP_DELTAS_AND_REVISION_COUNTS_ONLY',
+      value: {
+        rawSignalOccurrences: 0,
+        qualifiedAlertCount: 0,
+        correlatedIncidentCount: 0,
+        expectedStateAlertCount: 0,
+        signalToAlertCompression: 'n/a',
+        alertToIncidentCompression: 'n/a',
+        alertMtta: emptyDist(),
+        alertMttr: emptyDist(),
+        incidentMtta: emptyDist(),
+        incidentMttr: emptyDist(),
+        timeToRootCandidate: emptyDist(),
+        reopenedIncidentCount: 0,
+        reopenRate: 'UNEVALUATED',
+        rcaConcludedCount: 0,
+        rcaInconclusiveCount: 0,
+        rcaFeedbackAcceptedCount: 0,
+        rcaFeedbackRejectedCount: 0,
+        rcaFeedbackPartialCount: 0,
+      },
+    });
+  }), T);
+  assert.match(path, /\/operational-intelligence\/value-summary$/);
+  assert.equal(ok.kind, 'ok');
+
+  const missing = await getOperationalValueSummary(session(() => new Response(null, { status: 404 })), T);
+  assert.equal(missing.kind, 'not-found');
 });
