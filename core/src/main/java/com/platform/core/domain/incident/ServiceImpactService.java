@@ -148,6 +148,86 @@ public class ServiceImpactService {
     ) {
     }
 
+    public record ScopedPrefetchResult(
+            List<UUID> touchedServiceIds,
+            Map<UUID, Set<UUID>> membersByService,
+            boolean telemetryStoreAvailable,
+            PrefetchedServiceImpactEvidence evidence
+    ) {
+    }
+
+    public ScopedPrefetchResult prefetchImpactEvidenceForEntities(
+            UUID tenantId,
+            Set<UUID> affectedEntities,
+            Instant asOf
+    ) {
+        if (affectedEntities == null || affectedEntities.isEmpty()) {
+            return new ScopedPrefetchResult(
+                    List.of(),
+                    Map.of(),
+                    true,
+                    new PrefetchedServiceImpactEvidence(Set.of(), Map.of(), new TelemetryEvidenceBatch(true, Map.of())));
+        }
+        Instant now = asOf == null ? Instant.now(clock) : asOf;
+        List<ServiceDefinition> services = topologyRepo.listServicesForEntitiesBounded(
+                tenantId, affectedEntities, MAX_IMPACTED_SERVICES + 1);
+        if (services == null || services.isEmpty()) {
+            return new ScopedPrefetchResult(
+                    List.of(),
+                    Map.of(),
+                    true,
+                    new PrefetchedServiceImpactEvidence(Set.of(), Map.of(), new TelemetryEvidenceBatch(true, Map.of())));
+        }
+        int svcLimit = Math.min(MAX_IMPACTED_SERVICES, services.size());
+        List<UUID> touchedServiceIds = new ArrayList<>(svcLimit);
+        Map<UUID, Set<UUID>> membersByService = new LinkedHashMap<>();
+        Set<UUID> memberIds = new LinkedHashSet<>();
+        for (int i = 0; i < svcLimit; i++) {
+            ServiceDefinition svc = services.get(i);
+            touchedServiceIds.add(svc.serviceId());
+            List<ServiceMember> rawMembers = topologyRepo.listServiceMembersBounded(
+                    tenantId, svc.serviceId(), MAX_MEMBERS_PER_SERVICE + 1);
+            Set<UUID> svcMemberIds = new LinkedHashSet<>();
+            if (rawMembers != null) {
+                int memLimit = Math.min(MAX_MEMBERS_PER_SERVICE, rawMembers.size());
+                for (int m = 0; m < memLimit; m++) {
+                    UUID eid = rawMembers.get(m).entityId();
+                    svcMemberIds.add(eid);
+                    memberIds.add(eid);
+                }
+            }
+            membersByService.put(svc.serviceId(), Set.copyOf(svcMemberIds));
+        }
+        if (memberIds.isEmpty()) {
+            return new ScopedPrefetchResult(
+                    List.copyOf(touchedServiceIds),
+                    Map.copyOf(membersByService),
+                    true,
+                    new PrefetchedServiceImpactEvidence(Set.of(), Map.of(), new TelemetryEvidenceBatch(true, Map.of())));
+        }
+        List<UUID> idList = List.copyOf(memberIds);
+        Map<UUID, CollectorHealthAssessment> collectors = collectorPort == null
+                ? Map.of()
+                : safeCollectorMap(collectorPort.assessEntities(tenantId, idList, now));
+        TelemetryEvidenceBatch batch;
+        boolean storeAvailable;
+        if (telemetryPort == null) {
+            batch = null;
+            storeAvailable = true;
+        } else {
+            batch = telemetryPort.readLatestForEntities(tenantId, idList, now.minus(TELEMETRY_LOOKBACK), now);
+            storeAvailable = batch != null && batch.storeAvailable();
+            if (!storeAvailable) {
+                batch = new TelemetryEvidenceBatch(false, Map.of());
+            }
+        }
+        return new ScopedPrefetchResult(
+                List.copyOf(touchedServiceIds),
+                Map.copyOf(membersByService),
+                storeAvailable,
+                new PrefetchedServiceImpactEvidence(Set.copyOf(memberIds), Map.copyOf(collectors), batch));
+    }
+
     public PrefetchedServiceImpactEvidence prefetchImpactEvidence(UUID tenantId, Instant asOf) {
         Instant now = asOf == null ? Instant.now(clock) : asOf;
         List<ServiceDefinition> services = topologyRepo.listServicesBounded(tenantId, MAX_IMPACTED_SERVICES + 1);

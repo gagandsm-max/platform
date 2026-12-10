@@ -280,6 +280,19 @@ class ServiceImpactServiceTest {
         assertEquals(1, unknownRes.get("unevaluatedMembers"));
         assertEquals(Boolean.FALSE, unknownRes.get("restorationVerified"));
 
+        // Case 3b (OI-CUM-01): one valid FALSE policy PLUS a second active policy missing eval row (UNKNOWN, null obs) -> NOT UP / restorationVerified=false
+        EvalStateSnapshot validClear = new EvalStateSnapshot(
+                0, 2, null, null, TriState.FALSE, NOW.minusSeconds(5), null, 18.0, 0, null, false);
+        EvalStateSnapshot missingSecondPolicy = new EvalStateSnapshot(
+                0, 0, null, null, TriState.UNKNOWN, null, null, null, 0, null, false);
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, List.of(validClear, missingSecondPolicy)));
+        Map<String, Object> partialCoverageRes = guardedService.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(0, partialCoverageRes.get("healthyMembers"));
+        assertEquals(1, partialCoverageRes.get("unevaluatedMembers"));
+        assertEquals("MONITORING_DEGRADED", partialCoverageRes.get("semanticState"));
+        assertEquals(Boolean.FALSE, partialCoverageRes.get("restorationVerified"));
+
         // Case 4: healthy collector + fresh good cpu=18 + up-to-date clear FALSE eval -> restorationVerified=true
         EvalStateSnapshot clearEval = new EvalStateSnapshot(
                 0, 2, null, null, TriState.FALSE, NOW.minusSeconds(5), null, 18.0, 0, null, false);

@@ -6,6 +6,7 @@ import com.platform.core.domain.alert.AlertPolicy;
 import com.platform.core.domain.alert.AlertPolicyDefinitionV1;
 import com.platform.core.domain.alert.AlertPolicyVersion;
 import com.platform.core.domain.alert.EvalStateSnapshot;
+import com.platform.core.domain.alert.SubjectSelectorV1;
 import com.platform.core.domain.alert.TriState;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
@@ -13,11 +14,14 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 @Repository
@@ -318,10 +322,16 @@ public class AlertPolicyRepository {
         ).stream().filter(java.util.Objects::nonNull).findFirst();
     }
 
+    private static final EvalStateSnapshot MISSING_EVAL_UNKNOWN_SNAPSHOT = new EvalStateSnapshot(
+            0, 0, null, null, TriState.UNKNOWN, null, null, null, 0, null, false);
+
+    private record ActivePolicySelector(UUID policyId, AlertPolicyDefinitionV1 definition) {
+    }
+
     /**
-     * Loads ACTIVE policy evaluation states grouped by entity so health/restoration checks
-     * never assume good telemetry quality implies healthy monitored values when a policy evaluated
-     * UNKNOWN or TRUE.
+     * Loads ACTIVE policy evaluation states grouped by entity AND marks any applicable active
+     * policy whose (policy, entity) pair has no evaluation state row as {@link TriState#UNKNOWN}
+     * so un-evaluated required coverage never silently degrades into healthy / UP (OI-CUM-01).
      */
     public Map<UUID, List<EvalStateSnapshot>> listActivePolicyEvalStatesByEntity(
             UUID tenantId,
@@ -330,7 +340,41 @@ public class AlertPolicyRepository {
         if (entityIds == null || entityIds.isEmpty()) {
             return Map.of();
         }
+        List<UUID> distinctEntityIds = entityIds.stream().filter(java.util.Objects::nonNull).distinct().toList();
+        if (distinctEntityIds.isEmpty()) {
+            return Map.of();
+        }
+
+        List<ActivePolicySelector> activePolicies = jdbc.query("""
+                SELECT p.policy_id,
+                       v.definition
+                  FROM platform.alert_policy p
+                  LEFT JOIN platform.alert_policy_version v
+                    ON v.tenant_id = p.tenant_id
+                   AND v.policy_id = p.policy_id
+                   AND v.version_no = p.current_version_no
+                 WHERE p.tenant_id = :tenantId
+                   AND p.lifecycle_state = 'ACTIVE'
+                """,
+                Map.of("tenantId", tenantId),
+                (rs, rowNum) -> {
+                    AlertPolicyDefinitionV1 def = null;
+                    String defJson = rs.getString("definition");
+                    if (defJson != null && !defJson.isBlank()) {
+                        try {
+                            def = this.mapper.readValue(defJson, AlertPolicyDefinitionV1.class);
+                        } catch (Exception ignored) {
+                            def = null;
+                        }
+                    }
+                    return new ActivePolicySelector(rs.getObject("policy_id", UUID.class), def);
+                });
+        if (activePolicies.isEmpty()) {
+            return Map.of();
+        }
+
         Map<UUID, List<EvalStateSnapshot>> byEntity = new HashMap<>();
+        Map<UUID, Set<UUID>> evaluatedPoliciesByEntity = new HashMap<>();
         jdbc.query("""
                 SELECT s.*,
                        v.activated_at AS version_activated_at
@@ -347,9 +391,10 @@ public class AlertPolicyRepository {
                 """,
                 new MapSqlParameterSource()
                         .addValue("tenantId", tenantId)
-                        .addValue("entityIds", entityIds),
+                        .addValue("entityIds", distinctEntityIds),
                 rs -> {
                     UUID entityId = rs.getObject("entity_id", UUID.class);
+                    UUID policyId = rs.getObject("policy_id", UUID.class);
                     Instant activatedAt = JdbcTime.instant(rs.getTimestamp("version_activated_at"));
                     Instant lastObs = JdbcTime.instant(rs.getTimestamp("last_observed_at"));
                     Instant lastEvalAt = JdbcTime.instant(rs.getTimestamp("updated_at"));
@@ -372,9 +417,119 @@ public class AlertPolicyRepository {
                             JdbcTime.instant(rs.getTimestamp("flap_window_started_at")),
                             rs.getBoolean("flapping")
                     );
-                    byEntity.computeIfAbsent(entityId, k -> new java.util.ArrayList<>()).add(snap);
+                    byEntity.computeIfAbsent(entityId, k -> new ArrayList<>()).add(snap);
+                    evaluatedPoliciesByEntity.computeIfAbsent(entityId, k -> new HashSet<>()).add(policyId);
                 });
+
+        boolean needsSite = false;
+        boolean needsGroup = false;
+        boolean needsService = false;
+        for (ActivePolicySelector ap : activePolicies) {
+            SubjectSelectorV1 sel = ap.definition() == null ? null : ap.definition().subjectSelector();
+            String kind = sel == null ? null : sel.scopeKind();
+            if ("SITE".equals(kind)) {
+                needsSite = true;
+            } else if ("GROUP".equals(kind)) {
+                needsGroup = true;
+            } else if ("SERVICE".equals(kind)) {
+                needsService = true;
+            }
+        }
+
+        Map<UUID, UUID> entitySites = needsSite ? loadEntitySites(tenantId, distinctEntityIds) : Map.of();
+        Map<UUID, Set<UUID>> entityGroups = needsGroup ? loadEntityGroups(tenantId, distinctEntityIds) : Map.of();
+        Map<UUID, Set<UUID>> entityServices = needsService ? loadEntityServices(tenantId, distinctEntityIds) : Map.of();
+
+        for (UUID entityId : distinctEntityIds) {
+            Set<UUID> evaluated = evaluatedPoliciesByEntity.getOrDefault(entityId, Set.of());
+            for (ActivePolicySelector ap : activePolicies) {
+                if (evaluated.contains(ap.policyId())) {
+                    continue;
+                }
+                if (policyAppliesToEntity(ap.definition(), entityId, entitySites, entityGroups, entityServices)) {
+                    byEntity.computeIfAbsent(entityId, k -> new ArrayList<>()).add(MISSING_EVAL_UNKNOWN_SNAPSHOT);
+                }
+            }
+        }
         return byEntity;
+    }
+
+    private Map<UUID, UUID> loadEntitySites(UUID tenantId, List<UUID> entityIds) {
+        Map<UUID, UUID> map = new HashMap<>();
+        jdbc.query(
+                "SELECT entity_id, site_id FROM platform.entity WHERE tenant_id = :tenantId AND entity_id IN (:entityIds)",
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("entityIds", entityIds),
+                rs -> {
+                    UUID eid = rs.getObject("entity_id", UUID.class);
+                    UUID sid = rs.getObject("site_id", UUID.class);
+                    if (eid != null && sid != null) {
+                        map.put(eid, sid);
+                    }
+                });
+        return map;
+    }
+
+    private Map<UUID, Set<UUID>> loadEntityGroups(UUID tenantId, List<UUID> entityIds) {
+        Map<UUID, Set<UUID>> map = new HashMap<>();
+        jdbc.query(
+                "SELECT entity_id, group_id FROM platform.entity_group_membership WHERE tenant_id = :tenantId AND entity_id IN (:entityIds)",
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("entityIds", entityIds),
+                rs -> {
+                    UUID eid = rs.getObject("entity_id", UUID.class);
+                    UUID gid = rs.getObject("group_id", UUID.class);
+                    if (eid != null && gid != null) {
+                        map.computeIfAbsent(eid, k -> new HashSet<>()).add(gid);
+                    }
+                });
+        return map;
+    }
+
+    private Map<UUID, Set<UUID>> loadEntityServices(UUID tenantId, List<UUID> entityIds) {
+        Map<UUID, Set<UUID>> map = new HashMap<>();
+        jdbc.query(
+                "SELECT entity_id, service_id FROM platform.service_member WHERE tenant_id = :tenantId AND entity_id IN (:entityIds)",
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("entityIds", entityIds),
+                rs -> {
+                    UUID eid = rs.getObject("entity_id", UUID.class);
+                    UUID sid = rs.getObject("service_id", UUID.class);
+                    if (eid != null && sid != null) {
+                        map.computeIfAbsent(eid, k -> new HashSet<>()).add(sid);
+                    }
+                });
+        return map;
+    }
+
+    private static boolean policyAppliesToEntity(
+            AlertPolicyDefinitionV1 def,
+            UUID entityId,
+            Map<UUID, UUID> entitySites,
+            Map<UUID, Set<UUID>> entityGroups,
+            Map<UUID, Set<UUID>> entityServices
+    ) {
+        if (def == null || def.subjectSelector() == null) {
+            return true;
+        }
+        SubjectSelectorV1 sel = def.subjectSelector();
+        String kind = sel.scopeKind();
+        if (kind == null || "TENANT".equals(kind)) {
+            return true;
+        }
+        if (sel.scopeId() == null) {
+            return false;
+        }
+        return switch (kind) {
+            case "ENTITY" -> sel.scopeId().equals(entityId);
+            case "SITE" -> sel.scopeId().equals(entitySites.get(entityId));
+            case "GROUP" -> entityGroups.getOrDefault(entityId, Set.of()).contains(sel.scopeId());
+            case "SERVICE" -> entityServices.getOrDefault(entityId, Set.of()).contains(sel.scopeId());
+            default -> true;
+        };
     }
 
     private String writeJson(Object obj) {

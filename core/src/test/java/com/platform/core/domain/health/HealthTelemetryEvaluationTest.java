@@ -286,6 +286,16 @@ class HealthTelemetryEvaluationTest {
         HealthGridPage unknownEvalGrid = guardedService.grid(TENANT, null, null, null, null, null, null, 50, null);
         assertEquals("UNKNOWN", unknownEvalGrid.items().get(0).semanticState());
 
+        // Case 3b (OI-CUM-01): one valid FALSE policy plus missing second active policy (UNKNOWN, null lastObservedAt) -> UNKNOWN (never UP)
+        EvalStateSnapshot clearFirst = new EvalStateSnapshot(
+                0, 2, null, null, TriState.FALSE, NOW.minusSeconds(2), null, 18.0, 0, null, false);
+        EvalStateSnapshot missingSecond = new EvalStateSnapshot(
+                0, 0, null, null, TriState.UNKNOWN, null, null, null, 0, null, false);
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), eq(List.of(ENTITY_UP))))
+                .thenReturn(Map.of(ENTITY_UP, List.of(clearFirst, missingSecond)));
+        HealthGridPage partialCoverageGrid = guardedService.grid(TENANT, null, null, null, null, null, null, 50, null);
+        assertEquals("UNKNOWN", partialCoverageGrid.items().get(0).semanticState());
+
         // Case 4: healthy telemetry + clear FALSE policy eval up-to-date -> UP
         when(telemetryPort.readLatestForEntities(eq(TENANT), eq(List.of(ENTITY_UP)), any(), eq(NOW)))
                 .thenReturn(new TelemetryEvidenceBatch(true, Map.of(

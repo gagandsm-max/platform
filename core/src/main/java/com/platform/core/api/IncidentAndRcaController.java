@@ -303,7 +303,8 @@ public class IncidentAndRcaController {
             @PathVariable UUID incidentId,
             Authentication auth
     ) {
-        return rca.evaluateIncidentRca(tenantId, incidentId, actor(auth));
+        RcaEngineService.ManualRcaPrefetch prefetched = rca.prefetchManualIncidentRca(tenantId, incidentId);
+        return rca.evaluateManualRcaWithPrefetched(tenantId, incidentId, actor(auth), prefetched);
     }
 
     @GetMapping("/rca/{rcaId}/revisions")
@@ -338,7 +339,8 @@ public class IncidentAndRcaController {
             @PathVariable UUID rcaId,
             Authentication auth
     ) {
-        RcaRevision rev = rca.rerunByRcaId(tenantId, rcaId, actor(auth));
+        RcaEngineService.ManualRcaPrefetch prefetched = rca.prefetchManualRcaByRcaId(tenantId, rcaId);
+        RcaRevision rev = rca.evaluateManualRcaWithPrefetched(tenantId, prefetched.incidentId(), actor(auth), prefetched);
         return ResponseEntity.accepted().eTag("\"" + rev.revisionNo() + "\"").body(rev);
     }
 

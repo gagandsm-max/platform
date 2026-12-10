@@ -26,6 +26,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -119,8 +120,101 @@ public class RcaEngineService {
         this.clock = clock;
     }
 
+    public record ManualRcaPrefetch(
+            UUID incidentId,
+            Instant evaluatedAt,
+            Set<UUID> linkedEntityIds,
+            Map<UUID, CollectorHealthAssessment> incidentCollectors,
+            ServiceImpactService.ScopedPrefetchResult scopedImpact,
+            List<ExternalChangeFact> relevantChanges
+    ) {
+    }
+
     public ServiceImpactService.PrefetchedServiceImpactEvidence prefetchServiceImpact(UUID tenantId, Instant now) {
         return serviceImpactService.prefetchImpactEvidence(tenantId, now);
+    }
+
+    /**
+     * Pre-fetches collector assessments, ClickHouse telemetry snapshots, and external change facts
+     * strictly outside any PostgreSQL transaction or {@code FOR UPDATE} lock (OI-CUM-02).
+     */
+    public ManualRcaPrefetch prefetchManualIncidentRca(UUID tenantId, UUID incidentId) {
+        tenants.requireExists(tenantId);
+        Incident incident = incidentRepo.findByTenantAndId(tenantId, incidentId)
+                .orElseThrow(() -> new DomainException("INCIDENT_NOT_FOUND", "Incident not found"));
+        Instant now = Instant.now(clock);
+        List<AlertCurrent> linkedAlerts = loadLinkedAlerts(tenantId, incidentId);
+        Set<UUID> entitySet = new HashSet<>();
+        for (AlertCurrent a : linkedAlerts) {
+            entitySet.add(a.entityId());
+        }
+        List<UUID> entityIds = List.copyOf(entitySet);
+        Map<UUID, CollectorHealthAssessment> incidentCollectors = (entityIds.isEmpty() || collectorPort == null)
+                ? Map.of()
+                : collectorPort.assessEntities(tenantId, entityIds, now);
+        ServiceImpactService.ScopedPrefetchResult scopedImpact = serviceImpactService.prefetchImpactEvidenceForEntities(
+                tenantId, entitySet, now);
+        if (!scopedImpact.telemetryStoreAvailable()) {
+            throw new DomainException("ALERT_STORE_UNAVAILABLE", "Telemetry store unavailable for manual RCA evaluation");
+        }
+        List<ExternalChangeFact> relevantChanges = queryRelevantChanges(tenantId, incident, linkedAlerts, entitySet, now);
+        return new ManualRcaPrefetch(
+                incidentId,
+                now,
+                Set.copyOf(entitySet),
+                incidentCollectors == null ? Map.of() : Map.copyOf(incidentCollectors),
+                scopedImpact,
+                relevantChanges);
+    }
+
+    /**
+     * Pre-fetches external evidence for {@code POST /rca/{rcaId}:rerun} outside any DB transaction/lock.
+     */
+    public ManualRcaPrefetch prefetchManualRcaByRcaId(UUID tenantId, UUID rcaId) {
+        tenants.requireExists(tenantId);
+        RcaInvestigation inv = rcaRepo.findByTenantAndId(tenantId, rcaId)
+                .orElseThrow(() -> new DomainException("RCA_NOT_FOUND", "RCA investigation not found"));
+        return prefetchManualIncidentRca(tenantId, inv.incidentId());
+    }
+
+    /**
+     * Executes locked RCA evaluation using pre-fetched external telemetry after revalidating
+     * tenant, incident row lock, linked entities, and service memberships inside the transaction.
+     */
+    @Transactional("transactionManager")
+    public RcaRevision evaluateManualRcaWithPrefetched(
+            UUID tenantId,
+            UUID incidentId,
+            String actorId,
+            ManualRcaPrefetch prefetched
+    ) {
+        tenants.requireExists(tenantId);
+        if (prefetched == null || !incidentId.equals(prefetched.incidentId())) {
+            throw new DomainException("VALIDATION_FAILED", "Pre-fetched RCA evidence does not match target incident");
+        }
+        Incident incident = incidentRepo.findByTenantAndIdForUpdate(tenantId, incidentId)
+                .orElseThrow(() -> new DomainException("INCIDENT_NOT_FOUND", "Incident not found"));
+        List<AlertCurrent> linkedAlerts = loadLinkedAlerts(tenantId, incidentId);
+        Set<UUID> currentEntitySet = new HashSet<>();
+        for (AlertCurrent a : linkedAlerts) {
+            currentEntitySet.add(a.entityId());
+        }
+        if (!currentEntitySet.equals(prefetched.linkedEntityIds())) {
+            throw new DomainException(
+                    "RESOURCE_CONFLICT",
+                    "Incident linked entities changed after telemetry prefetch; retry RCA evaluation");
+        }
+        revalidateServiceScope(tenantId, currentEntitySet, prefetched.scopedImpact());
+        return evaluateIncidentRcaCore(
+                tenantId,
+                incidentId,
+                incident,
+                linkedAlerts,
+                currentEntitySet,
+                prefetched.evaluatedAt(),
+                prefetched.incidentCollectors(),
+                prefetched.scopedImpact().evidence(),
+                prefetched.relevantChanges());
     }
 
     @Transactional("transactionManager")
@@ -139,21 +233,108 @@ public class RcaEngineService {
         Instant now = Instant.now(clock);
         Incident incident = incidentRepo.findByTenantAndIdForUpdate(tenantId, incidentId)
                 .orElseThrow(() -> new DomainException("INCIDENT_NOT_FOUND", "Incident not found"));
-
-        List<UUID> alertIds = incidentRepo.listLinkedAlertIds(tenantId, incidentId);
-        List<AlertCurrent> linkedAlerts = new ArrayList<>();
+        List<AlertCurrent> linkedAlerts = loadLinkedAlerts(tenantId, incidentId);
         Set<UUID> entitySet = new HashSet<>();
-        for (UUID aid : alertIds) {
-            alertRepo.findByTenantAndId(tenantId, aid).ifPresent(a -> {
-                linkedAlerts.add(a);
-                entitySet.add(a.entityId());
-            });
+        for (AlertCurrent a : linkedAlerts) {
+            entitySet.add(a.entityId());
         }
-
         List<UUID> entityIds = List.copyOf(entitySet);
         Map<UUID, CollectorHealthAssessment> collectorMap = entityIds.isEmpty()
                 ? Map.of()
                 : collectorPort.assessEntities(tenantId, entityIds, now);
+        List<ExternalChangeFact> relevantChanges = queryRelevantChanges(tenantId, incident, linkedAlerts, entitySet, now);
+        return evaluateIncidentRcaCore(
+                tenantId,
+                incidentId,
+                incident,
+                linkedAlerts,
+                entitySet,
+                now,
+                collectorMap,
+                prefetchedImpact,
+                relevantChanges);
+    }
+
+    private List<AlertCurrent> loadLinkedAlerts(UUID tenantId, UUID incidentId) {
+        List<UUID> alertIds = incidentRepo.listLinkedAlertIds(tenantId, incidentId);
+        List<AlertCurrent> linkedAlerts = new ArrayList<>();
+        for (UUID aid : alertIds) {
+            alertRepo.findByTenantAndId(tenantId, aid).ifPresent(linkedAlerts::add);
+        }
+        return linkedAlerts;
+    }
+
+    private List<ExternalChangeFact> queryRelevantChanges(
+            UUID tenantId,
+            Incident incident,
+            List<AlertCurrent> linkedAlerts,
+            Set<UUID> entitySet,
+            Instant now
+    ) {
+        if (changePort == null || entitySet.isEmpty()) {
+            return List.of();
+        }
+        Instant earliestAlertAt = linkedAlerts.stream()
+                .map(AlertCurrent::firstFiredAt)
+                .filter(t -> t != null)
+                .min(Comparator.naturalOrder())
+                .orElse(incident.openedAt());
+        List<ExternalChangeFact> queried = changePort.findRelevantChanges(
+                tenantId, entitySet, earliestAlertAt.minus(CHANGE_LOOKBACK), now, 25);
+        return queried == null ? List.of() : queried;
+    }
+
+    private void revalidateServiceScope(
+            UUID tenantId,
+            Set<UUID> currentEntitySet,
+            ServiceImpactService.ScopedPrefetchResult prefetchedScope
+    ) {
+        if (currentEntitySet.isEmpty()) {
+            if (!prefetchedScope.touchedServiceIds().isEmpty()) {
+                throw new DomainException(
+                        "RESOURCE_CONFLICT",
+                        "Service membership changed after telemetry prefetch; retry RCA evaluation");
+            }
+            return;
+        }
+        List<ServiceDefinition> services = topologyRepo.listServicesForEntitiesBounded(
+                tenantId, currentEntitySet, ServiceImpactService.MAX_IMPACTED_SERVICES + 1);
+        int svcLimit = services == null ? 0 : Math.min(ServiceImpactService.MAX_IMPACTED_SERVICES, services.size());
+        List<UUID> currentServiceIds = new ArrayList<>(svcLimit);
+        Map<UUID, Set<UUID>> currentMembersByService = new LinkedHashMap<>();
+        for (int i = 0; i < svcLimit; i++) {
+            ServiceDefinition svc = services.get(i);
+            currentServiceIds.add(svc.serviceId());
+            List<ServiceMember> rawMembers = topologyRepo.listServiceMembersBounded(
+                    tenantId, svc.serviceId(), ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1);
+            Set<UUID> members = new LinkedHashSet<>();
+            if (rawMembers != null) {
+                int memLimit = Math.min(ServiceImpactService.MAX_MEMBERS_PER_SERVICE, rawMembers.size());
+                for (int m = 0; m < memLimit; m++) {
+                    members.add(rawMembers.get(m).entityId());
+                }
+            }
+            currentMembersByService.put(svc.serviceId(), Set.copyOf(members));
+        }
+        if (!currentServiceIds.equals(prefetchedScope.touchedServiceIds())
+                || !currentMembersByService.equals(prefetchedScope.membersByService())) {
+            throw new DomainException(
+                    "RESOURCE_CONFLICT",
+                    "Service membership changed after telemetry prefetch; retry RCA evaluation");
+        }
+    }
+
+    private RcaRevision evaluateIncidentRcaCore(
+            UUID tenantId,
+            UUID incidentId,
+            Incident incident,
+            List<AlertCurrent> linkedAlerts,
+            Set<UUID> entitySet,
+            Instant now,
+            Map<UUID, CollectorHealthAssessment> collectorMap,
+            @Nullable ServiceImpactService.PrefetchedServiceImpactEvidence prefetchedImpact,
+            List<ExternalChangeFact> relevantChanges
+    ) {
         List<EntityDependencyEdge> allEdges = topologyRepo.listActiveEdges(tenantId);
         List<EntityDependencyEdge> freshEdges = new ArrayList<>();
         List<String> supportingRefs = new ArrayList<>();
@@ -196,20 +377,9 @@ public class RcaEngineService {
             }
         }
 
-        List<ExternalChangeFact> relevantChanges = List.of();
-        if (changePort != null && !entitySet.isEmpty()) {
-            Instant earliestAlertAt = linkedAlerts.stream()
-                    .map(AlertCurrent::firstFiredAt)
-                    .filter(t -> t != null)
-                    .min(Comparator.naturalOrder())
-                    .orElse(incident.openedAt());
-            List<ExternalChangeFact> queried = changePort.findRelevantChanges(
-                    tenantId, entitySet, earliestAlertAt.minus(CHANGE_LOOKBACK), now, 25);
-            if (queried != null && !queried.isEmpty()) {
-                relevantChanges = queried;
-                for (ExternalChangeFact ch : queried) {
-                    supportingRefs.add(ch.normalizedEvidenceRef());
-                }
+        if (relevantChanges != null && !relevantChanges.isEmpty()) {
+            for (ExternalChangeFact ch : relevantChanges) {
+                supportingRefs.add(ch.normalizedEvidenceRef());
             }
         }
 

@@ -320,12 +320,19 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         assertEquals("DRAFT", v2.stateAtCreation());
         assertEquals(1, policyRepo.findPolicy(tenantA, policy.policyId()).orElseThrow().currentVersionNo());
 
-        // 0. Verified healthy baseline (never UP while NO_DATA; UP + restorationVerified once clear telemetry evaluated)
+        // 0. Verified healthy baseline (never UP while NO_DATA or while active policy lacks eval_state row; UP + restorationVerified once all applicable active policies evaluated clear)
         assertFalse("UP".equals(healthQueries.summary(tenantA, null, null, null, null, null).semanticState()));
         SIMULATED_CPU.set(Map.of(router.entityId(), 22.0, sw.entityId(), 20.0));
         SIMULATED_COLLECTOR.set(Map.of(
                 router.entityId(), CollectorHealthAssessment.HEALTHY,
                 sw.entityId(), CollectorHealthAssessment.HEALTHY));
+        // OI-CUM-01: Active SITE policy exists with healthy collector + GOOD CPU metric, but NO eval_state row yet -> UNKNOWN / MONITORING_DEGRADED
+        assertEquals("UNKNOWN", healthQueries.summary(tenantA, siteA.siteId().toString(), null, null, null, null).semanticState());
+        Map<String, Object> unevalSvc = serviceImpactService.assessImpactedServices(
+                tenantA, java.util.Set.of(router.entityId(), sw.entityId())).get(0);
+        assertEquals("MONITORING_DEGRADED", unevalSvc.get("semanticState"));
+        assertEquals(Boolean.FALSE, unevalSvc.get("restorationVerified"));
+
         reqNewTx.execute(s -> alertGeneration.evaluatePolicy(
                 tenantA, policy.policyId(), Instant.now(), null, null, null, "baseline-eval"));
         assertEquals("UP", healthQueries.summary(tenantA, siteA.siteId().toString(), null, null, null, null).semanticState());
@@ -587,6 +594,96 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         assertEquals("normal-after", jdbc.queryForObject(
                 "SELECT name FROM platform.tenant WHERE tenant_id = ?", String.class, tenant));
         assertNull(pipelineRepo.findByTenant(tenant).orElseThrow().leaseOwner());
+    }
+
+    @Test
+    void oiCum01MissingApplicablePolicyEvaluationsBlockUpAndRestorationAcrossRealPostgresSelectors() {
+        UUID tenantCum = UUID.randomUUID();
+        pg.tx().executeWithoutResult(tx -> jdbc.update("""
+                INSERT INTO platform.tenant (tenant_id, name, mode, status, timezone, created_at, updated_at)
+                VALUES (?, 'pg-oi-cum01', 'SINGLE', 'ACTIVE', 'UTC', NOW(), NOW())
+                """, tenantCum));
+
+        Site siteMain = reqNewTx.execute(s -> sites.create(tenantCum, null, "cum-dc", null, "UTC"));
+        Entity member = reqNewTx.execute(s -> entities.create(tenantCum, "router", "cum-rtr-01", null, null,
+                LifecycleState.ACTIVE, siteMain.siteId(), null, null, null, null, "pg-test", List.of()));
+        Entity bystander = reqNewTx.execute(s -> entities.create(tenantCum, "server", "cum-other-01", null, null,
+                LifecycleState.ACTIVE, siteMain.siteId(), null, null, null, null, "pg-test", List.of()));
+
+        UUID svcId = UUID.randomUUID();
+        topologyRepo.insertService(new ServiceDefinition(
+                svcId, tenantCum, "Cum01 Service", "CRITICAL", 1, 1L, Instant.now(), Instant.now()));
+        topologyRepo.addServiceMember(new ServiceMember(svcId, tenantCum, member.entityId(), "PRIMARY", 1, Instant.now()));
+
+        SIMULATED_CPU.set(Map.of(member.entityId(), 19.0, bystander.entityId(), 21.0));
+        SIMULATED_COLLECTOR.set(Map.of(
+                member.entityId(), CollectorHealthAssessment.HEALTHY,
+                bystander.entityId(), CollectorHealthAssessment.HEALTHY));
+
+        AlertPolicyDefinitionV1 siteDef = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("SITE", siteMain.siteId(), "cpu.utilization", null, false),
+                "CPU",
+                ThresholdExprV1.staticExpr("cum-site", "cpu.utilization",
+                        ComparisonV1.simple("GT", 90.0, "%"),
+                        ComparisonV1.simple("LE", 75.0, "%")),
+                null,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
+                new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300),
+                "contract-cpu-v1",
+                Map.of());
+        UUID sitePolicyId = reqNewTx.execute(s -> policyService.create(tenantCum, "cum-site", "CPU", Map.of(), siteDef, "alice"))
+                .policy().policyId();
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantCum, sitePolicyId, 1, "BACKTEST", "bt-1", 1L, "alice"));
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantCum, sitePolicyId, 1, "SHADOW", "sh-1", 2L, "alice"));
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantCum, sitePolicyId, 1, "ACTIVE", null, 3L, "alice"));
+
+        // 1. Active SITE policy with NO eval row -> UNKNOWN / MONITORING_DEGRADED / restorationVerified=false
+        assertEquals("UNKNOWN", healthQueries.summary(tenantCum, null, null, svcId.toString(), null, null).semanticState());
+        Map<String, Object> step1Svc = serviceImpactService.assessImpactedServices(tenantCum, java.util.Set.of(member.entityId())).get(0);
+        assertEquals("MONITORING_DEGRADED", step1Svc.get("semanticState"));
+        assertEquals(Boolean.FALSE, step1Svc.get("restorationVerified"));
+
+        // 2. Evaluate SITE policy (FALSE), then activate second SERVICE policy without eval row -> still UNKNOWN / MONITORING_DEGRADED
+        reqNewTx.execute(s -> alertGeneration.evaluatePolicy(tenantCum, sitePolicyId, Instant.now(), null, null, null, "eval-1"));
+        AlertPolicyDefinitionV1 svcDef = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("SERVICE", svcId, "cpu.utilization", null, false),
+                "CPU",
+                ThresholdExprV1.staticExpr("cum-svc", "cpu.utilization",
+                        ComparisonV1.simple("GT", 88.0, "%"),
+                        ComparisonV1.simple("LE", 70.0, "%")),
+                null,
+                siteDef.severityMapping(), siteDef.evaluationCadence(), siteDef.evidenceContractRef(), Map.of());
+        UUID svcPolicyId = reqNewTx.execute(s -> policyService.create(tenantCum, "cum-svc", "CPU", Map.of(), svcDef, "alice"))
+                .policy().policyId();
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantCum, svcPolicyId, 1, "BACKTEST", "bt-2", 1L, "alice"));
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantCum, svcPolicyId, 1, "SHADOW", "sh-2", 2L, "alice"));
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantCum, svcPolicyId, 1, "ACTIVE", null, 3L, "alice"));
+
+        assertEquals("UNKNOWN", healthQueries.summary(tenantCum, null, null, svcId.toString(), null, null).semanticState());
+        Map<String, Object> step2Svc = serviceImpactService.assessImpactedServices(tenantCum, java.util.Set.of(member.entityId())).get(0);
+        assertEquals("MONITORING_DEGRADED", step2Svc.get("semanticState"));
+        assertEquals(Boolean.FALSE, step2Svc.get("restorationVerified"));
+
+        // 3. Evaluate second policy AND leave an unrelated ENTITY policy on bystander unevaluated -> member/service is UP & HEALTHY
+        reqNewTx.execute(s -> alertGeneration.evaluatePolicy(tenantCum, svcPolicyId, Instant.now(), null, null, null, "eval-2"));
+        AlertPolicyDefinitionV1 unrelatedDef = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("ENTITY", bystander.entityId(), "cpu.utilization", null, false),
+                "CPU",
+                siteDef.rootCondition(), null,
+                siteDef.severityMapping(), siteDef.evaluationCadence(), siteDef.evidenceContractRef(), Map.of());
+        UUID unrelatedPolicyId = reqNewTx.execute(s -> policyService.create(tenantCum, "cum-bystander", "CPU", Map.of(), unrelatedDef, "alice"))
+                .policy().policyId();
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantCum, unrelatedPolicyId, 1, "BACKTEST", "bt-3", 1L, "alice"));
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantCum, unrelatedPolicyId, 1, "SHADOW", "sh-3", 2L, "alice"));
+        reqNewTx.executeWithoutResult(s -> policyService.advanceLifecycle(tenantCum, unrelatedPolicyId, 1, "ACTIVE", null, 3L, "alice"));
+
+        assertEquals("UP", healthQueries.summary(tenantCum, null, null, svcId.toString(), null, null).semanticState());
+        Map<String, Object> step3Svc = serviceImpactService.assessImpactedServices(tenantCum, java.util.Set.of(member.entityId())).get(0);
+        assertEquals("HEALTHY", step3Svc.get("redundancyStatus"));
+        assertEquals(Boolean.TRUE, step3Svc.get("restorationVerified"));
     }
 
 }
