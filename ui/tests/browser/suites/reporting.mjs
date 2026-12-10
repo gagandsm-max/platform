@@ -374,6 +374,42 @@ export default ({ assert, open, waitFor, evaluate, text, clickText, fill, pressK
       await shot('reporting-15-pipeline-partial');
     }],
 
+    ['[reporting] value summary shows sample and eligible cohort counts beside means', async () => {
+      await openReports();
+      await waitWorkflow();
+      await clickText('[role=tab]', 'Pipeline status');
+      await waitFor('document.querySelector("[data-testid=oi-value-alert-mtta]")', 'value MTTA');
+      const mtta = await evaluate('document.querySelector("[data-testid=oi-value-alert-mtta]").innerText');
+      assert.match(mtta, /3 samples \/ 10 eligible/);
+      assert.match(mtta, /partial cohort/i);
+      assert.match(await evaluate('document.querySelector("[data-testid=oi-value-summary]").innerText'), /fixture-cohort-v1|PARTIAL/i);
+      assert.doesNotMatch(await evaluate('document.querySelector("[data-testid=oi-value-summary]").innerText'), /saved \$|causal %/i);
+      await shot('reporting-16-value-partial-cohort');
+    }],
+
+    ['[reporting] value summary marks insufficient cohort when sample count is zero', async () => {
+      await openReports('oivalueempty');
+      await waitWorkflow();
+      await clickText('[role=tab]', 'Pipeline status');
+      await waitFor('document.querySelector("[data-testid=oi-value-alert-mtta]")', 'empty cohort MTTA');
+      const mtta = await evaluate('document.querySelector("[data-testid=oi-value-alert-mtta]").innerText');
+      assert.match(mtta, /Not evaluated/);
+      assert.match(mtta, /0 samples \/ 10 eligible/);
+      assert.match(mtta, /insufficient cohort/i);
+      await shot('reporting-17-value-empty-cohort');
+    }],
+
+    ['[reporting] value summary marks one-sample partial cohort explicitly', async () => {
+      await openReports('oivalueone');
+      await waitWorkflow();
+      await clickText('[role=tab]', 'Pipeline status');
+      await waitFor('document.querySelector("[data-testid=oi-value-alert-mtta]")', 'one-sample MTTA');
+      const mtta = await evaluate('document.querySelector("[data-testid=oi-value-alert-mtta]").innerText');
+      assert.match(mtta, /1 sample \/ 10 eligible/);
+      assert.match(mtta, /partial cohort/i);
+      await shot('reporting-18-value-one-sample');
+    }],
+
     ['[reporting] revoke stored artifact then download reports expired and saves nothing', async () => {
       await openReports();
       await waitWorkflow();

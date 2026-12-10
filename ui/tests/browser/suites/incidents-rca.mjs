@@ -271,6 +271,40 @@ export default (h) => {
       await waitFor('document.body.innerText.includes("Customer reports slow checkout (fixture)")', 'list refreshed');
     }],
 
+    ['[incidents-rca] Flight Recorder Evidence tab shows PARTIAL window without inventing packet completeness', async () => {
+      await openDetail(I[0]);
+      await tab('Evidence');
+      await waitFor('document.querySelector("[data-testid=flight-recorder-panel]")', 'flight recorder panel');
+      assert.match(await evaluate('document.querySelector("[data-testid=flight-recorder-state]").innerText'), /PARTIAL/);
+      assert.match(await evaluate('document.querySelector("[data-testid=flight-recorder-missing]").innerText'), /PACKET_EVIDENCE/);
+      assert.equal(await evaluate('document.querySelector("[data-testid=flight-recorder-pinned]")'), null);
+      await shot('ir14-flight-recorder-partial');
+    }],
+
+    ['[incidents-rca] Flight Recorder pin commit-then-lost-response stays unconfirmed and reconciles pinned readback', async () => {
+      await openDetail(I[0], { mode: 'ifr-pin-lost' });
+      await tab('Evidence');
+      await waitFor('document.querySelector("[data-testid=flight-recorder-panel]")', 'flight recorder panel');
+      assert.equal(await evaluate('document.querySelector("[data-testid=flight-recorder-pinned]")'), null);
+      await evaluate(`(() => {
+        const b = Array.from(document.querySelectorAll("[data-testid=flight-recorder-panel] button")).find((el) => /Pin evidence window/i.test(el.textContent));
+        if (!b) throw new Error('pin button missing');
+        b.click();
+        return true;
+      })()`);
+      await waitFor('document.body.innerText.includes("Pin outcome is unconfirmed")', 'unconfirmed pin outcome');
+      await waitFor('document.querySelector("[data-testid=flight-recorder-pinned]")', 'pinned readback after refresh');
+      const panel = await evaluate('document.querySelector("[data-testid=flight-recorder-panel]")?.innerText ?? ""');
+      assert.match(panel, /Pin outcome is unconfirmed/);
+      assert.match(panel, /Refresh pinned windows before retrying/i);
+      assert.doesNotMatch(panel, /Nothing was saved/);
+      assert.match(await evaluate('document.querySelector("[data-testid=flight-recorder-pinned]").innerText'), /FLIGHT_RECORDER_PINNED/);
+      assert.equal(await store('flightRecorderPins'), 1);
+      assert.equal(await store('flightRecorderPinLost'), 1);
+      // Second pin without waiting would create another durable window — fixture proves one lost response already committed once.
+      await shot('ir15-flight-recorder-pin-lost');
+    }],
+
     ['[incidents-rca] incident screens reflow at 320 CSS px with tables in named scroll regions', async () => {
       await send('Emulation.setDeviceMetricsOverride', { width: 320, height: 800, deviceScaleFactor: 1, mobile: false });
       try {

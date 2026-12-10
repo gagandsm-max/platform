@@ -30,6 +30,34 @@
     roleCapabilities: ['DISCOVERY', 'FLOW', 'GNMI', 'ICMP', 'NETCONF', 'REST', 'SNMP', 'SNMP_TRAP', 'SSH', 'SYSLOG'],
     executionCapabilityVerified: false,
   }];
+  // Control-plane Agent inventory only (c732 AgentInventoryRecord). No OS/health fabrication.
+  // Opaque ID 'branch/@ node' exercises exact ?agentId= detail (not path-safe).
+  const agentRow = (id, name, status = 'ACTIVE') => ({
+    agentId: id,
+    tenantId: T,
+    siteId: SITE,
+    controlStatus: status,
+    entityId: E[2],
+    bindingState: 'BOUND',
+    systemName: name,
+    firstEnrolledAt: now,
+    lastHeartbeatAt: now,
+    sensorId: 'fixture-sensor-1',
+    assignmentGeneration: 3,
+    assignmentStatus: 'ACTIVE',
+  });
+  const agents = [
+    agentRow('fixture-agent-1', 'linux-app-01 (fixture)'),
+    agentRow('branch/@ node', 'branch node (fixture)'),
+    ...((mode === 'agents-many' || mode === 'agents-shrink')
+      ? Array.from({ length: 50 }, (_, i) => agentRow(`fixture-agent-${String(i + 2).padStart(2, '0')}`, `host-${i + 2} (fixture)`))
+      : []),
+  ];
+  // agents-shrink: browser can drop inventory after page-2 so empty later-page recovery is exercised.
+  calls.agentsShrinkTo = (keep) => {
+    const n = Math.max(0, Number(keep) || 0);
+    agents.splice(n);
+  };
   const candidates = [
     { candidateId: '018f0e0a-0000-7000-8000-0000000000b1', discoveredName: 'edge-sw-9 (fixture)', lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'NONE', revision: 1 },
     { candidateId: '018f0e0a-0000-7000-8000-0000000000b2', discoveredName: 'branch-fw-2 (fixture)', lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'HOSTNAME_COLLISION', revision: 3 },
@@ -210,6 +238,29 @@
     if (sensorMatch) {
       if (mode === 'sensors-deny') return json({ code: 'SCOPE_NOT_AUTHORIZED' }, 403);
       return json(sensorMatch);
+    }
+    if (p === `${TR}/agents`) {
+      if (mode === 'agents-deny') return json({ code: 'SCOPE_NOT_AUTHORIZED' }, 403);
+      const filterId = url.searchParams.get('agentId');
+      if (filterId) {
+        const matches = agents.filter((a) => a.agentId === filterId);
+        const pg = Number(url.searchParams.get('page')) || 1;
+        const limit = Number(url.searchParams.get('limit')) || 50;
+        return json({ items: pg === 1 ? matches : [], page: pg, limit, total: matches.length, hasMore: false });
+      }
+      return page(agents, url);
+    }
+    // Path-safe detail only; opaque IDs must use ?agentId= on the list route above.
+    if (p.startsWith(`${TR}/agents/`) && method === 'GET') {
+      if (mode === 'agents-deny') return json({ code: 'SCOPE_NOT_AUTHORIZED' }, 403);
+      const id = decodeURIComponent(p.slice(`${TR}/agents/`.length));
+      if (!id || id.includes('/')) return null;
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(id)) {
+        return json({ code: 'VALIDATION_FAILED', message: 'Invalid Agent identity' }, 400);
+      }
+      const agentMatch = agents.find((a) => a.agentId === id);
+      if (!agentMatch) return json({ code: 'RESOURCE_NOT_FOUND' }, 404);
+      return json(agentMatch);
     }
     const candidate = candidates.find((c) => p === `${TR}/onboarding/candidates/${c.candidateId}`);
     if (candidate) return new Response(JSON.stringify(candidate), { status: 200, headers: { 'content-type': 'application/json', etag: `"${candidate.revision}"` } });

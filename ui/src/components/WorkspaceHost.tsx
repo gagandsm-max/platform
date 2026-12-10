@@ -36,6 +36,7 @@ import { buildPendingBackendWorkspaceVm } from '../platform/pending-backend-work
 import { PendingBackendWorkspacePanel } from './workspace/PendingBackendWorkspacePanel';
 import { UsageLicensingWorkspace } from './licensing/UsageLicensingWorkspace';
 import { SensorEstateWorkspace } from './sensors/SensorEstateWorkspace';
+import { AgentEstateWorkspace } from './agents/AgentEstateWorkspace';
 
 interface WorkspaceHostProps {
   workspace: WorkspaceDefinition;
@@ -218,7 +219,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
         ? (maintenanceAvailability === 'loading' ? 'loading' : maintenanceAvailability === 'live' ? 'normal' : 'source-unavailable')
         : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
   const availability = workspaceAvailability({
-    liveSurface: isHealthOverview || isAlertConsole || isMaintenance || isIncidentsRca || workspace.id === 'ui-010' || isPolicyTab || workspace.id === 'ui-094' || workspace.id === 'ui-073' || Boolean(pendingBackendVm),
+    liveSurface: isHealthOverview || isAlertConsole || isMaintenance || isIncidentsRca || workspace.id === 'ui-010' || isPolicyTab || workspace.id === 'ui-094' || workspace.id === 'ui-073' || workspace.id === 'ui-077' || Boolean(pendingBackendVm),
     capabilityPending,
     evidenceClass: monitoringSession?.evidenceClass ?? null,
     displayedEvidenceClass: isHealthOverview ? (healthBinding?.evidenceClass ?? null) : undefined,
@@ -427,6 +428,8 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
           <UsageLicensingWorkspace session={monitoringSession} activeTab={activeTabLabel} />
         ) : workspace.id === 'ui-073' && monitoringSession ? (
           <SensorEstateWorkspace session={monitoringSession} activeTab={activeTabLabel} />
+        ) : workspace.id === 'ui-077' && monitoringSession ? (
+          <AgentEstateWorkspace session={monitoringSession} activeTab={activeTabLabel} />
         ) : pendingBackendVm ? (
           <PendingBackendWorkspacePanel model={pendingBackendVm} />
         ) : (

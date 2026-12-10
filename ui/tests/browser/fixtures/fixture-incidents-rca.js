@@ -2,7 +2,8 @@
 // Incident lifecycle, RCA, topology and service-impact routes shaped like Core at ag-oi/02bc1bd5
 // (IncidentAndRcaController, TopologyDependencyController, ApiExceptionHandler).
 // Modes: incidents-404 (routes concealed), stale (every write 409 STALE_VERSION after another
-// change), recovery (resolve without override 409 RECOVERY_NOT_QUALIFIED), reopen-expired.
+// change), recovery (resolve without override 409 RECOVERY_NOT_QUALIFIED), reopen-expired,
+// ifr-pin-lost (POST flight-recorder:pin commits durable FLIGHT_RECORDER_PINNED then loses response).
 (function () {
   const I = ['018f0e0a-0000-7000-8000-00000000a001', '018f0e0a-0000-7000-8000-00000000a002', '018f0e0a-0000-7000-8000-00000000a003', '018f0e0a-0000-7000-8000-00000000a004'];
   const RCA = '018f0e0a-0000-7000-8000-00000000b001';
@@ -10,11 +11,15 @@
   const SERVICE = '018f0e0a-0000-7000-8000-00000000d001';
   const SERVICE_2 = '018f0e0a-0000-7000-8000-00000000d002';
   const ALERT = (n) => '018f0e0a-0000-7000-8000-0000000000c' + n;
-  const store = (globalThis.__incidentFixture = { actions: [], creates: [], feedback: [], evaluations: 0, reruns: 0, correlations: 0, unknownFields: [] });
+  const store = (globalThis.__incidentFixture = {
+    actions: [], creates: [], feedback: [], evaluations: 0, reruns: 0, correlations: 0, unknownFields: [],
+    flightRecorderPins: 0, flightRecorderPinLost: 0,
+  });
   let state = null;
   let seqNo = 100;
   let idNo = 0;
   const newId = (prefix) => `018f0e0a-0000-7000-8000-${prefix}${String(++idNo).padStart(12 - prefix.length, '0')}`;
+  const WINDOW = '018f0e0a-0000-7000-8000-00000000e001';
 
   const FIELDS = {
     acknowledge: ['expectedVersion', 'reason'],
@@ -134,6 +139,89 @@
       list.push({ eventId: newId('0000ee'), tenantId: T, incidentId: inc.incidentId, seq: list.length + 1, type, actor: 'fixture-user', reason: null, detail: {}, occurredAt: now, ...o });
       seqNo += 1;
     };
+
+    const flightRecorder = /^\/api\/v1\/tenants\/[^/]+\/incidents\/([0-9a-f-]{36})\/flight-recorder(:pin)?$/.exec(p);
+    if (flightRecorder) {
+      const inc = find(flightRecorder[1]);
+      if (!inc) return err(json, 'INCIDENT_NOT_FOUND', 404);
+      const bundleOf = (triggerType, requestedBy) => ({
+        evidenceWindowId: WINDOW,
+        tenantId: T,
+        incidentId: inc.incidentId,
+        triggerType,
+        requestedBy,
+        windowStart: '2026-12-10T05:00:00Z',
+        windowEnd: '2026-12-10T05:15:00Z',
+        state: 'PARTIAL',
+        completenessScore: 40,
+        missingSources: ['PACKET_EVIDENCE'],
+        timeline: [{
+          occurredAt: '2026-12-10T05:01:00Z',
+          stream: 'ALERT',
+          sourceRef: 'alert:1',
+          summary: 'Alert opened (fixture)',
+          provenance: 'CORE',
+          quality: 'OBSERVED',
+        }],
+        capturedAt: now,
+      });
+      const pinnedEvents = () => (S.events[inc.incidentId] || [])
+        .filter((ev) => ev.type === 'FLIGHT_RECORDER_PINNED')
+        .map((ev) => {
+          const detail = { ...(ev.detail || {}) };
+          delete detail.snapshot;
+          return { ...ev, detail };
+        });
+      if (flightRecorder[2] === ':pin' && method === 'POST') {
+        store.flightRecorderPins += 1;
+        const eventId = newId('0000fe');
+        const list = (S.events[inc.incidentId] ||= []);
+        const pinned = {
+          eventId,
+          tenantId: T,
+          incidentId: inc.incidentId,
+          seq: list.length + 1,
+          type: 'FLIGHT_RECORDER_PINNED',
+          actor: 'fixture-user',
+          reason: `Pinned flight recorder window ${WINDOW}`,
+          detail: {
+            evidenceWindowId: WINDOW,
+            manifestHash: 'a'.repeat(64),
+            snapshotBytes: 128,
+            state: 'PARTIAL',
+            completenessScore: 40,
+            missingSources: ['PACKET_EVIDENCE'],
+            windowStart: '2026-12-10T05:00:00Z',
+            windowEnd: '2026-12-10T05:15:00Z',
+            timelineCount: 1,
+            telemetryEntityCount: 0,
+          },
+          occurredAt: now,
+        };
+        list.push(pinned);
+        // Commit-then-lost-response: durable pin exists; browser never receives 201 (matches Core txn-before-response risk).
+        if (mode === 'ifr-pin-lost') {
+          store.flightRecorderPinLost += 1;
+          throw new Error('fixture IFR pin response lost after durable commit');
+        }
+        return json({
+          evidenceWindowId: WINDOW,
+          eventId,
+          manifestHash: 'a'.repeat(64),
+          state: 'PARTIAL',
+          completenessScore: 40,
+          missingSources: ['PACKET_EVIDENCE'],
+          bundle: bundleOf('PINNED', 'fixture-user'),
+        }, 201);
+      }
+      if (!flightRecorder[2] && method === 'GET') {
+        return json({
+          bundle: bundleOf('ON_DEMAND', 'fixture-user'),
+          pinnedManifests: pinnedEvents(),
+        });
+      }
+      return err(json, 'RESOURCE_NOT_FOUND', 404);
+    }
 
     if (p === `${TR}/incidents` && method === 'GET') {
       const st = url.searchParams.get('state');

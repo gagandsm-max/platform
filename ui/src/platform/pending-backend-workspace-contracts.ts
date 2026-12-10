@@ -86,6 +86,7 @@ const NCM_OVERVIEW: PendingBackendWorkspaceContract = {
   gaps: [
     'Compliance summary needs a certified Core list/read API for findings before that tab can show data.',
     'Templates, Approvals and Reports tabs wait on configuration-job and compliance persistence on Core.',
+    'Scheduled backup, golden-configuration declaration/drift, governed manual operation cancel/recovery and protected config-evidence query surfaces await Core + allowlist — do not invent paths.',
     'All listed routes need Core implementation plus browser route allowlisting before the UI may call them.',
   ],
 };
@@ -119,6 +120,7 @@ const CAPACITY_PLANNING: PendingBackendWorkspaceContract = {
   ],
   gaps: [
     'Capacity forecast, utilization and growth queries have no frozen browser HTTP contract yet; the UI will not invent capacity query paths.',
+    'Measured MWU, Sensor/Core utilization, storage forecasts with uncertainty, retention simulation and governed 80% storage-protection status reads are not frozen for browser allowlist.',
     'Current, Growth and Forecast tabs stay empty of fabricated utilization curves, saturation tables or risk scores.',
     'When capacity query routes ship, they require Core implementation plus browser route allowlisting.',
   ],
@@ -170,9 +172,10 @@ const SLA_WORKSPACE: PendingBackendWorkspaceContract = {
     },
   ],
   gaps: [
-    'Service-assurance dashboard reads (policy, period ledger, raw versus adjusted availability, error budget, evidence drill-down) await certified HTTP contracts before Live binding.',
+    'Service-assurance dashboard reads (policy authoring/versioning, calendars, SLA/OLA/provider SLA, period ledger, raw versus adjusted availability, SLO/error budget, evidence drill-down) await certified HTTP contracts before Live binding.',
     'No SLA posture charts, violation heatmaps or synthetic availability percentages are rendered until those read APIs exist and are browser-allowlisted.',
     'Simulation and backtest endpoints must remain read-only and cannot activate policy or modify finalized periods.',
+    'Finalized-period integrity, disputes and audited restatement require Core contracts; UI must not invent restatement or silent period rewrite paths.',
   ],
 };
 
