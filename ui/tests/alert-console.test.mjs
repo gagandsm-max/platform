@@ -5,6 +5,8 @@ import { alertListPath, probeAlertQueryReadiness } from '../.test-dist/platform/
 import {
   buildAlertConsoleVm,
   alertConsoleEmptyRowsMessage,
+  alertConsoleFiltersForTab,
+  alertConsoleTabPinsLifecycle,
   alertConsoleVisibleQualitySummary,
   ALERT_CONSOLE_UNSUPPORTED,
 } from '../.test-dist/platform/alert-console-vm.js';
@@ -29,6 +31,22 @@ test('UI-055 registry remains INTEGRATED as binding-only without implying Normal
   assert.equal(unbound.storeAvailable, false);
   assert.equal(unbound.authoritativeEmpty, false);
   assert.equal(unbound.rows.length, 0);
+});
+
+test('workspace tabs map onto exact OP-ALERT-LIST state/overlay filters', () => {
+  assert.deepEqual(alertConsoleFiltersForTab('All'), { state: '', overlay: '' });
+  assert.deepEqual(alertConsoleFiltersForTab('Unacknowledged'), { state: 'NEW', overlay: '' });
+  assert.deepEqual(alertConsoleFiltersForTab('Assigned'), { state: 'ASSIGNED', overlay: '' });
+  assert.deepEqual(alertConsoleFiltersForTab('Suppressed'), { state: '', overlay: 'SUPPRESSED_DEPENDENCY' });
+  assert.deepEqual(alertConsoleFiltersForTab('Maintenance'), { state: '', overlay: 'SUPPRESSED_MAINTENANCE' });
+});
+
+test('constrained Alert Console tabs pin lifecycle so Clear severity cannot widen to All (FE53-R1)', () => {
+  assert.equal(alertConsoleTabPinsLifecycle('All'), false);
+  assert.equal(alertConsoleTabPinsLifecycle('Unacknowledged'), true);
+  assert.equal(alertConsoleTabPinsLifecycle('Assigned'), true);
+  assert.equal(alertConsoleTabPinsLifecycle('Suppressed'), true);
+  assert.equal(alertConsoleTabPinsLifecycle('Maintenance'), true);
 });
 
 test('alert list path encodes lifecycle severity pagination filters', () => {

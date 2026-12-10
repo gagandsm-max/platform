@@ -94,8 +94,12 @@ export const FlightRecorderPanel: React.FC<FlightRecorderPanelProps> = ({
   if (failure && !read) {
     return (
       <div data-testid="flight-recorder-error">
-        <p role="alert">Flight Recorder could not be read. {technicalSummary(failure)}</p>
-        <button type="button" onClick={() => setReloadKey((n) => n + 1)}>Try again</button>
+        <FeatureAvailabilityNotice
+          headingLevel={3}
+          status={availabilityFromRead('Incident Flight Recorder', failure)}
+        />
+        <p className="incident-rca__hint" role="note">{technicalSummary(failure)}</p>
+        <button type="button" className="button button--secondary" onClick={() => setReloadKey((n) => n + 1)}>Try again</button>
       </div>
     );
   }

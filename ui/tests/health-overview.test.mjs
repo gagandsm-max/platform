@@ -15,7 +15,10 @@ import {
   buildHealthOverviewStateCopy,
   buildInfrastructureHealthOverviewVm,
   buildNetworkHealthOverviewVm,
+  healthOverviewTabMode,
+  healthSpecializedTabUnavailableCopy,
   isDeviceDownFabrication,
+  isHealthOverviewEstateTab,
   resolveHealthOverviewHostDataState,
   resolveHealthOverviewProviderBinding,
   resolveUnboundHealthPresentation,
@@ -290,6 +293,38 @@ test('active tab metadata flows into the view-model', () => {
     infra.panels.every((panel) =>
       ['Not connected', 'Unknown', 'Source unavailable'].includes(panel.valueLabel)),
   );
+});
+
+test('estate Overview is the only OP-DAF-HLT-backed health tab; specialty tabs stay unavailable', () => {
+  assert.equal(isHealthOverviewEstateTab('Overview'), true);
+  assert.equal(isHealthOverviewEstateTab(''), true);
+  assert.equal(isHealthOverviewEstateTab('Devices'), false);
+  assert.equal(isHealthOverviewEstateTab('Servers'), false);
+  assert.equal(healthOverviewTabMode('Overview'), 'estate-overview');
+  assert.equal(healthOverviewTabMode('Interfaces'), 'specialized-unavailable');
+  const copy = healthSpecializedTabUnavailableCopy('Devices', 'Network');
+  assert.match(copy.title, /Devices view is not available/);
+  assert.match(copy.detail, /Overview tab only/);
+  assert.match(copy.detail, /not re-labelled as Devices/);
+  assert.doesNotMatch(copy.detail, /\b0 devices\b|healthy estate/i);
+});
+
+test('wired incident/maintenance/policy workspaces no longer lag as PENDING_BACKEND in the registry', () => {
+  for (const path of [
+    '/incident-console',
+    '/incident-detail',
+    '/rca-investigation-workspace',
+    '/false-alert-qualification',
+    '/maintenance-suppression',
+  ]) {
+    const workspace = findWorkspaceByPath(path);
+    assert.ok(workspace, path);
+    assert.equal(workspace.backendCapability, 'INTEGRATED', path);
+  }
+  // Business Service Health is INTEGRATED for topology/service-impact; Incidents/SLA/Changes stay tab-unavailable.
+  assert.equal(findWorkspaceByPath('/business-service-health')?.backendCapability, 'INTEGRATED');
+  // Network Device Detail must not claim inventory browse as a universal device page.
+  assert.equal(findWorkspaceByPath('/network-device-detail')?.backendCapability, 'PENDING_BACKEND');
 });
 
 test('supplied bound numeric panel values render accurately without fabricating unbound zeros', () => {

@@ -158,7 +158,7 @@ export async function loadAlertConsoleBinding(
         dataBound: false,
         presentationState: 'source-unavailable',
         evidenceLabel: `${evidenceLabel(session.evidenceClass)}. The alert service could not be reached.`,
-        filters: { state: filters.state, severity: filters.severity },
+        filters: { state: filters.state ?? '', severity: filters.severity ?? '', overlay: filters.overlay ?? '' },
       }),
     };
   }
@@ -186,7 +186,7 @@ async function readAlertConsole(
         dataBound: false,
         presentationState: 'error',
         evidenceLabel: `${classLabel} Your account has no authorized tenant for alerts.`,
-        filters: { state: filters.state, severity: filters.severity },
+        filters: { state: filters.state ?? '', severity: filters.severity ?? '', overlay: filters.overlay ?? '' },
       }),
     };
   }
@@ -208,7 +208,7 @@ async function readAlertConsole(
         dataBound: false,
         presentationState: presentation,
         evidenceLabel: `${classLabel} ${READINESS_MESSAGE[presentation]}`,
-        filters: { state: filters.state, severity: filters.severity },
+        filters: { state: filters.state ?? '', severity: filters.severity ?? '', overlay: filters.overlay ?? '' },
       }),
     };
   }
@@ -228,7 +228,7 @@ async function readAlertConsole(
         evidenceLabel: `${classLabel} ${READINESS_MESSAGE[
           response.status === 401 ? 'session-expired' : response.status === 403 ? 'permission-restricted' : 'source-unavailable'
         ]}`,
-        filters: { state: filters.state, severity: filters.severity },
+        filters: { state: filters.state ?? '', severity: filters.severity ?? '', overlay: filters.overlay ?? '' },
       }),
     };
   }
@@ -245,7 +245,7 @@ async function readAlertConsole(
         presentationState: 'source-unavailable',
         qualityReason: 'MALFORMED_RESPONSE',
         evidenceLabel: `${classLabel} The alert list response was malformed; alert store availability is not confirmed.`,
-        filters: { state: filters.state, severity: filters.severity },
+        filters: { state: filters.state ?? '', severity: filters.severity ?? '', overlay: filters.overlay ?? '' },
       }),
     };
   }
@@ -263,7 +263,7 @@ async function readAlertConsole(
         qualityReason: 'MALFORMED_QUALITY',
         discardedMalformedCount: 0,
         evidenceLabel: `${classLabel} The response did not state alert store availability, so an empty list is not treated as authoritative.`,
-        filters: { state: filters.state, severity: filters.severity },
+        filters: { state: filters.state ?? '', severity: filters.severity ?? '', overlay: filters.overlay ?? '' },
       }),
     };
   }
@@ -314,7 +314,7 @@ async function readAlertConsole(
       discardedMalformedCount,
       tenantId,
       hasMore,
-      filters: { state: filters.state, severity: filters.severity },
+      filters: { state: filters.state ?? '', severity: filters.severity ?? '', overlay: filters.overlay ?? '' },
       evidenceLabel: storeAvailable
         ? `${classLabel} Alerts read from the alert store for your tenant.`
         : `${classLabel} The alert store reported itself unavailable.`,

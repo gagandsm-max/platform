@@ -1,5 +1,6 @@
 import React from 'react';
 import { PageState } from './PageState';
+import { FeatureAvailabilityNotice } from './FeatureAvailabilityNotice';
 import { EntityMonitoringWorkflow } from './entity-monitoring/EntityMonitoringWorkflow';
 import { HomeOverview } from './home/HomeOverview';
 import { ProvisioningWorkflow } from './provisioning/ProvisioningWorkflow';
@@ -48,7 +49,6 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   monitoringSession = null,
 }) => {
   const related = relatedWorkspacesForCategory(destination, access);
-  const dataState = foundationDataStateForCapability(destination.backendCapability);
   const inventorySession = destination.id === 'inventory' ? monitoringSession : null;
   const bindInventory = inventorySession != null;
   const homeSession = destination.id === 'home' ? monitoringSession : null;
@@ -58,10 +58,38 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   const sessionBound = destination.id === 'home' || destination.id === 'inventory' || destination.id === 'provisioning'
     || destination.id === 'reports';
   const needsSignIn = sessionBound && monitoringSession == null;
-  const capabilityPending = destination.backendCapability === 'PENDING_BACKEND'
+  const integratedRelated = related.filter((workspace) => workspace.backendCapability === 'INTEGRATED');
+  const pendingRelated = related.filter((workspace) => workspace.backendCapability === 'PENDING_BACKEND');
+  // PENDING category + at least one INTEGRATED related workspace = binding-only partial, not product-complete.
+  const categoryPartial = destination.backendCapability === 'PENDING_BACKEND'
+    && integratedRelated.length > 0
     && homeSession == null && workflowSession == null && !needsSignIn;
+  const capabilityPending = destination.backendCapability === 'PENDING_BACKEND'
+    && homeSession == null && workflowSession == null && !needsSignIn && !categoryPartial;
   const boundSession = homeSession ?? inventorySession ?? workflowSession;
   const fixtureBound = boundSession?.evidenceClass === 'CONTROLLED_FIXTURE';
+  // FE3F-R1: never infer data-data-state=normal from session presence. Child panels own outcomes.
+  // Session connection is separate chrome metadata (data-session-bound), not aggregate Normal.
+  const dataState = foundationDataStateForCapability(destination.backendCapability);
+  const showRelatedWorkspaces = related.length > 0 && !bindInventory;
+  const partialAvailableList = integratedRelated.map((workspace) => workspace.label).join(', ');
+  const partialPendingList = pendingRelated.length > 0
+    ? pendingRelated.map((workspace) => workspace.label).join(', ')
+    : null;
+  const partialDetail = (() => {
+    const available = `${partialAvailableList} ${integratedRelated.length === 1 ? 'is' : 'are'} available from the workspaces listed above.`;
+    const remainder = partialPendingList
+      ? ` ${partialPendingList} ${pendingRelated.length === 1 ? 'is' : 'are'} not browser-bound yet.`
+      : ' Remaining category surfaces are not browser-bound yet.';
+    const noSynthetic = destination.id === 'operations'
+      ? ' No synthetic platform-health metrics are shown on this landing.'
+      : destination.id === 'dashboards'
+        ? ' No synthetic estate-wide availability or MTTR charts are shown on this landing.'
+        : destination.id === 'alerts' || destination.id === 'rca'
+          ? ' No synthetic alert volumes, MTTR or RCA conclusions are shown on this landing.'
+          : ' No synthetic metrics are shown on this landing.';
+    return available + remainder + noSynthetic;
+  })();
 
   return (
     <div
@@ -69,6 +97,7 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
       data-primary-nav-id={destination.id}
       data-primary-nav-kind={destination.kind}
       data-inventory-bound={bindInventory ? 'true' : 'false'}
+      data-session-bound={boundSession != null ? 'true' : 'false'}
     >
       <header className="workspace-header">
         <div>
@@ -80,13 +109,15 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
         </div>
         <div className="workspace-header__badges">
           <span
-            className={capabilityPending || needsSignIn || workflowSession || fixtureBound ? 'status-pill status-pill--pending' : 'status-pill status-pill--ready'}
+            className={capabilityPending || needsSignIn || categoryPartial || workflowSession || fixtureBound ? 'status-pill status-pill--pending' : 'status-pill status-pill--ready'}
             data-capability={destination.backendCapability}
           >
             {needsSignIn
               ? 'Sign-in required'
               : capabilityPending
                 ? 'Not available in this release'
+                : categoryPartial
+                  ? 'Partially available'
                 : fixtureBound
                   ? 'Fixture — not live'
                   : workflowSession
@@ -114,7 +145,7 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
         </nav>
       ) : null}
 
-      {related.length > 0 ? (
+      {showRelatedWorkspaces ? (
         <section aria-label="Related registered workspaces">
           <h2 className="category-landing__section-title">Workspaces</h2>
           <ul className="category-landing__workspace-list">
@@ -162,6 +193,18 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
             locationSearch={locationSearch}
             onLocationSearchChange={onLocationSearchChange}
           />
+        ) : categoryPartial ? (
+          <div data-testid={`${destination.id}-category-partial`}>
+            <FeatureAvailabilityNotice
+              headingLevel={2}
+              status={{
+                availability: 'pending',
+                title: `${destination.label} is only partly available`,
+                detail: partialDetail,
+                code: null,
+              }}
+            />
+          </div>
         ) : (
           <PageState
             kind="source-unavailable"

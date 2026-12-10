@@ -207,8 +207,9 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
         >
           <table className="health-overview__table">
             <caption className="sr-only">
-              {model.label} columns for {model.activeTab}. Values are placeholders until a Core
-              read API is bound.
+              {model.dataBound
+                ? `${model.label} estate grid for ${model.activeTab} from the authorized health summary and grid reads.`
+                : `${model.label} columns for ${model.activeTab}. Values are placeholders until a Core read API is bound.`}
             </caption>
             <thead>
               <tr>

@@ -18,7 +18,14 @@
       firstFiredAt: '2026-12-07T08:00:00Z', lastEvaluatedAt: '2026-12-07T08:05:00Z', evidenceRef: 'fixture://evidence/' + n,
       incidentId: null, sourceKind: 'ALERT_CURRENT', version: 1,
     });
-    const alerts = [alert(1, 1, 'CRITICAL', 'HIGH', 'REDUNDANCY_LOST'), alert(2, 0, 'MAJOR', 'MEDIUM', 'SLA_DEGRADED'), alert(3, 2, 'WARNING', 'LOW', 'MONITORING_DEGRADED')];
+    const alerts = [
+      alert(1, 1, 'CRITICAL', 'HIGH', 'REDUNDANCY_LOST'),
+      alert(2, 0, 'MAJOR', 'MEDIUM', 'SLA_DEGRADED'),
+      alert(3, 2, 'WARNING', 'LOW', 'MONITORING_DEGRADED'),
+      { ...alert(4, 1, 'MINOR', 'MEDIUM', 'EXPECTED_STATE'), overlayFlags: ['SUPPRESSED_DEPENDENCY'] },
+      { ...alert(5, 0, 'INFO', 'LOW', 'EXPECTED_STATE'), overlayFlags: ['SUPPRESSED_MAINTENANCE'] },
+      { ...alert(6, 2, 'MAJOR', 'HIGH', 'SLA_DEGRADED'), lifecycleState: 'ASSIGNED', assigneeRef: 'noc-a (fixture)' },
+    ];
     const events = {};
     let eventSeq = 0;
     const eventId = () => '018f0e0a-0000-7000-8000-0000000e' + String(++eventSeq).padStart(4, '0');
@@ -40,7 +47,7 @@
   const versionOf = (header) => (header ? Number(header.replace(/^W\//, '').replace(/"/g, '')) : null);
 
   (globalThis.__fixtureExtraRoutes ||= []).push(async (url, init, ctx) => {
-    const { T, E, json, mode } = ctx;
+    const { T, E, json, mode, delay } = ctx;
     const TR = `/api/v1/tenants/${T}`;
     const p = url.pathname;
     const method = ((init && init.method) || 'GET').toUpperCase();
@@ -53,9 +60,19 @@
     const err = (code, status) => json({ code, message: code, correlationId: 'fixture-corr-' + status, timestamp: ctx.now }, status);
     const isListOrDetail = method === 'GET' && (p === TR + '/alerts' || /^.*\/alerts\/[0-9a-f-]{36}$/.test(p));
     if (mode === 'ops404') return isListOrDetail ? null : notFound();
+    // FEA497-R1: delay list GETs so Clear/Apply can race a stale All model under a pinned tab.
+    if (mode === 'alertdelay' && p === TR + '/alerts' && method === 'GET') await delay(800);
 
     if (p === TR + '/alerts' && method === 'GET') {
-      const page = { items: state.alerts, nextCursor: null, limit: 50, truncated: false, collectionRevision: 'fixture-rev-' + state.rev, dataQuality: { coverage: 'UNEVALUATED', reason: 'STORAGE_ONLY_NO_EVALUATION', evaluatedAt: '2026-12-07T08:05:00Z', freshness: 'FRESH', correlationAvailable: false, sourceEventStoreAvailable: false, storeAvailable: true } };
+      const lifecycle = url.searchParams.get('lifecycleState') || url.searchParams.get('state');
+      const severity = url.searchParams.get('severity');
+      const overlay = url.searchParams.get('overlay');
+      const items = state.alerts.filter((a) => (
+        (!lifecycle || a.lifecycleState === lifecycle)
+        && (!severity || a.severity === severity)
+        && (!overlay || (a.overlayFlags || []).includes(overlay))
+      ));
+      const page = { items, nextCursor: null, limit: 50, truncated: false, collectionRevision: 'fixture-rev-' + state.rev, dataQuality: { coverage: 'UNEVALUATED', reason: 'STORAGE_ONLY_NO_EVALUATION', evaluatedAt: '2026-12-07T08:05:00Z', freshness: 'FRESH', correlationAvailable: false, sourceEventStoreAvailable: false, storeAvailable: true } };
       return withTag(page, 200, `W/"fixture-rev-${state.rev}"`);
     }
     if (p === TR + '/alerts:bulk-action' && method === 'POST') {

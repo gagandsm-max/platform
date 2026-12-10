@@ -245,7 +245,8 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     filters: ['Time range', 'Timezone', 'Auto-refresh', 'Tenant/Customer (only where user is authorized for multiple tenants)', 'Region', 'Country', 'Site', 'Business Unit', 'Group/Dynamic Group', 'Criticality', 'Environment', 'Tags', 'Technology domain', 'Business Service', 'Incident severity', 'SLA state'] as const,
     supportsTimeContext: true,
     navPlacement: 'secondary',
-    backendCapability: 'PENDING_BACKEND',
+    // Topology + service-impact reads are bound; Incidents/SLA/Changes tabs stay tab-level unavailable.
+    backendCapability: 'INTEGRATED',
     oivRelevant: false,
     valueClaimSensitive: false,
   },
@@ -341,8 +342,8 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     filters: ['Time range', 'Timezone', 'Auto-refresh', 'Tenant/Customer (only where user is authorized for multiple tenants)', 'Region', 'Country', 'Site', 'Business Unit', 'Group/Dynamic Group', 'Criticality', 'Environment', 'Tags', 'Device type', 'Vendor', 'Model', 'Technology', 'Sensor/Sensor Pool', 'Interface', 'Circuit/Provider where relevant', 'Status/Severity'] as const,
     supportsTimeContext: true,
     navPlacement: 'contextual',
-    // Source-bound inventory/metric reads exist via browser BFF; live qualification remains separate.
-    backendCapability: 'INTEGRATED',
+    // Device-detail facets are not browser-bound; inventory browse lives on Inventory primary nav — not this page.
+    backendCapability: 'PENDING_BACKEND',
     oivRelevant: false,
     valueClaimSensitive: false,
   },
@@ -1218,7 +1219,8 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     filters: ['Time range', 'Timezone', 'Auto-refresh', 'Tenant/Customer (only where user is authorized for multiple tenants)', 'Region', 'Country', 'Site', 'Business Unit', 'Group/Dynamic Group', 'Criticality', 'Environment', 'Tags', 'Severity', 'Lifecycle state', 'Assigned team/user', 'Technology', 'Source', 'Acknowledgement', 'Suppression/Maintenance', 'ITSM state', 'RCA status/confidence'] as const,
     supportsTimeContext: true,
     navPlacement: 'secondary',
-    backendCapability: 'PENDING_BACKEND',
+    // Bound via IncidentsRcaWorkspace + incident-rca-client; INTEGRATED is binding-only until live Core qualification.
+    backendCapability: 'INTEGRATED',
     oivRelevant: true,
     valueClaimSensitive: false,
   },
@@ -1237,7 +1239,8 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     filters: ['Time range', 'Timezone', 'Auto-refresh', 'Tenant/Customer (only where user is authorized for multiple tenants)', 'Region', 'Country', 'Site', 'Business Unit', 'Group/Dynamic Group', 'Criticality', 'Environment', 'Tags', 'Severity', 'Lifecycle state', 'Assigned team/user', 'Technology', 'Source', 'Acknowledgement', 'Suppression/Maintenance', 'ITSM state', 'RCA status/confidence'] as const,
     supportsTimeContext: true,
     navPlacement: 'contextual',
-    backendCapability: 'PENDING_BACKEND',
+    // Bound via IncidentsRcaWorkspace + incident-rca-client; INTEGRATED is binding-only until live Core qualification.
+    backendCapability: 'INTEGRATED',
     oivRelevant: true,
     valueClaimSensitive: false,
   },
@@ -1256,7 +1259,8 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     filters: ['Time range', 'Timezone', 'Auto-refresh', 'Tenant/Customer (only where user is authorized for multiple tenants)', 'Region', 'Country', 'Site', 'Business Unit', 'Group/Dynamic Group', 'Criticality', 'Environment', 'Tags', 'Severity', 'Lifecycle state', 'Assigned team/user', 'Technology', 'Source', 'Acknowledgement', 'Suppression/Maintenance', 'ITSM state', 'RCA status/confidence'] as const,
     supportsTimeContext: true,
     navPlacement: 'secondary',
-    backendCapability: 'PENDING_BACKEND',
+    // Bound via IncidentsRcaWorkspace + incident-rca-client / IFR; INTEGRATED is binding-only until live Core qualification.
+    backendCapability: 'INTEGRATED',
     oivRelevant: true,
     valueClaimSensitive: false,
   },
@@ -1275,7 +1279,8 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     filters: ['Time range', 'Timezone', 'Auto-refresh', 'Tenant/Customer (only where user is authorized for multiple tenants)', 'Region', 'Country', 'Site', 'Business Unit', 'Group/Dynamic Group', 'Criticality', 'Environment', 'Tags', 'Severity', 'Lifecycle state', 'Assigned team/user', 'Technology', 'Source', 'Acknowledgement', 'Suppression/Maintenance', 'ITSM state', 'RCA status/confidence'] as const,
     supportsTimeContext: true,
     navPlacement: 'secondary',
-    backendCapability: 'PENDING_BACKEND',
+    // Policies tab bound to alert-policy client; Overview/Validation/Outcomes remain truthful unavailable.
+    backendCapability: 'INTEGRATED',
     oivRelevant: true,
     valueClaimSensitive: false,
   },
@@ -1294,7 +1299,8 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     filters: ['Time range', 'Timezone', 'Auto-refresh', 'Tenant/Customer (only where user is authorized for multiple tenants)', 'Region', 'Country', 'Site', 'Business Unit', 'Group/Dynamic Group', 'Criticality', 'Environment', 'Tags', 'Severity', 'Lifecycle state', 'Assigned team/user', 'Technology', 'Source', 'Acknowledgement', 'Suppression/Maintenance', 'ITSM state', 'RCA status/confidence'] as const,
     supportsTimeContext: true,
     navPlacement: 'secondary',
-    backendCapability: 'PENDING_BACKEND',
+    // Bound via MaintenanceSuppression + maintenance-suppression-client; INTEGRATED is binding-only until live Core qualification.
+    backendCapability: 'INTEGRATED',
     oivRelevant: false,
     valueClaimSensitive: false,
   },

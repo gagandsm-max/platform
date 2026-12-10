@@ -69,6 +69,7 @@ export const PRIMARY_NAV_DESTINATIONS: readonly PrimaryNavDestination[] = [
     presentationPermission: 'nav.dashboards.view',
     sidebar: true,
     relatedWorkspaceIds: ['ui-001', 'ui-002', 'ui-005'],
+    // Category stays PENDING: Business Service Health is INTEGRATED; CategoryLanding shows Partially available.
     backendCapability: 'PENDING_BACKEND',
   },
   {
@@ -125,6 +126,7 @@ export const PRIMARY_NAV_DESTINATIONS: readonly PrimaryNavDestination[] = [
     presentationPermission: 'nav.alerts.view',
     sidebar: true,
     relatedWorkspaceIds: ['ui-055', 'ui-056', 'ui-057', 'ui-059', 'ui-060'],
+    // Category stays PENDING: Alert/Incident/Maintenance consoles are INTEGRATED (binding-only).
     backendCapability: 'PENDING_BACKEND',
   },
   {
@@ -138,6 +140,7 @@ export const PRIMARY_NAV_DESTINATIONS: readonly PrimaryNavDestination[] = [
     presentationPermission: 'nav.rca.view',
     sidebar: true,
     relatedWorkspaceIds: ['ui-058', 'ui-061', 'ui-096'],
+    // Category stays PENDING: RCA Investigation is INTEGRATED (binding-only); Change Timeline/PIR remain pending.
     backendCapability: 'PENDING_BACKEND',
   },
   {
@@ -296,10 +299,11 @@ export const PRIMARY_NAV_DESTINATIONS: readonly PrimaryNavDestination[] = [
     path: '/administration',
     group: 'govern',
     kind: 'category',
-    description: 'Users, roles, tenants, licensing and system settings.',
+    description: 'Licence meters when bound; users, roles and broader system settings remain pending.',
     presentationPermission: 'nav.administration.view',
     sidebar: true,
-    relatedWorkspaceIds: ['ui-084', 'ui-085'],
+    relatedWorkspaceIds: ['ui-084', 'ui-085', 'ui-094'],
+    // Category stays PENDING: Usage & Licensing is INTEGRATED; Access Governance / CLI history remain pending.
     backendCapability: 'PENDING_BACKEND',
   },
   {
@@ -326,6 +330,7 @@ export const PRIMARY_NAV_DESTINATIONS: readonly PrimaryNavDestination[] = [
     presentationPermission: 'nav.operations.view',
     sidebar: true,
     relatedWorkspaceIds: ['ui-073', 'ui-074', 'ui-075', 'ui-076', 'ui-077', 'ui-078', 'ui-079'],
+    // Category stays PENDING: Sensor/Agent estates are INTEGRATED; CategoryLanding shows Partially available.
     backendCapability: 'PENDING_BACKEND',
   },
 ] as const;

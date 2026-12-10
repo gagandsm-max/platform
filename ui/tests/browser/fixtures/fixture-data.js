@@ -227,9 +227,15 @@
         blockers: ['PROVISIONING_AUTHORITY_UNAVAILABLE'],
       });
     }
-    if (p === `${TR}/sites`) return page(sites, url);
+    if (p === `${TR}/sites`) {
+      if (mode === 'sites-deny') return json({ code: 'SCOPE_NOT_AUTHORIZED' }, 403);
+      return page(sites, url);
+    }
     const siteMatch = sites.find((s) => p === `${TR}/sites/${s.siteId}`);
-    if (siteMatch) return json(siteMatch);
+    if (siteMatch) {
+      if (mode === 'sites-deny') return json({ code: 'SCOPE_NOT_AUTHORIZED' }, 403);
+      return json(siteMatch);
+    }
     if (p === `${TR}/sensors`) {
       if (mode === 'sensors-deny') return json({ code: 'SCOPE_NOT_AUTHORIZED' }, 403);
       return page(sensors, url);

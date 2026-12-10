@@ -61,9 +61,42 @@ export type AlertConsoleVm = {
   readonly filters: {
     readonly state: string;
     readonly severity: string;
+    /** Exact Core overlay flag when a workspace tab maps to OP-ALERT-LIST overlay=. */
+    readonly overlay?: string;
   };
   readonly evidenceLabel: string;
 };
+
+/**
+ * Map UI-055 workspace tabs onto reviewed OP-ALERT-LIST filters only.
+ * Suppressed/Maintenance use exact overlay enum strings Core filters on — no OR invention.
+ */
+export function alertConsoleFiltersForTab(tab: string): { readonly state: string; readonly overlay: string } {
+  switch (tab) {
+    case 'Unacknowledged':
+      return { state: 'NEW', overlay: '' };
+    case 'Assigned':
+      return { state: 'ASSIGNED', overlay: '' };
+    case 'Suppressed':
+      return { state: '', overlay: 'SUPPRESSED_DEPENDENCY' };
+    case 'Maintenance':
+      return { state: '', overlay: 'SUPPRESSED_MAINTENANCE' };
+    case 'All':
+    default:
+      return { state: '', overlay: '' };
+  }
+}
+
+/**
+ * Tabs that pin OP-ALERT-LIST lifecycle/overlay filters must not let Clear severity
+ * or the lifecycle selector replace that tab contract with an unconstrained All query.
+ */
+export function alertConsoleTabPinsLifecycle(tab: string): boolean {
+  return tab === 'Unacknowledged'
+    || tab === 'Assigned'
+    || tab === 'Suppressed'
+    || tab === 'Maintenance';
+}
 
 export type AlertConsoleVmInput = {
   readonly capabilityStatus?: 'PENDING_BACKEND' | 'INTEGRATED';
@@ -80,7 +113,7 @@ export type AlertConsoleVmInput = {
   readonly discardedMalformedCount?: number;
   readonly tenantId?: string | null;
   readonly hasMore?: boolean;
-  readonly filters?: { readonly state?: string; readonly severity?: string };
+  readonly filters?: { readonly state?: string; readonly severity?: string; readonly overlay?: string };
   readonly evidenceLabel?: string;
   readonly presentationState?: PageStateKind;
 };
@@ -197,6 +230,7 @@ export function buildAlertConsoleVm(input: AlertConsoleVmInput = {}): AlertConso
     filters: {
       state: input.filters?.state ?? '',
       severity: input.filters?.severity ?? '',
+      overlay: input.filters?.overlay ?? '',
     },
     evidenceLabel: input.evidenceLabel
       ?? (dataBound

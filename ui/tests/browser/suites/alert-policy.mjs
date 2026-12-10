@@ -26,6 +26,20 @@ export default (h) => {
   const reads = (path) => evaluate(`globalThis.__fixtureCalls.byPath[${JSON.stringify(path)}] || 0`);
 
   return [
+    ['[alert-policy] Overview Validation Outcomes stay truthful unavailable without inventing metrics', async () => {
+      await open({ shims: SHIMS, route: ROUTE });
+      await waitFor('document.querySelector("[data-testid=false-alert-metrics-unavailable]")', 'Overview unavailable');
+      assert.match(await evaluate('document.querySelector("[data-testid=false-alert-metrics-unavailable]").innerText'), /Overview metrics are not available|Policies tab/);
+      assert.doesNotMatch(await evaluate('document.querySelector("[data-testid=false-alert-metrics-unavailable]").innerText'), /\b0%|false positive rate|noise score/i);
+      await clickText('[role=tab]', 'Validation');
+      await waitFor('document.body.innerText.includes("Validation for false-alert qualification")', 'Validation unavailable');
+      await clickText('[role=tab]', 'Outcomes');
+      await waitFor('document.body.innerText.includes("Outcomes for false-alert qualification")', 'Outcomes unavailable');
+      await clickText('[role=tab]', 'Policies');
+      await waitFor('document.querySelector(".alert-policy__row-link, [data-testid=alert-policy-unavailable]")', 'Policies surface');
+      await shot('ap00-metrics-tabs-unavailable');
+    }],
+
     ['[alert-policy] a concealed 404 shows the shared unavailable notice, never an empty policy list', async () => {
       await openPolicies('policy404');
       await waitFor('document.querySelector("[data-testid=alert-policy-unavailable] .feature-availability")', 'unavailable notice');

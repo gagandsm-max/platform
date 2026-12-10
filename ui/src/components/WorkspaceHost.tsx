@@ -1,14 +1,15 @@
 import { DATA_STATE_COPY, CUSTOMER_DATA_STATES, type CustomerDataState } from '../platform/data-state-semantics';
 import React, { useEffect, useMemo, useState } from 'react';
 import { PageState } from './PageState';
+import { FeatureAvailabilityNotice } from './FeatureAvailabilityNotice';
 import { AlertConsole } from './alert-console/AlertConsole';
 import { AlertPolicyWorkflow, type PolicySurfaceAvailability } from './alert-policy/AlertPolicyWorkflow';
 import { MaintenanceSuppression, type MaintenanceAvailability } from './maintenance/MaintenanceSuppression';
 import { INCIDENTS_RCA_WORKSPACE_IDS, IncidentsRcaWorkspace } from './incidents-rca/IncidentsRcaWorkspace';
 import type { FeatureAvailability } from '../platform/feature-availability';
-import { EntityMonitoringWorkflow } from './entity-monitoring/EntityMonitoringWorkflow';
 import { InfrastructureHealthOverview } from './health-overview/InfrastructureHealthOverview';
 import { NetworkHealthOverview } from './health-overview/NetworkHealthOverview';
+import { deviceDetailUnavailableCopy } from '../platform/device-detail-unavailable';
 import {
   AccessContext,
   WorkspaceDefinition,
@@ -26,9 +27,17 @@ import {
 import { loadHealthOverviewBinding } from '../platform/health-overview-live-client';
 import { HealthOverviewScopeControl } from './health-overview/HealthOverviewScopeControl';
 import { parseHealthQueryScope } from '../platform/health-overview-query-contract';
-import { resolveHealthOverviewHostDataState } from '../platform/health-overview';
+import {
+  healthSpecializedTabUnavailableCopy,
+  isHealthOverviewEstateTab,
+  resolveHealthOverviewHostDataState,
+} from '../platform/health-overview';
 import { loadAlertConsoleBinding } from '../platform/alert-console-live-client';
-import type { AlertConsoleVm } from '../platform/alert-console-vm';
+import {
+  alertConsoleFiltersForTab,
+  alertConsoleTabPinsLifecycle,
+  type AlertConsoleVm,
+} from '../platform/alert-console-vm';
 import { SCREEN_STATE_LABELS, type PageStateKind, type ScreenDataState } from '../platform/screen-state';
 import { workspaceAvailability } from '../platform/workspace-host-state';
 import { pendingBackendWorkspaceContract } from '../platform/pending-backend-workspace-contracts';
@@ -106,9 +115,15 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     ? buildPendingBackendWorkspaceVm(pendingBackendContract.workspaceId, activeTabLabel)
     : null;
   const isHealthOverview = workspace.id === 'ui-009' || workspace.id === 'ui-029';
+  // OP-DAF-HLT binds estate summary+grid on Overview only; specialty tabs stay truthful unavailable.
+  const isHealthEstateOverviewTab = isHealthOverview && isHealthOverviewEstateTab(activeTabLabel);
+  const isHealthSpecializedTab = isHealthOverview && !isHealthEstateOverviewTab;
   const isAlertConsole = workspace.id === 'ui-055';
   // Platform_09 UI-059: Alert Policy authoring lives on the Policies tab of False Alert Qualification.
-  const isPolicyTab = workspace.id === 'ui-059' && activeTabLabel === 'Policies';
+  // Overview / Validation / Outcomes need false-alert metric DAFs not yet browser-bound — truthful unavailable only.
+  const isFalseAlertQualification = workspace.id === 'ui-059';
+  const isPolicyTab = isFalseAlertQualification && activeTabLabel === 'Policies';
+  const isFalseAlertMetricsTab = isFalseAlertQualification && !isPolicyTab;
   const [policyAvailability, setPolicyAvailability] = useState<PolicySurfaceAvailability>('loading');
   const isIncidentsRca = INCIDENTS_RCA_WORKSPACE_IDS.has(workspace.id);
   const [incidentsRcaAvailability, setIncidentsRcaAvailability] = useState<FeatureAvailability | null>(null);
@@ -116,13 +131,19 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
   const [healthLoadState, setHealthLoadState] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
   const [alertModel, setAlertModel] = useState<AlertConsoleVm | null>(null);
   const [alertLoading, setAlertLoading] = useState(false);
-  const [alertFilters, setAlertFilters] = useState<{ state: string; severity: string }>({
+  const [alertFilters, setAlertFilters] = useState<{ state: string; severity: string; overlay: string }>({
     state: '',
     severity: '',
+    overlay: '',
   });
   const [alertReloadKey, setAlertReloadKey] = useState(0);
   const isMaintenance = workspace.id === 'ui-060' && monitoringSession !== null;
   const [maintenanceAvailability, setMaintenanceAvailability] = useState<MaintenanceAvailability>('loading');
+  const isDeviceDetail = workspace.id === 'ui-010';
+  const isSensorEstateOverview = workspace.id === 'ui-073' && activeTabLabel === 'Overview';
+  const isAgentEstateOverview = workspace.id === 'ui-077' && activeTabLabel === 'Overview';
+  const isLicenceLiveTab = workspace.id === 'ui-094'
+    && !/growth|forecast/i.test(activeTabLabel);
 
   useEffect(() => {
     let cancelled = false;
@@ -166,6 +187,16 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
   }, [isHealthOverview, monitoringSession, workspace.id, locationSearch]);
 
   useEffect(() => {
+    if (!isAlertConsole) return;
+    const tabFilters = alertConsoleFiltersForTab(activeTabLabel);
+    setAlertFilters((prev) => (
+      prev.state === tabFilters.state && prev.overlay === tabFilters.overlay
+        ? prev
+        : { ...prev, state: tabFilters.state, overlay: tabFilters.overlay }
+    ));
+  }, [isAlertConsole, activeTabLabel]);
+
+  useEffect(() => {
     let cancelled = false;
     if (!isAlertConsole || !monitoringSession) {
       setAlertModel(null);
@@ -174,10 +205,13 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
         cancelled = true;
       };
     }
+    // FEA4-R1: clear prior-scope model before the new list returns so stale rows are not actionable.
     setAlertLoading(true);
+    setAlertModel(null);
     loadAlertConsoleBinding(monitoringSession, {
       state: alertFilters.state || undefined,
       severity: alertFilters.severity || undefined,
+      overlay: alertFilters.overlay || undefined,
       limit: 50,
     }).then((result) => {
       if (!cancelled) {
@@ -195,7 +229,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [isAlertConsole, monitoringSession, alertFilters.state, alertFilters.severity, alertReloadKey]);
+  }, [isAlertConsole, monitoringSession, alertFilters.state, alertFilters.severity, alertFilters.overlay, alertReloadKey]);
 
   const injectedBinding = isHealthOverview ? readHealthOverviewBinding() : null;
   const healthBinding = liveHealthBinding ?? injectedBinding;
@@ -219,7 +253,16 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
         ? (maintenanceAvailability === 'loading' ? 'loading' : maintenanceAvailability === 'live' ? 'normal' : 'source-unavailable')
         : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
   const availability = workspaceAvailability({
-    liveSurface: isHealthOverview || isAlertConsole || isMaintenance || isIncidentsRca || workspace.id === 'ui-010' || isPolicyTab || workspace.id === 'ui-094' || workspace.id === 'ui-073' || workspace.id === 'ui-077' || Boolean(pendingBackendVm),
+    // Tab-scoped: specialty/unavailable tabs must not claim Live/Fixture from a sibling tab.
+    liveSurface: isHealthEstateOverviewTab
+      || isAlertConsole
+      || isMaintenance
+      || isIncidentsRca
+      || isPolicyTab
+      || (isLicenceLiveTab && monitoringSession !== null)
+      || (isSensorEstateOverview && monitoringSession !== null)
+      || (isAgentEstateOverview && monitoringSession !== null)
+      || Boolean(pendingBackendVm),
     capabilityPending,
     evidenceClass: monitoringSession?.evidenceClass ?? null,
     displayedEvidenceClass: isHealthOverview ? (healthBinding?.evidenceClass ?? null) : undefined,
@@ -240,7 +283,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
           ? maintenanceAvailability === 'loading'
           : isIncidentsRca
             ? incidentsRcaAvailability === null
-            : isAlertConsole && alertLoading && alertModel === null,
+            : isAlertConsole && alertLoading,
   });
 
   return (
@@ -273,6 +316,8 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
                     ? 'Source unavailable'
                     : availability === 'loading'
                       ? 'Loading'
+                      : isFalseAlertMetricsTab && monitoringSession != null
+                        ? 'Partially available'
                     : 'Not available in this release'}
           </span>
         </div>
@@ -359,7 +404,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
         data-data-state={resolvedDataState}
         data-capability={workspace.backendCapability}
       >
-        {isHealthOverview && monitoringSession && onNavigatePath ? (
+        {isHealthEstateOverviewTab && monitoringSession && onNavigatePath ? (
           <HealthOverviewScopeControl
             session={monitoringSession}
             pathname={workspace.path}
@@ -367,7 +412,21 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             onNavigatePath={onNavigatePath}
           />
         ) : null}
-        {workspace.id === 'ui-009' ? (
+        {isHealthSpecializedTab ? (
+          <div data-testid="health-specialized-tab-unavailable">
+            <FeatureAvailabilityNotice
+              headingLevel={2}
+              status={{
+                availability: 'unavailable',
+                ...healthSpecializedTabUnavailableCopy(
+                  activeTabLabel,
+                  workspace.id === 'ui-009' ? 'Network' : 'Infrastructure',
+                ),
+                code: null,
+              }}
+            />
+          </div>
+        ) : workspace.id === 'ui-009' && isHealthEstateOverviewTab ? (
           <NetworkHealthOverview
             workspace={workspace}
             activeTab={activeTabLabel}
@@ -382,7 +441,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             semanticState={healthBinding?.semanticState}
             evidenceClass={healthBinding?.evidenceClass ?? monitoringSession?.evidenceClass}
           />
-        ) : workspace.id === 'ui-029' ? (
+        ) : workspace.id === 'ui-029' && isHealthEstateOverviewTab ? (
           <InfrastructureHealthOverview
             workspace={workspace}
             activeTab={activeTabLabel}
@@ -397,10 +456,17 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             semanticState={healthBinding?.semanticState}
             evidenceClass={healthBinding?.evidenceClass ?? monitoringSession?.evidenceClass}
           />
-        ) : workspace.id === 'ui-010'
-          && monitoringSession
-          && (activeTabLabel === 'Overview' || activeTabLabel === 'Monitoring') ? (
-          <EntityMonitoringWorkflow session={monitoringSession} />
+        ) : isDeviceDetail ? (
+          <div data-testid="device-detail-unavailable">
+            <FeatureAvailabilityNotice
+              headingLevel={2}
+              status={{
+                availability: 'unavailable',
+                ...deviceDetailUnavailableCopy(activeTabLabel),
+                code: null,
+              }}
+            />
+          </div>
         ) : isIncidentsRca ? (
           <IncidentsRcaWorkspace
             workspaceId={workspace.id}
@@ -412,12 +478,36 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
           <AlertConsole
             workspace={workspace}
             model={alertModel}
-            onApplyFilters={(next) => setAlertFilters(next)}
+            listPending={alertLoading}
+            activeTab={activeTabLabel}
+            onApplyFilters={(next) => {
+              const tab = alertConsoleFiltersForTab(activeTabLabel);
+              const pinned = alertConsoleTabPinsLifecycle(activeTabLabel);
+              setAlertFilters({
+                state: pinned ? tab.state : next.state,
+                severity: next.severity,
+                overlay: pinned ? tab.overlay : (next.overlay ?? ''),
+              });
+            }}
             onReload={() => setAlertReloadKey((key) => key + 1)}
             session={monitoringSession}
           />
         ) : isPolicyTab ? (
           <AlertPolicyWorkflow session={monitoringSession} onAvailability={setPolicyAvailability} />
+        ) : isFalseAlertMetricsTab ? (
+          <div data-testid="false-alert-metrics-unavailable">
+            <FeatureAvailabilityNotice
+              headingLevel={2}
+              status={{
+                availability: 'unavailable',
+                title: `${activeTabLabel} metrics are not available yet`,
+                detail: activeTabLabel === 'Overview'
+                  ? 'Primary-failure and noise-prevention overview metrics need Core false-alert qualification reads that are not browser-bound on this release. Use the Policies tab for alert-policy authoring. Nothing is invented in their place.'
+                  : `${activeTabLabel} for false-alert qualification needs Core evidence that is not exposed to the browser yet. Alert policy authoring remains on the Policies tab. No synthetic rates or charts are shown.`,
+                code: null,
+              }}
+            />
+          </div>
         ) : isMaintenance && monitoringSession ? (
           <MaintenanceSuppression
             session={monitoringSession}
@@ -438,16 +528,12 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             title={
               dataState
                 ? `${workspace.label}: ${dataStateTitle(resolvedDataState)}`
-                : workspace.id === 'ui-010'
-                  ? 'Sign in to see your inventory'
-                  : `${workspace.label} is not available in this release`
+                : `${workspace.label} is not available in this release`
             }
             message={
               dataState
                 ? dataStateMessage(resolvedDataState)
-                : workspace.id === 'ui-010'
-                  ? 'Monitored entities are read live for your tenant after you sign in. Nothing is shown in their place.'
-                  : 'This workspace is planned but not yet connected. No operational data, health or metrics are shown in its place.'
+                : 'This workspace is planned but not yet connected. No operational data, health or metrics are shown in its place.'
             }
             evidence={
               workspace.valueClaimSensitive

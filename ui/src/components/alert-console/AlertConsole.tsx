@@ -4,6 +4,8 @@ import type { WorkspaceDefinition } from '../../platform/navigation';
 import type { AlertConsoleVm } from '../../platform/alert-console-vm';
 import {
   alertConsoleEmptyRowsMessage,
+  alertConsoleFiltersForTab,
+  alertConsoleTabPinsLifecycle,
   alertConsoleVisibleQualitySummary,
   alertConsoleCustomerQualitySummary,
   buildAlertConsoleVm,
@@ -20,7 +22,11 @@ import { OutcomeNotice } from '../provisioning/ProvisioningStatus';
 interface AlertConsoleProps {
   readonly workspace: WorkspaceDefinition;
   readonly model?: AlertConsoleVm | null;
-  readonly onApplyFilters?: (filters: { state: string; severity: string }) => void;
+  /** True while WorkspaceHost is fetching a new list for the active tab/filters (FEA4-R1). */
+  readonly listPending?: boolean;
+  /** Active workspace tab — drives lifecycle/overlay list filters via host. */
+  readonly activeTab?: string;
+  readonly onApplyFilters?: (filters: { state: string; severity: string; overlay?: string }) => void;
   /** Re-read the alert list with the current filters. */
   readonly onReload?: () => void;
   /** Authenticated transport for the single-alert detail read. */
@@ -73,6 +79,8 @@ const formatTime = (iso: string | null): string => {
 export const AlertConsole: React.FC<AlertConsoleProps> = ({
   workspace,
   model,
+  listPending = false,
+  activeTab = 'All',
   onApplyFilters,
   onReload,
   session = null,
@@ -86,6 +94,16 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
   );
   const [stateDraft, setStateDraft] = useState(view.filters.state);
   const [severityDraft, setSeverityDraft] = useState(view.filters.severity);
+  // FEA497-R1: pin from activeTab at action time — never from a stale async alertModel.
+  const tabContract = alertConsoleFiltersForTab(activeTab);
+  const lifecyclePinned = alertConsoleTabPinsLifecycle(activeTab);
+  const pinnedLifecycleState = lifecyclePinned ? tabContract.state : stateDraft;
+  const tabOverlay = tabContract.overlay;
+
+  useEffect(() => {
+    setStateDraft(lifecyclePinned ? tabContract.state : view.filters.state);
+    setSeverityDraft(view.filters.severity);
+  }, [view.filters.state, view.filters.severity, activeTab, lifecyclePinned, tabContract.state]);
 
   const pageKind = view.presentationState as PageStateKind;
   const visibleQuality = alertConsoleVisibleQualitySummary(view);
@@ -118,6 +136,14 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
     setPatches(new Map());
     setChecked(new Set());
   }, [model]);
+
+  useEffect(() => {
+    if (!listPending) return;
+    // FEA4-R1: drop selection while a new list is in flight. Keep bulkOutcome until dismiss —
+    // onReload after bulk ack must not erase the applied/failed report.
+    setSelectedAlertId(null);
+    setChecked(new Set());
+  }, [listPending]);
 
   useEffect(() => {
     if (!bulkOutcome) return undefined;
@@ -210,7 +236,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
   }, [selectedAlertId, session, tenantId, detailKey]);
 
   const selectedRow = rows.find((row) => row.alertId === selectedAlertId) ?? null;
-  const canOperate = Boolean(session && tenantId);
+  const canOperate = Boolean(session && tenantId) && !listPending;
   const checkedCount = rows.filter((row) => checked.has(row.alertId)).length;
   const toggleChecked = (alertId: string) => setChecked((current) => {
     const next = new Set(current);
@@ -224,6 +250,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
       aria-labelledby="alert-console-heading"
       data-ui-code="UI-055"
       data-capability={view.capabilityStatus}
+      data-list-pending={listPending ? 'true' : 'false'}
       data-freshness={view.freshness ?? 'unknown'}
       data-coverage={view.coverage ?? 'unknown'}
       data-quality-reason={view.qualityReason ?? 'none'}
@@ -235,7 +262,9 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
         <h2 id="alert-console-heading">Alert queue</h2>
         <p>{view.evidenceLabel}</p>
         <p role="status">
-          {view.dataBound
+          {listPending
+            ? 'Loading alerts for the selected tab and filters. Previous results are not shown while the list updates.'
+            : view.dataBound
             ? `Showing ${view.rows.length}${view.hasMore ? '+' : ''} alert${view.rows.length === 1 ? '' : 's'}`
               + `${view.discardedMalformedCount > 0 ? `; ${view.discardedMalformedCount} row(s) could not be read` : ''}.`
             : 'Alerts are not loaded.'}
@@ -266,7 +295,11 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
         aria-label="Alert inventory filters"
         onSubmit={(event) => {
           event.preventDefault();
-          onApplyFilters?.({ state: stateDraft, severity: severityDraft });
+          onApplyFilters?.({
+            state: pinnedLifecycleState,
+            severity: severityDraft,
+            overlay: tabOverlay,
+          });
         }}
       >
         <label htmlFor="alert-lifecycle-filter">
@@ -274,8 +307,14 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
           <select
             id="alert-lifecycle-filter"
             name="state"
-            value={stateDraft}
+            value={lifecyclePinned ? tabContract.state : stateDraft}
             onChange={(event) => setStateDraft(event.target.value)}
+            disabled={lifecyclePinned}
+            aria-description={
+              lifecyclePinned
+                ? 'Lifecycle is pinned by the active Alert Console tab and cannot be cleared here.'
+                : undefined
+            }
           >
             {LIFECYCLE_OPTIONS.map((option) => (
               <option key={option || 'any'} value={option}>
@@ -299,20 +338,40 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
             ))}
           </select>
         </label>
+        {tabOverlay ? (
+          <p className="alert-console__hint" data-testid="alert-console-tab-overlay">
+            Tab filter: overlay <code>{tabOverlay}</code> (exact Core list filter).
+          </p>
+        ) : null}
+        {lifecyclePinned && tabContract.state ? (
+          <p className="alert-console__hint" data-testid="alert-console-tab-lifecycle">
+            Tab filter: lifecycle <code>{tabContract.state}</code> (exact Core list filter).
+          </p>
+        ) : null}
         <button type="submit">Apply filters</button>
         <button
           type="button"
+          data-testid="alert-console-clear-severity"
           onClick={() => {
-            setStateDraft('');
             setSeverityDraft('');
-            onApplyFilters?.({ state: '', severity: '' });
+            onApplyFilters?.({
+              state: pinnedLifecycleState,
+              severity: '',
+              overlay: tabOverlay,
+            });
           }}
         >
-          Clear filters
+          Clear severity
         </button>
       </form>
 
-      {view.presentationState !== 'normal' ? (
+      {listPending ? (
+        <PageState
+          kind="loading"
+          title="Loading alerts"
+          message="Waiting for the alert list that matches the selected tab and filters. No prior-tab rows are actionable during this update."
+        />
+      ) : view.presentationState !== 'normal' ? (
         <PageState
           kind={pageKind}
           title={STATE_TITLES[pageKind] ?? 'Alerts'}
@@ -331,7 +390,7 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
         />
       ) : null}
 
-      {canOperate && rows.length > 0 ? (
+      {canOperate && !listPending && rows.length > 0 ? (
         <div className="alert-console__bulk provisioning__actions" role="group" aria-label="Bulk alert actions">
           <button type="button" disabled={bulkBusy || checkedCount === 0 || checkedCount > BULK_MAX} onClick={bulkAcknowledge}>
             {bulkBusy ? 'Acknowledging…' : `Acknowledge selected (${checkedCount})`}
@@ -380,10 +439,12 @@ export const AlertConsole: React.FC<AlertConsoleProps> = ({
             </tr>
           </thead>
           <tbody>
-            {rows.length === 0 ? (
+            {listPending || rows.length === 0 ? (
               <tr>
-                <td colSpan={canOperate ? 10 : 9} data-testid="alert-console-empty-rows">
-                  {alertConsoleEmptyRowsMessage(view)}
+                <td colSpan={canOperate ? 10 : 9} data-testid={listPending ? 'alert-console-list-pending' : 'alert-console-empty-rows'}>
+                  {listPending
+                    ? 'Loading alerts for the selected filters…'
+                    : alertConsoleEmptyRowsMessage(view)}
                 </td>
               </tr>
             ) : (

@@ -2,6 +2,7 @@
 // Runs against CONTROLLED FIXTURE data shaped like ag-oi/02bc1bd5 DTOs; not product evidence.
 export default (h) => {
   const { assert, open, waitFor, evaluate, clickText, fill, pressKey, shot, send, contrastOf } = h;
+
   const SHIMS = 'fixture-data,fixture-alerts-ops,fixture-session';
   const A1 = '018f0e0a-0000-7000-8000-0000000000c1';
   const A3 = '018f0e0a-0000-7000-8000-0000000000c3';
@@ -19,6 +20,93 @@ export default (h) => {
   const waitOutcome = () => waitFor('document.activeElement?.dataset?.testid === "alert-ops-outcome"', 'focus on action outcome');
 
   return [
+    ['[alerts-ops] workspace tabs map to Core list filters without inventing rows', async () => {
+      await open({ shims: SHIMS, route: '/alert-console' });
+      await waitFor('document.querySelector(".alert-console__row-link")', 'alert rows');
+      assert.ok(await evaluate('document.querySelectorAll(".alert-console__row-link").length >= 3'), 'All tab lists alerts');
+      await clickText('[role=tab]', 'Unacknowledged');
+      await waitFor('document.querySelector("#alert-lifecycle-filter")?.value === "NEW"', 'NEW lifecycle from tab');
+      await waitFor('document.body.innerText.includes("fixture-alert-1")', 'unacknowledged rows');
+      assert.doesNotMatch(await evaluate('document.querySelector(".alert-console").innerText'), /fixture-alert-6/);
+      await clickText('[role=tab]', 'Assigned');
+      await waitFor('document.querySelector("#alert-lifecycle-filter")?.value === "ASSIGNED"', 'ASSIGNED lifecycle from tab');
+      await waitFor('document.body.innerText.includes("fixture-alert-6")', 'assigned row');
+      await clickText('[role=tab]', 'Suppressed');
+      await waitFor('document.querySelector("[data-testid=alert-console-tab-overlay]")', 'overlay hint');
+      assert.match(await evaluate('document.querySelector("[data-testid=alert-console-tab-overlay]").innerText'), /SUPPRESSED_DEPENDENCY/);
+      await waitFor('document.body.innerText.includes("fixture-alert-4")', 'dependency-suppressed row');
+      await clickText('[role=tab]', 'Maintenance');
+      await waitFor('document.body.innerText.includes("SUPPRESSED_MAINTENANCE")', 'maintenance overlay hint');
+      await waitFor('document.body.innerText.includes("fixture-alert-5")', 'maintenance-suppressed row');
+      await shot('alerts-ops-00-tab-filters');
+    }],
+
+    ['[alerts-ops] Clear severity on Assigned/Unacknowledged keeps tab-pinned lifecycle (FE53-R1)', async () => {
+      await open({ shims: SHIMS, route: '/alert-console' });
+      await waitFor('document.querySelector(".alert-console__row-link")', 'alert rows');
+      await clickText('[role=tab]', 'Assigned');
+      await waitFor('document.querySelector("#alert-lifecycle-filter")?.value === "ASSIGNED"', 'ASSIGNED pinned');
+      assert.equal(await evaluate('document.querySelector("#alert-lifecycle-filter")?.disabled === true'), true);
+      await fill('#alert-severity-filter', 'CRITICAL');
+      await clickText('button', 'Apply filters');
+      await waitFor('document.querySelector("#alert-severity-filter")?.value === "CRITICAL"', 'severity applied');
+      await clickText('[data-testid=alert-console-clear-severity]', 'Clear severity');
+      await waitFor('document.querySelector("#alert-severity-filter")?.value === ""', 'severity cleared');
+      await waitFor('document.querySelector("#alert-lifecycle-filter")?.value === "ASSIGNED"', 'ASSIGNED retained after clear');
+      await waitFor('document.querySelector("[data-testid=alert-console-tab-lifecycle]")', 'lifecycle tab hint');
+      assert.match(await evaluate('document.querySelector("[data-testid=alert-console-tab-lifecycle]").innerText'), /ASSIGNED/);
+      await waitFor('document.body.innerText.includes("fixture-alert-6")', 'assigned row still present');
+      assert.doesNotMatch(await evaluate('document.querySelector(".alert-console").innerText'), /fixture-alert-1/);
+      await clickText('[role=tab]', 'Unacknowledged');
+      await waitFor('document.querySelector("#alert-lifecycle-filter")?.value === "NEW"', 'NEW pinned');
+      await clickText('[data-testid=alert-console-clear-severity]', 'Clear severity');
+      await waitFor('document.querySelector("#alert-lifecycle-filter")?.value === "NEW"', 'NEW retained after clear');
+      await waitFor('document.body.innerText.includes("fixture-alert-1")', 'unacknowledged rows remain');
+      assert.doesNotMatch(await evaluate('document.querySelector(".alert-console").innerText'), /fixture-alert-6/);
+      await shot('alerts-ops-00b-clear-severity-keeps-tab-state');
+    }],
+
+    ['[alerts-ops] Clear severity during delayed Assigned fetch keeps tab pin (FEA497-R1)', async () => {
+      await open({ shims: SHIMS, route: '/alert-console', mode: 'alertdelay' });
+      await waitFor('document.querySelector(".alert-console__row-link")', 'initial All rows');
+      await clickText('[role=tab]', 'Assigned');
+      // Do not wait for the delayed ASSIGNED model — race Clear against the stale All filters.
+      await clickText('[data-testid=alert-console-clear-severity]', 'Clear severity');
+      await waitFor('document.querySelector("#alert-lifecycle-filter")?.value === "ASSIGNED"', 'ASSIGNED pin after race');
+      // Stale All model also contains alert-6 — require a single ASSIGNED row after the delayed fetch settles.
+      await waitFor(
+        'document.querySelectorAll(".alert-console__row-link").length === 1 && document.body.innerText.includes("fixture-alert-6") && !document.body.innerText.includes("fixture-alert-1")',
+        'only assigned row after delayed fetch',
+      );
+      const lastList = await evaluate(`(() => {
+        const calls = globalThis.__opsCalls || [];
+        const lists = calls.filter((c) => c.method === 'GET' && /\\/alerts(\\?|$)/.test(c.path));
+        return lists.length ? lists[lists.length - 1].path : '';
+      })()`);
+      assert.match(lastList, /[?&]state=ASSIGNED/);
+      await shot('alerts-ops-00c-clear-severity-delayed-tab-race');
+    }],
+
+    ['[alerts-ops] Assigned tab transition does not keep All rows actionable (FEA4-R1)', async () => {
+      await open({ shims: SHIMS, route: '/alert-console', mode: 'alertdelay' });
+      await waitFor('document.querySelector(".alert-console__row-link")', 'initial All rows');
+      assert.ok(await evaluate('document.body.innerText.includes("fixture-alert-1")'));
+      await clickText('[role=tab]', 'Assigned');
+      await waitFor(
+        'document.querySelector("[data-list-pending=true]") && document.querySelector("[data-testid=alert-console-list-pending]")',
+        'list pending after tab switch',
+      );
+      assert.equal(await evaluate('document.querySelectorAll(".alert-console__row-link").length'), 0);
+      assert.doesNotMatch(await evaluate('document.querySelector(".alert-console").innerText'), /fixture-alert-1/);
+      assert.equal(await evaluate('document.querySelector(".alert-console__bulk") !== null'), false);
+      await waitFor(
+        'document.querySelector("[data-list-pending=false]") && document.querySelectorAll(".alert-console__row-link").length === 1',
+        'assigned row after settle',
+      );
+      assert.match(await evaluate('document.body.innerText'), /fixture-alert-6/);
+      await shot('alerts-ops-00d-tab-transition-no-stale-rows');
+    }],
+
     ['[alerts-ops] lifecycle history renders and acknowledge shows the server state sent with If-Match', async () => {
       await openAlert('fixture-alert-1');
       await waitHistory();
@@ -201,7 +289,7 @@ export default (h) => {
       await waitFor('document.querySelector(".alert-ops [data-availability=unavailable]")', 'unavailable notice');
       assert.match(await evaluate('document.querySelector(".alert-ops .feature-availability").innerText'), /may not be enabled on this Core yet, or your account may not be permitted/);
       assert.equal(await evaluate('document.querySelectorAll(".alert-ops__actions").length'), 0);
-      assert.ok(await evaluate('document.querySelectorAll(".alert-console__row-link").length === 3'), 'list still shown');
+      assert.ok(await evaluate('document.querySelectorAll(".alert-console__row-link").length >= 3'), 'list still shown');
       assert.match(await evaluate('document.querySelector(".alert-console__detail-fields").innerText'), /fixture:\/\/evidence\/1/);
       await shot('alerts-ops-07-unavailable');
       await clickText('.alert-console__detail-header button', 'Close');

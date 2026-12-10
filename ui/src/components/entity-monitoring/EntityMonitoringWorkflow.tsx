@@ -28,6 +28,7 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
   const [lifecycleDraft, setLifecycleDraft] = useState('');
   const [siteDraft, setSiteDraft] = useState('');
   const [sites, setSites] = useState<readonly SiteRecord[] | null>(null);
+  const [sitesLoad, setSitesLoad] = useState<'idle' | 'loading' | 'ready' | 'unavailable'>('idle');
   const [optionIndex, setOptionIndex] = useState(0);
   const [instanceDraft, setInstanceDraft] = useState('1');
   const [instanceError, setInstanceError] = useState<string | null>(null);
@@ -54,14 +55,24 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
   useEffect(() => {
     if (!view.selectedTenantId) {
       setSites(null);
+      setSitesLoad('idle');
       return undefined;
     }
-    const controller = new AbortController();
-    void listSites(session, view.selectedTenantId, { page: 1, limit: 50 }, controller.signal).then((next) => {
-      if (controller.signal.aborted) return;
-      setSites(next.kind === 'ok' ? next.page.items : null);
+    const abort = new AbortController();
+    setSitesLoad('loading');
+    setSites(null);
+    void listSites(session, view.selectedTenantId, { page: 1, limit: 50 }, abort.signal).then((next) => {
+      if (abort.signal.aborted) return;
+      if (next.kind === 'ok') {
+        setSites(next.page.items);
+        setSitesLoad('ready');
+        return;
+      }
+      setSites(null);
+      setSiteDraft('');
+      setSitesLoad('unavailable');
     });
-    return () => controller.abort();
+    return () => abort.abort();
   }, [session, view.selectedTenantId]);
 
   const applyMetric = (index: number, instance: string) => {
@@ -212,16 +223,33 @@ export const EntityMonitoringWorkflow: React.FC<EntityMonitoringWorkflowProps> =
               id="entity-site-filter"
               name="siteId"
               value={siteDraft}
-              disabled={!view.selectedTenantId}
+              disabled={!view.selectedTenantId || sitesLoad === 'loading' || sitesLoad === 'unavailable'}
               data-testid="entity-site-filter"
+              aria-describedby={sitesLoad === 'unavailable' ? 'entity-site-filter-unavailable' : undefined}
               onChange={(event) => setSiteDraft(event.target.value)}
             >
-              <option value="">Any site</option>
+              <option value="">
+                {sitesLoad === 'loading'
+                  ? 'Loading sites…'
+                  : sitesLoad === 'unavailable'
+                    ? 'Sites unavailable'
+                    : 'Any site'}
+              </option>
               {(sites ?? []).map((site) => (
                 <option key={site.siteId} value={site.siteId}>{site.name}</option>
               ))}
             </select>
           </label>
+          {sitesLoad === 'unavailable' ? (
+            <p
+              id="entity-site-filter-unavailable"
+              role="status"
+              data-testid="entity-site-filter-unavailable"
+            >
+              Site catalogue could not be loaded for this tenant. Inventory still lists entities;
+              site filtering is not offered until the catalogue read succeeds. No site list is invented.
+            </p>
+          ) : null}
           <button type="submit" disabled={!view.selectedTenantId}>Apply filters</button>
           <button
             type="button"
