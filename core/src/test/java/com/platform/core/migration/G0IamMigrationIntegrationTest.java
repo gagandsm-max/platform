@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Focused G0 + IAM catalogue integration source for Issue #249 Cycle 16 / Issue #294 V017
  * and Issue #288 G1b-C3 V018.
- * Covers the combined twenty-one-migration catalogue and genuine V015→V016 upgrade
+ * Covers the current V001-V023 catalogue and genuine V015→V016 upgrade
  * without mixing the PR251 gapped (V015-absent) branch fixture into Production assertions.
  */
 @Tag("postgres")
@@ -84,11 +84,12 @@ class G0IamMigrationIntegrationTest {
     @Test
     void cleanTwentyOneMigrationInstall_materializesG0IamAuditIntentAndIncarnationSchema() {
         pg.migrate();
+        assertCurrentCatalogueHistory(pg.jdbc());
         JdbcTemplate jdbc = pg.jdbc();
 
         List<Map<String, Object>> history = jdbc.queryForList(
                 "SELECT version FROM platform.schema_history ORDER BY version");
-        assertEquals(22, history.size());
+        assertEquals(CURRENT_CATALOGUE_VERSIONS.size(), history.size());
         assertEquals("V015", history.get(14).get("version"));
         assertEquals("V016", history.get(15).get("version"));
         assertEquals("V017", history.get(16).get("version"));
@@ -138,7 +139,8 @@ class G0IamMigrationIntegrationTest {
         assertEquals(12, countNamedConstraints(jdbc, IAM_CONSTRAINTS));
 
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject(
+        assertCurrentCatalogueHistory(pg.jdbc());
+        assertEquals(CURRENT_CATALOGUE_VERSIONS.size(), jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(43, countNamedPlatformTables(jdbc, COMBINED_PLATFORM_TABLES));
     }
@@ -196,8 +198,9 @@ class G0IamMigrationIntegrationTest {
                 "SELECT COUNT(*) FROM platform.sensor_poll_grant", Integer.class));
 
         pg.migrate();
+        assertCurrentCatalogueHistory(pg.jdbc());
 
-        assertEquals(22, jdbc.queryForObject(
+        assertEquals(CURRENT_CATALOGUE_VERSIONS.size(), jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V016'", Integer.class));
@@ -239,12 +242,14 @@ class G0IamMigrationIntegrationTest {
     @Test
     void combinedCatalogueRepeatAndV016ChecksumMismatch_remainIdempotentAndFailClosed() {
         pg.migrate();
+        assertCurrentCatalogueHistory(pg.jdbc());
         JdbcTemplate jdbc = pg.jdbc();
-        assertEquals(22, jdbc.queryForObject(
+        assertEquals(CURRENT_CATALOGUE_VERSIONS.size(), jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
 
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject(
+        assertCurrentCatalogueHistory(pg.jdbc());
+        assertEquals(CURRENT_CATALOGUE_VERSIONS.size(), jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V015'", Integer.class));
@@ -258,7 +263,7 @@ class G0IamMigrationIntegrationTest {
         jdbc.update("UPDATE platform.schema_history SET checksum='deadbeef' WHERE version='V016'");
         MigrationException ex = assertThrows(MigrationException.class, pg::migrate);
         assertEquals("MIGRATION_CHECKSUM_MISMATCH", ex.getCode());
-        assertEquals(22, jdbc.queryForObject(
+        assertEquals(CURRENT_CATALOGUE_VERSIONS.size(), jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
                 "Checksum mismatch must not invent additional history rows");
     }
@@ -302,7 +307,8 @@ class G0IamMigrationIntegrationTest {
 
         // Documented forward recovery: re-run the real combined catalogue; do not claim success from the failed probe.
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject(
+        assertCurrentCatalogueHistory(pg.jdbc());
+        assertEquals(CURRENT_CATALOGUE_VERSIONS.size(), jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V016'", Integer.class));
@@ -447,7 +453,8 @@ class G0IamMigrationIntegrationTest {
         assertEquals(0, countZeroArgTrustRetargetFunctions(jdbc));
 
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject(
+        assertCurrentCatalogueHistory(pg.jdbc());
+        assertEquals(CURRENT_CATALOGUE_VERSIONS.size(), jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V016'", Integer.class));
@@ -481,9 +488,10 @@ class G0IamMigrationIntegrationTest {
                 "SELECT COUNT(*) FROM platform.permission_grant", Integer.class));
 
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject(
+        assertCurrentCatalogueHistory(pg.jdbc());
+        assertEquals(CURRENT_CATALOGUE_VERSIONS.size(), jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
-                "Successful repeat must remain idempotent at twenty-one history rows");
+                "Successful repeat must preserve the complete current catalogue history");
         assertEquals(43, countNamedPlatformTables(jdbc, COMBINED_PLATFORM_TABLES));
         assertEquals("trigger", queryZeroArgTrustRetargetFunction(jdbc).get("return_type"));
     }
@@ -577,6 +585,28 @@ class G0IamMigrationIntegrationTest {
                 "SELECT COUNT(*) FROM pg_constraint WHERE conname IN (" + inList + ")",
                 Integer.class);
         return count == null ? 0 : count;
+    }
+
+    // This PR386 lineage contains V001-V023. Historical checkpoint fixtures below
+    // remain separately bounded; a new current migration requires deliberate reconciliation.
+    private static final List<String> CURRENT_CATALOGUE_VERSIONS = List.of(
+            "V001", "V002", "V003", "V004", "V005", "V006", "V007", "V008",
+            "V009", "V010", "V011", "V012", "V013", "V014", "V015", "V016",
+            "V017", "V018", "V019", "V020", "V021", "V022", "V023");
+
+    private static void assertCurrentCatalogueHistory(JdbcTemplate jdbc) {
+        List<MigrationDefinition> definitions = new MigrationCatalog().load();
+        assertEquals(CURRENT_CATALOGUE_VERSIONS, definitions.stream()
+                .map(MigrationDefinition::version).toList(), "Current source manifest boundary changed");
+        List<Map<String, Object>> history = jdbc.queryForList(
+                "SELECT version, checksum FROM platform.schema_history ORDER BY version");
+        assertEquals(CURRENT_CATALOGUE_VERSIONS, history.stream()
+                .map(row -> row.get("version").toString()).toList(),
+                "Applied history must match the complete ordered current catalogue");
+        for (int index = 0; index < definitions.size(); index++) {
+            assertEquals(definitions.get(index).checksum(), history.get(index).get("checksum"),
+                    "Applied checksum differs for " + definitions.get(index).version());
+        }
     }
 
     private static MigrationCatalog catalogThroughVersion(String maxInclusiveVersion) {
