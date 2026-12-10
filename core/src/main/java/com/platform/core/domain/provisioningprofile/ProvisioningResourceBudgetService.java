@@ -42,7 +42,7 @@ public class ProvisioningResourceBudgetService {
         if(validUntil==null||!validUntil.isAfter(now()))throw invalid("Current certified envelope required");
         var qualified=workload.locked(modelVersion);
         if(capacity.compareTo(qualified.calibration().executionCapacity())!=0||!certifiedReference.equals("sha256:"+qualified.artifactSha256())||validUntil.isAfter(qualified.calibration().validUntil()))throw QualifiedWorkloadModelService.deny("WORKLOAD_ENVELOPE_MISMATCH");
-        var p=new MapSqlParameterSource("tenant",tenant).addValue("sensor",sensor).addValue("model",modelVersion).addValue("capacity",capacity).addValue("reference",certifiedReference).addValue("until",validUntil);
+        var p=new MapSqlParameterSource("tenant",tenant).addValue("sensor",sensor).addValue("model",modelVersion).addValue("capacity",capacity).addValue("reference",certifiedReference).addValue("until",java.sql.Timestamp.from(validUntil));
         jdbc.update("INSERT INTO platform.provisioning_sensor_envelope(tenant_id,sensor_id,model_version,capacity,certification_reference,valid_until) VALUES(:tenant,:sensor,:model,:capacity,:reference,:until) ON CONFLICT DO NOTHING",p);
         var exact=jdbc.queryForObject("SELECT count(*) FROM platform.provisioning_sensor_envelope WHERE tenant_id=:tenant AND sensor_id=:sensor AND model_version=:model AND capacity=:capacity AND certification_reference=:reference AND valid_until=:until",p,Integer.class);
         if(exact==null||exact!=1)throw new DomainException("CAPACITY_MODEL_CONFLICT","Certified capacity model revision is immutable");
@@ -100,7 +100,7 @@ public class ProvisioningResourceBudgetService {
         Instant now=now();
         if(observed==null||until==null||observed.isAfter(now)||!until.isAfter(now)||!until.isAfter(observed)||!observed.plus(maximumObservationAge).isAfter(now))throw invalid("Fresh bounded observation required");
         until=min(until,observed.plus(maximumObservationAge));
-        var p=new MapSqlParameterSource("key",key).addValue("tenant",tenant).addValue("sensor",sensor).addValue("resource",resource).addValue("kind",kind).addValue("capacity",capacity).addValue("used",used).addValue("model",model).addValue("source",source).addValue("observed",observed).addValue("until",until);
+        var p=new MapSqlParameterSource("key",key).addValue("tenant",tenant).addValue("sensor",sensor).addValue("resource",resource).addValue("kind",kind).addValue("capacity",capacity).addValue("used",used).addValue("model",model).addValue("source",source).addValue("observed",java.sql.Timestamp.from(observed)).addValue("until",java.sql.Timestamp.from(until));
         int updated=jdbc.update("INSERT INTO platform.provisioning_resource_budget(resource_key,tenant_id,sensor_id,resource_id,kind,capacity,used,model_version,source_reference,observed_at,valid_until) VALUES(:key,:tenant,:sensor,:resource,:kind,:capacity,:used,:model,:source,:observed,:until) ON CONFLICT(resource_key) DO UPDATE SET capacity=EXCLUDED.capacity,used=EXCLUDED.used,model_version=EXCLUDED.model_version,source_reference=EXCLUDED.source_reference,observed_at=EXCLUDED.observed_at,valid_until=EXCLUDED.valid_until,received_at=clock_timestamp() WHERE EXCLUDED.observed_at>platform.provisioning_resource_budget.observed_at",p);
         if(updated!=1)throw new DomainException("CAPACITY_OBSERVATION_STALE","Resource observations must advance monotonically");
     }
