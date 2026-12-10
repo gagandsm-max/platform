@@ -244,6 +244,128 @@ class AlertPolicyEvaluationEngineTest {
         assertEquals(TriState.UNKNOWN, collectorDownMissing.outcome());
     }
 
+    @Test
+    void staticPolicyPersistsActualObservationTimeForClearAndBreach() {
+        ThresholdExprV1 expr = ThresholdExprV1.staticExpr("cpu", "cpu.utilization",
+                ComparisonV1.simple("GT", 90.0, "%"), ComparisonV1.simple("LE", 75.0, "%"));
+        Instant observedAt = T0.minusSeconds(7);
+        for (double value : new double[]{20.0, 95.0}) {
+            EvaluationDecision result = ThresholdEvaluator.evaluatePolicy(expr,
+                    new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"), "CPU",
+                    observationContext(value, 1, observedAt, EvalStateSnapshot.initial()));
+            assertEquals(value > 90 ? TriState.TRUE : TriState.FALSE, result.outcome());
+            assertEquals(observedAt, result.nextState().lastObservedAt());
+            assertEquals(value, result.nextState().lastNumericValue());
+            assertFalse(T0.equals(result.nextState().lastObservedAt()), "Evaluation time is not observation time");
+            assertEquals(result.outcome(), result.nextState().lastEvalResult());
+        }
+    }
+
+    @Test
+    void staticHysteresisRetainsTheEvaluatedSampleTime() {
+        ThresholdExprV1 expr = ThresholdExprV1.staticExpr("cpu", "cpu.utilization",
+                ComparisonV1.simple("GT", 90.0, "%"), ComparisonV1.simple("LE", 75.0, "%"));
+        AlertCurrent active = org.mockito.Mockito.mock(AlertCurrent.class);
+        org.mockito.Mockito.when(active.lifecycleState()).thenReturn("OPEN");
+        Instant observedAt = T0.minusSeconds(7);
+        EvaluationContext input = observationContext(85.0, 1, observedAt, EvalStateSnapshot.initial());
+        EvaluationContext context = new EvaluationContext(TENANT, ENTITY, T0, input.samples(),
+                input.collectorHealth(), active, input.evalState());
+        EvaluationDecision result = ThresholdEvaluator.evaluatePolicy(expr,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"), "CPU", context);
+        assertEquals(TriState.TRUE, result.outcome());
+        assertTrue(result.overlayFlags().contains("HYSTERESIS_HOLD"));
+        assertEquals(observedAt, result.nextState().lastObservedAt());
+    }
+
+    @Test
+    void baselinePolicyPersistsActualObservationTimeForClearAndBreach() throws Exception {
+        ThresholdExprV1 expr = baselineObservationFixture();
+        Instant observedAt = T0.minusSeconds(7);
+        for (double value : new double[]{10.0, 30.0}) {
+            EvaluationDecision result = ThresholdEvaluator.evaluatePolicy(expr,
+                    new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"), "CPU",
+                    observationContext(value, 1, observedAt, EvalStateSnapshot.initial()));
+            assertEquals(value > 15 ? TriState.TRUE : TriState.FALSE, result.outcome());
+            assertEquals(observedAt, result.nextState().lastObservedAt());
+            assertEquals(value, result.nextState().lastNumericValue());
+            assertEquals(result.outcome(), result.nextState().lastEvalResult());
+        }
+    }
+
+    @Test
+    void unknownAndDegradedSamplesCannotAdvanceStaticOrBaselineCoverage() throws Exception {
+        ThresholdExprV1 stat = ThresholdExprV1.staticExpr("cpu", "cpu.utilization",
+                ComparisonV1.simple("GT", 90.0, "%"), null);
+        Instant previousTime = T0.minusSeconds(20);
+        EvalStateSnapshot previous = EvalStateSnapshot.initial().withLastObserved(previousTime);
+        for (ThresholdExprV1 expr : List.of(stat, baselineObservationFixture())) {
+            for (int quality : new int[]{0, 2}) {
+                EvaluationDecision result = ThresholdEvaluator.evaluatePolicy(expr,
+                        new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"), "CPU",
+                        observationContext(95.0, quality, T0.minusSeconds(7), previous));
+                assertEquals(TriState.UNKNOWN, result.outcome());
+                assertEquals(quality == 2 ? "MONITORING_DEGRADED" : "UNKNOWN", result.semanticState());
+                assertEquals(previousTime, result.nextState().lastObservedAt());
+                assertFalse(result.recoveryQualified());
+            }
+        }
+    }
+
+    @Test
+    void absentOrOlderObservationTimeCannotInventFreshnessOrClearNewerState() throws Exception {
+        ThresholdExprV1 stat = ThresholdExprV1.staticExpr("cpu", "cpu.utilization",
+                ComparisonV1.simple("GT", 90.0, "%"), null);
+        Instant previousTime = T0.minusSeconds(10);
+        EvalStateSnapshot previous = new EvalStateSnapshot(0, 0, null, null, TriState.TRUE,
+                previousTime, null, 95.0, 0, null, false);
+        for (ThresholdExprV1 expr : List.of(stat, baselineObservationFixture())) {
+            for (Instant observedAt : java.util.Arrays.asList(null, T0.minusSeconds(30))) {
+                EvaluationDecision result = ThresholdEvaluator.evaluatePolicy(expr,
+                        new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"), "CPU",
+                        observationContext(10.0, 1, observedAt, previous));
+                assertEquals(TriState.UNKNOWN, result.outcome());
+                assertEquals(previousTime, result.nextState().lastObservedAt());
+                assertEquals(TriState.TRUE, result.nextState().lastEvalResult(), "Late input cannot clear newer state");
+                assertFalse(result.recoveryQualified());
+            }
+            EvaluationDecision neverObserved = ThresholdEvaluator.evaluatePolicy(expr,
+                    new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"), "CPU",
+                    observationContext(10.0, 1, null, EvalStateSnapshot.initial()));
+            assertEquals(TriState.UNKNOWN, neverObserved.outcome());
+            assertEquals(null, neverObserved.nextState().lastObservedAt());
+        }
+    }
+
+    @Test
+    void qualifiedCompositeChildrenRetainObservationProvenance() throws Exception {
+        ThresholdExprV1 expr = ThresholdExprV1.composite("both", "AND", List.of(
+                ThresholdExprV1.staticExpr("cpu", "cpu.utilization", ComparisonV1.simple("GT", 90.0, "%"), null),
+                baselineObservationFixture()));
+        Instant observedAt = T0.minusSeconds(7);
+        EvaluationDecision result = ThresholdEvaluator.evaluatePolicy(expr,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"), "CPU",
+                observationContext(10.0, 1, observedAt, EvalStateSnapshot.initial()));
+        assertEquals(TriState.FALSE, result.outcome());
+        assertEquals(observedAt, result.nextState().lastObservedAt());
+    }
+
+    private static ThresholdExprV1 baselineObservationFixture() throws Exception {
+        return new com.fasterxml.jackson.databind.ObjectMapper().readValue("""
+                {"expr_id":"baseline","kind":"BASELINE","input_ref":"cpu.utilization",
+                 "aggregation":"AVG","minimum_qualified_samples":3,"deviation_mode":"ABSOLUTE",
+                 "deviation_comparison":"ABOVE","deviation_threshold":5.0}
+                """, ThresholdExprV1.class);
+    }
+
+    private static EvaluationContext observationContext(double value, int quality, Instant observedAt,
+                                                         EvalStateSnapshot previous) {
+        return new EvaluationContext(TENANT, ENTITY, T0,
+                Map.of("cpu.utilization", new MetricSample("cpu.utilization", value, null, quality, observedAt, "%")),
+                new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", T0), null,
+                previous, Map.of("cpu.utilization", List.of(10.0, 10.0, 10.0)), false, false, false, false);
+    }
+
     private static EvaluationContext ctxWithSample(String metricId, Double val, Instant ts, EvalStateSnapshot state) {
         Map<String, MetricSample> samples = val == null
                 ? Map.of()

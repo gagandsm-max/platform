@@ -160,6 +160,13 @@ public final class ThresholdEvaluator {
             return new EvaluationDecision(TriState.UNKNOWN, "MONITORING_DEGRADED", null, "LOW", null,
                     "Degraded telemetry quality (2) for " + expr.inputRef(), ctx.evalState(), List.of(), false);
         }
+        if (sample.observedAt() == null) {
+            return unknown("Missing observation timestamp for " + expr.inputRef(), ctx.evalState());
+        }
+        if (ctx.evalState().lastObservedAt() != null
+                && sample.observedAt().isBefore(ctx.evalState().lastObservedAt())) {
+            return unknown("Out-of-order observation for " + expr.inputRef(), ctx.evalState());
+        }
         Double value = sample.numericValue();
         if (value == null && sample.counterValue() != null) {
             value = Double.parseDouble(sample.counterValue());
@@ -167,6 +174,7 @@ public final class ThresholdEvaluator {
         if (value == null) {
             return unknown("No numeric value for " + expr.inputRef(), ctx.evalState());
         }
+        EvalStateSnapshot observedState = withObservedValue(ctx.evalState(), sample.observedAt(), value);
         boolean fireMatches = matchesComparison(expr.fire(), value);
         boolean currentlyActive = ctx.priorAlertState() != null
                 && !"CLOSED".equalsIgnoreCase(ctx.priorAlertState().lifecycleState())
@@ -174,7 +182,7 @@ public final class ThresholdEvaluator {
 
         if (fireMatches) {
             return new EvaluationDecision(TriState.TRUE, "DEGRADED", null, "HIGH", value,
-                    expr.inputRef() + "=" + value + " matched fire condition", ctx.evalState(), List.of(), false);
+                    expr.inputRef() + "=" + value + " matched fire condition", observedState, List.of(), false);
         }
         if (currentlyActive && expr.clear() != null) {
             boolean clearMatches = matchesComparison(expr.clear(), value);
@@ -182,11 +190,18 @@ public final class ThresholdEvaluator {
                 // Inside hysteresis band: preserve firing rather than flapping prematurely.
                 return new EvaluationDecision(TriState.TRUE, "DEGRADED", null, "HIGH", value,
                         expr.inputRef() + "=" + value + " inside hysteresis band (clear condition not met)",
-                        ctx.evalState(), List.of("HYSTERESIS_HOLD"), false);
+                        observedState, List.of("HYSTERESIS_HOLD"), false);
             }
         }
         return new EvaluationDecision(TriState.FALSE, "UP", null, "HIGH", value,
-                expr.inputRef() + "=" + value + " healthy", ctx.evalState(), List.of(), true);
+                expr.inputRef() + "=" + value + " healthy", observedState, List.of(), true);
+    }
+
+    private static EvalStateSnapshot withObservedValue(EvalStateSnapshot state, Instant observedAt, Double value) {
+        return new EvalStateSnapshot(state.consecutiveTrueCount(), state.consecutiveClearCount(),
+                state.conditionStartedAt(), state.lastUnknownAt(), state.lastEvalResult(), observedAt,
+                state.lastCounterValue(), value, state.flapTransitions(), state.flapWindowStartedAt(),
+                state.flapping());
     }
 
     private static EvaluationDecision evalDuration(ThresholdExprV1 expr, EvaluationContext ctx) {
@@ -347,8 +362,25 @@ public final class ThresholdEvaluator {
     private static EvaluationDecision evalBaseline(ThresholdExprV1 expr, EvaluationContext ctx) {
         MetricSample sample = ctx.samples() == null ? null : ctx.samples().get(expr.inputRef());
         List<Double> history = ctx.baselineHistories() == null ? List.of() : ctx.baselineHistories().getOrDefault(expr.inputRef(), List.of());
-        if (sample == null || sample.numericValue() == null || history.size() < expr.minimumQualifiedSamples()) {
+        if (sample == null) {
+            return unknown("Missing baseline sample for " + expr.inputRef(), ctx.evalState());
+        }
+        if (sample.quality() == 0) {
+            return unknown("UNKNOWN quality baseline sample for " + expr.inputRef(), ctx.evalState());
+        }
+        if (sample.quality() == 2) {
+            return new EvaluationDecision(TriState.UNKNOWN, "MONITORING_DEGRADED", null, "LOW", null,
+                    "Degraded telemetry quality (2) for " + expr.inputRef(), ctx.evalState(), List.of(), false);
+        }
+        if (sample.numericValue() == null || history.size() < expr.minimumQualifiedSamples()) {
             return unknown("Insufficient qualified baseline samples (" + history.size() + ")", ctx.evalState());
+        }
+        if (sample.observedAt() == null) {
+            return unknown("Missing observation timestamp for " + expr.inputRef(), ctx.evalState());
+        }
+        if (ctx.evalState().lastObservedAt() != null
+                && sample.observedAt().isBefore(ctx.evalState().lastObservedAt())) {
+            return unknown("Out-of-order observation for " + expr.inputRef(), ctx.evalState());
         }
         double current = sample.numericValue();
         double baseline = computeBaselineCenter(history, expr.aggregation());
@@ -367,7 +399,7 @@ public final class ThresholdEvaluator {
                 "MEDIUM",
                 current,
                 "Baseline(" + expr.aggregation() + ")=" + baseline + " vs current=" + current,
-                ctx.evalState(),
+                withObservedValue(ctx.evalState(), sample.observedAt(), current),
                 List.of(),
                 !breach
         );
