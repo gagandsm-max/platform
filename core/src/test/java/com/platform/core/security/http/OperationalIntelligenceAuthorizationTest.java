@@ -134,7 +134,8 @@ class OperationalIntelligenceAuthorizationTest {
     private static PrincipalContext principal(UUID tenantScope, Permission... permissions) {
         Set<PermissionGrant> grants = new java.util.HashSet<>();
         for (Permission p : permissions) {
-            grants.add(new PermissionGrant(tenantScope, p, ResourceScope.tenantWide(ResourceType.TENANT)));
+            grants.add(new PermissionGrant(tenantScope, p, ResourceScope.tenantWide(
+                    com.platform.core.security.authorization.PermissionResourceBindings.requiredResourceType(p))));
         }
         return new PrincipalContext("subject", AuthenticationState.AUTHENTICATED, Set.of(tenantScope), grants);
     }

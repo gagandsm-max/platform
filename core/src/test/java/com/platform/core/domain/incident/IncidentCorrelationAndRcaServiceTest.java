@@ -277,6 +277,7 @@ class IncidentCorrelationAndRcaServiceTest {
         when(incidentRepo.listByTenant(eq(TENANT), eq(null), eq(null), eq(null), eq(50), eq(0L)))
                 .thenReturn(List.of(inc, hist));
         when(incidentRepo.listLinkedAlertIds(TENANT, histId)).thenReturn(List.of());
+        org.mockito.Mockito.doReturn(Optional.empty()).when(rcaRepo).findByTenantAndIncident(TENANT, histId);
         when(rcaRepo.findByTenantAndIncident(TENANT, incId)).thenReturn(Optional.empty());
         when(incidentRepo.updateIncidentStateWithVersionCheck(eq(TENANT), eq(incId), any(), any(), any(), any(), any(), any(), eq(1L), any()))
                 .thenReturn(1);
@@ -387,11 +388,6 @@ class IncidentCorrelationAndRcaServiceTest {
                 DOWNSTREAM_SW, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW),
                 STANDBY_ROUTER, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)
         ));
-        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
-                new TelemetryEvidenceBatch(true, Map.of(
-                        STANDBY_ROUTER, new EntityTelemetrySnapshot(
-                                STANDBY_ROUTER, 2, NOW.minusSeconds(15), 1, "s1", "snmp",
-                                Map.of("cpu", 12.0), Map.of("cpu", 1)))));
         when(changePort.findRelevantChanges(eq(TENANT), any(), any(), any(), eq(25))).thenReturn(List.of(ch));
         when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(incidentRepo.listByTenant(eq(TENANT), eq(null), eq(null), eq(null), eq(50), eq(0L)))
@@ -441,6 +437,8 @@ class IncidentCorrelationAndRcaServiceTest {
         RcaRevision biRev = rcaService.evaluateIncidentRca(TENANT, biIncId, "rca-engine");
         assertEquals("INCONCLUSIVE", biRev.outcome());
         assertTrue(biRev.contradictingRefs().stream().anyMatch(r -> r.startsWith("topology:bidirectional_dependency:")));
+        // No service membership in this scenario means no irrelevant telemetry prefetch.
+        verify(telemetryPort, never()).readLatestForEntities(any(), any(), any(), any());
     }
 
     @Test

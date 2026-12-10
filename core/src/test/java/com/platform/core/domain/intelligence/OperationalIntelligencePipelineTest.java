@@ -316,6 +316,9 @@ class OperationalIntelligencePipelineTest {
 
         pipeline.onTelemetryPersisted(TENANT_B, NOW);
         assertEquals(false, pipeline.isTenantTelemetryTriggerPending(TENANT_A));
+        // DirectExecutorService already executed the telemetry-triggered cycle synchronously.
+        assertEquals(1L, pipeline.getTenantSelfObservabilitySnapshot(TENANT_B).get("cyclesStarted"));
+        assertEquals(1L, pipeline.getTenantSelfObservabilitySnapshot(TENANT_B).get("cyclesFailed"));
         assertThrows(DomainException.class, () -> pipeline.runTenantCycle(TENANT_B, false));
 
         Map<String, Long> tenantACounters = pipeline.getTenantSelfObservabilitySnapshot(TENANT_A);
@@ -325,8 +328,11 @@ class OperationalIntelligencePipelineTest {
         assertEquals(0L, tenantACounters.get("lastCycleDurationMs"));
 
         Map<String, Long> tenantBCounters = pipeline.getTenantSelfObservabilitySnapshot(TENANT_B);
-        assertEquals(1L, tenantBCounters.get("cyclesStarted"));
-        assertEquals(1L, tenantBCounters.get("cyclesFailed"));
+        // The explicit retry is a second real cycle; tenant A still has none.
+        assertEquals(2L, tenantBCounters.get("cyclesStarted"));
+        assertEquals(2L, tenantBCounters.get("cyclesFailed"));
+        verify(alertGeneration, org.mockito.Mockito.times(2))
+                .evaluateTenantPolicies(TENANT_B, NOW, "op-intel-scheduler", 50, true);
     }
 
     @Test
@@ -395,14 +401,14 @@ class OperationalIntelligencePipelineTest {
         java.util.concurrent.atomic.AtomicBoolean insideFence = new java.util.concurrent.atomic.AtomicBoolean(false);
         when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any()))
                 .thenReturn(true);
-        when(pipelineRepo.executeFencedCycle(eq(TENANT_A), any(), any())).thenAnswer(inv -> {
+        org.mockito.Mockito.doAnswer(inv -> {
             insideFence.set(true);
             try {
                 return ((java.util.function.Supplier<?>) inv.getArgument(2)).get();
             } finally {
                 insideFence.set(false);
             }
-        });
+        }).when(pipelineRepo).executeFencedCycle(eq(TENANT_A), any(), any());
         when(telemetryPort.readLatestForEntities(eq(TENANT_A), any(), any(), any())).thenAnswer(inv -> {
             if (insideFence.get()) {
                 throw new AssertionError("ClickHouse telemetry HTTP read executed inside PostgreSQL fence!");

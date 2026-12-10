@@ -242,7 +242,7 @@ class OperationalIntelligenceWebMvcTest {
                 .andExpect(status().isServiceUnavailable())
                 .andExpect(jsonPath("$.code").value("ALERT_STORE_UNAVAILABLE"));
 
-        when(rcaService.prefetchManualIncidentRca(TENANT_A, INC_1)).thenReturn(rerunPrefetch);
+        org.mockito.Mockito.doReturn(rerunPrefetch).when(rcaService).prefetchManualIncidentRca(TENANT_A, INC_1);
         when(rcaService.evaluateManualRcaWithPrefetched(eq(TENANT_A), eq(INC_1), any(), eq(rerunPrefetch)))
                 .thenThrow(new DomainException("RESOURCE_CONFLICT", "Service membership changed after telemetry prefetch"));
         mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/incidents/" + INC_1 + "/rca:evaluate")

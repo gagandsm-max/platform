@@ -61,7 +61,8 @@ class OperationalValueAnalyticsServiceTest {
         );
 
         RcaInvestigation inv1 = new RcaInvestigation(rca1Id, TENANT, inc1Id, "CONCLUDED", 1, 1L, BASE, BASE);
-        RcaRevision rev1 = new RcaRevision(rca1Id, TENANT, 1, "CONCLUDED", Map.of(), "HIGH",
+        RcaRevision rev1 = new RcaRevision(rca1Id, TENANT, 1, "CONCLUDED",
+                Map.of("entityId", a1.entityId().toString()), "HIGH",
                 List.of(), List.of(), List.of(), List.of(), List.of(), "ag", "v1", new byte[]{1}, BASE.plusSeconds(30));
         RcaFeedback fb1 = new RcaFeedback(UUID.randomUUID(), TENANT, rca1Id, 1, "ACCEPT", "CONFIRMED", "good", "alice", BASE.plusSeconds(90));
 

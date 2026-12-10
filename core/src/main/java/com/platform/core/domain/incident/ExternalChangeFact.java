@@ -10,6 +10,8 @@ import java.util.UUID;
  * Represents temporal change evidence (deployment, NCM config, cloud control plane, ITSM, maintenance,
  * policy); temporal proximity is supporting context only and never causal proof.
  */
+// Preserve the historical serialized helper field, but reconstruct its value from result on read.
+@com.fasterxml.jackson.annotation.JsonIgnoreProperties(value = "failedOrRolledBack", allowGetters = true)
 public record ExternalChangeFact(
         UUID changeId,
         UUID tenantId,

@@ -331,9 +331,13 @@ class IncidentFlightRecorderServiceTest {
         ));
         when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of());
         when(rcaRepo.findByTenantAndIncident(TENANT, INC_ID)).thenReturn(Optional.empty());
+        ExternalChangeFact retainedChange = new ExternalChangeFact(
+                UUID.randomUUID(), TENANT, "DEPLOYMENT", "cd-1", NOW.minusSeconds(90), NOW.minusSeconds(80),
+                "ci-bot", Set.of(ENTITY_ID), Set.of(), "ROLLOUT", "v2", "ROLLED_BACK", "REL-2",
+                "CD_WEBHOOK", "GOOD", null, "pin-change");
         when(changePort.findRelevantChanges(
                 eq(TENANT), any(), any(), any(), eq(IncidentFlightRecorderService.MAX_CHANGE_FACTS + 1)))
-                .thenReturn(List.of());
+                .thenReturn(List.of(retainedChange));
         when(incidentRepo.nextSeqForIncident(TENANT, INC_ID)).thenReturn(1L, 2L);
 
         List<IncidentEvent> storedPins = new ArrayList<>();
@@ -367,6 +371,15 @@ class IncidentFlightRecorderServiceTest {
         IncidentFlightRecorderBundle.PinnedManifest recalled = completeService.getPinnedWindow(
                 TENANT, INC_ID, p1.evidenceWindowId());
         assertEquals(92.0, recalled.bundle().telemetrySnapshotsByEntity().get(ENTITY_ID).numericMetrics().get("cpu"));
+        assertEquals(List.of(retainedChange), recalled.bundle().changeFacts());
+        assertTrue(recalled.bundle().changeFacts().get(0).isFailedOrRolledBack());
+        assertEquals(p1.manifestHash(), recalled.manifestHash());
+        @SuppressWarnings("unchecked")
+        Map<String, Object> storedSnapshot = (Map<String, Object>) storedPins.get(0).detail().get("snapshot");
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> storedChanges = (List<Map<String, Object>>) storedSnapshot.get("changeFacts");
+        // Keep the existing stored JSON field and canonical digest representation compatible.
+        assertEquals(Boolean.TRUE, storedChanges.get(0).get("failedOrRolledBack"));
 
         // Tampering stored snapshot fails closed with DATA_INTEGRITY_ERROR
         IncidentEvent ev = storedPins.get(0);

@@ -743,7 +743,7 @@ public class RcaEngineService {
             }
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("changeId", ch.changeId().toString());
-            row.put("sourceType", ch.sourceType() != null && !ch.sourceType().isBlank() ? ch.sourceType() : "EXTERNAL");
+            row.put("sourceType", ch.sourceType() != null && !ch.sourceType().isBlank() ? ch.sourceType() : "UNKNOWN");
             row.put("changeType", ch.changeType() != null && !ch.changeType().isBlank() ? ch.changeType() : "UNKNOWN");
             row.put("result", ch.result() != null && !ch.result().isBlank() ? ch.result() : "UNKNOWN");
             if (ch.eventTime() != null) {

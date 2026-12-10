@@ -353,7 +353,10 @@ class OperationalIntelligenceEndToEndIntegrationTest {
 
         // 1. Concurrent alert generation under real PostgreSQL uq_alert_current_open_key & transaction lock
         observeCpu(Map.of(router.entityId(), 96.0, sw.entityId(), 94.0, entityOtherSite.entityId(), 99.0));
-        SIMULATED_COLLECTOR.set(Map.of(router.entityId(), CollectorHealthAssessment.OFFLINE));
+        // Both fixture entities use collector s1; its outage applies to both.
+        SIMULATED_COLLECTOR.set(Map.of(
+                router.entityId(), CollectorHealthAssessment.OFFLINE,
+                sw.entityId(), CollectorHealthAssessment.OFFLINE));
 
         ExecutorService pool = Executors.newFixedThreadPool(3);
         try {
@@ -382,6 +385,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         assertEquals(2, openAlerts.size());
         for (AlertCurrent a : openAlerts) {
             assertEquals(3, a.occurrenceCount());
+            assertEquals("MONITORING_DEGRADED", a.semanticState());
         }
         // TenantB sees 0 alerts (cross-tenant DB isolation)
         assertTrue(alertRepo.listFiltered(tenantB, null, null, null, null, null, null, null, 50, 0L).isEmpty());
