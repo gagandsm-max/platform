@@ -29,6 +29,15 @@ class ApiExceptionHandlerSupportabilityTest {
     private ListAppender<ILoggingEvent> appender;
     private Level previousLevel;
 
+    @Test
+    void monitoringScopeRefusalAndStaleRevisionHaveActionableHttpStatuses() {
+        var handler = new ApiExceptionHandler();
+        assertEquals(HttpStatus.FORBIDDEN, handler.handleDomain(
+            new com.platform.core.domain.DomainException("ERR_RECURRING_PROTOCOL_NOT_ALLOWED", "Sensor role does not permit polling"), null).getStatusCode());
+        assertEquals(HttpStatus.CONFLICT, handler.handleDomain(
+            new com.platform.core.domain.DomainException("STALE_VERSION", "Reload candidate before deciding"), null).getStatusCode());
+    }
+
     @BeforeEach
     void setUp() {
         handler = new ApiExceptionHandler();

@@ -23,6 +23,7 @@ import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.Timestamp;
+import com.platform.core.id.UuidV7;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -37,7 +38,10 @@ public class DiscoveryRepository {
     private final NamedParameterJdbcTemplate jdbc;
     private final ObjectMapper mapper;
 
-    public record AssignedRequest(DiscoveryRequest request, long assignmentVersion) {}
+    public record AssignedRequest(DiscoveryRequest request, long assignmentVersion, Instant leaseExpiresAt) {
+        /** Missing historical leases are not execution authority. */
+        public AssignedRequest(DiscoveryRequest request,long assignmentVersion){this(request,assignmentVersion,null);}
+    }
 
     public DiscoveryRepository(NamedParameterJdbcTemplate jdbc) {
         this.jdbc = jdbc;
@@ -72,7 +76,7 @@ public class DiscoveryRepository {
     };
 
     private final RowMapper<AssignedRequest> ASSIGNED_REQUEST_MAPPER = (rs, rowNum) ->
-            new AssignedRequest(REQUEST_MAPPER.mapRow(rs, rowNum), rs.getLong("assignment_version"));
+            new AssignedRequest(REQUEST_MAPPER.mapRow(rs, rowNum), rs.getLong("assignment_version"), rs.getTimestamp("lease_expires_at")==null ? null : rs.getTimestamp("lease_expires_at").toInstant());
 
     private final RowMapper<DiscoveryTarget> TARGET_MAPPER = (rs, rowNum) -> new DiscoveryTarget(
             rs.getObject("target_id", UUID.class), rs.getObject("tenant_id", UUID.class),
@@ -183,6 +187,11 @@ public class DiscoveryRepository {
                 """, Map.of("requestId", requestId, "sensorId", sensorId), ASSIGNED_REQUEST_MAPPER).stream().findFirst();
     }
 
+    public Optional<AssignedRequest> findAssignedForUpdate(UUID tenant,String sensor,UUID request) {
+        return jdbc.query("SELECT * FROM platform.discovery_request WHERE tenant_id=:tenant AND request_id=:request AND assigned_sensor_id=:sensor FOR UPDATE",
+            Map.of("tenant",tenant,"request",request,"sensor",sensor),ASSIGNED_REQUEST_MAPPER).stream().findFirst();
+    }
+
     public Optional<DiscoveryRequest> findByIdempotencyKey(UUID tenantId, String idempotencyKey) {
         if (idempotencyKey == null) return Optional.empty();
         return jdbc.query("""
@@ -216,7 +225,7 @@ public class DiscoveryRepository {
     public boolean assignSensorFirstPlacement(UUID tenantId, UUID requestId, String sensorId) {
         int changed = jdbc.update("""
                 UPDATE platform.discovery_request
-                   SET assigned_sensor_id=:sensorId,
+                   SET assigned_sensor_id=:sensorId, lease_expires_at=NULL,
                        assignment_version=assignment_version+1,
                        status='ASSIGNED', started_at=NULL, completed_at=NULL, failure_reason=NULL
                  WHERE tenant_id=:tenantId AND request_id=:requestId
@@ -232,32 +241,85 @@ public class DiscoveryRepository {
     public boolean assignSensor(UUID tenantId, UUID requestId, String sensorId) {
         int changed = jdbc.update("""
                 UPDATE platform.discovery_request
-                   SET assigned_sensor_id=:sensorId,
+                   SET assigned_sensor_id=:sensorId, lease_expires_at=NULL,
                        assignment_version=assignment_version+1,
                        status='ASSIGNED', started_at=NULL, completed_at=NULL, failure_reason=NULL
                  WHERE tenant_id=:tenantId AND request_id=:requestId
-                   AND status IN ('PENDING','ASSIGNED')
+                   AND (status IN ('PENDING','ASSIGNED') OR status='RUNNING' AND (lease_expires_at IS NULL OR lease_expires_at<=CURRENT_TIMESTAMP)) AND assignment_version<9007199254740991
                 """, Map.of("tenantId", tenantId, "requestId", requestId, "sensorId", sensorId));
         return changed == 1;
     }
 
     public Optional<AssignedRequest> claimAssignedRequestForSensor(String sensorId, Instant startedAt) {
+        return claimAssignedRequestForSensor(null,sensorId,startedAt);
+    }
+    public Optional<AssignedRequest> claimAssignedRequestForSensor(UUID tenant,String sensorId, Instant startedAt) {
         MapSqlParameterSource params = new MapSqlParameterSource()
-                .addValue("sensorId", sensorId).addValue("startedAt", Timestamp.from(startedAt));
+                .addValue("sensorId", sensorId).addValue("tenant",tenant).addValue("startedAt", Timestamp.from(startedAt)).addValue("expiresAt",Timestamp.from(startedAt.plusSeconds(300)));
         return jdbc.query("""
                 WITH candidate AS (
                     SELECT request_id FROM platform.discovery_request
-                     WHERE assigned_sensor_id=:sensorId AND status='ASSIGNED'
+                     WHERE assigned_sensor_id=:sensorId AND (CAST(:tenant AS uuid) IS NULL OR tenant_id=:tenant) AND (status='ASSIGNED' OR status='RUNNING' AND (lease_expires_at IS NULL OR lease_expires_at<=:startedAt)) AND assignment_version<9007199254740991
                      ORDER BY created_at ASC
                      FOR UPDATE SKIP LOCKED
                      LIMIT 1
                 )
                 UPDATE platform.discovery_request r
-                   SET status='RUNNING', started_at=COALESCE(r.started_at,:startedAt)
+                   SET status='RUNNING', started_at=:startedAt, lease_expires_at=LEAST(:expiresAt,CAST(:startedAt AS timestamptz) + (r.timeout_ms::bigint*(r.max_retries+1)*GREATEST((SELECT count(*) FROM platform.discovery_target t WHERE t.tenant_id=r.tenant_id AND t.request_id=r.request_id),1)*GREATEST(jsonb_array_length(r.requested_methods),1)+30000)*interval '1 millisecond'), assignment_version=r.assignment_version+CASE WHEN r.status='RUNNING' THEN 1 ELSE 0 END
                   FROM candidate c
                  WHERE r.request_id=c.request_id
                 RETURNING r.*
                 """, params, ASSIGNED_REQUEST_MAPPER).stream().findFirst();
+    }
+
+    public record ClaimScope(List<String> targets,List<String> methods,String credentialProfileRef,int snmpPort,int timeoutMs,int maxRetries,UUID siteId,UUID sensorPoolId) {
+        public ClaimScope {targets=List.copyOf(targets);methods=List.copyOf(methods);}
+        public ClaimScope(List<String> targets,List<String> methods){this(targets,methods,null,0,0,0,null,null);}
+    }
+    public record ResultReceipt(UUID receiptId,String hash,String disposition) {}
+    public void recordClaim(AssignedRequest assignment,List<DiscoveryTarget> targets) {
+        var request=assignment.request();
+        jdbc.update("INSERT INTO platform.discovery_execution_claim(tenant_id,request_id,assignment_version,sensor_id,scope_json,claimed_at,initial_lease_expires_at) VALUES(:tenant,:request,:generation,:sensor,CAST(:scope AS jsonb),now(),:expiry)",
+            new MapSqlParameterSource("tenant",request.tenantId()).addValue("request",request.requestId()).addValue("generation",assignment.assignmentVersion()).addValue("sensor",request.assignedSensorId()).addValue("scope",toJson(new ClaimScope(targets.stream().map(DiscoveryTarget::targetAddress).toList(),request.requestedMethods().stream().map(Enum::name).toList(),request.credentialProfileRef(),request.snmpPort(),request.timeoutMs(),request.maxRetries(),request.siteId(),request.sensorPoolId()))).addValue("expiry",Timestamp.from(assignment.leaseExpiresAt())));
+    }
+    public Optional<ClaimScope> findClaim(UUID tenant,String sensor,UUID request,long generation) {
+        return jdbc.query("SELECT scope_json FROM platform.discovery_execution_claim WHERE tenant_id=:tenant AND sensor_id=:sensor AND request_id=:request AND assignment_version=:generation",
+            Map.of("tenant",tenant,"sensor",sensor,"request",request,"generation",generation),(rs,n)->{
+                try{return mapper.readValue(rs.getString(1),ClaimScope.class);}catch(Exception ex){throw new com.platform.core.domain.DomainException("DATABASE_UNAVAILABLE","Discovery claim integrity verification failed");}
+            }).stream().findFirst();
+    }
+    public Optional<ResultReceipt> findReceipt(UUID tenant,String sensor,UUID request,long generation) {
+        return jdbc.query("SELECT receipt_id,result_sha256,disposition FROM platform.discovery_result_receipt WHERE tenant_id=:tenant AND sensor_id=:sensor AND request_id=:request AND assignment_version=:generation",
+            Map.of("tenant",tenant,"sensor",sensor,"request",request,"generation",generation),(rs,n)->new ResultReceipt(rs.getObject(1,UUID.class),rs.getString(2),rs.getString(3))).stream().findFirst();
+    }
+    public ResultReceipt recordReceipt(UUID tenant,String sensor,UUID request,long generation,String hash,String payload,String disposition) {
+        var previous=findReceipt(tenant,sensor,request,generation);
+        if(previous.isPresent()){
+            if(!previous.get().hash().equals(hash))throw new com.platform.core.domain.DomainException("IDEMPOTENCY_CONFLICT","Discovery result differs from immutable receipt");
+            return previous.get();
+        }
+        UUID receipt=UuidV7.generate();
+        jdbc.update("INSERT INTO platform.discovery_result_receipt(receipt_id,tenant_id,request_id,assignment_version,sensor_id,result_sha256,disposition,evidence_json,received_at) VALUES(:receipt,:tenant,:request,:generation,:sensor,:hash,:disposition,CAST(:payload AS jsonb),now())",
+            new MapSqlParameterSource("receipt",receipt).addValue("tenant",tenant).addValue("request",request).addValue("generation",generation).addValue("sensor",sensor).addValue("hash",hash).addValue("payload",payload).addValue("disposition",disposition));
+        return new ResultReceipt(receipt,hash,disposition);
+    }
+
+    public Optional<String> findResultHash(UUID tenant,UUID request) {
+        return jdbc.query("SELECT result_sha256 FROM platform.discovery_request WHERE tenant_id=:tenant AND request_id=:request",
+            Map.of("tenant",tenant,"request",request),(rs,n)->rs.getString(1)).stream().filter(java.util.Objects::nonNull).findFirst();
+    }
+    public void recordResultHash(UUID tenant,UUID request,String hash) {
+        if(jdbc.update("UPDATE platform.discovery_request SET result_sha256=:hash WHERE tenant_id=:tenant AND request_id=:request AND status='RUNNING'",
+            Map.of("tenant",tenant,"request",request,"hash",hash))!=1)throw new com.platform.core.domain.DomainException("STALE_ASSIGNMENT","Discovery result lost its execution authority");
+    }
+    public Optional<Instant> capLease(UUID tenant,UUID request,long generation,Instant maximum) {
+        return jdbc.query("UPDATE platform.discovery_request SET lease_expires_at=LEAST(lease_expires_at,:maximum) WHERE tenant_id=:tenant AND request_id=:request AND assignment_version=:generation AND status='RUNNING' RETURNING lease_expires_at",
+            new MapSqlParameterSource("tenant",tenant).addValue("request",request).addValue("generation",generation).addValue("maximum",Timestamp.from(maximum)),(rs,n)->rs.getTimestamp(1).toInstant()).stream().findFirst();
+    }
+    public Optional<Instant> renewLease(UUID tenant,String sensor,UUID request,long generation,Instant now) {
+        return jdbc.query("UPDATE platform.discovery_request SET lease_expires_at=LEAST(:expires,started_at + (timeout_ms::bigint*(max_retries+1)*GREATEST((SELECT count(*) FROM platform.discovery_target t WHERE t.tenant_id=discovery_request.tenant_id AND t.request_id=discovery_request.request_id),1)*GREATEST(jsonb_array_length(requested_methods),1)+30000)*interval '1 millisecond') WHERE tenant_id=:tenant AND assigned_sensor_id=:sensor AND request_id=:request AND assignment_version=:generation AND status='RUNNING' AND lease_expires_at>:now AND started_at + (timeout_ms::bigint*(max_retries+1)*GREATEST((SELECT count(*) FROM platform.discovery_target t WHERE t.tenant_id=discovery_request.tenant_id AND t.request_id=discovery_request.request_id),1)*GREATEST(jsonb_array_length(requested_methods),1)+30000)*interval '1 millisecond'>:now RETURNING lease_expires_at",
+            new MapSqlParameterSource("tenant",tenant).addValue("sensor",sensor).addValue("request",request).addValue("generation",generation).addValue("now",Timestamp.from(now)).addValue("expires",Timestamp.from(now.plusSeconds(300))),
+            (rs,n)->rs.getTimestamp(1).toInstant()).stream().findFirst();
     }
 
     public void updateStatus(UUID tenantId, UUID requestId, DiscoveryStatus status,
@@ -304,7 +366,15 @@ public class DiscoveryRepository {
                 """, batchSources);
     }
 
+    @Transactional("transactionManager")
     public void upsertCandidate(DiscoveryCandidate candidate) {
+        OnboardingRepository onboarding=new OnboardingRepository(jdbc);
+        onboarding.lockTenant(candidate.tenantId());
+        // Preserve permanent exclusions before creating any new legacy review item.
+        if (onboarding.isExcluded(candidate)) {
+            onboarding.observeBound(candidate,candidate.candidateId());
+            return;
+        }
         String protocolsJson = toJson(candidate.evidencedProtocols().stream().map(Enum::name).toList());
         String attrsJson = toJson(candidate.attributes() == null ? Map.of() : candidate.attributes());
         MapSqlParameterSource params = new MapSqlParameterSource()
@@ -317,7 +387,7 @@ public class DiscoveryRepository {
                 .addValue("conflictDetails", candidate.conflictDetails()).addValue("siteId", candidate.siteId())
                 .addValue("firstSeenAt", Timestamp.from(candidate.firstSeenAt())).addValue("lastSeenAt", Timestamp.from(candidate.lastSeenAt()))
                 .addValue("createdAt", Timestamp.from(candidate.createdAt())).addValue("updatedAt", Timestamp.from(candidate.updatedAt()));
-        jdbc.update("""
+        UUID persistedCandidateId=jdbc.queryForObject("""
                 INSERT INTO platform.discovery_candidate (
                     candidate_id,tenant_id,request_id,target_address,discovered_name,sys_object_id,sys_descr,
                     evidenced_protocols,attributes_json,confidence,review_status,conflict_detected,conflict_details,
@@ -335,7 +405,10 @@ public class DiscoveryRepository {
                        confidence=EXCLUDED.confidence, conflict_detected=EXCLUDED.conflict_detected,
                        conflict_details=EXCLUDED.conflict_details, last_seen_at=EXCLUDED.last_seen_at,
                        updated_at=EXCLUDED.updated_at
-                """, params);
+                RETURNING candidate_id
+                """, params,UUID.class);
+        if (persistedCandidateId==null) throw new IllegalStateException("Discovery candidate persistence returned no identity");
+        onboarding.observeBound(candidate,persistedCandidateId);
     }
 
     public PageResult<DiscoveryCandidate> listCandidates(UUID tenantId, UUID requestId, int page, int limit) {

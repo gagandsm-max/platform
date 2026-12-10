@@ -321,7 +321,8 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     filters: ['Time range', 'Timezone', 'Auto-refresh', 'Tenant/Customer (only where user is authorized for multiple tenants)', 'Region', 'Country', 'Site', 'Business Unit', 'Group/Dynamic Group', 'Criticality', 'Environment', 'Tags', 'Device type', 'Vendor', 'Model', 'Technology', 'Sensor/Sensor Pool', 'Interface', 'Circuit/Provider where relevant', 'Status/Severity'] as const,
     supportsTimeContext: true,
     navPlacement: 'domain-entry',
-    backendCapability: 'PENDING_BACKEND',
+    // Bound to OP-DAF-HLT via CUR-12; live qualification remains pending.
+    backendCapability: 'INTEGRATED',
     oivRelevant: false,
     valueClaimSensitive: false,
   },
@@ -340,7 +341,8 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     filters: ['Time range', 'Timezone', 'Auto-refresh', 'Tenant/Customer (only where user is authorized for multiple tenants)', 'Region', 'Country', 'Site', 'Business Unit', 'Group/Dynamic Group', 'Criticality', 'Environment', 'Tags', 'Device type', 'Vendor', 'Model', 'Technology', 'Sensor/Sensor Pool', 'Interface', 'Circuit/Provider where relevant', 'Status/Severity'] as const,
     supportsTimeContext: true,
     navPlacement: 'contextual',
-    backendCapability: 'PENDING_BACKEND',
+    // Source-bound inventory/metric reads exist via browser BFF; live qualification remains separate.
+    backendCapability: 'INTEGRATED',
     oivRelevant: false,
     valueClaimSensitive: false,
   },
@@ -701,7 +703,8 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     filters: ['Time range', 'Timezone', 'Auto-refresh', 'Tenant/Customer (only where user is authorized for multiple tenants)', 'Region', 'Country', 'Site', 'Business Unit', 'Group/Dynamic Group', 'Criticality', 'Environment', 'Tags', 'OS', 'Host type', 'Agent/Agentless', 'Virtualization platform', 'Storage type', 'Sensor/Sensor Pool', 'Status/Severity'] as const,
     supportsTimeContext: true,
     navPlacement: 'domain-entry',
-    backendCapability: 'PENDING_BACKEND',
+    // Bound to OP-DAF-HLT via CUR-12; live qualification remains pending.
+    backendCapability: 'INTEGRATED',
     oivRelevant: false,
     valueClaimSensitive: false,
   },
@@ -1195,7 +1198,8 @@ export const WORKSPACES: readonly WorkspaceDefinition[] = [
     filters: ['Time range', 'Timezone', 'Auto-refresh', 'Tenant/Customer (only where user is authorized for multiple tenants)', 'Region', 'Country', 'Site', 'Business Unit', 'Group/Dynamic Group', 'Criticality', 'Environment', 'Tags', 'Severity', 'Lifecycle state', 'Assigned team/user', 'Technology', 'Source', 'Acknowledgement', 'Suppression/Maintenance', 'ITSM state', 'RCA status/confidence'] as const,
     supportsTimeContext: true,
     navPlacement: 'domain-entry',
-    backendCapability: 'PENDING_BACKEND',
+    // CUR-14 correction: API/UI binding + alert_current migration exist; INTEGRATED is binding-only until authorized live reads and qualification prove storage end-to-end.
+    backendCapability: 'INTEGRATED',
     oivRelevant: true,
     valueClaimSensitive: false,
   },

@@ -25,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -51,9 +52,21 @@ class DiscoveryServiceTest {
     @BeforeEach
     void setUp() {
         repository = mock(DiscoveryRepository.class);
+        when(repository.recordReceipt(any(),any(),any(),anyLong(),any(),any(),any())).thenAnswer(call->new DiscoveryRepository.ResultReceipt(UUID.randomUUID(),call.getArgument(4),call.getArgument(6)));
         tenantService = mock(TenantService.class);
         when(tenantService.get(tenantId)).thenReturn(activeTenant);
         service = new DiscoveryService(repository, tenantService);
+    }
+
+    @Test
+    void deferredPlacementCannotOverwriteAnAssignedRequest() {
+        UUID id = UUID.randomUUID();
+        var assigned = new DiscoveryRequest(id, tenantId, "scan", DiscoveryStatus.ASSIGNED, "corr", "key",
+            null, null, "sensor-a", List.of(DiscoveryMethod.ICMP), null, 161, 1000, 0, "actor",
+            Instant.now(), null, null, Map.of(), null);
+        when(repository.findByIdForUpdate(tenantId,id)).thenReturn(Optional.of(assigned));
+        assertEquals(assigned, service.recordPlacementDeferred(tenantId,id,"ERR_NO_ELIGIBLE_SENSOR"));
+        verify(repository, never()).updateStatus(any(),any(),any(),any(),any(),any(),any());
     }
 
     @Test
@@ -202,7 +215,7 @@ class DiscoveryServiceTest {
     void staleAssignmentFenceRejectedBeforeEvidencePersistence() {
         UUID reqId = UUID.fromString("018f0e0a-0000-7000-8000-000000000082");
         DiscoveryRequest req = runningRequest(reqId, "sensor-01", List.of(DiscoveryMethod.ICMP));
-        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 7L)));
+        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 7L, Instant.now().plusSeconds(300))));
 
         DomainException ex = assertThrows(DomainException.class, () -> service.ingestResultsFromSensor(
                 "sensor-01", reqId, 6L, List.of(), "COMPLETED", null));
@@ -214,7 +227,7 @@ class DiscoveryServiceTest {
     void cancelledRequestRejectsStaleSensorResult() {
         UUID reqId = UUID.fromString("018f0e0a-0000-7000-8000-000000000083");
         DiscoveryRequest cancelled = request(reqId, DiscoveryStatus.CANCELLED, "sensor-01", List.of(DiscoveryMethod.ICMP));
-        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(cancelled, 3L)));
+        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(cancelled, 3L, Instant.now().plusSeconds(300))));
 
         DomainException ex = assertThrows(DomainException.class, () -> service.ingestResultsFromSensor(
                 "sensor-01", reqId, 3L, List.of(), "COMPLETED", null));
@@ -226,7 +239,8 @@ class DiscoveryServiceTest {
     void terminalResultReplayIsSafeNoOp() {
         UUID reqId = UUID.fromString("018f0e0a-0000-7000-8000-000000000084");
         DiscoveryRequest completed = request(reqId, DiscoveryStatus.COMPLETED, "sensor-01", List.of(DiscoveryMethod.ICMP));
-        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(completed, 9L)));
+        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(completed, 9L, Instant.now().plusSeconds(300))));
+        when(repository.findResultHash(any(),any())).thenReturn(Optional.of("4f157d9eee5592aeb21e87805e4b3dbfebabd2c336f0ed9850a3bae82f2a1310"));
 
         DiscoveryService.ResultIngestOutcome outcome = service.ingestResultsFromSensor(
                 "sensor-01", reqId, 9L, List.of(), "COMPLETED", null);
@@ -240,7 +254,7 @@ class DiscoveryServiceTest {
     void evidenceTargetMustBelongToAssignedRequest() {
         UUID reqId = UUID.fromString("018f0e0a-0000-7000-8000-000000000085");
         DiscoveryRequest req = runningRequest(reqId, "sensor-01", List.of(DiscoveryMethod.ICMP));
-        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 2L)));
+        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 2L, Instant.now().plusSeconds(300))));
         when(repository.listTargets(tenantId, reqId)).thenReturn(List.of(target(reqId, "192.168.1.10", TargetType.IPV4)));
 
         DomainException ex = assertThrows(DomainException.class, () -> service.ingestResultsFromSensor(
@@ -255,7 +269,7 @@ class DiscoveryServiceTest {
     void unsupportedProtocolDoesNotFallBackToIcmp() {
         UUID reqId = UUID.fromString("018f0e0a-0000-7000-8000-000000000086");
         DiscoveryRequest req = runningRequest(reqId, "sensor-01", List.of(DiscoveryMethod.ICMP));
-        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 2L)));
+        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 2L, Instant.now().plusSeconds(300))));
         when(repository.listTargets(tenantId, reqId)).thenReturn(List.of(target(reqId, "192.168.1.10", TargetType.IPV4)));
 
         DomainException ex = assertThrows(DomainException.class, () -> service.ingestResultsFromSensor(
@@ -270,7 +284,7 @@ class DiscoveryServiceTest {
     void timeoutAndProhibitedCausalConclusionsRemainRejected() {
         UUID reqId = UUID.fromString("018f0e0a-0000-7000-8000-000000000087");
         DiscoveryRequest req = runningRequest(reqId, "sensor-01", List.of(DiscoveryMethod.ICMP));
-        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 2L)));
+        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 2L, Instant.now().plusSeconds(300))));
         when(repository.listTargets(tenantId, reqId)).thenReturn(List.of(target(reqId, "192.168.1.10", TargetType.IPV4)));
 
         for (String code : List.of("DEVICE_DOWN", "FIREWALL_BLOCKED", "WRONG_CREDENTIAL")) {
@@ -286,7 +300,7 @@ class DiscoveryServiceTest {
     void secretBearingEvidenceKeyRejected() {
         UUID reqId = UUID.fromString("018f0e0a-0000-7000-8000-000000000089");
         DiscoveryRequest req = runningRequest(reqId, "sensor-01", List.of(DiscoveryMethod.ICMP));
-        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 2L)));
+        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 2L, Instant.now().plusSeconds(300))));
         when(repository.listTargets(tenantId, reqId)).thenReturn(List.of(target(reqId, "192.168.1.10", TargetType.IPV4)));
 
         DomainException ex = assertThrows(DomainException.class, () -> service.ingestResultsFromSensor(
@@ -301,7 +315,7 @@ class DiscoveryServiceTest {
     void nonCausalEvidenceAggregation_IcmpTimeoutPersistsInconclusiveUnknown() {
         UUID reqId = UUID.fromString("018f0e0a-0000-7000-8000-000000000088");
         DiscoveryRequest req = runningRequest(reqId, "sensor-01", List.of(DiscoveryMethod.ICMP));
-        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 3L)));
+        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 3L, Instant.now().plusSeconds(300))));
         when(repository.listTargets(tenantId, reqId)).thenReturn(List.of(target(reqId, "192.168.1.200", TargetType.IPV4)));
 
         DiscoveryService.SensorEvidenceItem icmpTimeout = evidence(
@@ -318,7 +332,7 @@ class DiscoveryServiceTest {
     void candidateCreation_AlwaysPendingReview_ZeroAutoProvisioning() {
         UUID reqId = UUID.fromString("018f0e0a-0000-7000-8000-000000000077");
         DiscoveryRequest req = runningRequest(reqId, "sensor-01", List.of(DiscoveryMethod.ICMP, DiscoveryMethod.SNMP));
-        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 5L)));
+        when(repository.findAssignedForUpdate("sensor-01", reqId)).thenReturn(Optional.of(new AssignedRequest(req, 5L, Instant.now().plusSeconds(300))));
         when(repository.listTargets(tenantId, reqId)).thenReturn(List.of(target(reqId, "192.168.1.55", TargetType.IPV4)));
 
         DiscoveryService.SensorEvidenceItem icmpSuccess = evidence(
