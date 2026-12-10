@@ -238,6 +238,41 @@ export function getInit(signal?: AbortSignal): CoreRequestInit {
   return { method: 'GET', signal, headers: { Accept: 'application/json' } };
 }
 
+/**
+ * Reads the first authorized tenant scope from GET /api/v1/me.
+ * Transport/HTTP/JSON failures become CoreFailure; ABORTED is returned when the signal fires.
+ * Callers must ignore ABORTED without mutating loading/failure state.
+ */
+export async function readCurrentTenantId(
+  session: CoreApiSession,
+  signal?: AbortSignal,
+): Promise<{ readonly kind: 'ok'; readonly tenantId: string } | CoreFailure> {
+  const sent = await send(session, '/api/v1/me', getInit(signal));
+  if (sent.state !== 'ok') {
+    return sent.failure;
+  }
+  const { response } = sent;
+  if (!response.ok) {
+    return failureFromResponse(response, new Set());
+  }
+  const raw = await readJsonBody(response);
+  if (raw === undefined) {
+    return invalidResponse('MALFORMED_RESPONSE', response);
+  }
+  if (!isRecord(raw) || raw.authenticated !== true || !Array.isArray(raw.tenantScopes)) {
+    return invalidResponse('MALFORMED_RESPONSE', response);
+  }
+  const first = raw.tenantScopes.find((scope) => typeof scope === 'string' && scope.length > 0);
+  if (typeof first !== 'string' || !isUuid(first)) {
+    return invalidInput(['Your account has no authorized tenant for this workspace.']);
+  }
+  return { kind: 'ok', tenantId: first };
+}
+
+export function isAbortFailure(failure: CoreFailure): boolean {
+  return failure.kind === 'unavailable' && failure.code === 'ABORTED';
+}
+
 export function jsonMutationInit(
   method: 'POST' | 'PUT',
   body: string | undefined,

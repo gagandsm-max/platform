@@ -26,6 +26,7 @@ import {
   type DecisionFormIssues,
 } from '../../platform/provisioning-vm';
 import { ActivationPanel } from './ActivationPanel';
+import { BulkDecidePanel } from './BulkDecidePanel';
 import { OutcomeNotice, ReadStatus, TechnicalDetails } from './ProvisioningStatus';
 
 const PAGE_SIZE = 25;
@@ -68,6 +69,7 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
   const detailHeadingRef = useRef<HTMLHeadingElement>(null);
   const reasonRef = useRef<HTMLTextAreaElement>(null);
   const [focusOutcome, setFocusOutcome] = useState(0);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
 
   useEffect(() => {
     const controller = new AbortController();
@@ -78,6 +80,10 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
     });
     return () => controller.abort();
   }, [session, tenantId, stateFilter, page, listKey]);
+
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [stateFilter, page, tenantId]);
 
   useEffect(() => {
     if (!selectedId) return undefined;
@@ -197,6 +203,24 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
   );
   const detailState = readDataState({ loading: detail.loading, failure: detail.failure, itemCount: null }, 'item');
   const customerFailure = failure ? decisionFailure(failure.failure, failure.decision) : null;
+  const pageItems = list.page?.items ?? [];
+  const allPageSelected = pageItems.length > 0 && pageItems.every((item) => selectedIds.has(item.candidateId));
+
+  const toggleSelected = (candidateId: string) => {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (next.has(candidateId)) next.delete(candidateId);
+      else next.add(candidateId);
+      return next;
+    });
+  };
+
+  const toggleSelectAllPage = () => {
+    setSelectedIds(() => {
+      if (allPageSelected) return new Set();
+      return new Set(pageItems.map((item) => item.candidateId));
+    });
+  };
 
   return (
     <div className="provisioning__split">
@@ -237,6 +261,18 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
               <caption className="sr-only">Onboarding candidates</caption>
               <thead>
                 <tr>
+                  <th scope="col">
+                    <label className="provisioning__choice">
+                      <input
+                        type="checkbox"
+                        checked={allPageSelected}
+                        onChange={toggleSelectAllPage}
+                        aria-label="Select all candidates on this page for bulk decision"
+                        data-testid="provisioning-bulk-select-all"
+                      />
+                      Select
+                    </label>
+                  </th>
                   <th scope="col">Name</th>
                   <th scope="col">Source</th>
                   <th scope="col">State</th>
@@ -246,6 +282,15 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
               <tbody>
                 {list.page.items.map((item) => (
                   <tr key={item.candidateId} data-candidate-id={item.candidateId}>
+                    <td>
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.has(item.candidateId)}
+                        onChange={() => toggleSelected(item.candidateId)}
+                        aria-label={`Select ${candidateName(item)} for bulk decision`}
+                        data-testid={`provisioning-bulk-select-${item.candidateId}`}
+                      />
+                    </td>
                     <td>
                       <button
                         type="button"
@@ -272,6 +317,14 @@ export const ReviewQueuePanel: React.FC<ReviewQueuePanelProps> = ({ session, ten
             <button type="button" disabled={!list.page.hasMore} onClick={() => { setPagedByUser(true); setPage((p) => p + 1); }}>Next</button>
           </div>
         ) : null}
+        <BulkDecidePanel
+          session={session}
+          tenantId={tenantId}
+          candidates={pageItems}
+          selectedIds={selectedIds}
+          onSelectedIdsChange={setSelectedIds}
+          onSettled={() => setListKey((key) => key + 1)}
+        />
         <span className="sr-only" role="status">{pagedByUser && list.page?.page === page ? `Page ${page} shown` : ''}</span>
       </section>
 

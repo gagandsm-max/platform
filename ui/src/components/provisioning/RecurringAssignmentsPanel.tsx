@@ -699,6 +699,7 @@ export const RecurringAssignmentsPanel: React.FC<RecurringAssignmentsPanelProps>
                 <li key={sensor.sensorId}>
                   <button
                     type="button"
+                    className="provisioning__row-link"
                     data-testid={`recurring-sensor-pick-${sensor.sensorId}`}
                     aria-pressed={loaded?.sensorId === sensor.sensorId}
                     onClick={() => { setSensorText(sensor.sensorId); setSensorIssue(null); requestLoad(sensor.sensorId); }}

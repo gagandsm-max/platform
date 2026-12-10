@@ -26,13 +26,14 @@ test('tenantScopedApiPath encodes tenant and normalizes slashes', () => {
 });
 
 test('pending backend contracts cover documented pending workspaces', () => {
-  for (const id of ['ui-062', 'ui-070', 'ui-071', 'ui-072', 'ui-094']) {
+  for (const id of ['ui-062', 'ui-070', 'ui-071', 'ui-072']) {
     assert.ok(pendingBackendWorkspaceContract(id), id);
   }
   assert.equal(pendingBackendWorkspaceContract('ui-055'), null);
+  assert.equal(pendingBackendWorkspaceContract('ui-094'), null, 'licence workspace is integrated');
   assert.equal(
     Object.keys(PENDING_BACKEND_WORKSPACE_CONTRACTS).sort().join(','),
-    'ui-062,ui-070,ui-071,ui-072,ui-094',
+    'ui-062,ui-070,ui-071,ui-072',
   );
 });
 
@@ -58,12 +59,6 @@ test('buildPendingBackendWorkspaceVm lists required APIs and never claims live d
     assert.deepEqual(findInternalJargon(gap), []);
   }
 
-  const lic = buildPendingBackendWorkspaceVm('ui-094', 'Licensed vs used');
-  assert.equal(lic.uiCode, 'UI-094');
-  assert.ok(lic.contracts.some((row) => row.operationId === 'OP-LIC-GET'));
-  assert.match(lic.gaps.join(' '), /usage/i);
-  assert.doesNotMatch(lic.title, /Live/i);
-
   const sla = buildPendingBackendWorkspaceVm('ui-071', 'Violations');
   assert.equal(sla.uiCode, 'UI-071');
   assert.ok(sla.contracts.some((row) => row.operationId === 'OP-SLA-DISPUTE'));
@@ -80,6 +75,6 @@ test('buildPendingBackendWorkspaceVm lists required APIs and never claims live d
 });
 
 test('unknown workspace tab copy stays honest', () => {
-  const vm = buildPendingBackendWorkspaceVm('ui-094', 'Templates');
+  const vm = buildPendingBackendWorkspaceVm('ui-062', 'Templates');
   assert.match(vm.message, /no certified Core API/);
 });

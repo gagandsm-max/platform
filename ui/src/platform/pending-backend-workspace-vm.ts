@@ -57,7 +57,6 @@ const WORKSPACE_LABEL: Record<PendingBackendWorkspaceId, string> = {
   'ui-070': 'Capacity Planning Overview',
   'ui-071': 'SLA',
   'ui-072': 'ISP / Carrier SLA',
-  'ui-094': 'Usage & Licensing',
 };
 
 function displayNameFor(operationId: string): string {

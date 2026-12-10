@@ -55,6 +55,10 @@ export default (h) => {
       assert.match(body, /Network health/);
       assert.match(body, /Infrastructure health/);
       assert.match(body, /Reports/);
+      assert.match(body, /Operational intelligence pipeline/);
+      assert.match(body, /Network configuration \(NCM\)/);
+      assert.match(body, /Usage and licensing/);
+      // Catalogue must match resolveHomeJourneys() — includes OI, NCM shell and Usage & Licensing.
       const ids = await evaluate('[...document.querySelectorAll("[data-journey-id]")].map((el) => el.dataset.journeyId)');
       assert.deepEqual(ids, [
         'discovery-onboarding',
@@ -69,6 +73,9 @@ export default (h) => {
         'network-health',
         'infrastructure-health',
         'reports',
+        'operational-intelligence',
+        'ncm-overview',
+        'usage-licensing',
       ]);
       assert.equal(await evaluate('document.querySelectorAll("[data-evidence-label=true]").length'), 1);
       const readyStates = await evaluate('[...document.querySelectorAll(".home-overview__cards [data-source-state]")].map((el) => el.dataset.sourceState)');

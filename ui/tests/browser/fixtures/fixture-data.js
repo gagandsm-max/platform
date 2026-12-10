@@ -43,8 +43,28 @@
     discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d7', name: 'Lab sweep (fixture)', status: 'COMPLETED', assignedSensorId: 'fixture-sensor-1', startedAt: now, completedAt: now }),
   ];
   const profiles = [{ profileId: '018f0e0a-0000-7000-8000-0000000000f1', tenantId: T, type: 'SNMP', displayName: 'Core SNMPv3 (fixture)', status: 'ACTIVE', revision: 1, allowedSensorIds: ['fixture-sensor-1'], nonsecretParameters: { version: '3', legacyAcknowledged: false, username: 'fixture-ops', securityLevel: 'AUTH_PRIV', authProtocol: 'SHA256', privacyProtocol: 'AES', contextName: null }, createdBy: null, updatedAt: now }];
-  const prov = (calls.provisioning = { decide: [], discovery: [], activate: [], discoveryCancel: [] });
+  const prov = (calls.provisioning = { decide: [], discovery: [], activate: [], discoveryCancel: [], bulkDecide: [], bulkCancel: [], bulkStatusGets: 0 });
+  const BULK_OP = '018f0e0a-0000-7000-8000-0000000000bb';
+  let bulkOp = null;
   const headerOf = (init, name) => (init && init.headers ? init.headers[name] ?? null : null);
+  const bulkStatusBody = () => ({
+    operation_id: bulkOp.operationId,
+    version: bulkOp.version,
+    state: bulkOp.state,
+    correlation_id: bulkOp.correlationId,
+    status_url: `${TR}/operations/${bulkOp.operationId}`,
+    cancel_requested: bulkOp.cancelRequested,
+    total_count: bulkOp.total,
+    success_count: bulkOp.success,
+    failed_count: bulkOp.failed,
+    skipped_count: bulkOp.skipped,
+    error_code: bulkOp.errorCode,
+    results: bulkOp.results,
+  });
+  const bulkResponse = (status) => new Response(JSON.stringify(bulkStatusBody()), {
+    status,
+    headers: { 'content-type': 'application/json', etag: `"${bulkOp.version}"`, 'cache-control': 'no-store' },
+  });
   const page = (items, url) => {
     const pg = Number(url.searchParams.get('page'));
     const limit = Number(url.searchParams.get('limit'));
@@ -57,6 +77,99 @@
     if (p === `${TR}/onboarding/candidates`) {
       const state = url.searchParams.get('state');
       return page(candidates.filter((c) => !state || c.lifecycleState === state), url);
+    }
+    if (p === `${TR}/onboarding/candidates:bulk-decide` && method === 'POST') {
+      const body = JSON.parse(init.body);
+      prov.bulkDecide.push({ body, idempotencyKey: headerOf(init, 'Idempotency-Key') });
+      if (mode === 'bulk-disabled') return json({ code: 'ASYNC_EXECUTOR_UNAVAILABLE' }, 409);
+      const items = Array.isArray(body.items) ? body.items : [];
+      const results = [];
+      let success = 0;
+      let failed = 0;
+      items.forEach((item, index) => {
+        const c = candidates.find((x) => x.candidateId === item.id);
+        if (!c || item.expected_revision !== c.revision) {
+          failed += 1;
+          results.push({ index, candidate_id: item.id, result: 'CONFLICT', error_code: 'STALE_VERSION', after_revision: null });
+          return;
+        }
+        // bulk-linger / bulk-progress keep QUEUED so poll/cancel can be exercised; do not mutate yet.
+        const deferSettle = mode === 'bulk-linger' || mode === 'bulk-progress';
+        if (!deferSettle) {
+          c.lifecycleState = AFTER[body.decision] || c.lifecycleState;
+          c.revision += 1;
+        }
+        success += 1;
+        results.push({
+          index,
+          candidate_id: c.candidateId,
+          result: deferSettle ? 'PENDING' : 'APPLIED',
+          error_code: null,
+          after_revision: deferSettle ? null : c.revision,
+        });
+      });
+      const deferSettle = mode === 'bulk-linger' || mode === 'bulk-progress';
+      bulkOp = {
+        operationId: BULK_OP,
+        version: 1,
+        state: deferSettle
+          ? 'QUEUED'
+          : (failed > 0 && success > 0 ? 'PARTIAL' : failed > 0 ? 'FAILED' : 'SUCCEEDED'),
+        correlationId: 'fixture-bulk-corr',
+        cancelRequested: false,
+        total: items.length,
+        success: deferSettle ? 0 : success,
+        failed: deferSettle ? 0 : failed,
+        skipped: 0,
+        errorCode: null,
+        results: deferSettle ? [] : results,
+        pendingResults: results,
+        decision: body.decision,
+      };
+      // First answer is async-shaped 202 QUEUED; subsequent GETs see the settled result unless linger/progress.
+      const queued = { ...bulkOp, state: 'QUEUED', success: 0, failed: 0, results: [] };
+      const previous = bulkOp;
+      bulkOp = queued;
+      const response = bulkResponse(202);
+      bulkOp = deferSettle ? queued : previous;
+      return response;
+    }
+    if ((p === `${TR}/operations/${BULK_OP}` || p === `${TR}/onboarding/bulk-decisions/${BULK_OP}`) && method === 'GET') {
+      if (!bulkOp) return json({ code: 'RESOURCE_NOT_FOUND' }, 404);
+      prov.bulkStatusGets += 1;
+      // bulk-progress: identical QUEUED revision twice, then RUNNING, then SUCCEEDED — exercises poll continuation.
+      if (mode === 'bulk-progress') {
+        if (prov.bulkStatusGets <= 2) {
+          bulkOp = { ...bulkOp, state: 'QUEUED', version: 1, success: 0, failed: 0, results: [] };
+        } else if (prov.bulkStatusGets === 3) {
+          bulkOp = { ...bulkOp, state: 'RUNNING', version: 2, success: 0, failed: 0, results: [] };
+        } else {
+          const applied = (bulkOp.pendingResults || []).map((row) => (
+            row.result === 'PENDING'
+              ? { ...row, result: 'APPLIED', after_revision: 2 }
+              : row
+          ));
+          bulkOp = {
+            ...bulkOp,
+            state: 'SUCCEEDED',
+            version: 3,
+            success: applied.length,
+            failed: 0,
+            results: applied,
+          };
+        }
+      }
+      return bulkResponse(200);
+    }
+    const bulkCancel = /\/(?:operations|onboarding\/bulk-decisions)\/([0-9a-f-]+):cancel$/.exec(p);
+    if (bulkCancel && method === 'POST') {
+      if (!bulkOp || bulkOp.operationId !== bulkCancel[1]) return json({ code: 'RESOURCE_NOT_FOUND' }, 404);
+      const body = JSON.parse(init.body);
+      const ifMatch = headerOf(init, 'If-Match');
+      if (ifMatch !== `"${bulkOp.version}"`) return json({ code: 'STALE_VERSION' }, 409);
+      prov.bulkCancel.push({ body, idempotencyKey: headerOf(init, 'Idempotency-Key'), ifMatch });
+      bulkOp = { ...bulkOp, cancelRequested: true, version: bulkOp.version + 1, state: 'CANCELLED', results: [] };
+      return bulkResponse(200);
     }
     const decide = /\/onboarding\/candidates\/([0-9a-f-]+):decide$/.exec(p);
     if (decide && method === 'POST') {
@@ -89,9 +202,15 @@
     if (p === `${TR}/sites`) return page(sites, url);
     const siteMatch = sites.find((s) => p === `${TR}/sites/${s.siteId}`);
     if (siteMatch) return json(siteMatch);
-    if (p === `${TR}/sensors`) return page(sensors, url);
+    if (p === `${TR}/sensors`) {
+      if (mode === 'sensors-deny') return json({ code: 'SCOPE_NOT_AUTHORIZED' }, 403);
+      return page(sensors, url);
+    }
     const sensorMatch = sensors.find((s) => p === `${TR}/sensors/${s.sensorId}`);
-    if (sensorMatch) return json(sensorMatch);
+    if (sensorMatch) {
+      if (mode === 'sensors-deny') return json({ code: 'SCOPE_NOT_AUTHORIZED' }, 403);
+      return json(sensorMatch);
+    }
     const candidate = candidates.find((c) => p === `${TR}/onboarding/candidates/${c.candidateId}`);
     if (candidate) return new Response(JSON.stringify(candidate), { status: 200, headers: { 'content-type': 'application/json', etag: `"${candidate.revision}"` } });
     if (p === `${TR}/discovery/requests` && method === 'POST') {
@@ -159,7 +278,11 @@
     }
     const provisioned = provisioningRoute(url, init);
     if (provisioned) return provisioned;
-    if (p === '/api/v1/me') return json({ authenticated: true, subjectId: '018f0e0a-0000-7000-8000-0000000000aa', tenantScopes: [T] });
+    if (p === '/api/v1/me') {
+      if (mode === 'me-deny') return json({ code: 'SCOPE_NOT_AUTHORIZED' }, 403);
+      if (mode === 'me-reject') return json({ code: 'INTERNAL' }, 500);
+      return json({ authenticated: true, subjectId: '018f0e0a-0000-7000-8000-0000000000aa', tenantScopes: [T] });
+    }
     if (p === '/api/v1/tenants') return json({ items: [{ tenantId: T, name: 'Fixture tenant', mode: 'SINGLE', status: 'ACTIVE', timezone: 'UTC' }], page: 1, limit: Number(url.searchParams.get('limit')), total: 1, hasMore: false });
     if (p === `/api/v1/tenants/${T}/entities`) {
       const limit = Number(url.searchParams.get('limit'));

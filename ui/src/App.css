@@ -1801,6 +1801,13 @@ kbd {
   display: flex;
   flex-direction: column;
   gap: 1rem;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.provisioning__tabpanel {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .provisioning__evidence,
@@ -1863,6 +1870,7 @@ kbd {
 .provisioning__table-scroll {
   position: relative;
   max-width: 100%;
+  min-width: 0;
   overflow-x: auto;
 }
 
@@ -1919,6 +1927,39 @@ kbd {
   font-weight: 600;
   text-align: left;
   cursor: pointer;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+}
+
+/* Sensor pick lists (credentials + recurring) must shrink inside narrow viewports. */
+.provisioning__tabpanel .provisioning__row-actions {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.provisioning__tabpanel .provisioning__row-actions > li {
+  max-width: 100%;
+  min-width: 0;
+  flex: 1 1 100%;
+}
+
+.provisioning__tabpanel .provisioning__row-actions button {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  white-space: normal;
+}
+
+.provisioning__panel,
+.provisioning__column,
+.provisioning__stack,
+.provisioning__split {
+  max-width: 100%;
+  min-width: 0;
 }
 
 .provisioning__tabpanel button.provisioning__row-link[aria-current='true'] {
@@ -2050,6 +2091,8 @@ kbd {
   border-radius: 10px;
   background: var(--surface-subtle);
   color: var(--text);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .feature-availability--live { border-left-color: var(--success); }
@@ -2072,9 +2115,18 @@ kbd {
 .feature-availability__badge--blocked { background: var(--danger-soft); color: var(--danger); }
 .feature-availability__badge--unavailable { background: var(--surface-strong); color: var(--text); }
 
-.feature-availability__title { margin: 0; font-size: 1rem; }
-.feature-availability__detail { margin: 0; color: var(--text-muted); }
-.feature-availability__code { margin: 0; font-size: 0.8rem; color: var(--text-muted); overflow-wrap: anywhere; }
+.feature-availability__title,
+.feature-availability__detail {
+  margin: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.feature-availability__title { font-size: 1rem; }
+.feature-availability__detail { color: var(--text-muted); }
+.feature-availability__code { margin: 0; font-size: 0.8rem; color: var(--text-muted); overflow-wrap: anywhere; word-break: break-word; }
 
 .pending-backend-workspace {
   display: flex;

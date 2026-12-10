@@ -14,7 +14,7 @@ export interface PendingBackendRestContract {
   readonly note?: string;
 }
 
-export type PendingBackendWorkspaceId = 'ui-062' | 'ui-070' | 'ui-071' | 'ui-072' | 'ui-094';
+export type PendingBackendWorkspaceId = 'ui-062' | 'ui-070' | 'ui-071' | 'ui-072';
 
 export interface PendingBackendWorkspaceContract {
   readonly workspaceId: PendingBackendWorkspaceId;
@@ -87,44 +87,6 @@ const NCM_OVERVIEW: PendingBackendWorkspaceContract = {
     'Compliance summary needs a certified Core list/read API for findings before that tab can show data.',
     'Templates, Approvals and Reports tabs wait on configuration-job and compliance persistence on Core.',
     'All listed routes need Core implementation plus browser route allowlisting before the UI may call them.',
-  ],
-};
-
-const USAGE_LICENSING: PendingBackendWorkspaceContract = {
-  workspaceId: 'ui-094',
-  uiCode: 'UI-094',
-  dafFamily: 'DAF-LIC',
-  backendHeadEvidence:
-    'Integrated Core head has no licence or entitlement HTTP handlers for this workspace yet.',
-  browserAllowlistEvidence:
-    'Browser-allowlisted Core routes on the integrated head do not include a licence family.',
-  contracts: [
-    {
-      operationId: 'OP-LIC-GET',
-      methods: ['GET'],
-      tenantRelativePath: '/licence',
-      permission: 'licence.read',
-      uiBinding: 'Expiry and grace state · global licence banner',
-    },
-    {
-      operationId: 'OP-LIC-LOAD',
-      methods: ['POST'],
-      tenantRelativePath: '/licence',
-      permission: 'licence.manage',
-      uiBinding: 'Administrator licence load (artifact hash with version precondition)',
-    },
-    {
-      operationId: 'OP-LIC-EXTEND',
-      methods: ['POST'],
-      tenantRelativePath: '/licence:extend',
-      permission: 'licence.manage',
-      uiBinding: 'Authorized extension with reason',
-    },
-  ],
-  gaps: [
-    'Licensed-versus-used and module usage tabs need a certified usage query API before charts or tables can ship.',
-    'Forecast and growth views remain blocked until usage history and entitlement state APIs are certified.',
-    'The global pre-expiry banner must share one authoritative licence-state reader with this workspace.',
   ],
 };
 
@@ -248,9 +210,9 @@ export const PENDING_BACKEND_WORKSPACE_CONTRACTS: Readonly<
 > = {
   'ui-062': NCM_OVERVIEW,
   'ui-070': CAPACITY_PLANNING,
+  // ui-094 Usage & Licensing is INTEGRATED via licence-client (GET/POST /licence).
   'ui-071': SLA_WORKSPACE,
   'ui-072': ISP_CARRIER_SLA,
-  'ui-094': USAGE_LICENSING,
 };
 
 export function pendingBackendWorkspaceContract(

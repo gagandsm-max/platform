@@ -288,6 +288,85 @@ const tests = [
     assert.equal(await evaluate('document.querySelector("[data-testid=provisioning-activation]")'), null);
     await shot('p02-review-approved-awaiting-preflight');
   }],
+  ['provisioning review: bulk decide selects candidates, posts bulk-decide, and settles without inventing ACTIVE', async () => {
+    await open({ ...FIXTURE, route: '/provisioning' });
+    await waitFor('document.querySelector("[data-testid=provisioning-bulk-select-all]")', 'bulk select-all');
+    await evaluate('document.querySelector("[data-testid=\'provisioning-bulk-select-018f0e0a-0000-7000-8000-0000000000b1\']").click()');
+    await waitFor('document.querySelector("[data-testid=provisioning-bulk-panel]")', 'bulk panel');
+    assert.match(await evaluate('document.querySelector("[data-testid=provisioning-bulk-selection-count]").innerText'), /1 selected/);
+    await evaluate('document.querySelector("input[name=provisioning-bulk-decision][value=UNMANAGED]").click()');
+    await fill('#provisioning-bulk-reason', 'Bulk leave unmanaged for lab fixture');
+    await clickText('[data-testid=provisioning-bulk-panel] button', 'Apply to selected');
+    await waitFor('document.querySelector("[data-testid=provisioning-bulk-status]")', 'bulk status');
+    await waitFor(
+      'document.querySelector("[data-testid=provisioning-bulk-status]")?.innerText.toLowerCase().includes("bulk operation succeeded")',
+      'bulk settled to succeeded',
+    );
+    const statusText = await evaluate('document.querySelector("[data-testid=provisioning-bulk-status]").innerText');
+    assert.match(statusText, /Bulk operation succeeded/i);
+    assert.doesNotMatch(statusText, /\bACTIVE\b/);
+    const [sent] = await evaluate('globalThis.__fixtureCalls.provisioning.bulkDecide');
+    assert.equal(sent.body.decision, 'UNMANAGED');
+    assert.equal(sent.body.items.length, 1);
+    assert.equal(sent.body.items[0].id, '018f0e0a-0000-7000-8000-0000000000b1');
+    assert.equal(sent.body.items[0].expected_revision, 1);
+    assert.ok(await evaluate('globalThis.__fixtureCalls.provisioning.bulkStatusGets >= 1'));
+    await shot('p01b-bulk-decide-unmanaged');
+  }],
+  ['provisioning review: bulk decide fail-closes when async executor is unavailable', async () => {
+    await open({ ...FIXTURE, route: '/provisioning', mode: 'bulk-disabled' });
+    await waitFor('document.querySelector("[data-testid=\'provisioning-bulk-select-018f0e0a-0000-7000-8000-0000000000b1\']")', 'bulk select');
+    await evaluate('document.querySelector("[data-testid=\'provisioning-bulk-select-018f0e0a-0000-7000-8000-0000000000b1\']").click()');
+    await waitFor('document.querySelector("[data-testid=provisioning-bulk-panel]")', 'bulk panel');
+    await evaluate('document.querySelector("input[name=provisioning-bulk-decision][value=UNMANAGED]").click()');
+    await fill('#provisioning-bulk-reason', 'Executor-off fail-closed fixture');
+    await clickText('[data-testid=provisioning-bulk-panel] button', 'Apply to selected');
+    await waitFor('document.querySelector("[data-testid=provisioning-bulk-failure]")', 'bulk failure');
+    assert.match(await evaluate('document.querySelector("[data-testid=provisioning-bulk-failure]").innerText'), /conflict|Nothing was|not accepted|Reload/i);
+    assert.equal(await evaluate('document.querySelector("[data-testid=provisioning-bulk-status]")'), null);
+    assert.ok(await evaluate('globalThis.__fixtureCalls.provisioning.bulkDecide.length >= 1'));
+    await shot('p01c-bulk-executor-unavailable');
+  }],
+  ['provisioning review: bulk cancel while QUEUED posts quoted If-Match and does not invent ACTIVE', async () => {
+    await open({ ...FIXTURE, route: '/provisioning', mode: 'bulk-linger' });
+    await waitFor('document.querySelector("[data-testid=\'provisioning-bulk-select-018f0e0a-0000-7000-8000-0000000000b1\']")', 'bulk select');
+    await evaluate('document.querySelector("[data-testid=\'provisioning-bulk-select-018f0e0a-0000-7000-8000-0000000000b1\']").click()');
+    await waitFor('document.querySelector("[data-testid=provisioning-bulk-panel]")', 'bulk panel');
+    await evaluate('document.querySelector("input[name=provisioning-bulk-decision][value=UNMANAGED]").click()');
+    await fill('#provisioning-bulk-reason', 'Cancel remaining while queued fixture');
+    await clickText('[data-testid=provisioning-bulk-panel] button', 'Apply to selected');
+    await waitFor(
+      'document.querySelector("[data-testid=provisioning-bulk-status]")?.innerText.toLowerCase().includes("queued")',
+      'bulk queued',
+    );
+    await clickText('[data-testid=provisioning-bulk-status] button', 'Cancel remaining');
+    await waitFor(
+      'document.querySelector("[data-testid=provisioning-bulk-status]")?.innerText.toLowerCase().includes("cancelled")',
+      'bulk cancelled',
+    );
+    const [cancel] = await evaluate('globalThis.__fixtureCalls.provisioning.bulkCancel');
+    assert.equal(cancel.ifMatch, '"1"');
+    assert.ok(cancel.idempotencyKey);
+    assert.doesNotMatch(await evaluate('document.querySelector("[data-testid=provisioning-bulk-status]").innerText'), /\bACTIVE\b/);
+    await shot('p01d-bulk-cancel-queued');
+  }],
+  ['provisioning review: bulk poll continues through unchanged QUEUED revisions until SUCCEEDED', async () => {
+    await open({ ...FIXTURE, route: '/provisioning', mode: 'bulk-progress' });
+    await waitFor('document.querySelector("[data-testid=\'provisioning-bulk-select-018f0e0a-0000-7000-8000-0000000000b1\']")', 'bulk select');
+    await evaluate('document.querySelector("[data-testid=\'provisioning-bulk-select-018f0e0a-0000-7000-8000-0000000000b1\']").click()');
+    await waitFor('document.querySelector("[data-testid=provisioning-bulk-panel]")', 'bulk panel');
+    await evaluate('document.querySelector("input[name=provisioning-bulk-decision][value=UNMANAGED]").click()');
+    await fill('#provisioning-bulk-reason', 'Unchanged revision poll continuation fixture');
+    await clickText('[data-testid=provisioning-bulk-panel] button', 'Apply to selected');
+    await waitFor(
+      'document.querySelector("[data-testid=provisioning-bulk-status]")?.innerText.toLowerCase().includes("bulk operation succeeded")',
+      'bulk settled after repeated queued polls',
+      12000,
+    );
+    assert.ok(await evaluate('globalThis.__fixtureCalls.provisioning.bulkStatusGets >= 4'));
+    assert.doesNotMatch(await evaluate('document.querySelector("[data-testid=provisioning-bulk-status]").innerText'), /\bACTIVE\b/);
+    await shot('p01e-bulk-poll-unchanged-revision');
+  }],
   ['provisioning activate: PROVISIONING candidate surfaces site name and durable PREFLIGHT blockers, never ACTIVE', async () => {
     await open({ ...FIXTURE, route: '/provisioning' });
     await waitFor('document.querySelector("#provisioning-queue-state")', 'state filter');

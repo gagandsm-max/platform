@@ -34,6 +34,8 @@ import { workspaceAvailability } from '../platform/workspace-host-state';
 import { pendingBackendWorkspaceContract } from '../platform/pending-backend-workspace-contracts';
 import { buildPendingBackendWorkspaceVm } from '../platform/pending-backend-workspace-vm';
 import { PendingBackendWorkspacePanel } from './workspace/PendingBackendWorkspacePanel';
+import { UsageLicensingWorkspace } from './licensing/UsageLicensingWorkspace';
+import { SensorEstateWorkspace } from './sensors/SensorEstateWorkspace';
 
 interface WorkspaceHostProps {
   workspace: WorkspaceDefinition;
@@ -216,7 +218,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
         ? (maintenanceAvailability === 'loading' ? 'loading' : maintenanceAvailability === 'live' ? 'normal' : 'source-unavailable')
         : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
   const availability = workspaceAvailability({
-    liveSurface: isHealthOverview || isAlertConsole || isMaintenance || isIncidentsRca || workspace.id === 'ui-010' || isPolicyTab || Boolean(pendingBackendVm),
+    liveSurface: isHealthOverview || isAlertConsole || isMaintenance || isIncidentsRca || workspace.id === 'ui-010' || isPolicyTab || workspace.id === 'ui-094' || workspace.id === 'ui-073' || Boolean(pendingBackendVm),
     capabilityPending,
     evidenceClass: monitoringSession?.evidenceClass ?? null,
     displayedEvidenceClass: isHealthOverview ? (healthBinding?.evidenceClass ?? null) : undefined,
@@ -421,6 +423,10 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             activeTab={activeTabLabel}
             onAvailability={setMaintenanceAvailability}
           />
+        ) : workspace.id === 'ui-094' && monitoringSession ? (
+          <UsageLicensingWorkspace session={monitoringSession} activeTab={activeTabLabel} />
+        ) : workspace.id === 'ui-073' && monitoringSession ? (
+          <SensorEstateWorkspace session={monitoringSession} activeTab={activeTabLabel} />
         ) : pendingBackendVm ? (
           <PendingBackendWorkspacePanel model={pendingBackendVm} />
         ) : (
