@@ -8,6 +8,7 @@ import com.platform.core.domain.health.EntityTelemetrySnapshot;
 import com.platform.core.domain.health.TelemetryEvidenceBatch;
 import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.domain.incident.EntityDependencyEdge;
+import com.platform.core.domain.incident.ServiceMember;
 import com.platform.core.domain.inventory.Entity;
 import com.platform.core.domain.inventory.EntityService;
 import com.platform.core.domain.tenant.TenantService;
@@ -37,6 +38,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -148,6 +150,121 @@ public class AlertGenerationService {
     }
 
     /**
+     * Reads ClickHouse telemetry snapshots for due ACTIVE policies outside any PostgreSQL write lock
+     * so fenced evaluation cycles do not hold {@code FOR UPDATE NOWAIT} across ClickHouse HTTP I/O.
+     */
+    public PrefetchedTenantTelemetry prefetchTenantTelemetry(
+            UUID tenantId,
+            Instant evaluatedAtOverride,
+            int maxPoliciesPerCycle,
+            boolean respectCadence
+    ) {
+        tenants.requireExists(tenantId);
+        Instant now = evaluatedAtOverride == null ? Instant.now(clock) : evaluatedAtOverride;
+        int limit = Math.max(1, Math.min(maxPoliciesPerCycle, PageResult.MAX_LIMIT));
+        List<AlertPolicy> activePolicies = policies.listPolicies(tenantId, "ACTIVE", limit, 0);
+        Map<UUID, PrefetchedPolicySnapshot> byPolicy = new HashMap<>();
+        for (AlertPolicy policy : activePolicies) {
+            if (respectCadence && !isPolicyDue(tenantId, policy, now)) {
+                continue;
+            }
+            int verNo = policy.currentVersionNo() == null ? 1 : policy.currentVersionNo();
+            AlertPolicyVersion version = policies.findVersion(tenantId, policy.policyId(), verNo).orElse(null);
+            if (version == null || version.definition() == null) {
+                continue;
+            }
+            List<Entity> targets = resolveScopedEntities(tenantId, version.definition().subjectSelector());
+            if (targets.isEmpty()) {
+                byPolicy.put(policy.policyId(), new PrefetchedPolicySnapshot(now, Set.of(), Map.of()));
+                continue;
+            }
+            List<UUID> targetIds = targets.stream().map(Entity::entityId).toList();
+            TelemetryEvidenceBatch batch = telemetryPort.readLatestForEntities(
+                    tenantId, targetIds, now.minus(TELEMETRY_LOOKBACK), now);
+            if (!batch.storeAvailable()) {
+                throw new DomainException("ALERT_STORE_UNAVAILABLE", "Telemetry store unavailable for policy evaluation");
+            }
+            byPolicy.put(policy.policyId(), new PrefetchedPolicySnapshot(
+                    now, Set.copyOf(targetIds), toSamplesMap(batch.snapshotsByEntity())));
+        }
+        return new PrefetchedTenantTelemetry(Map.copyOf(byPolicy));
+    }
+
+    /**
+     * Evaluates due ACTIVE policies inside an existing PostgreSQL transaction using pre-fetched
+     * ClickHouse telemetry snapshots without ever invoking ClickHouse inside the transaction.
+     * Policies missing from prefetch or whose scoped target set expanded are deferred cleanly.
+     */
+    @Transactional("transactionManager")
+    public PrefetchedEvaluationResult evaluateTenantPoliciesWithPrefetched(
+            UUID tenantId,
+            Instant evaluatedAtOverride,
+            String actorId,
+            int maxPoliciesPerCycle,
+            boolean respectCadence,
+            PrefetchedTenantTelemetry prefetched
+    ) {
+        return evaluateTenantPoliciesWithPrefetched(
+                tenantId, evaluatedAtOverride, actorId, maxPoliciesPerCycle, respectCadence, prefetched, null);
+    }
+
+    @Transactional("transactionManager")
+    public PrefetchedEvaluationResult evaluateTenantPoliciesWithPrefetched(
+            UUID tenantId,
+            Instant evaluatedAtOverride,
+            String actorId,
+            int maxPoliciesPerCycle,
+            boolean respectCadence,
+            PrefetchedTenantTelemetry prefetched,
+            @Nullable Set<UUID> policyFilter
+    ) {
+        tenants.requireExists(tenantId);
+        Instant now = evaluatedAtOverride == null ? Instant.now(clock) : evaluatedAtOverride;
+        int limit = Math.max(1, Math.min(maxPoliciesPerCycle, PageResult.MAX_LIMIT));
+        List<AlertPolicy> activePolicies = policies.listPolicies(tenantId, "ACTIVE", limit, 0);
+        int created = 0;
+        int updated = 0;
+        int resolved = 0;
+        List<PolicyEvaluationSummary> summaries = new ArrayList<>();
+        List<UUID> deferredPolicyIds = new ArrayList<>();
+        for (AlertPolicy policy : activePolicies) {
+            if (policyFilter != null && !policyFilter.contains(policy.policyId())) {
+                continue;
+            }
+            if (respectCadence && !isPolicyDue(tenantId, policy, now)) {
+                continue;
+            }
+            PrefetchedPolicySnapshot snap = prefetched == null ? null : prefetched.byPolicy().get(policy.policyId());
+            if (snap == null) {
+                deferredPolicyIds.add(policy.policyId());
+                continue;
+            }
+            int verNo = policy.currentVersionNo() == null ? 1 : policy.currentVersionNo();
+            AlertPolicyVersion version = policies.findVersion(tenantId, policy.policyId(), verNo).orElse(null);
+            if (version == null || version.definition() == null) {
+                continue;
+            }
+            List<Entity> currentTargets = resolveScopedEntities(tenantId, version.definition().subjectSelector());
+            boolean targetExpanded = currentTargets.stream()
+                    .anyMatch(e -> !snap.targetEntityIds().contains(e.entityId()));
+            if (targetExpanded) {
+                deferredPolicyIds.add(policy.policyId());
+                continue;
+            }
+            PolicyEvaluationSummary summary = evaluatePolicyInternal(
+                    tenantId, policy.policyId(), now, snap.samplesByEntity(),
+                    null, null, actorId, false);
+            summaries.add(summary);
+            created += summary.alertsCreated();
+            updated += summary.alertsUpdated();
+            resolved += summary.alertsResolved();
+        }
+        return new PrefetchedEvaluationResult(
+                new TenantEvaluationSummary(tenantId, summaries.size(), created, updated, resolved, summaries),
+                List.copyOf(deferredPolicyIds));
+    }
+
+    /**
      * Bounded evaluation of ACTIVE policies for a tenant.
      * When {@code respectCadence} is true, policies whose latest evaluation timestamp is newer than
      * their configured {@link EvaluationCadenceV1#intervalSeconds()} are skipped cleanly.
@@ -213,6 +330,21 @@ public class AlertGenerationService {
             Set<UUID> suppressedMaintenanceEntities,
             String actorId
     ) {
+        return evaluatePolicyInternal(
+                tenantId, policyId, evaluatedAtOverride, suppliedSamplesByEntity,
+                expectedMaintenanceEntities, suppressedMaintenanceEntities, actorId, true);
+    }
+
+    private PolicyEvaluationSummary evaluatePolicyInternal(
+            UUID tenantId,
+            UUID policyId,
+            Instant evaluatedAtOverride,
+            Map<UUID, Map<String, MetricSample>> suppliedSamplesByEntity,
+            Set<UUID> expectedMaintenanceEntities,
+            Set<UUID> suppressedMaintenanceEntities,
+            String actorId,
+            boolean allowLiveTelemetryFetch
+    ) {
         tenants.requireExists(tenantId);
         AlertPolicy policy = policies.findPolicy(tenantId, policyId)
                 .orElseThrow(() -> new DomainException("POLICY_NOT_FOUND", "Alert policy not found"));
@@ -239,6 +371,9 @@ public class AlertGenerationService {
         if (suppliedSamplesByEntity != null) {
             samplesMap = suppliedSamplesByEntity;
         } else {
+            if (!allowLiveTelemetryFetch) {
+                throw new DomainException("ALERT_STORE_UNAVAILABLE", "Telemetry prefetch missing for fenced evaluation");
+            }
             TelemetryEvidenceBatch batch = telemetryPort.readLatestForEntities(
                     tenantId, targetIds, now.minus(TELEMETRY_LOOKBACK), now);
             storeAvailable = batch.storeAvailable();
@@ -331,8 +466,20 @@ public class AlertGenerationService {
                 || "MONITORING_DEGRADED".equals(decision.semanticState());
 
         if (isFiring) {
-            UUID evidenceId = createEvidence(tenantId, policy, entityId, decision, now);
-            String evidenceRef = "evidence:" + evidenceId;
+            String targetLifecycle = existingOpen != null
+                    && ("RESOLVED".equals(existingOpen.lifecycleState())
+                    || "MONITORING_RECOVERY".equals(existingOpen.lifecycleState()))
+                    ? "NEW"
+                    : (existingOpen == null ? "NEW" : existingOpen.lifecycleState());
+            boolean reuseExistingEvidence = existingOpen != null
+                    && existingOpen.evidenceRef() != null
+                    && targetLifecycle.equals(existingOpen.lifecycleState())
+                    && Objects.equals(decision.semanticState(), existingOpen.semanticState())
+                    && Objects.equals(decision.severity(), existingOpen.severity())
+                    && Objects.equals(decision.confidence(), existingOpen.confidence());
+            String evidenceRef = reuseExistingEvidence
+                    ? existingOpen.evidenceRef()
+                    : "evidence:" + createEvidence(tenantId, policy, entityId, decision, now);
             if (existingOpen == null) {
                 UUID alertId = UuidV7.generate();
                 AlertCurrent created = new AlertCurrent(
@@ -599,11 +746,29 @@ public class AlertGenerationService {
         if ("SITE".equals(selector.scopeKind())) {
             return allItems.stream().filter(e -> selector.scopeId().equals(e.siteId())).toList();
         }
-        if ("GROUP".equals(selector.scopeKind()) && memberships != null) {
+        if ("GROUP".equals(selector.scopeKind())) {
+            if (memberships == null) {
+                throw new DomainException("VALIDATION_FAILED", "GROUP scope evaluation requires membership repository");
+            }
+            if (selector.scopeId() == null) {
+                return List.of();
+            }
             Set<UUID> groupMembers = new HashSet<>(memberships.listEntityIdsInGroup(tenantId, selector.scopeId()));
             return allItems.stream().filter(e -> groupMembers.contains(e.entityId())).toList();
         }
-        return List.copyOf(allItems);
+        if ("SERVICE".equals(selector.scopeKind())) {
+            if (topologyRepo == null) {
+                throw new DomainException("VALIDATION_FAILED", "SERVICE scope evaluation requires topology repository");
+            }
+            if (selector.scopeId() == null) {
+                return List.of();
+            }
+            Set<UUID> serviceMembers = topologyRepo.listServiceMembers(tenantId, selector.scopeId()).stream()
+                    .map(ServiceMember::entityId)
+                    .collect(java.util.stream.Collectors.toSet());
+            return allItems.stream().filter(e -> serviceMembers.contains(e.entityId())).toList();
+        }
+        throw new DomainException("VALIDATION_FAILED", "Unsupported alert policy scope kind: " + selector.scopeKind());
     }
 
     private static Map<UUID, Map<String, MetricSample>> toSamplesMap(Map<UUID, EntityTelemetrySnapshot> snapshots) {
@@ -782,8 +947,28 @@ public class AlertGenerationService {
             case "SITE" -> entity.siteId() != null && entity.siteId().toString().equals(idStr);
             case "GROUP" -> memberships != null && memberships.listEntityIdsInGroup(tenantId, UUID.fromString(idStr))
                     .contains(entity.entityId());
+            case "SERVICE" -> topologyRepo != null && topologyRepo.listServiceMembers(tenantId, UUID.fromString(idStr)).stream()
+                    .anyMatch(m -> entity.entityId().equals(m.entityId()));
             default -> false;
         };
+    }
+
+    public record PrefetchedPolicySnapshot(
+            Instant fetchedAt,
+            Set<UUID> targetEntityIds,
+            Map<UUID, Map<String, MetricSample>> samplesByEntity
+    ) {
+    }
+
+    public record PrefetchedTenantTelemetry(
+            Map<UUID, PrefetchedPolicySnapshot> byPolicy
+    ) {
+    }
+
+    public record PrefetchedEvaluationResult(
+            TenantEvaluationSummary summary,
+            List<UUID> deferredPolicyIds
+    ) {
     }
 
     private record MaintenanceResolution(Set<UUID> expectedEntities, Set<UUID> suppressedEntities) {

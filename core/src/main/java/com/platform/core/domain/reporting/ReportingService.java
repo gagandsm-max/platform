@@ -11,8 +11,15 @@ import com.platform.core.domain.alert.AlertLifecycleEvent;
 import com.platform.core.domain.alert.AlertPolicy;
 import com.platform.core.domain.health.HealthQueryService;
 import com.platform.core.domain.incident.Incident;
+import com.platform.core.domain.incident.IncidentEvent;
+import com.platform.core.domain.incident.IncidentFlightRecorderBundle;
+import com.platform.core.domain.incident.IncidentFlightRecorderService;
+import com.platform.core.domain.incident.RcaFeedback;
 import com.platform.core.domain.incident.RcaInvestigation;
 import com.platform.core.domain.incident.RcaRevision;
+import com.platform.core.domain.intelligence.OperationalValueAnalyticsService;
+import com.platform.core.domain.intelligence.OperationalValueAnalyticsService.DurationDistribution;
+import com.platform.core.domain.intelligence.OperationalValueAnalyticsService.ValueSnapshot;
 import com.platform.core.domain.reporting.ReportRenderer.RenderedReport;
 import com.platform.core.domain.reporting.ReportRenderer.ReportRow;
 import com.platform.core.domain.tenant.TenantService;
@@ -25,6 +32,7 @@ import com.platform.core.persistence.RcaRepository;
 import com.platform.core.persistence.ReportRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -77,6 +85,8 @@ public class ReportingService {
     private final AlertPolicyRepository policyRepo;
     private final IncidentRepository incidentRepo;
     private final RcaRepository rcaRepo;
+    private final OperationalValueAnalyticsService valueAnalytics;
+    private final IncidentFlightRecorderService flightRecorder;
     private final Clock clock;
 
     @Autowired
@@ -88,10 +98,26 @@ public class ReportingService {
             AlertLifecycleEventRepository alertEventRepo,
             AlertPolicyRepository policyRepo,
             IncidentRepository incidentRepo,
+            RcaRepository rcaRepo,
+            @Nullable OperationalValueAnalyticsService valueAnalytics,
+            @Nullable IncidentFlightRecorderService flightRecorder
+    ) {
+        this(tenants, reportRepo, healthQueries, alertRepo, alertEventRepo,
+                policyRepo, incidentRepo, rcaRepo, valueAnalytics, flightRecorder, Clock.systemUTC());
+    }
+
+    public ReportingService(
+            TenantService tenants,
+            ReportRepository reportRepo,
+            HealthQueryService healthQueries,
+            AlertCurrentRepository alertRepo,
+            AlertLifecycleEventRepository alertEventRepo,
+            AlertPolicyRepository policyRepo,
+            IncidentRepository incidentRepo,
             RcaRepository rcaRepo
     ) {
         this(tenants, reportRepo, healthQueries, alertRepo, alertEventRepo,
-                policyRepo, incidentRepo, rcaRepo, Clock.systemUTC());
+                policyRepo, incidentRepo, rcaRepo, new OperationalValueAnalyticsService(), null, Clock.systemUTC());
     }
 
     ReportingService(
@@ -105,6 +131,23 @@ public class ReportingService {
             RcaRepository rcaRepo,
             Clock clock
     ) {
+        this(tenants, reportRepo, healthQueries, alertRepo, alertEventRepo,
+                policyRepo, incidentRepo, rcaRepo, new OperationalValueAnalyticsService(), null, clock);
+    }
+
+    ReportingService(
+            TenantService tenants,
+            ReportRepository reportRepo,
+            HealthQueryService healthQueries,
+            AlertCurrentRepository alertRepo,
+            AlertLifecycleEventRepository alertEventRepo,
+            AlertPolicyRepository policyRepo,
+            IncidentRepository incidentRepo,
+            RcaRepository rcaRepo,
+            @Nullable OperationalValueAnalyticsService valueAnalytics,
+            @Nullable IncidentFlightRecorderService flightRecorder,
+            Clock clock
+    ) {
         this.tenants = tenants;
         this.reportRepo = reportRepo;
         this.healthQueries = healthQueries;
@@ -113,6 +156,8 @@ public class ReportingService {
         this.policyRepo = policyRepo;
         this.incidentRepo = incidentRepo;
         this.rcaRepo = rcaRepo;
+        this.valueAnalytics = valueAnalytics != null ? valueAnalytics : new OperationalValueAnalyticsService();
+        this.flightRecorder = flightRecorder;
         this.clock = clock;
     }
 
@@ -831,6 +876,26 @@ public class ReportingService {
                     String.valueOf(investigations.size()), "OBSERVED",
                     "concluded=" + concluded + ",inconclusive=" + inconclusive,
                     dataTruncated ? "truncated_at_cap=true" : ""));
+            if (flightRecorder != null && !allIncidents.isEmpty()) {
+                int frLimit = Math.min(10, allIncidents.size());
+                if (allIncidents.size() > frLimit) {
+                    dataTruncated = true;
+                    partial = true;
+                }
+                for (int idx = 0; idx < frLimit; idx++) {
+                    Incident inc = allIncidents.get(idx);
+                    IncidentFlightRecorderBundle bundle = flightRecorder.captureIncidentWindow(
+                            tenantId, inc.incidentId(), "REPORT", "reporting-service");
+                    rows.add(new ReportRow("FLIGHT_RECORDER", "Incident Dossier " + inc.incidentId(),
+                            bundle.evidenceWindowId().toString(),
+                            "completeness=" + bundle.completenessScore() + "%",
+                            bundle.state(),
+                            "events=" + bundle.timeline().size() + ",changes=" + bundle.changeFacts().size(),
+                            bundle.missingSources().isEmpty() ? "NONE" : String.join("|", bundle.missingSources())));
+                }
+                quality.put("flightRecorderIncidentCount", frLimit);
+                quality.put("flightRecorderTruncated", allIncidents.size() > frLimit);
+            }
             quality.put("rcaInvestigationCount", investigations.size());
         }
 
@@ -840,54 +905,104 @@ public class ReportingService {
                 dataTruncated = true;
                 partial = true;
             }
-            Map<UUID, Instant> firstResolvedByAlert = new HashMap<>();
-            for (AlertLifecycleEvent ev : events) {
-                if ("RESOLVED".equals(ev.toState()) && !ev.occurredAt().isBefore(from) && !ev.occurredAt().isAfter(to)) {
-                    firstResolvedByAlert.merge(ev.alertId(), ev.occurredAt(),
-                            (a, b) -> a.isBefore(b) ? a : b);
+            Map<UUID, List<IncidentEvent>> incEventsByInc = new HashMap<>();
+            java.util.Set<UUID> scopedIncidentIds = new java.util.HashSet<>();
+            int incEventFetchCap = Math.min(50, allIncidents.size());
+            if (allIncidents.size() > incEventFetchCap) {
+                dataTruncated = true;
+                partial = true;
+            }
+            for (int i = 0; i < incEventFetchCap; i++) {
+                UUID incId = allIncidents.get(i).incidentId();
+                scopedIncidentIds.add(incId);
+                List<IncidentEvent> evs = incidentRepo.listEvents(tenantId, incId);
+                if (evs != null && !evs.isEmpty()) {
+                    incEventsByInc.put(incId, evs);
                 }
             }
-            long ackSumSec = 0L;
-            int ackCount = 0;
-            long resSumSec = 0L;
-            int resCount = 0;
-            for (AlertCurrent a : allAlerts) {
-                if (a.ackedAt() != null && !a.ackedAt().isBefore(a.firstFiredAt())
-                        && !a.ackedAt().isBefore(from) && !a.ackedAt().isAfter(to)) {
-                    ackSumSec += Duration.between(a.firstFiredAt(), a.ackedAt()).getSeconds();
-                    ackCount++;
-                }
-                Instant resAt = firstResolvedByAlert.get(a.alertId());
-                if (resAt != null && !resAt.isBefore(a.firstFiredAt())) {
-                    resSumSec += Duration.between(a.firstFiredAt(), resAt).getSeconds();
-                    resCount++;
+            for (int i = incEventFetchCap; i < allIncidents.size(); i++) {
+                scopedIncidentIds.add(allIncidents.get(i).incidentId());
+            }
+            List<RcaInvestigation> scopedInvs = List.of();
+            Map<UUID, List<RcaRevision>> revsByRca = new HashMap<>();
+            Map<UUID, List<RcaFeedback>> feedbackByRca = new HashMap<>();
+            if (!scopedIncidentIds.isEmpty()) {
+                List<RcaInvestigation> fetchedInvs = rcaRepo.listInvestigations(tenantId, MAX_FETCH_RECORDS);
+                if (fetchedInvs != null) {
+                    if (fetchedInvs.size() >= MAX_FETCH_RECORDS) {
+                        dataTruncated = true;
+                        partial = true;
+                    }
+                    scopedInvs = fetchedInvs.stream()
+                            .filter(inv -> scopedIncidentIds.contains(inv.incidentId()))
+                            .toList();
+                    int rcaCap = Math.min(50, scopedInvs.size());
+                    if (scopedInvs.size() > rcaCap) {
+                        dataTruncated = true;
+                        partial = true;
+                    }
+                    for (int i = 0; i < rcaCap; i++) {
+                        UUID rcaId = scopedInvs.get(i).rcaId();
+                        List<RcaRevision> revs = rcaRepo.listRevisions(tenantId, rcaId);
+                        if (revs != null) {
+                            revsByRca.put(rcaId, revs);
+                        }
+                        List<RcaFeedback> fbs = rcaRepo.listFeedback(tenantId, rcaId);
+                        if (fbs != null) {
+                            feedbackByRca.put(rcaId, fbs);
+                        }
+                    }
                 }
             }
-            long incMttrSumSec = 0L;
-            int incMttrCount = 0;
-            for (Incident inc : allIncidents) {
-                if (inc.resolvedAt() != null && !inc.resolvedAt().isBefore(inc.openedAt())
-                        && !inc.resolvedAt().isBefore(from) && !inc.resolvedAt().isAfter(to)) {
-                    incMttrSumSec += Duration.between(inc.openedAt(), inc.resolvedAt()).getSeconds();
-                    incMttrCount++;
-                }
-            }
-            String mttaVal = ackCount == 0 ? "UNEVALUATED" : (ackSumSec / ackCount) + "s";
-            String alertMttrVal = resCount == 0 ? "UNEVALUATED" : (resSumSec / resCount) + "s";
-            String incMttrVal = incMttrCount == 0 ? "UNEVALUATED" : (incMttrSumSec / incMttrCount) + "s";
+
+            ValueSnapshot value = valueAnalytics.compute(
+                    allAlerts, events, allIncidents, incEventsByInc, scopedInvs, revsByRca, feedbackByRca, from, to);
+
+            DurationDistribution alertMtta = value.alertMtta();
+            DurationDistribution alertMttr = value.alertMttr();
+            DurationDistribution incMttr = value.incidentMttr();
+            DurationDistribution incMtta = value.incidentMtta();
+            DurationDistribution rootCand = value.timeToRootCandidate();
+
+            rows.add(new ReportRow("VALUE_NOISE_REDUCTION", "Event-to-Alert & Alert-to-Incident Compression",
+                    tenantId.toString(), value.alertToIncidentCompression(),
+                    allAlerts.isEmpty() ? "INSUFFICIENT_COHORT" : "MEASURED",
+                    "signals=" + value.rawSignalOccurrences() + ",alerts=" + value.qualifiedAlertCount()
+                            + ",incidents=" + value.correlatedIncidentCount(),
+                    "signal_to_alert=" + value.signalToAlertCompression() + ",expected_state=" + value.expectedStateAlertCount()));
             rows.add(new ReportRow("RESPONSE_MTTA", "Mean Time To Acknowledge (Alerts)", tenantId.toString(),
-                    mttaVal, ackCount == 0 ? "INSUFFICIENT_COHORT" : "MEASURED",
-                    "cohort=" + ackCount + "/" + allAlerts.size(), "OBSERVED_TIMESTAMP_DELTAS_ONLY"));
+                    alertMtta.formattedMean(), alertMtta.status(),
+                    cohortDetail(alertMtta), OperationalValueAnalyticsService.METHODOLOGY));
             rows.add(new ReportRow("RESOLUTION_MTTR", "Mean Time To Resolve (Alerts)", tenantId.toString(),
-                    alertMttrVal, resCount == 0 ? "INSUFFICIENT_COHORT" : "MEASURED",
-                    "cohort=" + resCount + "/" + allAlerts.size(), "OBSERVED_TIMESTAMP_DELTAS_ONLY"));
+                    alertMttr.formattedMean(), alertMttr.status(),
+                    cohortDetail(alertMttr), OperationalValueAnalyticsService.METHODOLOGY));
+            rows.add(new ReportRow("INCIDENT_MTTA", "Mean Time To Acknowledge (Incidents)", tenantId.toString(),
+                    incMtta.formattedMean(), incMtta.status(),
+                    cohortDetail(incMtta), OperationalValueAnalyticsService.METHODOLOGY));
             rows.add(new ReportRow("INCIDENT_MTTR", "Mean Time To Resolve (Incidents)", tenantId.toString(),
-                    incMttrVal, incMttrCount == 0 ? "INSUFFICIENT_COHORT" : "MEASURED",
-                    "cohort=" + incMttrCount + "/" + allIncidents.size(), "OBSERVED_TIMESTAMP_DELTAS_ONLY"));
-            quality.put("mttaSampleCount", ackCount);
-            quality.put("alertMttrSampleCount", resCount);
-            quality.put("incidentMttrSampleCount", incMttrCount);
+                    incMttr.formattedMean(), incMttr.status(),
+                    cohortDetail(incMttr), OperationalValueAnalyticsService.METHODOLOGY));
+            rows.add(new ReportRow("DIAGNOSIS_SPEED", "Time To Root Candidate (Incidents)", tenantId.toString(),
+                    rootCand.formattedMean(), rootCand.status(),
+                    cohortDetail(rootCand),
+                    "rca_concluded=" + value.rcaConcludedCount() + ",rca_inconclusive=" + value.rcaInconclusiveCount()
+                            + ",fb_accept=" + value.rcaFeedbackAcceptedCount()
+                            + ",fb_reject=" + value.rcaFeedbackRejectedCount()));
+            rows.add(new ReportRow("INCIDENT_QUALITY", "Incident Reopen Rate", tenantId.toString(),
+                    value.reopenRate(), allIncidents.isEmpty() ? "INSUFFICIENT_COHORT" : "MEASURED",
+                    "reopened=" + value.reopenedIncidentCount() + "/" + allIncidents.size(),
+                    OperationalValueAnalyticsService.METHODOLOGY));
+
+            quality.put("mttaSampleCount", alertMtta.sampleCount());
+            quality.put("alertMttrSampleCount", alertMttr.sampleCount());
+            quality.put("incidentMttaSampleCount", incMtta.sampleCount());
+            quality.put("incidentMttrSampleCount", incMttr.sampleCount());
+            quality.put("timeToRootCandidateSampleCount", rootCand.sampleCount());
+            quality.put("reopenedIncidentCount", value.reopenedIncidentCount());
+            quality.put("signalToAlertCompression", value.signalToAlertCompression());
+            quality.put("alertToIncidentCompression", value.alertToIncidentCompression());
             quality.put("responseMethodology", "OBSERVED_TIMESTAMP_DELTAS_ONLY");
+            quality.put("valueAnalyticsMethodology", OperationalValueAnalyticsService.METHODOLOGY);
         }
 
         if (rows.isEmpty()) {
@@ -909,6 +1024,14 @@ public class ReportingService {
                 + (healthSummary != null ? ", coverage=" + healthSummary.dataQuality().coverage()
                 + ", reason=" + healthSummary.dataQuality().reason() : "");
         return new ComputedReportData(boundedRows, partial, quality, qualityBanner);
+    }
+
+    private static String cohortDetail(DurationDistribution dist) {
+        if (dist.sampleCount() == 0) {
+            return "cohort=0/" + dist.eligiblePopulationCount();
+        }
+        return "cohort=" + dist.sampleCount() + "/" + dist.eligiblePopulationCount()
+                + ",p50=" + dist.p50Seconds() + "s,p75=" + dist.p75Seconds() + "s,p90=" + dist.p90Seconds() + "s";
     }
 
     private static int semanticStateRank(String state) {

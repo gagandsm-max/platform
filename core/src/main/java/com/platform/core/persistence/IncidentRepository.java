@@ -237,6 +237,16 @@ public class IncidentRepository {
                 Map.of("tenantId", tenantId, "incidentId", incidentId), UUID.class);
     }
 
+    public List<UUID> listLinkedAlertIdsBounded(UUID tenantId, UUID incidentId, int limit) {
+        return jdbc.queryForList("""
+                SELECT alert_id FROM platform.incident_alert_link
+                 WHERE tenant_id = :tenantId AND incident_id = :incidentId AND link_state = 'ACTIVE'
+                 ORDER BY linked_at ASC
+                 LIMIT :limit
+                """,
+                Map.of("tenantId", tenantId, "incidentId", incidentId, "limit", Math.max(1, limit)), UUID.class);
+    }
+
     public Optional<UUID> findActiveIncidentForAlert(UUID tenantId, UUID alertId) {
         return jdbc.queryForList("""
                 SELECT incident_id FROM platform.incident_alert_link
@@ -280,6 +290,43 @@ public class IncidentRepository {
                 """,
                 Map.of("tenantId", tenantId, "incidentId", incidentId),
                 eventMapper);
+    }
+
+    public List<IncidentEvent> listEventsBounded(UUID tenantId, UUID incidentId, int limit) {
+        return jdbc.query("""
+                SELECT * FROM platform.incident_event
+                 WHERE tenant_id = :tenantId AND incident_id = :incidentId
+                 ORDER BY seq ASC
+                 LIMIT :limit
+                """,
+                Map.of("tenantId", tenantId, "incidentId", incidentId, "limit", Math.max(1, limit)),
+                eventMapper);
+    }
+
+    public List<IncidentEvent> listPinnedEventsBounded(UUID tenantId, UUID incidentId, int limit) {
+        return jdbc.query("""
+                SELECT * FROM platform.incident_event
+                 WHERE tenant_id = :tenantId AND incident_id = :incidentId AND type = 'FLIGHT_RECORDER_PINNED'
+                 ORDER BY seq DESC
+                 LIMIT :limit
+                """,
+                Map.of("tenantId", tenantId, "incidentId", incidentId, "limit", Math.max(1, limit)),
+                eventMapper);
+    }
+
+    public Optional<IncidentEvent> findPinnedEventByWindowId(UUID tenantId, UUID incidentId, UUID evidenceWindowId) {
+        return jdbc.query("""
+                SELECT * FROM platform.incident_event
+                 WHERE tenant_id = :tenantId
+                   AND incident_id = :incidentId
+                   AND type = 'FLIGHT_RECORDER_PINNED'
+                   AND detail->>'evidenceWindowId' = :windowId
+                 ORDER BY seq DESC
+                 LIMIT 1
+                """,
+                Map.of("tenantId", tenantId, "incidentId", incidentId,
+                        "windowId", evidenceWindowId.toString()),
+                eventMapper).stream().findFirst();
     }
 
     private Map<String, Object> parseMap(String json) {

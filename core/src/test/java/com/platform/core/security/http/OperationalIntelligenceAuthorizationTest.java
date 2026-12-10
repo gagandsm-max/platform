@@ -79,7 +79,9 @@ class OperationalIntelligenceAuthorizationTest {
         PrincipalContext rcaViewer = principal(TENANT, PlatformPermissions.RCA_VIEW);
         PrincipalContext rcaFeedback = principal(TENANT, PlatformPermissions.RCA_FEEDBACK);
         assertAllowed(rcaViewer, "GET", root + "/incidents/" + ID_1 + "/rca");
-        assertAllowed(rcaViewer, "POST", root + "/incidents/" + ID_1 + "/rca:evaluate");
+        assertDenied(rcaViewer, "POST", root + "/incidents/" + ID_1 + "/rca:evaluate");
+        assertAllowed(rcaFeedback, "POST", root + "/incidents/" + ID_1 + "/rca:evaluate");
+        assertAllowed(incMgr, "POST", root + "/incidents/" + ID_1 + "/rca:evaluate");
         assertDenied(rcaViewer, "POST", root + "/rca/" + ID_1 + ":rerun");
         assertAllowed(rcaFeedback, "POST", root + "/rca/" + ID_1 + ":rerun");
         assertAllowed(rcaFeedback, "POST", root + "/rca/" + ID_1 + "/revisions/1:feedback");
@@ -110,11 +112,23 @@ class OperationalIntelligenceAuthorizationTest {
         assertDenied(downloader, "POST", root + "/report-runs");
         assertDenied(downloader, "GET", "/api/v1/tenants/" + OTHER_TENANT + "/report-runs/" + ID_1 + "/artifact");
 
-        // Pipeline status & run trigger authorization
+        // Pipeline status, value-summary & run trigger authorization + flight-recorder & topology deactivation
         assertAllowed(principal(TENANT, PlatformPermissions.HEALTH_READ), "GET", root + "/operational-intelligence/status");
+        assertAllowed(principal(TENANT, PlatformPermissions.HEALTH_READ), "GET", root + "/operational-intelligence/value-summary");
         assertDenied(principal(TENANT, PlatformPermissions.ALERTS_READ), "GET", root + "/operational-intelligence/status");
+        assertDenied(principal(TENANT, PlatformPermissions.ALERTS_READ), "GET", root + "/operational-intelligence/value-summary");
+        assertDenied(principal(TENANT, PlatformPermissions.HEALTH_READ), "GET", "/api/v1/tenants/" + OTHER_TENANT + "/operational-intelligence/status");
         assertAllowed(principal(TENANT, PlatformPermissions.POLICY_MANAGE), "POST", root + "/operational-intelligence:run");
         assertDenied(principal(TENANT, PlatformPermissions.POLICY_READ), "POST", root + "/operational-intelligence:run");
+
+        assertAllowed(principal(TENANT, PlatformPermissions.INCIDENTS_READ), "GET", root + "/incidents/" + ID_1 + "/flight-recorder");
+        assertDenied(principal(TENANT, PlatformPermissions.HEALTH_READ), "GET", root + "/incidents/" + ID_1 + "/flight-recorder");
+        assertAllowed(principal(TENANT, PlatformPermissions.INCIDENTS_MANAGE), "POST", root + "/incidents/" + ID_1 + "/flight-recorder:pin");
+        assertDenied(principal(TENANT, PlatformPermissions.INCIDENTS_READ), "POST", root + "/incidents/" + ID_1 + "/flight-recorder:pin");
+        assertAllowed(principal(TENANT, PlatformPermissions.TOPOLOGY_READ), "GET", root + "/services");
+        assertAllowed(principal(TENANT, PlatformPermissions.TOPOLOGY_READ), "GET", root + "/services/" + ID_1);
+        assertAllowed(principal(TENANT, PlatformPermissions.ENTITY_UPDATE), "POST", root + "/topology/edges/" + ID_1 + ":deactivate");
+        assertDenied(principal(TENANT, PlatformPermissions.TOPOLOGY_READ), "POST", root + "/topology/edges/" + ID_1 + ":deactivate");
     }
 
     private static PrincipalContext principal(UUID tenantScope, Permission... permissions) {

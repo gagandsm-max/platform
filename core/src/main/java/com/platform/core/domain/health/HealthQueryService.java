@@ -7,14 +7,20 @@ import com.platform.core.api.dto.HealthQueryDtos.HealthGridPage;
 import com.platform.core.api.dto.HealthQueryDtos.HealthSummaryDto;
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.alert.AlertCurrent;
+import com.platform.core.domain.alert.EvalStateSnapshot;
+import com.platform.core.domain.alert.TriState;
+import com.platform.core.domain.incident.ServiceMember;
 import com.platform.core.domain.inventory.Entity;
 import com.platform.core.domain.inventory.EntityService;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.persistence.AlertCurrentRepository;
+import com.platform.core.persistence.AlertPolicyRepository;
 import com.platform.core.persistence.MembershipRepository;
+import com.platform.core.persistence.TopologyDependencyRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 
 import java.time.Clock;
@@ -83,12 +89,27 @@ public class HealthQueryService {
     private final TelemetryHealthEvidencePort telemetryPort;
     private final CollectorHealthPort collectorHealthPort;
     private final MembershipRepository memberships;
+    private final TopologyDependencyRepository topologyRepo;
+    private final AlertPolicyRepository policyRepo;
     private final Clock clock;
     private final Duration freshnessThreshold;
 
     /** Legacy compatibility constructor when telemetry/alert stores are not injected. */
     public HealthQueryService(TenantService tenants, EntityService entities) {
-        this(tenants, entities, null, null, null, null, Clock.systemUTC(), 300L);
+        this(tenants, entities, null, null, null, null, Clock.systemUTC(), 300L, null, null);
+    }
+
+    public HealthQueryService(
+            TenantService tenants,
+            EntityService entities,
+            AlertCurrentRepository alerts,
+            TelemetryHealthEvidencePort telemetryPort,
+            CollectorHealthPort collectorHealthPort,
+            MembershipRepository memberships,
+            long freshnessSeconds
+    ) {
+        this(tenants, entities, alerts, telemetryPort, collectorHealthPort, memberships,
+                Clock.systemUTC(), freshnessSeconds, null, null);
     }
 
     @Autowired
@@ -99,10 +120,12 @@ public class HealthQueryService {
             TelemetryHealthEvidencePort telemetryPort,
             CollectorHealthPort collectorHealthPort,
             MembershipRepository memberships,
+            @Nullable TopologyDependencyRepository topologyRepo,
+            @Nullable AlertPolicyRepository policyRepo,
             @Value("${platform.telemetry.read.freshness-threshold-seconds:300}") long freshnessSeconds
     ) {
         this(tenants, entities, alerts, telemetryPort, collectorHealthPort, memberships,
-                Clock.systemUTC(), freshnessSeconds);
+                Clock.systemUTC(), freshnessSeconds, topologyRepo, policyRepo);
     }
 
     HealthQueryService(
@@ -115,12 +138,45 @@ public class HealthQueryService {
             Clock clock,
             long freshnessSeconds
     ) {
+        this(tenants, entities, alerts, telemetryPort, collectorHealthPort, memberships,
+                clock, freshnessSeconds, null, null);
+    }
+
+    HealthQueryService(
+            TenantService tenants,
+            EntityService entities,
+            AlertCurrentRepository alerts,
+            TelemetryHealthEvidencePort telemetryPort,
+            CollectorHealthPort collectorHealthPort,
+            MembershipRepository memberships,
+            Clock clock,
+            long freshnessSeconds,
+            @Nullable TopologyDependencyRepository topologyRepo
+    ) {
+        this(tenants, entities, alerts, telemetryPort, collectorHealthPort, memberships,
+                clock, freshnessSeconds, topologyRepo, null);
+    }
+
+    HealthQueryService(
+            TenantService tenants,
+            EntityService entities,
+            AlertCurrentRepository alerts,
+            TelemetryHealthEvidencePort telemetryPort,
+            CollectorHealthPort collectorHealthPort,
+            MembershipRepository memberships,
+            Clock clock,
+            long freshnessSeconds,
+            @Nullable TopologyDependencyRepository topologyRepo,
+            @Nullable AlertPolicyRepository policyRepo
+    ) {
         this.tenants = Objects.requireNonNull(tenants, "tenants");
         this.entities = Objects.requireNonNull(entities, "entities");
         this.alerts = alerts;
         this.telemetryPort = telemetryPort;
         this.collectorHealthPort = collectorHealthPort;
         this.memberships = memberships;
+        this.topologyRepo = topologyRepo;
+        this.policyRepo = policyRepo;
         this.clock = clock == null ? Clock.systemUTC() : clock;
         this.freshnessThreshold = Duration.ofSeconds(Math.max(1L, freshnessSeconds));
     }
@@ -156,7 +212,7 @@ public class HealthQueryService {
                 break;
             }
         }
-        List<Entity> scoped = filterByScope(tenantId, allEntities, siteId, groupId, null);
+        List<Entity> scoped = filterByScope(tenantId, allEntities, siteId, groupId, serviceId, null);
         EvaluationOutcome outcome = evaluateEntities(tenantId, scoped, evaluatedAt, effectiveAsOf);
 
         if (scoped.isEmpty()) {
@@ -223,7 +279,7 @@ public class HealthQueryService {
             throw new DomainException("VALIDATION_FAILED", "domain must be network or infra when provided");
         }
 
-        List<Entity> scoped = filterByScope(tenantId, pageResult.items(), siteId, groupId, normalizedDomain);
+        List<Entity> scoped = filterByScope(tenantId, pageResult.items(), siteId, groupId, serviceId, normalizedDomain);
         if (isLegacyUnwired()) {
             List<HealthGridItemDto> legacyItems = scoped.stream()
                     .map(entity -> new HealthGridItemDto(
@@ -308,6 +364,11 @@ public class HealthQueryService {
         boolean telemetryStoreAvailable = batch != null && batch.storeAvailable();
         Map<UUID, EntityTelemetrySnapshot> snapshots = telemetryStoreAvailable ? batch.snapshotsByEntity() : Map.of();
 
+        // 4. Read active policy eval states when wired so GOOD telemetry quality never masks TRUE/UNKNOWN evaluations.
+        Map<UUID, List<EvalStateSnapshot>> activeEvalStates = policyRepo == null
+                ? Map.of()
+                : safeEvalMap(policyRepo.listActivePolicyEvalStatesByEntity(tenantId, entityIds));
+
         List<EvaluatedEntity> results = new ArrayList<>(entityList.size());
         for (Entity entity : entityList) {
             UUID eid = entity.entityId();
@@ -315,9 +376,11 @@ public class HealthQueryService {
                     eid, CollectorHealthAssessment.unknown("NO_COLLECTOR_RECORD"));
             EntityTelemetrySnapshot snapshot = snapshots.get(eid);
             List<AlertCurrent> openAlerts = alertsByEntity.getOrDefault(eid, List.of());
+            List<EvalStateSnapshot> entityEvals = activeEvalStates.getOrDefault(eid, List.of());
 
             EvaluatedEntity evaluated = evaluateSingle(
-                    entity, collector, snapshot, openAlerts, alertStoreAvailable, telemetryStoreAvailable, windowEnd, historicalWindow);
+                    entity, collector, snapshot, openAlerts, entityEvals,
+                    alertStoreAvailable, telemetryStoreAvailable, windowEnd, historicalWindow);
             results.add(evaluated);
         }
 
@@ -329,6 +392,7 @@ public class HealthQueryService {
             CollectorHealthAssessment collector,
             EntityTelemetrySnapshot snapshot,
             List<AlertCurrent> openAlerts,
+            List<EvalStateSnapshot> entityEvals,
             boolean alertStoreAvailable,
             boolean telemetryStoreAvailable,
             Instant windowEnd,
@@ -347,6 +411,18 @@ public class HealthQueryService {
             Duration age = Duration.between(snapshot.latestTimestamp(), windowEnd);
             freshness = age.compareTo(freshnessThreshold) > 0 ? FRESHNESS_STALE : FRESHNESS_FRESH;
         }
+
+        boolean hasMonitoredValues = snapshot != null
+                && (!snapshot.numericMetrics().isEmpty() || !snapshot.counterMetrics().isEmpty());
+        boolean anyMetricDegradedQuality = snapshot != null
+                && snapshot.metricQualities().values().stream().anyMatch(q -> q != null && q == 2);
+        boolean anyMetricUnknownQuality = snapshot != null
+                && snapshot.metricQualities().values().stream().anyMatch(q -> q == null || q == 0);
+        boolean anyPolicyBreached = entityEvals.stream().anyMatch(es -> es.lastEvalResult() == TriState.TRUE);
+        boolean anyPolicyUnknownOrStale = snapshot != null && entityEvals.stream().anyMatch(es ->
+                es.lastEvalResult() == TriState.UNKNOWN
+                || es.lastObservedAt() == null
+                || es.lastObservedAt().isBefore(snapshot.latestTimestamp()));
 
         // Active alert semantic state takes precedence when persisted alerts exist,
         // without collapsing degraded/stale states to generic DOWN.
@@ -369,13 +445,19 @@ public class HealthQueryService {
                 semanticState = SEMANTIC_NO_DATA;
             }
         } else if (snapshot.worstQuality() == 2
+                || anyMetricDegradedQuality
                 || CollectorHealthAssessment.OFFLINE.equals(collectorStatus)
                 || CollectorHealthAssessment.DEGRADED.equals(collectorStatus)) {
             semanticState = SEMANTIC_MONITORING_DEGRADED;
-        } else if (snapshot.worstQuality() == 0) {
+        } else if (snapshot.worstQuality() == 0 || anyMetricUnknownQuality || !hasMonitoredValues) {
+            // Good telemetry quality alone without monitored metric values never establishes UP.
             semanticState = SEMANTIC_UNKNOWN;
         } else if (FRESHNESS_STALE.equals(freshness)) {
             semanticState = SEMANTIC_STALE;
+        } else if (anyPolicyBreached) {
+            semanticState = SEMANTIC_DEGRADED;
+        } else if (anyPolicyUnknownOrStale) {
+            semanticState = SEMANTIC_UNKNOWN;
         } else {
             semanticState = SEMANTIC_UP;
         }
@@ -392,11 +474,16 @@ public class HealthQueryService {
         return new EvaluatedEntity(item, topSeverity, collector == null ? null : collector.reason());
     }
 
+    private static Map<UUID, List<EvalStateSnapshot>> safeEvalMap(Map<UUID, List<EvalStateSnapshot>> raw) {
+        return raw == null ? Map.of() : raw;
+    }
+
     private List<Entity> filterByScope(
             UUID tenantId,
             List<Entity> candidates,
             String siteId,
             String groupId,
+            String serviceId,
             String normalizedDomain
     ) {
         UUID siteFilter = notBlank(siteId) ? parseUuid(siteId, "site_id") : null;
@@ -405,6 +492,17 @@ public class HealthQueryService {
             UUID groupUuid = parseUuid(groupId, "group_id");
             if (memberships != null) {
                 groupMembers = new HashSet<>(memberships.listEntityIdsInGroup(tenantId, groupUuid));
+            }
+        }
+        Set<UUID> serviceMembers = null;
+        if (notBlank(serviceId)) {
+            UUID serviceUuid = parseUuid(serviceId, "service_id");
+            if (topologyRepo == null) {
+                throw new DomainException("VALIDATION_FAILED", "service_id scope filtering requires topology repository");
+            }
+            serviceMembers = new HashSet<>();
+            for (ServiceMember member : topologyRepo.listServiceMembers(tenantId, serviceUuid)) {
+                serviceMembers.add(member.entityId());
             }
         }
         List<Entity> filtered = new ArrayList<>();
@@ -416,6 +514,9 @@ public class HealthQueryService {
                 continue;
             }
             if (groupMembers != null && !groupMembers.contains(entity.entityId())) {
+                continue;
+            }
+            if (serviceMembers != null && !serviceMembers.contains(entity.entityId())) {
                 continue;
             }
             filtered.add(entity);
@@ -623,8 +724,7 @@ public class HealthQueryService {
             scopeId = parseUuid(serviceId, "service_id").toString();
         }
         if (notBlank(regionId)) {
-            provided++;
-            scopeId = regionId.trim();
+            throw new DomainException("VALIDATION_FAILED", "region_id scope filtering is not supported until region inventory is modeled");
         }
         if (provided > 1) {
             throw new DomainException("VALIDATION_FAILED", "provide at most one of site_id, group_id, service_id, region_id");

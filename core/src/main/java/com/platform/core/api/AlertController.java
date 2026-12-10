@@ -113,8 +113,8 @@ public class AlertController {
             Authentication auth
     ) {
         requireLifecycle();
-        long expected = AlertPolicyController.parseExpectedVersion(
-                ifMatch, req == null || req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long expected = AlertPolicyController.requireExpectedVersion(
+                ifMatch, req == null ? null : req.expectedVersion());
         AlertCurrent updated = lifecycle.acknowledge(
                 tenantId, alertId, expected, actor(auth), req == null ? null : req.note());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
@@ -129,8 +129,7 @@ public class AlertController {
             Authentication auth
     ) {
         requireLifecycle();
-        long expected = AlertPolicyController.parseExpectedVersion(
-                ifMatch, req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long expected = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         AlertCurrent updated = lifecycle.assign(
                 tenantId, alertId, expected, actor(auth), req.assigneeRef(), req.reason());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
@@ -145,8 +144,7 @@ public class AlertController {
             Authentication auth
     ) {
         requireLifecycle();
-        long expected = AlertPolicyController.parseExpectedVersion(
-                ifMatch, req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long expected = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         AlertCurrent updated = lifecycle.note(tenantId, alertId, expected, actor(auth), req.note());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
@@ -160,8 +158,7 @@ public class AlertController {
             Authentication auth
     ) {
         requireLifecycle();
-        long expected = AlertPolicyController.parseExpectedVersion(
-                ifMatch, req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long expected = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         AlertCurrent updated = lifecycle.resolve(tenantId, alertId, expected, actor(auth), req.reason());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
@@ -175,8 +172,7 @@ public class AlertController {
             Authentication auth
     ) {
         requireLifecycle();
-        long expected = AlertPolicyController.parseExpectedVersion(
-                ifMatch, req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long expected = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         AlertCurrent updated = lifecycle.close(tenantId, alertId, expected, actor(auth), req.reason());
         return ResponseEntity.ok().eTag("\"" + updated.version() + "\"").body(toDto(updated));
     }
@@ -190,8 +186,7 @@ public class AlertController {
             Authentication auth
     ) {
         requireLifecycle();
-        long expected = AlertPolicyController.parseExpectedVersion(
-                ifMatch, req.expectedVersion() == null ? 1L : req.expectedVersion());
+        long expected = AlertPolicyController.requireExpectedVersion(ifMatch, req.expectedVersion());
         Instant until;
         try {
             until = Instant.parse(req.until().trim());

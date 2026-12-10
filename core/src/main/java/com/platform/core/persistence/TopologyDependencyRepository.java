@@ -8,8 +8,11 @@ import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 @Repository
@@ -102,6 +105,53 @@ public class TopologyDependencyRepository {
                 Map.of("tenantId", tenantId), EDGE_MAPPER);
     }
 
+    /** OI7-02: Bounded entity-scoped edge query avoiding tenant-wide topology materialization. */
+    public List<EntityDependencyEdge> listActiveEdgesForEntities(
+            UUID tenantId,
+            Collection<UUID> entityIds,
+            int limit
+    ) {
+        if (entityIds == null || entityIds.isEmpty()) {
+            return List.of();
+        }
+        return jdbc.query("""
+                SELECT * FROM platform.entity_dependency_edge
+                 WHERE tenant_id = :tenantId
+                   AND active = TRUE
+                   AND (src_entity_id IN (:entityIds) OR dst_entity_id IN (:entityIds))
+                 ORDER BY edge_id ASC
+                 LIMIT :limit
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("entityIds", entityIds)
+                        .addValue("limit", Math.max(1, Math.min(limit, 5000))),
+                EDGE_MAPPER);
+    }
+
+    public Optional<EntityDependencyEdge> findEdgeById(UUID tenantId, UUID edgeId) {
+        return jdbc.query("""
+                SELECT * FROM platform.entity_dependency_edge
+                 WHERE tenant_id = :tenantId AND edge_id = :edgeId
+                """,
+                Map.of("tenantId", tenantId, "edgeId", edgeId), EDGE_MAPPER).stream().findFirst();
+    }
+
+    public int deactivateEdgeWithVersionCheck(UUID tenantId, UUID edgeId, long expectedVersion, Instant updatedAt) {
+        return jdbc.update("""
+                UPDATE platform.entity_dependency_edge
+                   SET active = FALSE,
+                       version = version + 1,
+                       updated_at = :updatedAt
+                 WHERE tenant_id = :tenantId AND edge_id = :edgeId AND version = :expectedVersion
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("edgeId", edgeId)
+                        .addValue("expectedVersion", expectedVersion)
+                        .addValue("updatedAt", JdbcTime.ts(updatedAt)));
+    }
+
     public void insertService(ServiceDefinition def) {
         jdbc.update("""
                 INSERT INTO platform.service_definition (
@@ -146,6 +196,52 @@ public class TopologyDependencyRepository {
                 Map.of("tenantId", tenantId), SVC_MAPPER);
     }
 
+    public List<ServiceDefinition> listServicesBounded(UUID tenantId, int limit) {
+        return jdbc.query("""
+                SELECT * FROM platform.service_definition
+                 WHERE tenant_id = :tenantId
+                 ORDER BY name ASC
+                 LIMIT :limit
+                """,
+                Map.of("tenantId", tenantId, "limit", Math.max(1, limit)), SVC_MAPPER);
+    }
+
+    public List<ServiceDefinition> listServicesForEntitiesBounded(
+            UUID tenantId,
+            Collection<UUID> entityIds,
+            int limit
+    ) {
+        if (entityIds == null || entityIds.isEmpty()) {
+            return List.of();
+        }
+        return jdbc.query("""
+                SELECT s.*
+                  FROM platform.service_definition s
+                 WHERE s.tenant_id = :tenantId
+                   AND EXISTS (
+                       SELECT 1 FROM platform.service_member m
+                        WHERE m.tenant_id = s.tenant_id
+                          AND m.service_id = s.service_id
+                          AND m.entity_id IN (:entityIds)
+                   )
+                 ORDER BY s.name ASC
+                 LIMIT :limit
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("entityIds", entityIds)
+                        .addValue("limit", Math.max(1, limit)),
+                SVC_MAPPER);
+    }
+
+    public Optional<ServiceDefinition> findService(UUID tenantId, UUID serviceId) {
+        return jdbc.query("""
+                SELECT * FROM platform.service_definition
+                 WHERE tenant_id = :tenantId AND service_id = :serviceId
+                """,
+                Map.of("tenantId", tenantId, "serviceId", serviceId), SVC_MAPPER).stream().findFirst();
+    }
+
     public List<ServiceMember> listServiceMembers(UUID tenantId, UUID serviceId) {
         return jdbc.query("""
                 SELECT * FROM platform.service_member
@@ -153,5 +249,15 @@ public class TopologyDependencyRepository {
                  ORDER BY entity_id ASC
                 """,
                 Map.of("tenantId", tenantId, "serviceId", serviceId), MEMBER_MAPPER);
+    }
+
+    public List<ServiceMember> listServiceMembersBounded(UUID tenantId, UUID serviceId, int limit) {
+        return jdbc.query("""
+                SELECT * FROM platform.service_member
+                 WHERE tenant_id = :tenantId AND service_id = :serviceId
+                 ORDER BY entity_id ASC
+                 LIMIT :limit
+                """,
+                Map.of("tenantId", tenantId, "serviceId", serviceId, "limit", Math.max(1, limit)), MEMBER_MAPPER);
     }
 }

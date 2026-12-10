@@ -3,13 +3,19 @@ package com.platform.core.domain.health;
 import com.platform.core.api.PageResult;
 import com.platform.core.api.dto.HealthQueryDtos.HealthGridPage;
 import com.platform.core.api.dto.HealthQueryDtos.HealthSummaryDto;
+import com.platform.core.domain.DomainException;
 import com.platform.core.domain.alert.AlertCurrent;
+import com.platform.core.domain.alert.EvalStateSnapshot;
+import com.platform.core.domain.alert.TriState;
+import com.platform.core.domain.incident.ServiceMember;
 import com.platform.core.domain.inventory.Entity;
 import com.platform.core.domain.inventory.EntityService;
 import com.platform.core.domain.inventory.LifecycleState;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.persistence.AlertCurrentRepository;
+import com.platform.core.persistence.AlertPolicyRepository;
 import com.platform.core.persistence.MembershipRepository;
+import com.platform.core.persistence.TopologyDependencyRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -193,6 +199,115 @@ class HealthTelemetryEvaluationTest {
         assertEquals("NONE", summary.dataQuality().coverage());
         assertEquals("TELEMETRY_SOURCE_UNAVAILABLE", summary.dataQuality().reason());
         assertNotNull(summary.dataQuality().evaluatedAt());
+    }
+
+    @Test
+    void serviceIdFiltersSummaryAndGridWhileRegionIdFailsClosed() {
+        TopologyDependencyRepository topologyRepo = org.mockito.Mockito.mock(TopologyDependencyRepository.class);
+        HealthQueryService scopedService = new HealthQueryService(
+                tenants, entities, alerts, telemetryPort, collectorHealthPort, memberships,
+                Clock.fixed(NOW, ZoneOffset.UTC), 300L, topologyRepo);
+
+        UUID serviceId = UUID.fromString("018f0e0a-0000-7000-8000-000000005101");
+        Entity member = entity(ENTITY_UP, "svc-router-01", "router");
+        Entity unrelated = entity(ENTITY_NODATA, "other-sw-02", "switch");
+
+        when(entities.list(eq(TENANT), eq(1), anyInt()))
+                .thenReturn(new PageResult<>(List.of(member, unrelated), 1, 50, 2, false));
+        when(topologyRepo.listServiceMembers(TENANT, serviceId))
+                .thenReturn(List.of(new ServiceMember(serviceId, TENANT, ENTITY_UP, "PRIMARY", 1, NOW)));
+        when(alerts.listFiltered(eq(TENANT), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), anyInt(), anyLong()))
+                .thenReturn(List.of());
+        when(collectorHealthPort.assessEntities(eq(TENANT), eq(List.of(ENTITY_UP)), eq(NOW)))
+                .thenReturn(Map.of(ENTITY_UP, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", NOW.minusSeconds(5))));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), eq(List.of(ENTITY_UP)), any(), eq(NOW)))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(
+                        ENTITY_UP,
+                        new EntityTelemetrySnapshot(ENTITY_UP, 1, NOW.minusSeconds(5), 1, "sensor-1", "SNMP", Map.of("cpu.utilization", 10.0), Map.of("cpu.utilization", 1))
+                )));
+
+        HealthSummaryDto summary = scopedService.summary(TENANT, null, null, serviceId.toString(), null, null);
+        assertEquals(serviceId.toString(), summary.scopeId());
+        assertEquals("UP", summary.semanticState());
+        assertEquals(1L, summary.countsByState().get("UP"));
+
+        HealthGridPage grid = scopedService.grid(TENANT, null, null, serviceId.toString(), null, null, null, 50, null);
+        assertEquals(1, grid.items().size());
+        assertEquals(ENTITY_UP.toString(), grid.items().get(0).id());
+
+        DomainException regionEx = org.junit.jupiter.api.Assertions.assertThrows(
+                DomainException.class,
+                () -> scopedService.summary(TENANT, null, null, null, "us-east-1", null));
+        assertEquals("VALIDATION_FAILED", regionEx.getCode());
+    }
+
+    @Test
+    void goodTelemetryQualityWithoutMonitoredValuesOrWithUnhealthyPolicyEvalNeverReportsUp() {
+        AlertPolicyRepository policyRepo = org.mockito.Mockito.mock(AlertPolicyRepository.class);
+        HealthQueryService guardedService = new HealthQueryService(
+                tenants, entities, alerts, telemetryPort, collectorHealthPort, memberships,
+                Clock.fixed(NOW, ZoneOffset.UTC), 300L, null, policyRepo);
+        Entity e = entity(ENTITY_UP, "core-gw-01", "router");
+        when(entities.list(eq(TENANT), isNull(), isNull(), anyInt(), anyLong()))
+                .thenReturn(PageResult.of(List.of(e), 1, 50, null));
+        when(alerts.listFiltered(eq(TENANT), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), anyInt(), anyLong()))
+                .thenReturn(List.of());
+        when(collectorHealthPort.assessEntities(eq(TENANT), eq(List.of(ENTITY_UP)), eq(NOW)))
+                .thenReturn(Map.of(ENTITY_UP, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", NOW.minusSeconds(5))));
+
+        // Case 1: worstQuality == 1 with empty numeric & counter metrics -> UNKNOWN (never UP)
+        when(telemetryPort.readLatestForEntities(eq(TENANT), eq(List.of(ENTITY_UP)), any(), eq(NOW)))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(
+                        ENTITY_UP,
+                        new EntityTelemetrySnapshot(ENTITY_UP, 1, NOW.minusSeconds(5), 1, "sensor-1", "SNMP", Map.of(), Map.of(), Map.of())
+                )));
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), eq(List.of(ENTITY_UP))))
+                .thenReturn(Map.of());
+        HealthGridPage emptySnapGrid = guardedService.grid(TENANT, null, null, null, null, null, null, 50, null);
+        assertEquals("UNKNOWN", emptySnapGrid.items().get(0).semanticState());
+
+        // Case 2: monitored value present with worstQuality == 1, but active policy eval is TRUE -> DEGRADED
+        when(telemetryPort.readLatestForEntities(eq(TENANT), eq(List.of(ENTITY_UP)), any(), eq(NOW)))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(
+                        ENTITY_UP,
+                        new EntityTelemetrySnapshot(ENTITY_UP, 1, NOW.minusSeconds(5), 1, "sensor-1", "SNMP",
+                                Map.of("cpu.utilization", 97.5), Map.of(), Map.of("cpu.utilization", 1))
+                )));
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), eq(List.of(ENTITY_UP))))
+                .thenReturn(Map.of(ENTITY_UP, List.of(new EvalStateSnapshot(
+                        2, 0, NOW.minusSeconds(60), null, TriState.TRUE, NOW.minusSeconds(3), null, 97.5, 0, null, false))));
+        HealthGridPage breachedGrid = guardedService.grid(TENANT, null, null, null, null, null, null, 50, null);
+        assertEquals("DEGRADED", breachedGrid.items().get(0).semanticState());
+
+        // Case 3: active policy eval UNKNOWN -> UNKNOWN (never UP)
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), eq(List.of(ENTITY_UP))))
+                .thenReturn(Map.of(ENTITY_UP, List.of(new EvalStateSnapshot(
+                        0, 0, null, NOW.minusSeconds(3), TriState.UNKNOWN, NOW.minusSeconds(3), null, null, 0, null, false))));
+        HealthGridPage unknownEvalGrid = guardedService.grid(TENANT, null, null, null, null, null, null, 50, null);
+        assertEquals("UNKNOWN", unknownEvalGrid.items().get(0).semanticState());
+
+        // Case 3b (OI-CUM-01): one valid FALSE policy plus missing second active policy (UNKNOWN, null lastObservedAt) -> UNKNOWN (never UP)
+        EvalStateSnapshot clearFirst = new EvalStateSnapshot(
+                0, 2, null, null, TriState.FALSE, NOW.minusSeconds(2), null, 18.0, 0, null, false);
+        EvalStateSnapshot missingSecond = new EvalStateSnapshot(
+                0, 0, null, null, TriState.UNKNOWN, null, null, null, 0, null, false);
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), eq(List.of(ENTITY_UP))))
+                .thenReturn(Map.of(ENTITY_UP, List.of(clearFirst, missingSecond)));
+        HealthGridPage partialCoverageGrid = guardedService.grid(TENANT, null, null, null, null, null, null, 50, null);
+        assertEquals("UNKNOWN", partialCoverageGrid.items().get(0).semanticState());
+
+        // Case 4: healthy telemetry + clear FALSE policy eval up-to-date -> UP
+        when(telemetryPort.readLatestForEntities(eq(TENANT), eq(List.of(ENTITY_UP)), any(), eq(NOW)))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(
+                        ENTITY_UP,
+                        new EntityTelemetrySnapshot(ENTITY_UP, 1, NOW.minusSeconds(5), 1, "sensor-1", "SNMP",
+                                Map.of("cpu.utilization", 18.0), Map.of(), Map.of("cpu.utilization", 1))
+                )));
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), eq(List.of(ENTITY_UP))))
+                .thenReturn(Map.of(ENTITY_UP, List.of(new EvalStateSnapshot(
+                        0, 2, null, null, TriState.FALSE, NOW.minusSeconds(2), null, 18.0, 0, null, false))));
+        HealthGridPage upGrid = guardedService.grid(TENANT, null, null, null, null, null, null, 50, null);
+        assertEquals("UP", upGrid.items().get(0).semanticState());
     }
 
     private static Entity entity(UUID id, String name, String type) {

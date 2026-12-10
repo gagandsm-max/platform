@@ -253,13 +253,13 @@ public class AuthorizationRouteMapper {
             return null;
         }
         if (remainder.equals("/query/health:summary") || remainder.equals("/query/health:grid")
-                || remainder.equals("/operational-intelligence/status")) {
+                || remainder.equals("/operational-intelligence/status")
+                || remainder.equals("/operational-intelligence/value-summary")) {
             if (isGet) {
                 return PlatformPermissions.HEALTH_READ;
             }
             return null;
         }
-        if (remainder.equals("/operational-intelligence/status")) return isGet ? PlatformPermissions.HEALTH_READ : null;
         if (remainder.equals("/operational-intelligence:run")) return isPost ? PlatformPermissions.POLICY_MANAGE : null;
         if (remainder.matches("/report-runs/"+profileUuid+"/artifact:revoke")) return isPost ? PlatformPermissions.REPORTS_MANAGE : null;
         if (remainder.equals("/alerts") || remainder.startsWith("/alerts/") || remainder.equals("/alerts:bulk-action")) {
@@ -325,7 +325,7 @@ public class AuthorizationRouteMapper {
                     return PlatformPermissions.INCIDENTS_REOPEN;
                 }
                 if (remainder.endsWith("/rca:evaluate")) {
-                    return PlatformPermissions.RCA_VIEW;
+                    return PlatformPermissions.RCA_FEEDBACK;
                 }
                 return PlatformPermissions.INCIDENTS_MANAGE;
             }
@@ -395,6 +395,9 @@ public class AuthorizationRouteMapper {
                     PlatformPermissions.ALERTS_CLOSE,
                     PlatformPermissions.ALERTS_MUTE
             );
+        }
+        if (isPost && remainder.startsWith("/incidents/") && remainder.endsWith("/rca:evaluate")) {
+            return List.of(PlatformPermissions.RCA_FEEDBACK, PlatformPermissions.INCIDENTS_MANAGE);
         }
         if (isGet && (remainder.equals("/report-definitions") || remainder.startsWith("/report-definitions/")
                 || remainder.equals("/report-obligations") || remainder.startsWith("/report-obligations/"))) {

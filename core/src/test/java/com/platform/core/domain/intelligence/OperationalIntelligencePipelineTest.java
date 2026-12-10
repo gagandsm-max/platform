@@ -109,6 +109,7 @@ class OperationalIntelligencePipelineTest {
         // Failed scan is not acknowledged; a later tick attempts the same bounded catch-up.
         pipeline.drainTelemetryTriggers();
         verify(pipelineRepo,org.mockito.Mockito.atLeast(2)).listActiveTenantsAfter(org.mockito.ArgumentMatchers.nullable(UUID.class),anyInt());
+        assertEquals(2L, pipeline.getSelfObservabilitySnapshot().get("catchupDeferredCount"));
     }
 
     @Test
@@ -303,6 +304,161 @@ class OperationalIntelligencePipelineTest {
         verify(pipelineRepo, org.mockito.Mockito.times(2)).recordTelemetryArrival(TENANT_A, NOW, NOW);
         verify(pipelineRepo).recordTelemetryArrival(TENANT_B, NOW, NOW);
         verify(pipelineRepo, org.mockito.Mockito.times(2)).listActiveTenantsAfter(null, 20);
+    }
+
+    @Test
+    void oi603_tenantSelfObservabilityIsolatesTenantAFromTenantBCyclesAndTriggers() {
+        doNothing().when(tenants).requireExists(TENANT_B);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_B), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any()))
+                .thenReturn(true);
+        doThrow(new DomainException("ALERT_STORE_UNAVAILABLE", "ClickHouse unavailable"))
+                .when(alertGeneration).evaluateTenantPolicies(TENANT_B, NOW, "op-intel-scheduler", 50, true);
+
+        pipeline.onTelemetryPersisted(TENANT_B, NOW);
+        assertEquals(false, pipeline.isTenantTelemetryTriggerPending(TENANT_A));
+        assertThrows(DomainException.class, () -> pipeline.runTenantCycle(TENANT_B, false));
+
+        Map<String, Long> tenantACounters = pipeline.getTenantSelfObservabilitySnapshot(TENANT_A);
+        assertEquals(0L, tenantACounters.get("cyclesStarted"));
+        assertEquals(0L, tenantACounters.get("cyclesFailed"));
+        assertEquals(0L, tenantACounters.get("prefetchDriftRetries"));
+        assertEquals(0L, tenantACounters.get("lastCycleDurationMs"));
+
+        Map<String, Long> tenantBCounters = pipeline.getTenantSelfObservabilitySnapshot(TENANT_B);
+        assertEquals(1L, tenantBCounters.get("cyclesStarted"));
+        assertEquals(1L, tenantBCounters.get("cyclesFailed"));
+    }
+
+    @Test
+    void oi604_repeatedMembershipDriftWithFullHealthCoverageReportsPartialAndRetainsRetryEligibility() {
+        doNothing().when(tenants).requireExists(TENANT_A);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any()))
+                .thenReturn(true);
+        AlertGenerationService.PrefetchedTenantTelemetry prefetched =
+                new AlertGenerationService.PrefetchedTenantTelemetry(Map.of());
+        when(alertGeneration.prefetchTenantTelemetry(TENANT_A, NOW, 50, false)).thenReturn(prefetched);
+        when(alertGeneration.evaluateTenantPoliciesWithPrefetched(
+                TENANT_A, NOW, "op-intel-scheduler", 50, false, prefetched))
+                .thenReturn(new AlertGenerationService.PrefetchedEvaluationResult(
+                        new TenantEvaluationSummary(TENANT_A, 0, 0, 0, 0, List.of()),
+                        List.of(POLICY_1)));
+        when(alertGeneration.evaluateTenantPoliciesWithPrefetched(
+                eq(TENANT_A), eq(NOW), eq("op-intel-scheduler"), eq(50), eq(false),
+                eq(prefetched), eq(java.util.Set.of(POLICY_1))))
+                .thenReturn(new AlertGenerationService.PrefetchedEvaluationResult(
+                        new TenantEvaluationSummary(TENANT_A, 0, 0, 0, 0, List.of()),
+                        List.of(POLICY_1)));
+        when(incidentCorrelation.correlateOpenAlerts(TENANT_A, "op-intel-scheduler")).thenReturn(List.of());
+        when(incidentRepo.listByTenant(eq(TENANT_A), any(), any(), any(), eq(25), eq(0L))).thenReturn(List.of());
+        when(healthQueries.summary(TENANT_A, null, null, null, null, null))
+                .thenReturn(new HealthSummaryDto(
+                        TENANT_A.toString(), "UP", Map.of("UP", 1L), List.of(),
+                        new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+        when(reportRepo.listObligations(TENANT_A, PageResult.MAX_LIMIT, 0L)).thenReturn(List.of());
+        when(pipelineRepo.completeCycle(
+                eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"),
+                eq(NOW), eq("PARTIAL"), eq("PREFETCH_DEFERRED_POLICIES"),
+                eq(0), eq(0), eq(0), eq(0), eq(0), eq(false)))
+                .thenReturn(1);
+
+        PipelineCycleResult result = pipeline.runTenantCycle(TENANT_A, true);
+        assertNotNull(result);
+        assertEquals("PARTIAL", result.status());
+        verify(pipelineRepo).completeCycle(
+                eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"),
+                eq(NOW), eq("PARTIAL"), eq("PREFETCH_DEFERRED_POLICIES"),
+                eq(0), eq(0), eq(0), eq(0), eq(0), eq(false));
+        assertEquals(1L, pipeline.getTenantSelfObservabilitySnapshot(TENANT_A).get("cyclesPartial"));
+        assertEquals(0L, pipeline.getTenantSelfObservabilitySnapshot(TENANT_A).get("cyclesSucceeded"));
+    }
+
+    @Test
+    void oi904_fencedTransactionNeverInvokesServiceImpactTelemetryReadInsideLock() {
+        var telemetryPort = mock(com.platform.core.domain.health.TelemetryHealthEvidencePort.class);
+        var collectorPort = mock(com.platform.core.domain.health.CollectorHealthPort.class);
+        var topologyRepo = mock(com.platform.core.persistence.TopologyDependencyRepository.class);
+        var alertRepo = mock(com.platform.core.persistence.AlertCurrentRepository.class);
+        var rcaRepo = mock(com.platform.core.persistence.RcaRepository.class);
+        var svcId = UUID.randomUUID();
+
+        var serviceImpact = new com.platform.core.domain.incident.ServiceImpactService(
+                topologyRepo, alertRepo, collectorPort, telemetryPort, null, 300L);
+        var realRca = new RcaEngineService(
+                tenants, incidentRepo, alertRepo, rcaRepo, topologyRepo, collectorPort, serviceImpact);
+        var fencedPipeline = new OperationalIntelligencePipelineService(
+                tenants, pipelineRepo, alertGeneration, incidentCorrelation, incidentRepo,
+                realRca, healthQueries, reportRepo, reportingService,
+                "core-node-01", 20, 50, 25, Duration.ofSeconds(90), Duration.ofSeconds(10),
+                Clock.fixed(NOW, ZoneOffset.UTC),
+                new DirectExecutorService());
+
+        java.util.concurrent.atomic.AtomicBoolean insideFence = new java.util.concurrent.atomic.AtomicBoolean(false);
+        when(pipelineRepo.tryClaimTenantLease(eq(TENANT_A), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any()))
+                .thenReturn(true);
+        when(pipelineRepo.executeFencedCycle(eq(TENANT_A), any(), any())).thenAnswer(inv -> {
+            insideFence.set(true);
+            try {
+                return ((java.util.function.Supplier<?>) inv.getArgument(2)).get();
+            } finally {
+                insideFence.set(false);
+            }
+        });
+        when(telemetryPort.readLatestForEntities(eq(TENANT_A), any(), any(), any())).thenAnswer(inv -> {
+            if (insideFence.get()) {
+                throw new AssertionError("ClickHouse telemetry HTTP read executed inside PostgreSQL fence!");
+            }
+            return new com.platform.core.domain.health.TelemetryEvidenceBatch(true, Map.of(
+                    ENTITY_1, new com.platform.core.domain.health.EntityTelemetrySnapshot(
+                            ENTITY_1, 1, NOW.minusSeconds(5), 1, "s1", "snmp",
+                            Map.of("cpu", 95.0), Map.of(), Map.of("cpu", 1))));
+        });
+        var svcDef = new com.platform.core.domain.incident.ServiceDefinition(
+                svcId, TENANT_A, "Edge", "CRITICAL", 1, 1L, NOW, NOW);
+        var svcMembers = List.of(
+                new com.platform.core.domain.incident.ServiceMember(svcId, TENANT_A, ENTITY_1, "PRIMARY", 1, NOW));
+        when(topologyRepo.listServicesBounded(
+                TENANT_A, com.platform.core.domain.incident.ServiceImpactService.MAX_IMPACTED_SERVICES + 1))
+                .thenReturn(List.of(svcDef));
+        when(topologyRepo.listServicesForEntitiesBounded(
+                eq(TENANT_A), any(), eq(com.platform.core.domain.incident.ServiceImpactService.MAX_IMPACTED_SERVICES + 1)))
+                .thenReturn(List.of(svcDef));
+        when(topologyRepo.listServiceMembersBounded(
+                TENANT_A, svcId, com.platform.core.domain.incident.ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(svcMembers);
+        when(collectorPort.assessEntities(eq(TENANT_A), any(), any())).thenReturn(Map.of(
+                ENTITY_1, new com.platform.core.domain.health.CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)));
+        when(alertGeneration.prefetchTenantTelemetry(TENANT_A, NOW, 50, false))
+                .thenReturn(new AlertGenerationService.PrefetchedTenantTelemetry(Map.of()));
+        when(alertGeneration.evaluateTenantPoliciesWithPrefetched(eq(TENANT_A), eq(NOW), eq("op-intel-scheduler"), eq(50), eq(false), any()))
+                .thenReturn(new AlertGenerationService.PrefetchedEvaluationResult(
+                        new TenantEvaluationSummary(TENANT_A, 0, 0, 0, 0, List.of()), List.of()));
+        Incident openInc = new Incident(INC_1, TENANT_A, "root:" + ENTITY_1, "Outage",
+                "OPEN", "P1", null, Map.of(), "PENDING", "NONE", NOW.minusSeconds(60), null, null, null, 1L, NOW, NOW);
+        when(incidentCorrelation.correlateOpenAlerts(TENANT_A, "op-intel-scheduler")).thenReturn(List.of(openInc));
+        when(incidentRepo.listByTenant(eq(TENANT_A), any(), any(), any(), eq(25), eq(0L))).thenReturn(List.of(openInc));
+        when(incidentRepo.findByTenantAndIdForUpdate(TENANT_A, INC_1)).thenReturn(Optional.of(openInc));
+        when(incidentRepo.listLinkedAlertIds(TENANT_A, INC_1)).thenReturn(List.of(ALERT_1));
+        when(alertRepo.findByTenantAndId(TENANT_A, ALERT_1)).thenReturn(Optional.of(new AlertCurrent(
+                ALERT_1, TENANT_A, "k", ENTITY_1, POLICY_1, 1, "DOWN", "CRITICAL", "HIGH", "NEW",
+                null, null, null, List.of(), 1, NOW.minusSeconds(60), NOW, "ev:1", INC_1, 1L, NOW, NOW)));
+        when(alertRepo.listFiltered(eq(TENANT_A), any(), any(), any(), eq(ENTITY_1), any(), any(), any(), anyInt(), anyLong()))
+                .thenReturn(List.of());
+        when(topologyRepo.listActiveEdges(TENANT_A)).thenReturn(List.of());
+        when(rcaRepo.findByTenantAndIncident(TENANT_A, INC_1)).thenReturn(Optional.empty());
+        when(incidentRepo.updateIncidentStateWithVersionCheck(
+                eq(TENANT_A), eq(INC_1), any(), any(), any(), any(), any(), any(), eq(1L), any())).thenReturn(1);
+        when(healthQueries.summary(TENANT_A, null, null, null, null, null)).thenReturn(new HealthSummaryDto(
+                TENANT_A.toString(), "DOWN", Map.of("DOWN", 1L), List.of(),
+                new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
+        when(reportRepo.listObligations(TENANT_A, PageResult.MAX_LIMIT, 0L)).thenReturn(List.of());
+        when(pipelineRepo.completeCycle(any(), any(), any(), any(), any(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(), anyBoolean()))
+                .thenReturn(1);
+
+        PipelineCycleResult res = fencedPipeline.runTenantCycle(TENANT_A, true);
+        assertEquals(1, res.rcaEvaluated());
+        verify(telemetryPort).readLatestForEntities(eq(TENANT_A), any(), any(), any());
+        verify(topologyRepo, never()).listServices(any());
+        verify(topologyRepo, never()).listServiceMembers(any(), any());
     }
 
     private static final class DirectExecutorService extends AbstractExecutorService {

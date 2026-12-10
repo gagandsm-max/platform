@@ -103,10 +103,12 @@ public class OperationalIntelligencePipelineRepository {
                      OR EXISTS (SELECT 1 FROM platform.alert_current ac WHERE ac.tenant_id = t.tenant_id AND ac.lifecycle_state <> 'CLOSED')
                      OR (s.last_telemetry_at IS NOT NULL AND (s.last_run_at IS NULL OR s.last_telemetry_at > s.last_run_at))
                      OR s.last_status IN ('FAILED', 'RUNNING')
+                     OR (s.last_status = 'PARTIAL' AND s.last_error_code LIKE 'PREFETCH_DEFERRED%')
                    )
                  ORDER BY
                     CASE
                         WHEN s.last_status IN ('FAILED', 'RUNNING')
+                          OR (s.last_status = 'PARTIAL' AND s.last_error_code LIKE 'PREFETCH_DEFERRED%')
                           OR (s.last_telemetry_at IS NOT NULL AND (s.last_run_at IS NULL OR s.last_telemetry_at > s.last_run_at))
                         THEN 0
                         ELSE 1
@@ -183,9 +185,26 @@ public class OperationalIntelligencePipelineRepository {
             int rcaEvaluated,
             int reportsExecuted
     ) {
+        return completeCycle(tenantId, leaseClaimId, now, status, errorCode,
+                policiesEvaluated, alertsTouched, incidentsTouched, rcaEvaluated, reportsExecuted, true);
+    }
+
+    public int completeCycle(
+            UUID tenantId,
+            String leaseClaimId,
+            Instant now,
+            String status,
+            String errorCode,
+            int policiesEvaluated,
+            int alertsTouched,
+            int incidentsTouched,
+            int rcaEvaluated,
+            int reportsExecuted,
+            boolean advanceLastRunAt
+    ) {
         return jdbc.update("""
                 UPDATE platform.op_intel_schedule_state
-                   SET last_run_at = :now,
+                   SET last_run_at = CASE WHEN :advanceLastRunAt THEN :now ELSE last_run_at END,
                        last_status = :status,
                        last_error_code = :errorCode,
                        policies_evaluated = :policies,
@@ -204,6 +223,7 @@ public class OperationalIntelligencePipelineRepository {
                         .addValue("tenantId", tenantId)
                         .addValue("leaseOwner", leaseClaimId)
                         .addValue("now", JdbcTime.ts(now))
+                        .addValue("advanceLastRunAt", advanceLastRunAt)
                         .addValue("status", status)
                         .addValue("errorCode", errorCode)
                         .addValue("policies", policiesEvaluated)
