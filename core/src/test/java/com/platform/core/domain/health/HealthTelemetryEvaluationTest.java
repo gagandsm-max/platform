@@ -248,8 +248,8 @@ class HealthTelemetryEvaluationTest {
                 tenants, entities, alerts, telemetryPort, collectorHealthPort, memberships,
                 Clock.fixed(NOW, ZoneOffset.UTC), 300L, null, policyRepo);
         Entity e = entity(ENTITY_UP, "core-gw-01", "router");
-        when(entities.list(eq(TENANT), isNull(), isNull(), anyInt(), anyLong()))
-                .thenReturn(PageResult.of(List.of(e), 1, 50, null));
+        when(entities.list(eq(TENANT), anyInt(), anyInt()))
+                .thenReturn(new PageResult<>(List.of(e), 1, 50, 1L, false));
         when(alerts.listFiltered(eq(TENANT), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), anyInt(), anyLong()))
                 .thenReturn(List.of());
         when(collectorHealthPort.assessEntities(eq(TENANT), eq(List.of(ENTITY_UP)), eq(NOW)))
@@ -271,7 +271,7 @@ class HealthTelemetryEvaluationTest {
                 .thenReturn(new TelemetryEvidenceBatch(true, Map.of(
                         ENTITY_UP,
                         new EntityTelemetrySnapshot(ENTITY_UP, 1, NOW.minusSeconds(5), 1, "sensor-1", "SNMP",
-                                Map.of("cpu.utilization", 97.5), Map.of(), Map.of("cpu.utilization", 1))
+                                Map.of("cpu.utilization", 97.5), Map.of("cpu.utilization", 1), Map.of())
                 )));
         when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), eq(List.of(ENTITY_UP))))
                 .thenReturn(Map.of(ENTITY_UP, List.of(new EvalStateSnapshot(
@@ -301,7 +301,7 @@ class HealthTelemetryEvaluationTest {
                 .thenReturn(new TelemetryEvidenceBatch(true, Map.of(
                         ENTITY_UP,
                         new EntityTelemetrySnapshot(ENTITY_UP, 1, NOW.minusSeconds(5), 1, "sensor-1", "SNMP",
-                                Map.of("cpu.utilization", 18.0), Map.of(), Map.of("cpu.utilization", 1))
+                                Map.of("cpu.utilization", 18.0), Map.of("cpu.utilization", 1), Map.of())
                 )));
         when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), eq(List.of(ENTITY_UP))))
                 .thenReturn(Map.of(ENTITY_UP, List.of(new EvalStateSnapshot(

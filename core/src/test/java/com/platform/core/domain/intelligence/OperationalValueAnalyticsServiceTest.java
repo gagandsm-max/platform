@@ -117,9 +117,9 @@ class OperationalValueAnalyticsServiceTest {
                 List.of(), List.of("ev:1"), List.of(), List.of(), List.of(),
                 "m", "v1", new byte[]{2}, BASE.plusSeconds(75));
         RcaFeedback inWindowAccepted = new RcaFeedback(
-                UUID.randomUUID(), TENANT, rcaId, 2, "ACCEPTED", "alice", "Good", BASE.plusSeconds(90));
+                UUID.randomUUID(), TENANT, rcaId, 2, "ACCEPT", "CONFIRMED", "Good", "alice", BASE.plusSeconds(90));
         RcaFeedback outOfWindowRejected = new RcaFeedback(
-                UUID.randomUUID(), TENANT, rcaId, 2, "REJECTED", "bob", "Late", BASE.plusSeconds(500));
+                UUID.randomUUID(), TENANT, rcaId, 2, "REJECT", "INCORRECT", "Late", "bob", BASE.plusSeconds(500));
 
         // 1. Only INCONCLUSIVE revision without candidate -> timeToRootCandidate stays INSUFFICIENT_COHORT
         ValueSnapshot onlyNoCandidate = analytics.compute(

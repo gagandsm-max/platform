@@ -134,7 +134,7 @@ class ManualRcaTransactionBoundaryTest {
             timeline.add("telemetry-prefetch");
             return new TelemetryEvidenceBatch(true, Map.of(
                     M1, new EntityTelemetrySnapshot(M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp",
-                            Map.of("cpu", 95.0), Map.of(), Map.of("cpu", 1))));
+                            Map.of("cpu", 95.0), Map.of("cpu", 1), Map.of())));
         });
         when(incidentRepo.findByTenantAndIdForUpdate(TENANT, INCIDENT_ID)).thenAnswer(inv -> {
             assertTrue(
@@ -192,7 +192,7 @@ class ManualRcaTransactionBoundaryTest {
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
                 .thenReturn(new TelemetryEvidenceBatch(true, Map.of(
                         M1, new EntityTelemetrySnapshot(M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp",
-                                Map.of("cpu", 95.0), Map.of(), Map.of("cpu", 1)))));
+                                Map.of("cpu", 95.0), Map.of("cpu", 1), Map.of()))));
 
         try (AnnotationConfigApplicationContext ctx = buildSpringContext()) {
             RcaEngineService rcaProxy = ctx.getBean(RcaEngineService.class);

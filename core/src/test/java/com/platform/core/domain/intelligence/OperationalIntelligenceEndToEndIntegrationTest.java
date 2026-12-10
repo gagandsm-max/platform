@@ -225,8 +225,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
                 tenants, incidentRepo, alertRepo, rcaRepo, topologyRepo, collectorPort, serviceImpactService);
         flightRecorder = new IncidentFlightRecorderService(
                 tenants, incidentRepo, alertRepo, alertEventRepo, topologyRepo, rcaRepo,
-                collectorPort, telemetryPort, serviceImpactService, (t, ids, from, to, lim) -> List.of(),
-                Clock.systemUTC());
+                collectorPort, telemetryPort, serviceImpactService, (t, ids, from, to, lim) -> List.of());
         healthQueries = new HealthQueryService(
                 tenants, entities, alertRepo, telemetryPort, collectorPort, membershipRepo,
                 topologyRepo, policyRepo, 300L);

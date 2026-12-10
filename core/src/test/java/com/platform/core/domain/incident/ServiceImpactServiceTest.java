@@ -115,7 +115,7 @@ class ServiceImpactServiceTest {
         when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(), any(Integer.class), anyLong()))
                 .thenReturn(List.of(closedAlert));
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
-                .thenReturn(TelemetryEvidenceBatch.unavailable());
+                .thenReturn(new TelemetryEvidenceBatch(false, Map.of()));
         Map<String, Object> closedOnlyStoreDown = service.assessImpactedServices(TENANT, Set.of(M1)).get(0);
         assertEquals(0, closedOnlyStoreDown.get("healthyMembers"));
         assertEquals(Boolean.FALSE, closedOnlyStoreDown.get("restorationVerified"));
@@ -258,7 +258,7 @@ class ServiceImpactServiceTest {
 
         // Case 2: worstQuality=1 and monitored value present (cpu=98), but active policy eval is TRUE -> impacted, NOT healthy
         EntityTelemetrySnapshot highCpuSnap = new EntityTelemetrySnapshot(
-                M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp", Map.of("cpu", 98.0), Map.of(), Map.of("cpu", 1));
+                M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp", Map.of("cpu", 98.0), Map.of("cpu", 1), Map.of());
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
                 .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, highCpuSnap)));
         EvalStateSnapshot breached = new EvalStateSnapshot(
@@ -297,7 +297,7 @@ class ServiceImpactServiceTest {
         EvalStateSnapshot clearEval = new EvalStateSnapshot(
                 0, 2, null, null, TriState.FALSE, NOW.minusSeconds(5), null, 18.0, 0, null, false);
         EntityTelemetrySnapshot healthyCpuSnap = new EntityTelemetrySnapshot(
-                M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp", Map.of("cpu", 18.0), Map.of(), Map.of("cpu", 1));
+                M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp", Map.of("cpu", 18.0), Map.of("cpu", 1), Map.of());
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
                 .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, healthyCpuSnap)));
         when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))

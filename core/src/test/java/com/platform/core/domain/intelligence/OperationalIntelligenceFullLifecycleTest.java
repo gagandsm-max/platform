@@ -146,8 +146,8 @@ class OperationalIntelligenceFullLifecycleTest {
         Entity sw = new Entity(SWITCH_ID, TENANT_A, "switch", "dist-sw-01", null, null,
                 LifecycleState.ACTIVE, null, null, null, null, null, baseTime, baseTime, "system", baseTime, baseTime);
 
-        lenient().when(entities.list(eq(TENANT_A), any(), any(), anyInt(), anyLong()))
-                .thenReturn(PageResult.of(List.of(router, sw), 2, 50, null));
+        lenient().when(entities.list(eq(TENANT_A), anyInt(), anyInt()))
+                .thenReturn(new PageResult<>(List.of(router, sw), 1, PageResult.MAX_LIMIT, 2L, false));
 
         // Stateful repository stubs strictly scoped by tenantId
         lenient().when(alertRepo.listFiltered(any(), any(), any(), any(), any(), any(), any(), any(), anyInt(), anyLong()))
@@ -359,11 +359,11 @@ class OperationalIntelligenceFullLifecycleTest {
                     owner != null ? owner : cur.ownerRef(),
                     cur.rootScope(),
                     rca != null ? rca : cur.rcaStatus(),
-                    cur.aiAssistMode(),
+                    cur.itsmSyncState(),
                     cur.openedAt(),
                     resolvedAt != null ? resolvedAt : cur.resolvedAt(),
                     closedAt != null ? closedAt : cur.closedAt(),
-                    cur.slaTargetAt(),
+                    cur.reopenOf(),
                     cur.version() + 1L,
                     cur.createdAt(),
                     updatedAt));
@@ -498,9 +498,9 @@ class OperationalIntelligenceFullLifecycleTest {
         Instant evalTs = sampleTs.plusSeconds(2);
         telemetry.set(Map.of(
                 ROUTER_ID, new EntityTelemetrySnapshot(ROUTER_ID, 1, sampleTs, 1, "s1", "snmp",
-                        Map.of("cpu.utilization", 18.0), Map.of(), Map.of("cpu.utilization", 1)),
+                        Map.of("cpu.utilization", 18.0), Map.of("cpu.utilization", 1), Map.of()),
                 SWITCH_ID, new EntityTelemetrySnapshot(SWITCH_ID, 1, sampleTs, 1, "s1", "snmp",
-                        Map.of("cpu.utilization", 20.0), Map.of(), Map.of("cpu.utilization", 1))));
+                        Map.of("cpu.utilization", 20.0), Map.of("cpu.utilization", 1), Map.of())));
         EvalStateSnapshot baselineClear = new EvalStateSnapshot(
                 0, 2, null, null, TriState.FALSE, evalTs, null, 18.0, 0, null, false);
         activeEvalStates.put(ROUTER_ID, List.of(baselineClear));
@@ -585,9 +585,9 @@ class OperationalIntelligenceFullLifecycleTest {
                 UUID.randomUUID(), TENANT_A, aRouterId, 2L, "ACKED", "RESOLVED", "SYSTEM", "eval", "Recovered", Map.of(), recTs));
         telemetry.set(Map.of(
                 ROUTER_ID, new EntityTelemetrySnapshot(ROUTER_ID, 1, recTs.minusSeconds(3), 1, "s1", "snmp",
-                        Map.of("cpu.utilization", 24.0), Map.of(), Map.of("cpu.utilization", 1)),
+                        Map.of("cpu.utilization", 24.0), Map.of("cpu.utilization", 1), Map.of()),
                 SWITCH_ID, new EntityTelemetrySnapshot(SWITCH_ID, 1, recTs.minusSeconds(3), 1, "s1", "snmp",
-                        Map.of("cpu.utilization", 21.0), Map.of(), Map.of("cpu.utilization", 1))));
+                        Map.of("cpu.utilization", 21.0), Map.of("cpu.utilization", 1), Map.of())));
         EvalStateSnapshot recClear = new EvalStateSnapshot(
                 0, 2, null, null, TriState.FALSE, recTs, null, 24.0, 0, null, false);
         activeEvalStates.put(ROUTER_ID, List.of(recClear));

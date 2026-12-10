@@ -410,7 +410,7 @@ class OperationalIntelligencePipelineTest {
             return new com.platform.core.domain.health.TelemetryEvidenceBatch(true, Map.of(
                     ENTITY_1, new com.platform.core.domain.health.EntityTelemetrySnapshot(
                             ENTITY_1, 1, NOW.minusSeconds(5), 1, "s1", "snmp",
-                            Map.of("cpu", 95.0), Map.of(), Map.of("cpu", 1))));
+                            Map.of("cpu", 95.0), Map.of("cpu", 1), Map.of())));
         });
         var svcDef = new com.platform.core.domain.incident.ServiceDefinition(
                 svcId, TENANT_A, "Edge", "CRITICAL", 1, 1L, NOW, NOW);
