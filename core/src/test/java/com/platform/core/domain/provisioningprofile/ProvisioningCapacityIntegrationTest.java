@@ -41,6 +41,41 @@ class ProvisioningCapacityIntegrationTest {
         return new Fixture(tenant,entity,sensor,profile);
     }
     void reserve(Fixture f){capacities.reserve(f.tenant(),f.entity(),f.sensor(),f.profile(),"fixture-reviewer");}
+    @Test void qualificationImportRoundTripsUtcExpiryAndOriginalBytesThroughPostgres() throws Exception {
+        var f=fixture();
+        var json=new ObjectMapper().findAndRegisterModules();
+        var models=QualifiedWorkloadFixtures.models(postgres.namedJdbc(),json);
+        var previous=postgres.tx().execute(tx->models.locked(f.profile().definition().demand().costModelVersion()));
+        var c=previous.calibration();
+        // PostgreSQL timestamps have microsecond precision. Use a nonzero exact fraction
+        // so this proves the real driver binding without a timezone or precision shortcut.
+        var expiry=java.time.Instant.now().plusSeconds(3600)
+                .truncatedTo(java.time.temporal.ChronoUnit.SECONDS).plusNanos(123456000);
+        String version="jdbc-time-"+UUID.randomUUID();
+        var calibration=new QualifiedWorkloadModelService.Calibration(version,c.controlConfiguration(),
+                c.executionCapacity(),c.baselineUnits(),c.activeJobUnits(),c.queuedJobUnits(),
+                c.trackedAssignmentUnits(),c.plans(),expiry,true);
+        byte[] original=json.writeValueAsBytes(calibration);
+        String digest=QualifiedWorkloadModelService.sha(original);
+        String approval="TEST_ONLY_EXPLICIT_SYNTHETIC_QUALIFICATION";
+        postgres.tx().executeWithoutResult(tx->{
+            models.importQualified(original,digest,approval);
+            models.importQualified(original,digest,approval);
+            assertEquals(expiry,models.locked(version).calibration().validUntil());
+        });
+        assertEquals(expiry,postgres.jdbc().queryForObject(
+                "SELECT valid_until FROM platform.qualified_workload_model WHERE model_version=?",
+                java.sql.Timestamp.class,version).toInstant());
+        assertArrayEquals(original,postgres.jdbc().queryForObject(
+                "SELECT artifact_bytes FROM platform.qualified_workload_model WHERE model_version=?",
+                byte[].class,version));
+        assertEquals(digest,postgres.jdbc().queryForObject(
+                "SELECT artifact_sha256 FROM platform.qualified_workload_model WHERE model_version=?",
+                String.class,version));
+        assertEquals(1,postgres.jdbc().queryForObject(
+                "SELECT count(*) FROM platform.qualified_workload_model WHERE model_version=?",
+                Integer.class,version));
+    }
     @Test void exactRetryDoesNotDoubleReserveAndActivationRetainsLedger(){var f=fixture();postgres.tx().executeWithoutResult(tx->{reserve(f);reserve(f);capacities.activate(f.tenant(),f.entity(),"reviewer");});assertEquals(3,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_reservation WHERE tenant_id=? AND state='ACTIVE'",Integer.class,f.tenant()));}
     @Test void rollbackReleasesAllUncommittedReservationsAndAudit(){var f=fixture();postgres.tx().executeWithoutResult(tx->{reserve(f);tx.setRollbackOnly();});assertEquals(0,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_reservation WHERE tenant_id=?",Integer.class,f.tenant()));assertEquals(0,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_audit WHERE tenant_id=?",Integer.class,f.tenant()));}
     @Test void releaseIsIdempotentAndAudited(){var f=fixture();postgres.tx().executeWithoutResult(tx->{reserve(f);capacities.release(f.tenant(),f.entity(),"reviewer","Device preflight rolled back");capacities.release(f.tenant(),f.entity(),"reviewer","Exact duplicate release");});assertEquals(3,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_reservation WHERE tenant_id=? AND state='RELEASED'",Integer.class,f.tenant()));assertEquals(1,postgres.jdbc().queryForObject("SELECT count(*) FROM platform.provisioning_capacity_audit WHERE tenant_id=? AND action='RELEASE'",Integer.class,f.tenant()));}

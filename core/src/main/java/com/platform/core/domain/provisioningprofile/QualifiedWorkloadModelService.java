@@ -46,7 +46,7 @@ public class QualifiedWorkloadModelService {
         if(artifact!=null)artifact=artifact.clone();
         if(artifact==null||artifact.length==0||artifact.length>262144||!hex(independentlyPinnedSha256)||!sha(artifact).equals(independentlyPinnedSha256))throw deny("WORKLOAD_QUALIFICATION_INTEGRITY");
         MonitoringProfileService.text(approvalReference);var model=parse(artifact);validate(model);
-        var p=new MapSqlParameterSource("version",model.modelVersion()).addValue("artifact",new String(artifact,java.nio.charset.StandardCharsets.UTF_8)).addValue("bytes",artifact).addValue("sha",independentlyPinnedSha256).addValue("approval",approvalReference).addValue("until",model.validUntil()).addValue("synthetic",model.synthetic());
+        var p=new MapSqlParameterSource("version",model.modelVersion()).addValue("artifact",new String(artifact,java.nio.charset.StandardCharsets.UTF_8)).addValue("bytes",artifact).addValue("sha",independentlyPinnedSha256).addValue("approval",approvalReference).addValue("until",java.sql.Timestamp.from(model.validUntil())).addValue("synthetic",model.synthetic());
         jdbc.update("INSERT INTO platform.qualified_workload_model(model_version,artifact,artifact_bytes,artifact_sha256,approval_reference,valid_until,synthetic) VALUES(:version,CAST(:artifact AS jsonb),:bytes,:sha,:approval,:until,:synthetic) ON CONFLICT DO NOTHING",p);
         var accepted=locked(model.modelVersion());
         if(!accepted.artifactSha256().equals(independentlyPinnedSha256)||!accepted.approvalReference().equals(approvalReference))throw deny("WORKLOAD_MODEL_VERSION_CONFLICT");
