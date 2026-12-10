@@ -75,6 +75,8 @@ public final class PlatformPermissions {
     public static final Permission ONBOARDING_REVIEW = Permission.of("onboarding.review");
     public static final Permission EXCLUSION_REOPEN = Permission.of("onboarding.exclusion.reopen");
     public static final Permission MONITORING_SCHEDULE_READ = Permission.of("monitoring.schedule.read");
+
+    public static final Permission AGENT_READ = Permission.of("agent.read");
     public static final Permission MONITORING_SCHEDULE_ASSIGN = Permission.of("monitoring.schedule.assign");
 
     public static final Permission LICENCE_READ=Permission.of("licence.read");

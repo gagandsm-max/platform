@@ -47,6 +47,7 @@ public final class PermissionResourceBindings {
             Map.entry(PlatformPermissions.ONBOARDING_REVIEW, ResourceType.TENANT),
             Map.entry(PlatformPermissions.EXCLUSION_REOPEN, ResourceType.TENANT),
             Map.entry(PlatformPermissions.MONITORING_SCHEDULE_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.AGENT_READ, ResourceType.TENANT),
             Map.entry(PlatformPermissions.MONITORING_SCHEDULE_ASSIGN, ResourceType.TENANT),
             Map.entry(PlatformPermissions.ALERTS_READ, ResourceType.TENANT),
             Map.entry(PlatformPermissions.ALERTS_ACK, ResourceType.TENANT),

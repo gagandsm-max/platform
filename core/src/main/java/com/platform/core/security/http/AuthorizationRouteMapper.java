@@ -134,6 +134,7 @@ public class AuthorizationRouteMapper {
                 || JOURNEY_ONBOARDING_DECIDE.matcher(remainder).matches() && isPost) {
             return PlatformPermissions.ONBOARDING_REVIEW;
         }
+        if (remainder.matches("/agents(?:/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127})?")) return isGet ? PlatformPermissions.AGENT_READ : null;
         if (remainder.matches("/sensors(?:/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127})?")) return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ : null;
         if (remainder.matches("/sensors/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/recurring-assignments/execution-admission")) return isGet ? PlatformPermissions.MONITORING_SCHEDULE_READ : null;
         if (JOURNEY_RECURRING.matcher(remainder).matches()) {

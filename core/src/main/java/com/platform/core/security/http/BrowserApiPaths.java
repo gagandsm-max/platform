@@ -74,6 +74,7 @@ public final class BrowserApiPaths {
                 || ALERTS.matcher(path).matches()
                 || DISCOVERY.matcher(path).matches()
                 || ONBOARDING.matcher(path).matches()
+                || path.matches("^/api/v1/tenants/"+UUID+"/agents(?:/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127})?$")
                 || path.matches("^/api/v1/tenants/"+UUID+"/sensors(?:/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127})?$")
                 || path.matches("^/api/v1/tenants/"+UUID+"/sensors/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}/recurring-assignments/execution-admission$")
                 || RECURRING.matcher(path).matches()
