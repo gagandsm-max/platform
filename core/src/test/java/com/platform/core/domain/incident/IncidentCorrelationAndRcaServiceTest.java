@@ -293,6 +293,22 @@ class IncidentCorrelationAndRcaServiceTest {
         assertEquals(Boolean.TRUE, similar.get(0).get("advisoryOnly"));
         assertEquals(Boolean.FALSE, similar.get(0).get("causalAuthority"));
 
+        // The healthy primary needs actual GOOD values and a current FALSE policy evaluation,
+        // not merely a HEALTHY collector or an absent alert. The standby remains unverified.
+        var policyEvidence = org.mockito.Mockito.mock(com.platform.core.persistence.AlertPolicyRepository.class);
+        var primaryClear = new com.platform.core.domain.alert.EvalStateSnapshot(
+                0, 1, null, null, com.platform.core.domain.alert.TriState.FALSE,
+                NOW.minusSeconds(15), null, 12.0, 0, null, false);
+        when(policyEvidence.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(UPSTREAM_ROUTER, List.of(primaryClear)));
+        serviceImpact = new ServiceImpactService(topologyRepo, alertRepo, collectorPort, telemetryPort,
+                policyEvidence, 300L, Clock.fixed(NOW, ZoneOffset.UTC));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(
+                        UPSTREAM_ROUTER, new EntityTelemetrySnapshot(
+                                UPSTREAM_ROUTER, 1, NOW.minusSeconds(15), 1, "s1", "snmp",
+                                Map.of("cpu", 12.0), Map.of("cpu", 1)))));
+
         // ServiceImpactService separates MONITORING_DEGRADED member from HEALTHY and marks restorationVerified=false
         ServiceDefinition svc = new ServiceDefinition(SERVICE_ID, TENANT, "Payments WAN", "CRITICAL", 2, 1L, NOW, NOW);
         when(topologyRepo.listServicesForEntitiesBounded(
@@ -318,6 +334,7 @@ class IncidentCorrelationAndRcaServiceTest {
         assertEquals(1, impact.size());
         assertEquals("MONITORING_DEGRADED", impact.get(0).get("redundancyStatus"));
         assertEquals("MONITORING_DEGRADED", impact.get(0).get("semanticState"));
+        assertEquals(1, impact.get(0).get("healthyMembers"));
         assertEquals(1, impact.get(0).get("unevaluatedMembers"));
         assertEquals(Boolean.FALSE, impact.get(0).get("restorationVerified"));
 
@@ -326,6 +343,7 @@ class IncidentCorrelationAndRcaServiceTest {
                 .thenReturn(List.of());
         List<Map<String, Object>> silentOfflineImpact = serviceImpact.assessImpactedServices(
                 TENANT, java.util.Set.of(UPSTREAM_ROUTER));
+        assertEquals(1, silentOfflineImpact.get(0).get("healthyMembers"));
         assertEquals(1, silentOfflineImpact.get(0).get("unevaluatedMembers"));
         assertEquals(Boolean.FALSE, silentOfflineImpact.get(0).get("restorationVerified"));
     }

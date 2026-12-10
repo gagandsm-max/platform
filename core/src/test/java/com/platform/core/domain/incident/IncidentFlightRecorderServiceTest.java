@@ -376,10 +376,13 @@ class IncidentFlightRecorderServiceTest {
         assertEquals(p1.manifestHash(), recalled.manifestHash());
         @SuppressWarnings("unchecked")
         Map<String, Object> storedSnapshot = (Map<String, Object>) storedPins.get(0).detail().get("snapshot");
-        @SuppressWarnings("unchecked")
-        List<Map<String, Object>> storedChanges = (List<Map<String, Object>>) storedSnapshot.get("changeFacts");
+        // Check wire JSON rather than the untyped container class selected by registered modules.
+        com.fasterxml.jackson.databind.JsonNode storedJson = new com.fasterxml.jackson.databind.ObjectMapper()
+                .findAndRegisterModules().valueToTree(storedSnapshot);
+        var retainedHelper = storedJson.path("changeFacts").path(0).path("failedOrRolledBack");
         // Keep the existing stored JSON field and canonical digest representation compatible.
-        assertEquals(Boolean.TRUE, storedChanges.get(0).get("failedOrRolledBack"));
+        assertTrue(retainedHelper.isBoolean());
+        assertTrue(retainedHelper.booleanValue());
 
         // Tampering stored snapshot fails closed with DATA_INTEGRITY_ERROR
         IncidentEvent ev = storedPins.get(0);

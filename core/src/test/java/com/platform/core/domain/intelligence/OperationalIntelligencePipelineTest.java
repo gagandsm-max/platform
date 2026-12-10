@@ -311,6 +311,9 @@ class OperationalIntelligencePipelineTest {
         doNothing().when(tenants).requireExists(TENANT_B);
         when(pipelineRepo.tryClaimTenantLease(eq(TENANT_B), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW), any()))
                 .thenReturn(true);
+        // Telemetry drain bypasses cadence; the explicit manual cycle below respects it.
+        doThrow(new DomainException("ALERT_STORE_UNAVAILABLE", "ClickHouse unavailable"))
+                .when(alertGeneration).evaluateTenantPolicies(TENANT_B, NOW, "op-intel-scheduler", 50, false);
         doThrow(new DomainException("ALERT_STORE_UNAVAILABLE", "ClickHouse unavailable"))
                 .when(alertGeneration).evaluateTenantPolicies(TENANT_B, NOW, "op-intel-scheduler", 50, true);
 
@@ -331,8 +334,11 @@ class OperationalIntelligencePipelineTest {
         // The explicit retry is a second real cycle; tenant A still has none.
         assertEquals(2L, tenantBCounters.get("cyclesStarted"));
         assertEquals(2L, tenantBCounters.get("cyclesFailed"));
-        verify(alertGeneration, org.mockito.Mockito.times(2))
-                .evaluateTenantPolicies(TENANT_B, NOW, "op-intel-scheduler", 50, true);
+        verify(alertGeneration).evaluateTenantPolicies(TENANT_B, NOW, "op-intel-scheduler", 50, false);
+        verify(alertGeneration).evaluateTenantPolicies(TENANT_B, NOW, "op-intel-scheduler", 50, true);
+        verify(pipelineRepo, org.mockito.Mockito.times(2)).completeCycle(
+                eq(TENANT_B), org.mockito.ArgumentMatchers.startsWith("core-node-01:"), eq(NOW),
+                eq("FAILED"), eq("ALERT_STORE_UNAVAILABLE"), eq(0), eq(0), eq(0), eq(0), eq(0));
     }
 
     @Test
@@ -457,11 +463,14 @@ class OperationalIntelligencePipelineTest {
                 TENANT_A.toString(), "DOWN", Map.of("DOWN", 1L), List.of(),
                 new HealthDataQuality("FULL", "TELEMETRY_EVALUATED", NOW.toString(), null, "FRESH")));
         when(reportRepo.listObligations(TENANT_A, PageResult.MAX_LIMIT, 0L)).thenReturn(List.of());
-        when(pipelineRepo.completeCycle(any(), any(), any(), any(), any(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt(), anyBoolean()))
+        when(pipelineRepo.completeCycle(any(), any(), any(), any(), any(), anyInt(), anyInt(), anyInt(), anyInt(), anyInt()))
                 .thenReturn(1);
 
         PipelineCycleResult res = fencedPipeline.runTenantCycle(TENANT_A, true);
         assertEquals(1, res.rcaEvaluated());
+        assertEquals("SUCCEEDED", res.status());
+        verify(pipelineRepo).completeCycle(eq(TENANT_A), any(), eq(NOW), eq("SUCCEEDED"),
+                org.mockito.ArgumentMatchers.isNull(), eq(0), eq(0), eq(1), eq(1), eq(0));
         verify(telemetryPort).readLatestForEntities(eq(TENANT_A), any(), any(), any());
         verify(topologyRepo, never()).listServices(any());
         verify(topologyRepo, never()).listServiceMembers(any(), any());
