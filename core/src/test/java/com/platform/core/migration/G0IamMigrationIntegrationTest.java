@@ -90,6 +90,7 @@ class G0IamMigrationIntegrationTest {
 
         List<Map<String, Object>> history = jdbc.queryForList(
                 "SELECT version FROM platform.schema_history ORDER BY version");
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, history.size());
         assertEquals("V015", history.get(14).get("version"));
         assertEquals("V016", history.get(15).get("version"));
@@ -148,6 +149,7 @@ class G0IamMigrationIntegrationTest {
         assertEquals(12, countNamedConstraints(jdbc, IAM_CONSTRAINTS));
 
         pg.migrate();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(43, countNamedPlatformTables(jdbc, COMBINED_PLATFORM_TABLES));
@@ -207,6 +209,8 @@ class G0IamMigrationIntegrationTest {
 
         pg.migrate();
 
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
+
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
@@ -250,10 +254,12 @@ class G0IamMigrationIntegrationTest {
     void combinedCatalogueRepeatAndV016ChecksumMismatch_remainIdempotentAndFailClosed() {
         pg.migrate();
         JdbcTemplate jdbc = pg.jdbc();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
 
         pg.migrate();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
@@ -312,6 +318,7 @@ class G0IamMigrationIntegrationTest {
 
         // Documented forward recovery: re-run the real combined catalogue; do not claim success from the failed probe.
         pg.migrate();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
@@ -457,6 +464,7 @@ class G0IamMigrationIntegrationTest {
         assertEquals(0, countZeroArgTrustRetargetFunctions(jdbc));
 
         pg.migrate();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
@@ -491,6 +499,7 @@ class G0IamMigrationIntegrationTest {
                 "SELECT COUNT(*) FROM platform.permission_grant", Integer.class));
 
         pg.migrate();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
                 "Successful repeat must remain idempotent across full catalogue");

@@ -77,6 +77,7 @@ class MigrationIntegrationTest {
         List<Map<String, Object>> history = jdbc.queryForList(
                 "SELECT version, checksum FROM platform.schema_history ORDER BY version"
         );
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, history.size());
         assertEquals("V001", history.get(0).get("version"));
         assertEquals("V002", history.get(1).get("version"));
@@ -121,6 +122,7 @@ class MigrationIntegrationTest {
         assertTrue(checksum.matches("[a-f0-9]{64}"));
 
         pg.migrate();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
 
         jdbc.update("UPDATE platform.schema_history SET checksum='deadbeef' WHERE version='V001'");
@@ -231,6 +233,7 @@ class MigrationIntegrationTest {
 
         // 10. Assert restart is idempotent and does not alter data
         pg.migrate();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM platform.tenant", Integer.class));
 
@@ -1303,6 +1306,7 @@ class MigrationIntegrationTest {
         // Full catalogue migrate advances the V015 checkpoint through IAM V016, audit-intent V017
         // and incarnation V018.
         pg.migrate();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
@@ -1520,6 +1524,8 @@ class MigrationIntegrationTest {
 
         pg.migrate();
 
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
+
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
@@ -1551,6 +1557,7 @@ class MigrationIntegrationTest {
         assertTrue(v018Checksum.matches("[a-f0-9]{64}"));
 
         pg.migrate();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
         assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
                 "Successful repeat must remain idempotent across full catalogue");
@@ -1724,6 +1731,22 @@ class MigrationIntegrationTest {
 class MigrationCatalogueSourceContractTest {
     private static final List<String> REVIEWED_VERSIONS = List.of(
             "V001", "V002", "V003", "V004", "V005", "V006", "V007", "V008", "V009", "V010", "V011", "V012", "V013", "V014", "V015", "V016", "V017", "V018", "V019", "V020", "V021", "V022", "V023", "V024", "V025", "V026", "V027", "V028", "V029", "V030", "V031", "V032", "V033", "V034", "V035", "V036", "V037", "V038", "V039");
+
+    /** Combined-product history check; historical prefix fixtures retain their own boundaries. */
+    static void assertCurrentCatalogueHistory(JdbcTemplate jdbc) {
+        List<MigrationDefinition> definitions = new MigrationCatalog().load();
+        assertEquals(REVIEWED_VERSIONS, definitions.stream()
+                .map(MigrationDefinition::version).toList(), "Current source manifest boundary changed");
+        List<Map<String, Object>> history = jdbc.queryForList(
+                "SELECT version, checksum FROM platform.schema_history ORDER BY version");
+        assertEquals(REVIEWED_VERSIONS, history.stream()
+                .map(row -> row.get("version").toString()).toList(),
+                "Applied history must match the complete ordered current catalogue");
+        for (int index = 0; index < definitions.size(); index++) {
+            assertEquals(definitions.get(index).checksum(), history.get(index).get("checksum"),
+                    "Applied checksum differs for " + definitions.get(index).version());
+        }
+    }
 
     @Test
     void maintainedFullCatalogueCountsMatchReviewedVersionIdentities() {
