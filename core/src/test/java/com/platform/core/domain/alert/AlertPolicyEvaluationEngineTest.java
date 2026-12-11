@@ -423,6 +423,10 @@ class AlertPolicyEvaluationEngineTest {
         EvaluationDecision result = null;
         for (int i = 0; i < 3; i++) {
             EvaluationContext context = ctxWithSample("cpu.utilization", 95.0, T0.plusSeconds(30L * i), state);
+            if (i == 2) {
+                assertEquals(TriState.TRUE, ThresholdEvaluator.evaluateNode(streak, context).outcome(),
+                        "positive control: the third raw metric condition qualifies its configured streak");
+            }
             result = ThresholdEvaluator.evaluatePolicy(streak, severity, "DEVICE_DOWN_CORROBORATED", context);
             state = result.nextState();
         }
@@ -461,6 +465,7 @@ class AlertPolicyEvaluationEngineTest {
                     T0.plusSeconds(30), first.nextState());
             EvaluationDecision second = ThresholdEvaluator.evaluatePolicy(streak, severity, label, secondInput);
             assertFalse("DOWN".equals(second.semanticState()), "two failed cycles: " + label);
+            assertEquals(T0.plusSeconds(30), second.nextState().lastObservedAt(), "positive control: second distinct observation consumed");
             EvaluationContext replay = new EvaluationContext(TENANT, ENTITY, T0.plusSeconds(60),
                     secondInput.samples(), secondInput.collectorHealth(), null, second.nextState());
             EvaluationDecision repeated = ThresholdEvaluator.evaluatePolicy(streak, severity, label, replay);
