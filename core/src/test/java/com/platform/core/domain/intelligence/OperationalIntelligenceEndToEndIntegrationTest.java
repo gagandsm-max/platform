@@ -875,7 +875,7 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         AlertGenerationService evaluator = new AlertGenerationService(tenants, entities, policyRepo, alertRepo,
                 alertEventRepo, evidenceRepo, blockedTelemetry, collectors, new MembershipRepository(pg.namedJdbc()),
                 maintenanceRepo, muteRepo, suppressionRepo, topologyRepo,
-                txManager);
+                reqNewTx.getTransactionManager());
         ExecutorService pool = Executors.newSingleThreadExecutor();
         try {
             Future<DomainException> stale = pool.submit(() -> assertThrows(DomainException.class,
