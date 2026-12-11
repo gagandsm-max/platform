@@ -1,0 +1,38 @@
+name: POC CI receipt
+
+on:
+  workflow_run:
+    workflows: ["Platform CI"]
+    types: [completed]
+    branches: ["poc/**"]
+
+permissions:
+  contents: read
+  pull-requests: write
+  actions: read
+
+concurrency:
+  group: poc-receipt-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  receipt:
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # workflow_run executes the default-branch workflow. Never check out the PR.
+      - name: Read trusted default-branch receipt script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: tools/poc_receipt.sh
+          sparse-checkout-cone-mode: false
+      - name: Publish run metadata only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: bash tools/poc_receipt.sh "$GH_REPO" "$RUN_ID" "$RUN_ATTEMPT" --post
