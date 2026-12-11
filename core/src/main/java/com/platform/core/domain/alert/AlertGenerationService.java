@@ -26,7 +26,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -67,6 +69,7 @@ public class AlertGenerationService {
     private final SuppressionRuleRepository suppressionRepo;
     private final TopologyDependencyRepository topologyRepo;
     private final Clock clock;
+    private final PlatformTransactionManager transactionManager;
 
     @Autowired
     public AlertGenerationService(
@@ -82,11 +85,12 @@ public class AlertGenerationService {
             @Nullable MaintenanceWindowRepository maintenanceRepo,
             @Nullable AlertMuteRepository muteRepo,
             @Nullable SuppressionRuleRepository suppressionRepo,
-            @Nullable TopologyDependencyRepository topologyRepo
+            @Nullable TopologyDependencyRepository topologyRepo,
+            PlatformTransactionManager transactionManager
     ) {
         this(tenants, entities, policies, alertRepo, eventRepo, evidenceRepo,
                 telemetryPort, collectorPort, memberships,
-                maintenanceRepo, muteRepo, suppressionRepo, topologyRepo, Clock.systemUTC());
+                maintenanceRepo, muteRepo, suppressionRepo, topologyRepo, Clock.systemUTC(), transactionManager);
     }
 
     AlertGenerationService(
@@ -102,7 +106,7 @@ public class AlertGenerationService {
             Clock clock
     ) {
         this(tenants, entities, policies, alertRepo, eventRepo, evidenceRepo,
-                telemetryPort, collectorPort, memberships, null, null, null, null, clock);
+                telemetryPort, collectorPort, memberships, null, null, null, null, clock, null);
     }
 
     AlertGenerationService(
@@ -121,6 +125,28 @@ public class AlertGenerationService {
             @Nullable TopologyDependencyRepository topologyRepo,
             Clock clock
     ) {
+        this(tenants, entities, policies, alertRepo, eventRepo, evidenceRepo,
+                telemetryPort, collectorPort, memberships,
+                maintenanceRepo, muteRepo, suppressionRepo, topologyRepo, clock, null);
+    }
+
+    AlertGenerationService(
+            TenantService tenants,
+            EntityService entities,
+            AlertPolicyRepository policies,
+            AlertCurrentRepository alertRepo,
+            AlertLifecycleEventRepository eventRepo,
+            EvidenceRefRepository evidenceRepo,
+            TelemetryHealthEvidencePort telemetryPort,
+            CollectorHealthPort collectorPort,
+            MembershipRepository memberships,
+            @Nullable MaintenanceWindowRepository maintenanceRepo,
+            @Nullable AlertMuteRepository muteRepo,
+            @Nullable SuppressionRuleRepository suppressionRepo,
+            @Nullable TopologyDependencyRepository topologyRepo,
+            Clock clock,
+            @Nullable PlatformTransactionManager transactionManager
+    ) {
         this.tenants = tenants;
         this.entities = entities;
         this.policies = policies;
@@ -135,6 +161,7 @@ public class AlertGenerationService {
         this.suppressionRepo = suppressionRepo;
         this.topologyRepo = topologyRepo;
         this.clock = clock;
+        this.transactionManager = transactionManager;
     }
 
     /**
@@ -280,11 +307,20 @@ public class AlertGenerationService {
             int maxPoliciesPerCycle,
             boolean respectCadence
     ) {
+        // Prefetch ClickHouse/collector evidence outside any policy lock / write transaction.
         PrefetchedTenantTelemetry prefetched = prefetchTenantTelemetry(
                 tenantId, evaluatedAtOverride, maxPoliciesPerCycle, respectCadence);
-        return evaluateTenantPoliciesWithPrefetched(
+        // Enter an explicit transaction for lock + DB writes. Self-invocation cannot rely on
+        // Spring @Transactional proxy interception of evaluateTenantPoliciesWithPrefetched.
+        if (transactionManager == null) {
+            return evaluateTenantPoliciesWithPrefetched(
+                    tenantId, evaluatedAtOverride, actorId, maxPoliciesPerCycle, respectCadence, prefetched)
+                    .summary();
+        }
+        TransactionTemplate tx = new TransactionTemplate(transactionManager);
+        return tx.execute(status -> evaluateTenantPoliciesWithPrefetched(
                 tenantId, evaluatedAtOverride, actorId, maxPoliciesPerCycle, respectCadence, prefetched)
-                .summary();
+                .summary());
     }
 
     private boolean isPolicyDue(UUID tenantId, AlertPolicy policy, Instant now) {

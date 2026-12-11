@@ -766,6 +766,13 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         assertNull(optionalOmitted.bundle().completenessScore(),
                 "Historical omission of completenessScore must remain absent, not default to 0");
         assertNull(optionalOmitted.completenessScore());
+        var explicitNullScore = historical.deepCopy();
+        explicitNullScore.putNull("completenessScore");
+        writePinnedSnapshot(json, pinned.eventId(), explicitNullScore);
+        var nullScoreLoaded = flightRecorder.getPinnedWindow(tenant, incidentId, pinned.evidenceWindowId());
+        assertEquals(snapshotDigest(json, explicitNullScore), nullScoreLoaded.manifestHash());
+        assertNull(nullScoreLoaded.bundle().completenessScore(),
+                "Explicit JSON null completenessScore must remain unavailable, not reject or fabricate 0");
 
         List<java.util.function.Consumer<com.fasterxml.jackson.databind.node.ObjectNode>> corruptions = List.of(
                 n -> n.put("unknownSchemaField", true),

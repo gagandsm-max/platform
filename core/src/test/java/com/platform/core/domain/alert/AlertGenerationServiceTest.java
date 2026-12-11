@@ -386,6 +386,58 @@ class AlertGenerationServiceTest {
     }
 
     @Test
+    void tenantEvaluationUsesExplicitTransactionTemplateAroundPrefetchedLocks() {
+        UUID policyB = UUID.fromString("018f0e0a-0000-7000-8000-0000000000f2");
+        AlertPolicyDefinitionV1 def = cpuPolicyDef();
+        AlertPolicy activeA = new AlertPolicy(POLICY, TENANT, "cpu-a", "CPU", Map.of(), "ACTIVE", 1, 3L, NOW, NOW, "alice");
+        AlertPolicy activeB = new AlertPolicy(policyB, TENANT, "cpu-b", "CPU", Map.of(), "ACTIVE", 1, 3L, NOW, NOW, "alice");
+        AlertPolicyVersion vA = new AlertPolicyVersion(POLICY, TENANT, 1, def, "contract-cpu-v1",
+                new byte[]{1, 2}, "ACTIVE", "bt-1", "sh-1", NOW, "alice", NOW);
+        AlertPolicyVersion vB = new AlertPolicyVersion(policyB, TENANT, 1, def, "contract-cpu-v1",
+                new byte[]{1, 2}, "ACTIVE", "bt-1", "sh-1", NOW, "alice", NOW);
+        Entity e1 = new Entity(ENTITY, TENANT, "server", "app-01", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
+        var batch = new com.platform.core.domain.health.TelemetryEvidenceBatch(
+                true,
+                Map.of(ENTITY, new com.platform.core.domain.health.EntityTelemetrySnapshot(
+                        ENTITY, 1, NOW, 1, "agent-1", "AGENT",
+                        Map.of("cpu.utilization", 94.0), Map.of("cpu.utilization", 1), Map.of())));
+        org.springframework.transaction.PlatformTransactionManager tm =
+                org.mockito.Mockito.mock(org.springframework.transaction.PlatformTransactionManager.class);
+        org.springframework.transaction.TransactionStatus status =
+                org.mockito.Mockito.mock(org.springframework.transaction.TransactionStatus.class);
+        when(tm.getTransaction(any())).thenReturn(status);
+        AlertGenerationService withTx = new AlertGenerationService(
+                tenants, entities, policies, alertRepo, eventRepo, evidenceRepo,
+                telemetryPort, collectorPort, memberships, null, null, null, null,
+                Clock.fixed(NOW, ZoneOffset.UTC), tm);
+
+        when(policies.listPolicies(eq(TENANT), eq("ACTIVE"), anyInt(), anyLong())).thenReturn(List.of(activeA, activeB));
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(activeA));
+        when(policies.findPolicy(TENANT, policyB)).thenReturn(Optional.of(activeB));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(vA));
+        when(policies.findVersion(TENANT, policyB, 1)).thenReturn(Optional.of(vB));
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1), 1, 500, 1, false));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), eq(List.of(ENTITY)), any(), eq(NOW))).thenReturn(batch);
+        when(collectorPort.assessEntities(eq(TENANT), eq(List.of(ENTITY)), eq(NOW)))
+                .thenReturn(Map.of(ENTITY, new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "agent-1", NOW)));
+        when(policies.loadEvalState(eq(TENANT), any(), eq(ENTITY))).thenReturn(EvalStateSnapshot.initial());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(eq(TENANT), any())).thenReturn(Optional.empty());
+        when(alertRepo.insertIfNoOpenConflict(any())).thenReturn(true);
+        when(eventRepo.nextSeqForAlert(eq(TENANT), any())).thenReturn(1L);
+        doNothing().when(policies).lockPolicy(eq(TENANT), any());
+
+        var summary = withTx.evaluateTenantPolicies(TENANT, NOW, "scheduler", 50, false);
+        assertEquals(2, summary.policiesEvaluated());
+        var order = org.mockito.Mockito.inOrder(telemetryPort, tm, policies);
+        order.verify(telemetryPort, org.mockito.Mockito.times(2))
+                .readLatestForEntities(eq(TENANT), eq(List.of(ENTITY)), any(), eq(NOW));
+        order.verify(tm).getTransaction(any());
+        order.verify(policies).lockPolicy(TENANT, POLICY);
+        verify(tm).commit(status);
+    }
+
+    @Test
     void prefetchMissAndTargetDriftDeferWithoutCallingClickHouseInsideFence() {
         AlertPolicyDefinitionV1 def = cpuPolicyDef();
         AlertPolicy active = new AlertPolicy(POLICY, TENANT, "cpu-high", "CPU", Map.of(), "ACTIVE", 1, 3L, NOW, NOW, "alice");

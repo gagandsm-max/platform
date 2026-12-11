@@ -479,10 +479,10 @@ public class IncidentFlightRecorderService {
                         || restored.capturedAt() == null
                         || restored.triggerType() == null
                         || !Set.of("COMPLETE", "PARTIAL").contains(restored.state() == null ? "" : restored.state())
-                        || (snapshotMap.containsKey("completenessScore")
-                            && (restored.completenessScore() == null
-                                || restored.completenessScore() < 0
-                                || restored.completenessScore() > 100))
+                        // Optional historical score: omitted or explicit JSON null both mean unavailable.
+                        // Bound-check only a present numeric score; never fabricate zero for absence.
+                        || (restored.completenessScore() != null
+                            && (restored.completenessScore() < 0 || restored.completenessScore() > 100))
                         || restored.incident() == null
                         || !tenantId.equals(restored.incident().tenantId())
                         || !incidentId.equals(restored.incident().incidentId())
