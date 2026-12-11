@@ -410,10 +410,21 @@ public final class ThresholdEvaluator {
     private static EvaluationDecision evalComposite(ThresholdExprV1 expr, EvaluationContext ctx) {
         List<EvaluationDecision> childResults = new ArrayList<>();
         EvalStateSnapshot state = ctx.evalState();
+        // Preserve max authentic child observation time so a trailing UNKNOWN/missing child
+        // cannot clobber a decisive sibling's lastObservedAt (PG-RC-01 composite provenance).
+        Instant bestObservedAt = ctx.evalState().lastObservedAt();
         for (ThresholdExprV1 child : expr.children()) {
             EvaluationDecision res = evaluateNode(child, ctx);
             childResults.add(res);
+            Instant childObs = res.nextState().lastObservedAt();
+            if (childObs != null && (bestObservedAt == null || childObs.isAfter(bestObservedAt))) {
+                bestObservedAt = childObs;
+            }
             state = res.nextState();
+        }
+        if (bestObservedAt != null
+                && (state.lastObservedAt() == null || bestObservedAt.isAfter(state.lastObservedAt()))) {
+            state = state.withLastObserved(bestObservedAt);
         }
         TriState combined = switch (expr.operator()) {
             case "NOT" -> switch (childResults.get(0).outcome()) {

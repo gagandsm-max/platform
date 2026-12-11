@@ -351,6 +351,23 @@ class AlertPolicyEvaluationEngineTest {
     }
 
     @Test
+    void trailingUnknownCompositeChildDoesNotClobberSiblingObservationTime() {
+        ThresholdExprV1 expr = ThresholdExprV1.composite("and", "AND", List.of(
+                ThresholdExprV1.staticExpr("cpu", "cpu.utilization", ComparisonV1.simple("GT", 90.0, "%"), null),
+                ThresholdExprV1.staticExpr("mem", "mem.utilization", ComparisonV1.simple("GT", 90.0, "%"), null)));
+        Instant observedAt = T0.minusSeconds(11);
+        EvaluationContext ctx = new EvaluationContext(
+                TENANT, ENTITY, T0,
+                Map.of("cpu.utilization", new MetricSample("cpu.utilization", 10.0, null, 1, observedAt, "%")),
+                new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", T0),
+                null, EvalStateSnapshot.initial());
+        EvaluationDecision result = ThresholdEvaluator.evaluateNode(expr, ctx);
+        assertEquals(TriState.FALSE, result.outcome(), "healthy cpu + missing mem = FALSE under Kleene AND");
+        assertEquals(observedAt, result.nextState().lastObservedAt(),
+                "Trailing missing sibling must not erase the decisive child's observation time");
+    }
+
+    @Test
     void temporalWrappersPreserveChildObservationTimeAndNeverMintItOnUnknown() {
         ThresholdExprV1 leaf = ThresholdExprV1.staticExpr("cpu", "cpu.utilization",
                 ComparisonV1.simple("GT", 90.0, "%"), null);
