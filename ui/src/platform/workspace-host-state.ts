@@ -3,16 +3,15 @@
  * Integrating a backend capability does not imply Normal telemetry, freshness, or health.
  */
 
-import type { ScreenDataState } from './screen-state.js';
 import type { BackendCapabilityStatus } from './workspace-registry.js';
 
 /**
- * Foundation-only data-state selection when no live query/data-state provider is bound.
- * Never returns `normal` from capability status alone — including INTEGRATED.
+ * Data state when no live query/data-state provider is bound. An unbound provider is a
+ * source that is not connected, never an empty estate and never `normal` — including INTEGRATED.
  */
 export const foundationDataStateForCapability = (
   _capability: BackendCapabilityStatus,
-): Exclude<ScreenDataState, 'normal'> => 'empty';
+): 'source-unavailable' => 'source-unavailable';
 
 export const capabilityImpliesNormalDataState = (
   capability: BackendCapabilityStatus,
@@ -65,4 +64,35 @@ export const nextWorkspaceTabIndex = (
     return (boundedCurrent - 1 + tabCount) % tabCount;
   }
   return boundedCurrent;
+};
+
+export type WorkspaceAvailability = 'live' | 'fixture' | 'sign-in' | 'pending' | 'unavailable' | 'loading';
+
+type AvailabilityEvidenceClass = 'CONTROLLED_FIXTURE' | 'LIVE_AUTHORIZED_CORE';
+
+/**
+ * Header availability badge: "live" only when the session is a live Core session and the
+ * content actually displayed (when known) is live evidence. Non-live surfaces fail closed.
+ */
+export const workspaceAvailability = (input: {
+  readonly liveSurface: boolean;
+  readonly capabilityPending: boolean;
+  readonly evidenceClass: AvailabilityEvidenceClass | null;
+  readonly displayedEvidenceClass?: AvailabilityEvidenceClass | null;
+  readonly sourceUnavailable?: boolean;
+  readonly displayLoading?: boolean;
+}): WorkspaceAvailability => {
+  if (!input.liveSurface) {
+    return 'pending';
+  }
+  if (input.evidenceClass === null) {
+    return 'sign-in';
+  }
+  if (input.evidenceClass !== 'LIVE_AUTHORIZED_CORE' || input.displayedEvidenceClass === 'CONTROLLED_FIXTURE') {
+    return 'fixture';
+  }
+  if (input.sourceUnavailable) {
+    return 'unavailable';
+  }
+  return input.displayLoading ? 'loading' : 'live';
 };
