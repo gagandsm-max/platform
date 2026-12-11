@@ -225,7 +225,8 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         alertGeneration = new AlertGenerationService(
                 tenants, entities, policyRepo, alertRepo, alertEventRepo, evidenceRepo,
                 telemetryPort, collectorPort, membershipRepo,
-                maintenanceRepo, muteRepo, suppressionRepo, topologyRepo);
+                maintenanceRepo, muteRepo, suppressionRepo, topologyRepo,
+                txManager);
         lifecycleService = new AlertLifecycleService(
                 tenants, alertRepo, alertEventRepo, muteRepo, maintenanceRepo, txManager);
         incidentService = new IncidentCorrelationService(tenants, alertRepo, incidentRepo, topologyRepo);
@@ -873,7 +874,8 @@ class OperationalIntelligenceEndToEndIntegrationTest {
                 new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-pg", observed));
         AlertGenerationService evaluator = new AlertGenerationService(tenants, entities, policyRepo, alertRepo,
                 alertEventRepo, evidenceRepo, blockedTelemetry, collectors, new MembershipRepository(pg.namedJdbc()),
-                maintenanceRepo, muteRepo, suppressionRepo, topologyRepo);
+                maintenanceRepo, muteRepo, suppressionRepo, topologyRepo,
+                txManager);
         ExecutorService pool = Executors.newSingleThreadExecutor();
         try {
             Future<DomainException> stale = pool.submit(() -> assertThrows(DomainException.class,
