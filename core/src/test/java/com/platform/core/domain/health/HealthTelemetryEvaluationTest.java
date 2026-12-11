@@ -286,6 +286,18 @@ class HealthTelemetryEvaluationTest {
         HealthGridPage unknownEvalGrid = guardedService.grid(TENANT, null, null, null, null, null, null, 50, null);
         assertEquals("UNKNOWN", unknownEvalGrid.items().get(0).semanticState());
 
+        // A resolved v1 alert is historical evidence, never a shortcut around UNKNOWN v2 coverage.
+        AlertCurrent resolved = new AlertCurrent(UUID.randomUUID(), TENANT, "resolved-v1", ENTITY_UP,
+                UUID.randomUUID(), 1, "UP", "CLEAR", "HIGH", "RESOLVED", null, null, null,
+                List.of(), 1, NOW.minusSeconds(60), NOW.minusSeconds(10), "v1-clear", null,
+                2L, NOW.minusSeconds(60), NOW.minusSeconds(10));
+        when(alerts.listFiltered(eq(TENANT), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), anyInt(), anyLong()))
+                .thenReturn(List.of(resolved));
+        assertEquals("UNKNOWN", guardedService.summary(TENANT, null, null, null, null, null).semanticState());
+        HealthGridPage resolvedHistoryGrid = guardedService.grid(TENANT, null, null, null, null, null, null, 50, null);
+        assertEquals("UNKNOWN", resolvedHistoryGrid.items().get(0).semanticState());
+        assertEquals(0, resolvedHistoryGrid.items().get(0).openAlerts());
+
         // Case 3b (OI-CUM-01): one valid FALSE policy plus missing second active policy (UNKNOWN, null lastObservedAt) -> UNKNOWN (never UP)
         EvalStateSnapshot clearFirst = new EvalStateSnapshot(
                 0, 2, null, null, TriState.FALSE, NOW.minusSeconds(2), null, 18.0, 0, null, false);

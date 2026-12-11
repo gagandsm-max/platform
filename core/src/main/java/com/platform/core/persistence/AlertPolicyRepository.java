@@ -190,6 +190,29 @@ public class AlertPolicyRepository {
                         .addValue("activatedBy", activatedBy));
     }
 
+    /** Serialize activation and evaluation using the existing policy authority row. */
+    public void lockPolicy(UUID tenantId, UUID policyId) {
+        jdbc.queryForList("""
+                SELECT policy_id FROM platform.alert_policy
+                 WHERE tenant_id = :tenantId AND policy_id = :policyId FOR UPDATE
+                """, Map.of("tenantId", tenantId, "policyId", policyId), UUID.class);
+    }
+
+    /** Temporal counters and clear evidence cannot be inherited by another activated version. */
+    public void invalidateEvalStates(UUID tenantId, UUID policyId, Instant activatedAt) {
+        jdbc.update("""
+                UPDATE platform.alert_policy_eval_state
+                   SET consecutive_true_count = 0, consecutive_clear_count = 0,
+                       condition_started_at = NULL, last_unknown_at = :activatedAt,
+                       last_eval_result = 'UNKNOWN', last_observed_at = NULL,
+                       last_counter_value = NULL, last_numeric_value = NULL,
+                       flap_transitions = 0, flap_window_started_at = NULL, flapping = FALSE,
+                       updated_at = :activatedAt
+                 WHERE tenant_id = :tenantId AND policy_id = :policyId
+                """, new MapSqlParameterSource().addValue("tenantId", tenantId)
+                        .addValue("policyId", policyId).addValue("activatedAt", JdbcTime.ts(activatedAt)));
+    }
+
     public Optional<AlertPolicy> findPolicy(UUID tenantId, UUID policyId) {
         return jdbc.query(
                 "SELECT * FROM platform.alert_policy WHERE tenant_id = :tenantId AND policy_id = :policyId",

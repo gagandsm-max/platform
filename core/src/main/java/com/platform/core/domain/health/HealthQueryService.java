@@ -338,7 +338,7 @@ public class HealthQueryService {
         // 1. Collector health is evaluated BEFORE operational failure.
         Map<UUID, CollectorHealthAssessment> collectorMap = collectorHealthPort.assessEntities(tenantId, entityIds, windowEnd);
 
-        // 2. Load active non-CLOSED alerts from alert_current.
+        // 2. Resolved/closed alerts are history; their former UP result cannot override current policy evidence.
         boolean alertStoreAvailable = true;
         Map<UUID, List<AlertCurrent>> alertsByEntity = new HashMap<>();
         try {
@@ -347,7 +347,8 @@ public class HealthQueryService {
                         tenantId, null, null, null, null, null, null, null,
                         PageResult.MAX_LIMIT, (long) p * PageResult.MAX_LIMIT);
                 for (AlertCurrent alert : tenantAlerts) {
-                    if (!"CLOSED".equalsIgnoreCase(alert.lifecycleState())) {
+                    if (!"CLOSED".equalsIgnoreCase(alert.lifecycleState())
+                            && !"RESOLVED".equalsIgnoreCase(alert.lifecycleState())) {
                         alertsByEntity.computeIfAbsent(alert.entityId(), k -> new ArrayList<>()).add(alert);
                     }
                 }

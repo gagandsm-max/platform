@@ -1,8 +1,13 @@
 package com.platform.core.domain.incident;
 
 import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.json.JsonMapper;
+import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.fasterxml.jackson.module.paramnames.ParameterNamesModule;
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.alert.AlertCurrent;
 import com.platform.core.domain.alert.AlertLifecycleEvent;
@@ -65,10 +70,15 @@ public class IncidentFlightRecorderService {
     public static final String EVENT_PINNED = "FLIGHT_RECORDER_PINNED";
     private static final Duration DEFAULT_PRE_WINDOW = Duration.ofMinutes(15);
     private static final Duration DEFAULT_POST_WINDOW = Duration.ofMinutes(15);
-    private static final ObjectMapper CANONICAL_MAPPER = new ObjectMapper()
-            .findAndRegisterModules()
+    // Register explicit Java modules only so Kafka's transitive DefaultScalaModule never intercepts Java Lists/Maps.
+    private static final ObjectMapper CANONICAL_MAPPER = JsonMapper.builder()
+            .addModule(new JavaTimeModule())
+            .addModule(new Jdk8Module())
+            .addModule(new ParameterNamesModule())
+            .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, true)
             .configure(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS, true)
-            .configure(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS, false);
+            .configure(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS, false)
+            .build();
 
     private final TenantService tenants;
     private final IncidentRepository incidentRepo;
@@ -456,6 +466,39 @@ public class IncidentFlightRecorderService {
                 } catch (RuntimeException ex) {
                     throw new DomainException("DATA_INTEGRITY_ERROR",
                             "Pinned flight recorder snapshot could not be deserialized");
+                }
+                if (restored.evidenceWindowId() == null
+                        || !evidenceWindowId.equals(restored.evidenceWindowId())
+                        || restored.tenantId() == null
+                        || !tenantId.equals(restored.tenantId())
+                        || restored.incidentId() == null
+                        || !incidentId.equals(restored.incidentId())
+                        || restored.windowStart() == null
+                        || restored.windowEnd() == null
+                        || restored.windowEnd().isBefore(restored.windowStart())
+                        || restored.capturedAt() == null
+                        || restored.triggerType() == null
+                        || !Set.of("COMPLETE", "PARTIAL").contains(restored.state() == null ? "" : restored.state())
+                        || (snapshotMap.containsKey("completenessScore")
+                            && (restored.completenessScore() == null
+                                || restored.completenessScore() < 0
+                                || restored.completenessScore() > 100))
+                        || restored.incident() == null
+                        || !tenantId.equals(restored.incident().tenantId())
+                        || !incidentId.equals(restored.incident().incidentId())
+                        || restored.missingSources() == null
+                        || restored.incidentEvents() == null
+                        || restored.linkedAlerts() == null
+                        || restored.alertLifecycleEvents() == null
+                        || restored.freshTopologyEdges() == null
+                        || restored.staleOrInactiveTopologyEdges() == null
+                        || restored.collectorHealthByEntity() == null
+                        || restored.impactedServices() == null
+                        || restored.rcaFeedback() == null
+                        || restored.changeFacts() == null
+                        || restored.timeline() == null) {
+                    throw new DomainException("DATA_INTEGRITY_ERROR",
+                            "Pinned flight recorder snapshot is missing mandatory evidence fields");
                 }
                 return new IncidentFlightRecorderBundle.PinnedManifest(
                         restored.evidenceWindowId(),

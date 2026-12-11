@@ -221,6 +221,7 @@ public class AlertPolicyService {
         if (!VALID_STATES.contains(target)) {
             throw new DomainException("VALIDATION_FAILED", "Unsupported target lifecycle state");
         }
+        policies.lockPolicy(tenantId, policyId);
         AlertPolicy policy = policies.findPolicy(tenantId, policyId)
                 .orElseThrow(() -> new DomainException("POLICY_NOT_FOUND", "Alert policy not found"));
         if (policy.version() != expectedVersion) {
@@ -295,6 +296,11 @@ public class AlertPolicyService {
                 tenantId, policyId, nextPolicyState, nextCurrentVersionNo, expectedVersion, now);
         if (updated == 0) {
             throw new DomainException("STALE_VERSION", "Policy updated concurrently");
+        }
+        if ("ACTIVE".equals(target)) {
+            // Same transaction/authority lock as evaluation; timestamp comparisons alone do not
+            // prove which policy version produced a persisted FALSE result.
+            policies.invalidateEvalStates(tenantId, policyId, now);
         }
         return policies.findPolicy(tenantId, policyId).orElseThrow();
     }

@@ -25,7 +25,7 @@ public record IncidentFlightRecorderBundle(
         Instant windowStart,
         Instant windowEnd,
         String state,
-        int completenessScore,
+        Integer completenessScore,
         List<String> missingSources,
         Incident incident,
         List<IncidentEvent> incidentEvents,
@@ -44,6 +44,9 @@ public record IncidentFlightRecorderBundle(
 ) {
     @JsonCreator(mode = JsonCreator.Mode.PROPERTIES)
     public IncidentFlightRecorderBundle {
+        // Only coalesce telemetrySnapshotsByEntity added after original 23-arg bundles;
+        // do not silently normalize genuinely missing mandatory evidence fields.
+        telemetrySnapshotsByEntity = telemetrySnapshotsByEntity == null ? Map.of() : Map.copyOf(telemetrySnapshotsByEntity);
     }
     public IncidentFlightRecorderBundle(
             UUID evidenceWindowId,
@@ -99,7 +102,7 @@ public record IncidentFlightRecorderBundle(
             UUID eventId,
             String manifestHash,
             String state,
-            int completenessScore,
+            Integer completenessScore,
             List<String> missingSources,
             IncidentFlightRecorderBundle bundle
     ) {

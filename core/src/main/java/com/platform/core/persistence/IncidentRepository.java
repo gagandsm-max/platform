@@ -334,17 +334,72 @@ public class IncidentRepository {
             return Map.of();
         }
         try {
-            return mapper.readValue(json, new TypeReference<>() {});
+            com.fasterxml.jackson.databind.JsonNode root = mapper.readTree(json);
+            if (root == null || root.isNull()) {
+                return Map.of();
+            }
+            if (!root.isObject()) {
+                throw new IllegalStateException("Expected JSON object in IncidentRepository column");
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> parsed = (Map<String, Object>) jsonNodeToJava(root);
+            return parsed;
+        } catch (RuntimeException ex) {
+            throw ex;
         } catch (Exception e) {
-            return Map.of();
+            throw new IllegalStateException("Corrupted JSON payload in IncidentRepository", e);
         }
+    }
+
+    private static Object jsonNodeToJava(com.fasterxml.jackson.databind.JsonNode node) {
+        if (node == null || node.isNull() || node.isMissingNode()) {
+            return null;
+        }
+        if (node.isObject()) {
+            java.util.LinkedHashMap<String, Object> map = new java.util.LinkedHashMap<>();
+            var fields = node.fields();
+            while (fields.hasNext()) {
+                var entry = fields.next();
+                map.put(entry.getKey(), jsonNodeToJava(entry.getValue()));
+            }
+            return map;
+        }
+        if (node.isArray()) {
+            java.util.ArrayList<Object> list = new java.util.ArrayList<>(node.size());
+            for (var item : node) {
+                list.add(jsonNodeToJava(item));
+            }
+            return list;
+        }
+        if (node.isTextual()) {
+            return node.textValue();
+        }
+        if (node.isBoolean()) {
+            return node.booleanValue();
+        }
+        if (node.isIntegralNumber()) {
+            if (node.canConvertToInt()) {
+                return node.intValue();
+            }
+            if (node.canConvertToLong()) {
+                return node.longValue();
+            }
+            return node.bigIntegerValue();
+        }
+        if (node.isFloatingPointNumber()) {
+            return node.doubleValue();
+        }
+        if (node.isNumber()) {
+            return node.numberValue();
+        }
+        return node.asText();
     }
 
     private String writeJson(Object obj) {
         try {
             return mapper.writeValueAsString(obj == null ? Map.of() : obj);
         } catch (Exception e) {
-            return "{}";
+            throw new IllegalStateException("Failed to serialize IncidentRepository JSON payload", e);
         }
     }
 }

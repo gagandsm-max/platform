@@ -720,4 +720,196 @@ class OperationalIntelligenceEndToEndIntegrationTest {
                 tenantCum, java.util.Set.of(member.entityId())).get(0).get("restorationVerified"));
     }
 
+    @Test
+    void flightRecorderJsonbRoundTripStrictHistoricalCompatibilityAndTamperRejection() throws Exception {
+        UUID tenant = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO platform.tenant (tenant_id, name, mode, status, timezone, created_at, updated_at)
+                VALUES (?, 'ifr-strict-jsonb', 'SINGLE', 'ACTIVE', 'UTC', NOW(), NOW())
+                """, tenant);
+        UUID incidentId = UUID.randomUUID();
+        Instant now = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        incidentRepo.insert(new Incident(incidentId, tenant, "ifr-strict-" + incidentId, "Strict IFR",
+                "OPEN", "P1", null, Map.of("counter", new java.math.BigInteger("18446744073709551615")),
+                "PENDING", "NONE", now, null, null, null, 1L, now, now));
+        var pinned = reqNewTx.execute(tx -> flightRecorder.pinIncidentWindow(tenant, incidentId, "MANUAL", "alice"));
+        var loaded = flightRecorder.getPinnedWindow(tenant, incidentId, pinned.evidenceWindowId());
+        assertEquals(pinned.manifestHash(), loaded.manifestHash());
+        assertEquals(new java.math.BigInteger("18446744073709551615"), loaded.bundle().incident().rootScope().get("counter"));
+        assertEquals(pinned.bundle().windowStart(), loaded.bundle().windowStart());
+        assertEquals(pinned.bundle().windowEnd(), loaded.bundle().windowEnd());
+
+        // Independent Java-only JSON parser: production repository still uses application module discovery.
+        ObjectMapper json = new ObjectMapper()
+                .enable(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
+        String originalDetail = jdbc.queryForObject("SELECT detail::text FROM platform.incident_event WHERE event_id = ?",
+                String.class, pinned.eventId());
+        com.fasterxml.jackson.databind.node.ObjectNode original = (com.fasterxml.jackson.databind.node.ObjectNode)
+                json.readTree(originalDetail).get("snapshot");
+        assertEquals(pinned.manifestHash(), snapshotDigest(json, original));
+
+        // Exact original 23-component snapshot shape; only telemetry was added later.
+        var historical = original.deepCopy();
+        historical.remove("telemetrySnapshotsByEntity");
+        writePinnedSnapshot(json, pinned.eventId(), historical);
+        String historicalDigest = snapshotDigest(json, historical);
+        var old = flightRecorder.getPinnedWindow(tenant, incidentId, pinned.evidenceWindowId());
+        assertTrue(old.bundle().telemetrySnapshotsByEntity().isEmpty());
+        assertEquals(historicalDigest, old.manifestHash());
+        assertEquals(historical.toString(), json.readTree(jdbc.queryForObject(
+                "SELECT detail::text FROM platform.incident_event WHERE event_id = ?", String.class, pinned.eventId()))
+                .get("snapshot").toString());
+        historical.remove(List.of("requestedBy", "completenessScore", "latestRcaRevision"));
+        writePinnedSnapshot(json, pinned.eventId(), historical);
+        var optionalOmitted = flightRecorder.getPinnedWindow(tenant, incidentId, pinned.evidenceWindowId());
+        assertEquals(snapshotDigest(json, historical), optionalOmitted.manifestHash());
+        assertNull(optionalOmitted.bundle().completenessScore(),
+                "Historical omission of completenessScore must remain absent, not default to 0");
+        assertNull(optionalOmitted.completenessScore());
+
+        List<java.util.function.Consumer<com.fasterxml.jackson.databind.node.ObjectNode>> corruptions = List.of(
+                n -> n.put("unknownSchemaField", true),
+                n -> ((com.fasterxml.jackson.databind.node.ObjectNode) n.get("incident")).put("unknownNestedField", true),
+                n -> n.remove("windowStart"),
+                n -> n.put("windowEnd", now.minusSeconds(3600).toString()),
+                n -> n.remove("capturedAt"),
+                n -> n.remove("incidentEvents"),
+                n -> n.put("completenessScore", 101),
+                n -> n.put("tenantId", UUID.randomUUID().toString()),
+                n -> n.put("incidentId", UUID.randomUUID().toString()),
+                n -> n.put("evidenceWindowId", UUID.randomUUID().toString()),
+                n -> ((com.fasterxml.jackson.databind.node.ObjectNode) n.get("incident")).put("tenantId", UUID.randomUUID().toString()),
+                n -> ((com.fasterxml.jackson.databind.node.ObjectNode) n.get("incident")).put("incidentId", UUID.randomUUID().toString()));
+        for (int i = 0; i < corruptions.size(); i++) {
+            var malformed = original.deepCopy();
+            corruptions.get(i).accept(malformed);
+            writePinnedSnapshot(json, pinned.eventId(), malformed); // Deliberately hash-valid malformed payload.
+            DomainException ex = assertThrows(DomainException.class,
+                    () -> flightRecorder.getPinnedWindow(tenant, incidentId, pinned.evidenceWindowId()), "corruption " + i);
+            assertEquals("DATA_INTEGRITY_ERROR", ex.getCode(), "corruption " + i);
+        }
+        writePinnedSnapshot(json, pinned.eventId(), original);
+        jdbc.update("UPDATE platform.incident_event SET detail = jsonb_set(detail, '{manifestHash}', '\"bad\"'::jsonb) WHERE event_id = ?",
+                pinned.eventId());
+        assertEquals("DATA_INTEGRITY_ERROR", assertThrows(DomainException.class,
+                () -> flightRecorder.getPinnedWindow(tenant, incidentId, pinned.evidenceWindowId())).getCode());
+        for (String key : List.of("snapshot", "manifestHash")) {
+            jdbc.update("UPDATE platform.incident_event SET detail = CAST(? AS jsonb) - ? WHERE event_id = ?",
+                    originalDetail, key, pinned.eventId());
+            assertEquals("DATA_INTEGRITY_ERROR", assertThrows(DomainException.class,
+                    () -> flightRecorder.getPinnedWindow(tenant, incidentId, pinned.evidenceWindowId())).getCode());
+        }
+        jdbc.update("UPDATE platform.incident_event SET detail = CAST(? AS jsonb) WHERE event_id = ?", originalDetail, pinned.eventId());
+        assertEquals(pinned.manifestHash(), flightRecorder.getPinnedWindow(tenant, incidentId, pinned.evidenceWindowId()).manifestHash());
+        UUID otherTenant = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO platform.tenant (tenant_id, name, mode, status, timezone, created_at, updated_at)
+                VALUES (?, 'ifr-other', 'SINGLE', 'ACTIVE', 'UTC', NOW(), NOW())
+                """, otherTenant);
+        assertEquals("INCIDENT_NOT_FOUND", assertThrows(DomainException.class,
+                () -> flightRecorder.getPinnedWindow(otherTenant, incidentId, pinned.evidenceWindowId())).getCode());
+        assertEquals("INCIDENT_NOT_FOUND", assertThrows(DomainException.class,
+                () -> flightRecorder.getPinnedWindow(tenant, UUID.randomUUID(), pinned.evidenceWindowId())).getCode());
+    }
+
+    @Test
+    void concurrentActivationRejectsOldVersionEvaluationAfterTelemetryAcquisition() throws Exception {
+        UUID tenant = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO platform.tenant (tenant_id, name, mode, status, timezone, created_at, updated_at)
+                VALUES (?, 'activation-fence', 'SINGLE', 'ACTIVE', 'UTC', NOW(), NOW())
+                """, tenant);
+        Entity entity = reqNewTx.execute(tx -> entities.create(tenant, "server", "activation-fence", null, null,
+                LifecycleState.ACTIVE, null, null, null, null, null, "pg-test", List.of()));
+        AlertPolicyDefinitionV1 v1 = new AlertPolicyDefinitionV1("1.0",
+                new SubjectSelectorV1("ENTITY", entity.entityId(), "cpu.utilization", null, false), "CPU",
+                ThresholdExprV1.staticExpr("cpu", "cpu.utilization", ComparisonV1.simple("GT", 90.0, "%"),
+                        ComparisonV1.simple("LE", 75.0, "%")), null,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
+                new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300), "cpu-v1", Map.of());
+        UUID policyId = reqNewTx.execute(tx -> policyService.create(tenant, "activation-fence", "CPU", Map.of(), v1, "alice"))
+                .policy().policyId();
+        reqNewTx.executeWithoutResult(tx -> policyService.advanceLifecycle(tenant, policyId, 1, "BACKTEST", "bt-1", 1L, "alice"));
+        reqNewTx.executeWithoutResult(tx -> policyService.advanceLifecycle(tenant, policyId, 1, "SHADOW", "sh-1", 2L, "alice"));
+        reqNewTx.executeWithoutResult(tx -> policyService.advanceLifecycle(tenant, policyId, 1, "ACTIVE", null, 3L, "alice"));
+        AlertPolicyDefinitionV1 v2 = new AlertPolicyDefinitionV1("1.0", v1.subjectSelector(), "CPU",
+                ThresholdExprV1.staticExpr("cpu-v2", "cpu.utilization", ComparisonV1.simple("GT", 10.0, "%"),
+                        ComparisonV1.simple("LE", 5.0, "%")), null, v1.severityMapping(), v1.evaluationCadence(),
+                "cpu-v2", Map.of());
+        long beforeCreate = policyRepo.findPolicy(tenant, policyId).orElseThrow().version();
+        reqNewTx.execute(tx -> policyService.createVersion(tenant, policyId, beforeCreate, v2));
+        long beforeBacktest = policyRepo.findPolicy(tenant, policyId).orElseThrow().version();
+        reqNewTx.executeWithoutResult(tx -> policyService.advanceLifecycle(tenant, policyId, 2, "BACKTEST", "bt-2", beforeBacktest, "alice"));
+        reqNewTx.executeWithoutResult(tx -> policyService.advanceLifecycle(tenant, policyId, 2, "SHADOW", "sh-2", beforeBacktest + 1, "alice"));
+        Instant observed = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+        var samples = Map.of(entity.entityId(), Map.of("cpu.utilization",
+                new com.platform.core.domain.alert.MetricSample("cpu.utilization", 20.0, null, 1, observed, "%")));
+        reqNewTx.execute(tx -> alertGeneration.evaluatePolicy(tenant, policyId, Instant.now(), samples, null, null, "v1-clear"));
+        assertEquals(com.platform.core.domain.alert.TriState.FALSE,
+                policyRepo.loadEvalState(tenant, policyId, entity.entityId()).lastEvalResult());
+
+        CountDownLatch fetched = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        TelemetryHealthEvidencePort blockedTelemetry = (t, ids, from, to) -> {
+            fetched.countDown();
+            try {
+                if (!release.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("fixture release timeout");
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(ex);
+            }
+            return new TelemetryEvidenceBatch(true, Map.of(entity.entityId(), new EntityTelemetrySnapshot(
+                    entity.entityId(), 1, observed, 1, "sensor-pg", "SNMP",
+                    Map.of("cpu.utilization", 20.0), Map.of("cpu.utilization", 1), Map.of())));
+        };
+        CollectorHealthPort collectors = (t, ids, asOf) -> Map.of(entity.entityId(),
+                new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-pg", observed));
+        AlertGenerationService evaluator = new AlertGenerationService(tenants, entities, policyRepo, alertRepo,
+                alertEventRepo, evidenceRepo, blockedTelemetry, collectors, new MembershipRepository(pg.namedJdbc()),
+                maintenanceRepo, muteRepo, suppressionRepo, topologyRepo);
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<DomainException> stale = pool.submit(() -> assertThrows(DomainException.class,
+                    () -> reqNewTx.execute(tx -> evaluator.evaluatePolicy(tenant, policyId, Instant.now(), null, null, null, "old-v1"))));
+            assertTrue(fetched.await(10, TimeUnit.SECONDS));
+            // Activation must finish while telemetry I/O is blocked: no policy lock across remote reads.
+            long expected = policyRepo.findPolicy(tenant, policyId).orElseThrow().version();
+            reqNewTx.executeWithoutResult(tx -> policyService.advanceLifecycle(tenant, policyId, 2, "ACTIVE", null, expected, "alice"));
+            assertEquals(com.platform.core.domain.alert.TriState.UNKNOWN,
+                    policyRepo.loadEvalState(tenant, policyId, entity.entityId()).lastEvalResult());
+            assertNull(policyRepo.loadEvalState(tenant, policyId, entity.entityId()).lastObservedAt());
+            release.countDown();
+            assertEquals("STALE_VERSION", stale.get(15, TimeUnit.SECONDS).getCode());
+            assertEquals(com.platform.core.domain.alert.TriState.UNKNOWN,
+                    policyRepo.loadEvalState(tenant, policyId, entity.entityId()).lastEvalResult());
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM platform.alert_current WHERE tenant_id = ?",
+                    Integer.class, tenant));
+            reqNewTx.execute(tx -> alertGeneration.evaluatePolicy(tenant, policyId, Instant.now(), samples, null, null, "v2-eval"));
+            assertEquals(com.platform.core.domain.alert.TriState.TRUE,
+                    policyRepo.loadEvalState(tenant, policyId, entity.entityId()).lastEvalResult());
+            assertEquals(2, alertRepo.listFiltered(tenant, null, null, null, entity.entityId(), null, null, null, 10, 0L)
+                    .get(0).policyVersionNo());
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(15, TimeUnit.SECONDS));
+        }
+    }
+
+    private static String snapshotDigest(ObjectMapper json, com.fasterxml.jackson.databind.JsonNode snapshot) throws Exception {
+        Object javaValue = json.readValue(snapshot.toString(), Object.class);
+        return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                .digest(json.writeValueAsBytes(javaValue)));
+    }
+
+    private static void writePinnedSnapshot(ObjectMapper json, UUID eventId,
+                                            com.fasterxml.jackson.databind.JsonNode snapshot) throws Exception {
+        jdbc.update("""
+                UPDATE platform.incident_event
+                   SET detail = jsonb_set(jsonb_set(detail, '{snapshot}', CAST(? AS jsonb)),
+                                          '{manifestHash}', to_jsonb(CAST(? AS text)))
+                 WHERE event_id = ?
+                """, snapshot.toString(), snapshotDigest(json, snapshot), eventId);
+    }
+
 }

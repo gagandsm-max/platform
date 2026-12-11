@@ -139,8 +139,8 @@ public class AlertGenerationService {
 
     /**
      * Evaluates all ACTIVE policies in a tenant against real ClickHouse/Collector evidence.
+     * Prefetch runs outside the policy-lock transaction (see {@link #evaluateTenantPolicies(UUID, Instant, String, int, boolean)}).
      */
-    @Transactional("transactionManager")
     public TenantEvaluationSummary evaluateTenantPolicies(
             UUID tenantId,
             Instant evaluatedAtOverride,
@@ -268,8 +268,11 @@ public class AlertGenerationService {
      * Bounded evaluation of ACTIVE policies for a tenant.
      * When {@code respectCadence} is true, policies whose latest evaluation timestamp is newer than
      * their configured {@link EvaluationCadenceV1#intervalSeconds()} are skipped cleanly.
+     * <p>
+     * Multi-policy cycles prefetch all due telemetry before any policy {@code FOR UPDATE} lock so
+     * outbound evidence I/O never runs while earlier policy locks remain held in the same transaction.
+     * Single-policy {@link #evaluatePolicy} still fetches then locks within its own transaction.
      */
-    @Transactional("transactionManager")
     public TenantEvaluationSummary evaluateTenantPolicies(
             UUID tenantId,
             Instant evaluatedAtOverride,
@@ -277,26 +280,11 @@ public class AlertGenerationService {
             int maxPoliciesPerCycle,
             boolean respectCadence
     ) {
-        tenants.requireExists(tenantId);
-        Instant now = evaluatedAtOverride == null ? Instant.now(clock) : evaluatedAtOverride;
-        int limit = Math.max(1, Math.min(maxPoliciesPerCycle, PageResult.MAX_LIMIT));
-        List<AlertPolicy> activePolicies = policies.listPolicies(tenantId, "ACTIVE", limit, 0);
-        int created = 0;
-        int updated = 0;
-        int resolved = 0;
-        List<PolicyEvaluationSummary> summaries = new ArrayList<>();
-        for (AlertPolicy policy : activePolicies) {
-            if (respectCadence && !isPolicyDue(tenantId, policy, now)) {
-                continue;
-            }
-            PolicyEvaluationSummary summary = evaluatePolicy(
-                    tenantId, policy.policyId(), now, null, null, null, actorId);
-            summaries.add(summary);
-            created += summary.alertsCreated();
-            updated += summary.alertsUpdated();
-            resolved += summary.alertsResolved();
-        }
-        return new TenantEvaluationSummary(tenantId, summaries.size(), created, updated, resolved, summaries);
+        PrefetchedTenantTelemetry prefetched = prefetchTenantTelemetry(
+                tenantId, evaluatedAtOverride, maxPoliciesPerCycle, respectCadence);
+        return evaluateTenantPoliciesWithPrefetched(
+                tenantId, evaluatedAtOverride, actorId, maxPoliciesPerCycle, respectCadence, prefetched)
+                .summary();
     }
 
     private boolean isPolicyDue(UUID tenantId, AlertPolicy policy, Instant now) {
@@ -381,6 +369,17 @@ public class AlertGenerationService {
         }
         if (!storeAvailable) {
             throw new DomainException("ALERT_STORE_UNAVAILABLE", "Telemetry store unavailable for policy evaluation");
+        }
+
+        // Remote evidence acquisition above must finish before taking the policy authority lock.
+        // A concurrent activation either waits for this evaluation or invalidates its source version.
+        policies.lockPolicy(tenantId, policyId);
+        AlertPolicy lockedPolicy = policies.findPolicy(tenantId, policyId)
+                .orElseThrow(() -> new DomainException("POLICY_NOT_FOUND", "Alert policy not found"));
+        if (lockedPolicy.version() != policy.version()
+                || !"ACTIVE".equals(lockedPolicy.lifecycleState())
+                || !java.util.Objects.equals(lockedPolicy.currentVersionNo(), policy.currentVersionNo())) {
+            throw new DomainException("STALE_VERSION", "Policy changed during evidence acquisition");
         }
 
         int fired = 0;
