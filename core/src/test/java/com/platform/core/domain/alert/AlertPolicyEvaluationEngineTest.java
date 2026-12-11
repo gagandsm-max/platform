@@ -412,6 +412,62 @@ class AlertPolicyEvaluationEngineTest {
         }
     }
 
+    // POC / NOT_CERTIFIED; Platform_02 section 20 and Platform_22 sections 4, 5, 6.1.1.
+    @Test
+    void AVL_T1_labelCannotSupplyQualifiedCorroboration() {
+        ThresholdExprV1 leaf = ThresholdExprV1.staticExpr("poc-t1-leaf", "cpu.utilization",
+                ComparisonV1.simple("GT", 80.0, "%"), null);
+        ThresholdExprV1 streak = ThresholdExprV1.consecutive("poc-t1-streak", leaf, 3, "RESET");
+        SeverityMappingV1 severity = new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE");
+        EvalStateSnapshot state = EvalStateSnapshot.initial();
+        EvaluationDecision result = null;
+        for (int i = 0; i < 3; i++) {
+            EvaluationContext context = ctxWithSample("cpu.utilization", 95.0, T0.plusSeconds(30L * i), state);
+            result = ThresholdEvaluator.evaluatePolicy(streak, severity, "DEVICE_DOWN_CORROBORATED", context);
+            state = result.nextState();
+        }
+        // Three actual observations of a single metric are not independent qualified failure evidence.
+        assertFalse("DOWN".equals(result.semanticState()), "AVL-T1: policy label alone cannot authorize DOWN");
+    }
+
+    // Platform_02 section 20; Platform_22 sections 4, 5, 6.1.1: expression shape is not corroboration.
+    @Test
+    void AVL_T2_compositeTrueWithoutQualifiedIndependentEvidenceCannotAssertDown() {
+        ThresholdExprV1 first = ThresholdExprV1.staticExpr("poc-t2-first", "cpu.utilization",
+                ComparisonV1.simple("GT", 80.0, "%"), null);
+        ThresholdExprV1 missing = ThresholdExprV1.staticExpr("poc-t2-missing", "mem.utilization",
+                ComparisonV1.simple("GT", 80.0, "%"), null);
+        ThresholdExprV1 root = ThresholdExprV1.composite("poc-t2-or", "OR", List.of(first, missing));
+        EvaluationContext context = ctxWithSample("cpu.utilization", 95.0, T0, EvalStateSnapshot.initial());
+        assertEquals(TriState.TRUE, ThresholdEvaluator.evaluateNode(root, context).outcome(),
+                "Positive control: one raw metric condition really evaluates TRUE");
+        EvaluationDecision result = ThresholdEvaluator.evaluatePolicy(root,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"), "DEVICE_DOWN", context);
+        assertFalse("DOWN".equals(result.semanticState()), "AVL-T2: OR with a missing second source cannot authorize DOWN");
+    }
+
+    // Platform_02 section 20 plus POC P-04: at least three distinct qualified failed cycles; no silent DOWN.
+    @Test
+    void AVL_T3_twoDistinctCyclesAndRepeatedObservationCannotAssertDown() {
+        ThresholdExprV1 leaf = ThresholdExprV1.staticExpr("poc-t3-leaf", "cpu.utilization",
+                ComparisonV1.simple("GT", 80.0, "%"), null);
+        ThresholdExprV1 streak = ThresholdExprV1.consecutive("poc-t3-streak", leaf, 3, "RESET");
+        SeverityMappingV1 severity = new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE");
+        for (String label : List.of("DEVICE_DOWN", "DEVICE_DOWN_CORROBORATED")) {
+            EvaluationDecision first = ThresholdEvaluator.evaluatePolicy(streak, severity, label,
+                    ctxWithSample("cpu.utilization", 95.0, T0, EvalStateSnapshot.initial()));
+            assertFalse("DOWN".equals(first.semanticState()), "one failed cycle: " + label);
+            EvaluationContext secondInput = ctxWithSample("cpu.utilization", 96.0,
+                    T0.plusSeconds(30), first.nextState());
+            EvaluationDecision second = ThresholdEvaluator.evaluatePolicy(streak, severity, label, secondInput);
+            assertFalse("DOWN".equals(second.semanticState()), "two failed cycles: " + label);
+            EvaluationContext replay = new EvaluationContext(TENANT, ENTITY, T0.plusSeconds(60),
+                    secondInput.samples(), secondInput.collectorHealth(), null, second.nextState());
+            EvaluationDecision repeated = ThresholdEvaluator.evaluatePolicy(streak, severity, label, replay);
+            assertFalse("DOWN".equals(repeated.semanticState()), "AVL-T3: reevaluation of the second observation is not a third failed cycle: " + label);
+        }
+    }
+
     private static ThresholdExprV1 baselineObservationFixture() throws Exception {
         return new com.fasterxml.jackson.databind.ObjectMapper().readValue("""
                 {"expr_id":"baseline","kind":"BASELINE","input_ref":"cpu.utilization",

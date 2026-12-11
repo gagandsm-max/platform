@@ -322,6 +322,115 @@ class HealthTelemetryEvaluationTest {
         assertEquals("UP", upGrid.items().get(0).semanticState());
     }
 
+    // POC / NOT_CERTIFIED; Platform_02 section 20 and Platform_22 sections 4, 5, 6.1.1.
+    @Test
+    void AVL_T4_openDownDoesNotOverrideStaleOrUnknownCurrentEvidence() {
+        Entity target = entity(ENTITY_UP, "poc-router", "network_device");
+        AlertCurrent historicalDown = new AlertCurrent(
+                UUID.fromString("018f0e0a-0000-7000-8000-00000000a410"), TENANT,
+                "policy:" + POLICY_ID + "|entity:" + ENTITY_UP, ENTITY_UP, POLICY_ID, 1,
+                "DOWN", "CRITICAL", "HIGH", "ACKNOWLEDGED", null, null, null, List.of(), 1,
+                NOW.minusSeconds(1200), NOW.minusSeconds(900), "poc-old-evidence", null, 1L,
+                NOW.minusSeconds(1200), NOW.minusSeconds(900));
+        when(entities.list(eq(TENANT), anyInt(), anyInt()))
+                .thenReturn(new PageResult<>(List.of(target), 1, 50, 1L, false));
+        when(alerts.listFiltered(eq(TENANT), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), anyInt(), anyLong()))
+                .thenReturn(List.of(historicalDown));
+        when(collectorHealthPort.assessEntities(eq(TENANT), eq(List.of(ENTITY_UP)), eq(NOW)))
+                .thenReturn(Map.of(ENTITY_UP, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", NOW.minusSeconds(5))));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), eq(List.of(ENTITY_UP)), any(), eq(NOW)))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(ENTITY_UP,
+                        new EntityTelemetrySnapshot(ENTITY_UP, 1, NOW.minusSeconds(900), 1, "sensor-1", "SNMP",
+                                Map.of("cpu.utilization", 95.0), Map.of("cpu.utilization", 1)))),
+                        new TelemetryEvidenceBatch(true, Map.of(ENTITY_UP,
+                                new EntityTelemetrySnapshot(ENTITY_UP, 1, NOW.minusSeconds(5), 0, "sensor-1", "SNMP",
+                                        Map.of(), Map.of(), Map.of()))));
+        HealthGridPage stale = service.grid(TENANT, null, null, null, null, null, null, 50, null);
+        HealthGridPage unknown = service.grid(TENANT, null, null, null, null, null, null, 50, null);
+        assertEquals(1, stale.items().size());
+        assertEquals(1, unknown.items().size());
+        assertEquals("STALE", stale.items().get(0).freshness(), "positive control for stale observation");
+        assertEquals(1, stale.items().get(0).openAlerts(), "historical alert must remain visible");
+        assertEquals(1, unknown.items().get(0).openAlerts(), "historical alert must remain visible");
+        org.junit.jupiter.api.Assertions.assertAll("AVL-T4 current state is not historical DOWN",
+                () -> assertTrue(List.of("UNKNOWN", "STALE", "MONITORING_DEGRADED").contains(stale.items().get(0).semanticState()),
+                        "stale current evidence: " + stale.items().get(0).semanticState()),
+                () -> assertTrue(List.of("UNKNOWN", "STALE", "MONITORING_DEGRADED").contains(unknown.items().get(0).semanticState()),
+                        "unknown current evidence: " + unknown.items().get(0).semanticState()));
+    }
+
+    // Platform_02 section 20 and Platform_22 sections 4, 5, 6.1.1: UNKNOWN is not recovery and not current DOWN.
+    @Test
+    void AVL_T5_unknownEvaluationPreservesOpenIncidentButWithdrawsCurrentDown() {
+        Entity target = entity(ENTITY_UP, "poc-router", "network_device");
+        var policyRepo = org.mockito.Mockito.mock(AlertPolicyRepository.class);
+        var eventRepo = org.mockito.Mockito.mock(com.platform.core.persistence.AlertLifecycleEventRepository.class);
+        var evidenceRepo = org.mockito.Mockito.mock(com.platform.core.persistence.EvidenceRefRepository.class);
+        var generation = new com.platform.core.domain.alert.AlertGenerationService(
+                tenants, entities, policyRepo, alerts, eventRepo, evidenceRepo, telemetryPort,
+                collectorHealthPort, memberships, null, null, null, null, null);
+        HealthQueryService projection = new HealthQueryService(tenants, entities, alerts, telemetryPort,
+                collectorHealthPort, memberships, Clock.fixed(NOW, ZoneOffset.UTC), 300L, null, policyRepo);
+        var leaf = com.platform.core.domain.alert.ThresholdExprV1.staticExpr("poc-t5-leaf", "cpu.utilization",
+                com.platform.core.domain.alert.ComparisonV1.simple("GT", 80.0, "%"), null);
+        var streak = com.platform.core.domain.alert.ThresholdExprV1.consecutive("poc-t5-streak", leaf, 3, "RESET");
+        var definition = new com.platform.core.domain.alert.AlertPolicyDefinitionV1(
+                "1.0", new com.platform.core.domain.alert.SubjectSelectorV1("TENANT", null, "cpu.utilization", null, false),
+                "DEVICE_DOWN", streak, null,
+                new com.platform.core.domain.alert.SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
+                new com.platform.core.domain.alert.EvaluationCadenceV1("FIXED_INTERVAL", 60, 300),
+                "poc-availability-contract", Map.of());
+        var policy = new com.platform.core.domain.alert.AlertPolicy(POLICY_ID, TENANT, "poc-availability",
+                "DEVICE_DOWN", Map.of(), "ACTIVE", 1, 3L, NOW, NOW, "poc-fixture");
+        var version = new com.platform.core.domain.alert.AlertPolicyVersion(POLICY_ID, TENANT, 1, definition,
+                "poc-availability-contract", new byte[]{1, 2}, "DRAFT", "bt-1", "sh-1", NOW, "poc-fixture", NOW);
+        Instant old = NOW.minusSeconds(900);
+        AlertCurrent historicalDown = new AlertCurrent(
+                UUID.fromString("018f0e0a-0000-7000-8000-00000000a510"), TENANT,
+                "policy:" + POLICY_ID + "|entity:" + ENTITY_UP, ENTITY_UP, POLICY_ID, 1,
+                "DOWN", "CRITICAL", "HIGH", "ACKNOWLEDGED", null, null, null, List.of(), 1,
+                old.minusSeconds(60), old, "poc-old-evidence", null, 1L, old.minusSeconds(60), old);
+        var stored = new java.util.concurrent.atomic.AtomicReference<>(historicalDown);
+        var evaluated = new java.util.concurrent.atomic.AtomicReference<EvalStateSnapshot>();
+        when(policyRepo.findPolicy(TENANT, POLICY_ID)).thenReturn(java.util.Optional.of(policy));
+        when(policyRepo.findVersion(TENANT, POLICY_ID, 1)).thenReturn(java.util.Optional.of(version));
+        when(policyRepo.loadEvalState(TENANT, POLICY_ID, ENTITY_UP)).thenReturn(
+                new EvalStateSnapshot(3, 0, old.minusSeconds(60), null, TriState.TRUE, old, null, 95.0, 0, null, false));
+        org.mockito.Mockito.doAnswer(invocation -> {
+            evaluated.set(invocation.getArgument(3));
+            return null;
+        }).when(policyRepo).saveEvalState(eq(TENANT), eq(POLICY_ID), eq(ENTITY_UP), any(), eq(NOW));
+        when(entities.list(eq(TENANT), anyInt(), anyInt()))
+                .thenReturn(new PageResult<>(List.of(target), 1, 50, 1L, false));
+        when(collectorHealthPort.assessEntities(eq(TENANT), eq(List.of(ENTITY_UP)), eq(NOW)))
+                .thenReturn(Map.of(ENTITY_UP, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", NOW.minusSeconds(5))));
+        when(alerts.findOpenByTenantAndKeyForUpdate(TENANT, "policy:" + POLICY_ID + "|entity:" + ENTITY_UP))
+                .thenAnswer(invocation -> java.util.Optional.of(stored.get()));
+        // Permit a correct implementation to persist changed semantics while retaining open lifecycle.
+        org.mockito.Mockito.lenient().when(alerts.updateAlertWithExpectedVersion(any(), anyLong()))
+                .thenAnswer(invocation -> { stored.set(invocation.getArgument(0)); return 1; });
+        when(alerts.listFiltered(eq(TENANT), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), anyInt(), anyLong()))
+                .thenAnswer(invocation -> List.of(stored.get()));
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), eq(List.of(ENTITY_UP))))
+                .thenAnswer(invocation -> Map.of(ENTITY_UP, List.of(evaluated.get())));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), eq(List.of(ENTITY_UP)), any(), eq(NOW)))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(ENTITY_UP,
+                        new EntityTelemetrySnapshot(ENTITY_UP, 1, NOW.minusSeconds(5), 0, "sensor-1", "SNMP",
+                                Map.of(), Map.of(), Map.of()))));
+
+        var result = generation.evaluatePolicy(TENANT, POLICY_ID, NOW,
+                Map.of(ENTITY_UP, Map.of()), null, null, "poc-fixture");
+        assertEquals(0, result.alertsResolved(), "UNKNOWN must not resolve an existing alert");
+        assertFalse(List.of("RESOLVED", "CLOSED").contains(stored.get().lifecycleState()));
+        assertNotNull(evaluated.get(), "real evaluator must persist a new evaluation");
+        assertEquals(TriState.UNKNOWN, evaluated.get().lastEvalResult());
+        HealthGridPage grid = projection.grid(TENANT, null, null, null, null, null, null, 50, null);
+        assertEquals(1, grid.items().size());
+        assertEquals(1, grid.items().get(0).openAlerts());
+        assertTrue(List.of("UNKNOWN", "STALE", "MONITORING_DEGRADED").contains(grid.items().get(0).semanticState()),
+                "AVL-T5: current evidence invalidates DOWN without resolving history: " + grid.items().get(0).semanticState());
+    }
+
     private static Entity entity(UUID id, String name, String type) {
         return new Entity(id, TENANT, type, name, null, null, LifecycleState.ACTIVE,
                 null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
