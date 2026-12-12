@@ -200,6 +200,9 @@ public class AlertGenerationService {
             if (version == null || version.definition() == null) {
                 continue;
             }
+            if (operationalUnsupportedPath(version.definition()) != null) {
+                continue; // WP-A2S: never prefetch telemetry for a policy that will not be evaluated
+            }
             List<Entity> targets = resolveScopedEntities(tenantId, version.definition().subjectSelector());
             if (targets.isEmpty()) {
                 byPolicy.put(policy.policyId(), new PrefetchedPolicySnapshot(now, Set.of(), Map.of()));
@@ -254,6 +257,7 @@ public class AlertGenerationService {
         int resolved = 0;
         List<PolicyEvaluationSummary> summaries = new ArrayList<>();
         List<UUID> deferredPolicyIds = new ArrayList<>();
+        List<UUID> unsupportedPolicyIds = new ArrayList<>();
         for (AlertPolicy policy : activePolicies) {
             if (policyFilter != null && !policyFilter.contains(policy.policyId())) {
                 continue;
@@ -261,13 +265,24 @@ public class AlertGenerationService {
             if (respectCadence && !isPolicyDue(tenantId, policy, now)) {
                 continue;
             }
+            int verNo = policy.currentVersionNo() == null ? 1 : policy.currentVersionNo();
+            AlertPolicyVersion version = policies.findVersion(tenantId, policy.policyId(), verNo).orElse(null);
+            if (version != null && version.definition() != null) {
+                String unsupportedPath = operationalUnsupportedPath(version.definition());
+                if (unsupportedPath != null) {
+                    // WP-A2S: permanent incompatibility is reported, not deferred (no retry) and not counted as evaluated.
+                    org.slf4j.LoggerFactory.getLogger(AlertGenerationService.class).warn(
+                            "policy {} version {} skipped: unsupported temporal nesting at {} (WP-A2S limitation)",
+                            policy.policyId(), verNo, unsupportedPath);
+                    unsupportedPolicyIds.add(policy.policyId());
+                    continue;
+                }
+            }
             PrefetchedPolicySnapshot snap = prefetched == null ? null : prefetched.byPolicy().get(policy.policyId());
             if (snap == null) {
                 deferredPolicyIds.add(policy.policyId());
                 continue;
             }
-            int verNo = policy.currentVersionNo() == null ? 1 : policy.currentVersionNo();
-            AlertPolicyVersion version = policies.findVersion(tenantId, policy.policyId(), verNo).orElse(null);
             if (version == null || version.definition() == null) {
                 continue;
             }
@@ -288,7 +303,16 @@ public class AlertGenerationService {
         }
         return new PrefetchedEvaluationResult(
                 new TenantEvaluationSummary(tenantId, summaries.size(), created, updated, resolved, summaries),
-                List.copyOf(deferredPolicyIds));
+                List.copyOf(deferredPolicyIds), List.copyOf(unsupportedPolicyIds));
+    }
+
+    /** Path of an unsupported temporal nesting in the root or recovery condition, or null when supported. */
+    private static String operationalUnsupportedPath(AlertPolicyDefinitionV1 def) {
+        String path = AlertPolicyValidator.unsupportedTemporalNestingPath(def.rootCondition(), "root_condition");
+        if (path == null && def.recoveryCondition() != null) {
+            path = AlertPolicyValidator.unsupportedTemporalNestingPath(def.recoveryCondition(), "recovery_condition");
+        }
+        return path;
     }
 
     /**
@@ -389,10 +413,7 @@ public class AlertGenerationService {
         // Deterministic replay with caller-supplied samples (the test/replay seam) is exempt.
         boolean operationalEvaluation = suppliedSamplesByEntity == null || !allowLiveTelemetryFetch;
         if (operationalEvaluation) {
-            String unsupported = AlertPolicyValidator.unsupportedTemporalNestingPath(def.rootCondition(), "root_condition");
-            if (unsupported == null && def.recoveryCondition() != null) {
-                unsupported = AlertPolicyValidator.unsupportedTemporalNestingPath(def.recoveryCondition(), "recovery_condition");
-            }
+            String unsupported = operationalUnsupportedPath(def);
             if (unsupported != null) {
                 org.slf4j.LoggerFactory.getLogger(AlertGenerationService.class).warn(
                         "policy {} version {} skipped: unsupported temporal nesting at {} (WP-A2S limitation)",
@@ -1025,8 +1046,12 @@ public class AlertGenerationService {
 
     public record PrefetchedEvaluationResult(
             TenantEvaluationSummary summary,
-            List<UUID> deferredPolicyIds
+            List<UUID> deferredPolicyIds,
+            List<UUID> unsupportedPolicyIds
     ) {
+        public PrefetchedEvaluationResult(TenantEvaluationSummary summary, List<UUID> deferredPolicyIds) {
+            this(summary, deferredPolicyIds, List.of());
+        }
     }
 
     private record MaintenanceResolution(Set<UUID> expectedEntities, Set<UUID> suppressedEntities) {

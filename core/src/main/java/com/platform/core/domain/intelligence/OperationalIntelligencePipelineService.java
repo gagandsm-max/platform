@@ -437,6 +437,11 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
                             tenantId, now, "op-intel-scheduler", maxPoliciesPerTenant, !bypassPolicyCadence, prefetched, policyFilter);
             evalSummary = res.summary();
             deferredPolicyIds = res.deferredPolicyIds();
+            if (res.unsupportedPolicyIds() != null && !res.unsupportedPolicyIds().isEmpty()) {
+                // WP-A2S: permanently unsupported policies are neither evaluated nor retried; not counted as evaluated.
+                log.warn("tenant {} cycle: {} policy(ies) skipped as unsupported (WP-A2S): {}",
+                        tenantId, res.unsupportedPolicyIds().size(), res.unsupportedPolicyIds());
+            }
         } else {
             evalSummary = alertGeneration.evaluateTenantPolicies(
                     tenantId, now, "op-intel-scheduler", maxPoliciesPerTenant, !bypassPolicyCadence);
