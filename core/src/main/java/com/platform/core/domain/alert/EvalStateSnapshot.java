@@ -38,6 +38,15 @@ public record EvalStateSnapshot(
         );
     }
 
+    /** POC WP-F1: copy with lastUnknownAt replaced (the replay floor carried across a streak reset). */
+    public EvalStateSnapshot withLastUnknown(Instant unknownAt) {
+        return new EvalStateSnapshot(
+                consecutiveTrueCount, consecutiveClearCount, conditionStartedAt, unknownAt,
+                lastEvalResult, lastObservedAt, lastCounterValue, lastNumericValue,
+                flapTransitions, flapWindowStartedAt, flapping
+        );
+    }
+
     /** POC WP-F1: copy with the recovery-stability streak replaced; every other field is preserved. */
     public EvalStateSnapshot withConsecutiveClearCount(int clearCount) {
         return new EvalStateSnapshot(
