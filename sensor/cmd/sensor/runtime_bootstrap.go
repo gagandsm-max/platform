@@ -13,31 +13,33 @@ import (
 	flowintegration "platform/sensor/internal/integration/flow"
 	snmpintegration "platform/sensor/internal/integration/snmp"
 	snmptrapintegration "platform/sensor/internal/integration/snmptrap"
-	syslogintegration "platform/sensor/internal/integration/syslog"
 	syntheticintegration "platform/sensor/internal/integration/synthetic"
+	syslogintegration "platform/sensor/internal/integration/syslog"
 	"platform/sensor/internal/observation"
 	protocolflow "platform/sensor/internal/protocol/flow"
 	protocolsnmp "platform/sensor/internal/protocol/snmp"
-	protocolsyslog "platform/sensor/internal/protocol/syslog"
 	protocolsynthetic "platform/sensor/internal/protocol/synthetic"
+	protocolsyslog "platform/sensor/internal/protocol/syslog"
+	"platform/sensor/internal/recurring"
 	sensorruntime "platform/sensor/internal/runtime"
 	"platform/sensor/internal/scheduler"
 	"platform/sensor/internal/spool"
 )
 
 // snmpBootstrap composes the existing runtime, scheduler and durable observation
-// path. It admits no recurring work: BUILD-021 owns that boundary. Runtime is the
+// path. Recurring admission is wired separately through BUILD-021. Runtime is the
 // sole shutdown owner of Scheduler once construction succeeds.
 type snmpBootstrap struct {
-	Runtime   *sensorruntime.Runtime
-	Scheduler *scheduler.Scheduler
-	registry  *sensorruntime.ExecutorRegistry
-	SNMP      *snmpintegration.Component
-	ICMP      *icmpintegration.Component
-	Flow      *flowintegration.Component
-	Syslog    *syslogintegration.Component
-	Trap      *snmptrapintegration.Component
-	Synthetic *syntheticintegration.Component
+	Runtime       *sensorruntime.Runtime
+	Scheduler     *scheduler.Scheduler
+	registry      *sensorruntime.ExecutorRegistry
+	RecurringGate *recurring.ExecutionGate
+	SNMP          *snmpintegration.Component
+	ICMP          *icmpintegration.Component
+	Flow          *flowintegration.Component
+	Syslog        *syslogintegration.Component
+	Trap          *snmptrapintegration.Component
+	Synthetic     *syntheticintegration.Component
 }
 
 // startProductionBootstrap activates the integrated runtime for NETWORK,
@@ -138,7 +140,8 @@ func newSNMPBootstrap(cfg config.RuntimeConfig, sink observation.Sink, durableSp
 		return nil, fmt.Errorf("SNMP_INTEGRATION_INVALID_CONFIG: observation sink is required")
 	}
 	registry := sensorruntime.NewExecutorRegistry()
-	sched, err := newProductionScheduler(cfg, registry, logger)
+	gate := recurring.NewExecutionGate(registry)
+	sched, err := newProductionScheduler(cfg, gate, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +153,7 @@ func newSNMPBootstrap(cfg config.RuntimeConfig, sink observation.Sink, durableSp
 	if err != nil {
 		return nil, errors.Join(err, sched.Shutdown(context.Background()))
 	}
-	b := &snmpBootstrap{Runtime: rt, Scheduler: sched, registry: registry}
+	b := &snmpBootstrap{Runtime: rt, Scheduler: sched, registry: registry, RecurringGate: gate}
 	for _, capability := range cfg.EnabledCapabilities {
 		switch capability {
 		case sensorruntime.CapabilityICMP:
