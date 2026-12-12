@@ -569,6 +569,18 @@ public class AlertGenerationService {
         if (required <= 1 || d.nextState() == null) {
             return d;
         }
+        // For an all-STATIC composite the evaluator stores the HIGH-WATER observation time of its leaves, so a
+        // metric that advanced (for example a still-breaching sibling) would make a distinct, still-fresh
+        // sibling observation look out of order on the next cycle. Persist the OLDEST leaf time instead, so
+        // each leaf is only compared with a time it has itself reached (replay of the same sample still equal).
+        if ("COMPOSITE".equals(root == null ? null : root.kind()) && allStaticLeaves(root)) {
+            Instant oldest = oldestLeafObservedAt(root, ctx);
+            if (oldest != null) {
+                d = new EvaluationDecision(d.outcome(), d.semanticState(), d.severity(), d.confidence(),
+                        d.measuredValue(), d.reason(), d.nextState().withLastObserved(oldest),
+                        d.overlayFlags(), d.recoveryQualified(), d.pending());
+            }
+        }
         boolean qualifiedClear = d.outcome() == TriState.FALSE
                 && d.recoveryQualified()
                 && !d.pending()
@@ -576,26 +588,35 @@ public class AlertGenerationService {
                 && d.overlayFlags().stream().noneMatch(RECOVERY_STABILITY_RESET_FLAGS::contains);
         boolean hasOpenAlert = existingOpen != null && !"RESOLVED".equals(existingOpen.lifecycleState());
         if (!qualifiedClear) {
-            return withStability(d, 0, false);
+            return withStability(d, 0, false, null);
         }
         if (!hasOpenAlert) {
-            return withStability(d, 0, d.recoveryQualified());
+            return withStability(d, 0, d.recoveryQualified(), null);
         }
+        // The streak's reference is the proof time of the last counted clear (stored in lastUnknownAt), not the
+        // evaluator's high-water lastObservedAt, which an unrelated metric can advance. A streak whose marker
+        // predates this version's activation was built under another version and is discarded.
         int prior = streakPredatesActivation ? 0 : previous.consecutiveClearCount();
+        Instant marker = prior > 0 ? previous.lastUnknownAt() : null;
+        if (marker != null && versionActivatedAt != null && marker.isBefore(versionActivatedAt)) {
+            prior = 0;
+            marker = null;
+        }
+        Instant reference = prior > 0 ? (marker != null ? marker : previous.lastObservedAt()) : null;
         Instant proof = clearProofObservedAt(root, ctx);
         boolean eligible = proof != null && (versionActivatedAt == null || !proof.isBefore(versionActivatedAt));
-        boolean distinct = eligible
-                && (previous.lastObservedAt() == null || proof.isAfter(previous.lastObservedAt()));
+        boolean distinct = eligible && (reference == null || proof.isAfter(reference));
         int count = distinct ? prior + 1 : prior;
         if (count >= required) {
-            return withStability(d, 0, true);
+            return withStability(d, 0, true, null);
         }
-        return withStability(d, count, false);
+        return withStability(d, count, false, distinct ? proof : marker);
     }
 
-    private static EvaluationDecision withStability(EvaluationDecision d, int clearCount, boolean recoveryQualified) {
+    private static EvaluationDecision withStability(EvaluationDecision d, int clearCount, boolean recoveryQualified,
+                                                    Instant proofMarker) {
         return new EvaluationDecision(d.outcome(), d.semanticState(), d.severity(), d.confidence(),
-                d.measuredValue(), d.reason(), d.nextState().withConsecutiveClearCount(clearCount),
+                d.measuredValue(), d.reason(), d.nextState().withClearStreak(clearCount, proofMarker),
                 d.overlayFlags(), recoveryQualified, d.pending());
     }
 
@@ -626,6 +647,22 @@ public class AlertGenerationService {
             return best;
         }
         return oldestLeafObservedAt(e, ctx);
+    }
+
+    private static boolean allStaticLeaves(ThresholdExprV1 e) {
+        if (e == null || e.kind() == null) {
+            return false;
+        }
+        if ("STATIC".equals(e.kind())) {
+            return true;
+        }
+        if ("GROUP".equals(e.kind())) {
+            return allStaticLeaves(e.child());
+        }
+        if ("COMPOSITE".equals(e.kind()) && e.children() != null && !e.children().isEmpty()) {
+            return e.children().stream().allMatch(AlertGenerationService::allStaticLeaves);
+        }
+        return false;
     }
 
     private static Instant oldestLeafObservedAt(ThresholdExprV1 e, EvaluationContext ctx) {

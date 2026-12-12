@@ -46,4 +46,18 @@ public record EvalStateSnapshot(
                 flapTransitions, flapWindowStartedAt, flapping
         );
     }
+
+    /**
+     * POC WP-F1: copy with the recovery streak and, when the streak is positive, its proof marker. The marker
+     * (observation time of the evidence that proved the last counted clear) reuses {@code lastUnknownAt}, which
+     * no evaluator path reads while a clear streak is positive (no schema change; backlog: a dedicated column).
+     */
+    public EvalStateSnapshot withClearStreak(int clearCount, Instant proofMarker) {
+        return new EvalStateSnapshot(
+                consecutiveTrueCount, clearCount, conditionStartedAt,
+                clearCount > 0 && proofMarker != null ? proofMarker : lastUnknownAt,
+                lastEvalResult, lastObservedAt, lastCounterValue, lastNumericValue,
+                flapTransitions, flapWindowStartedAt, flapping
+        );
+    }
 }
