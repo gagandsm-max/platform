@@ -140,6 +140,20 @@ platform_test19_kafka_health() (
     [[ $down_ok == true && $up_ok == true ]]
 )
 
+# Readiness helper (WP-A0b). Prints every service that is not exactly healthy. An unavailable,
+# failing or empty `docker compose ps` is NOT healthy: it prints COMPOSE_STATUS_UNAVAILABLE.
+# Defined before the source-only guard so tests/test-readiness-convergence.sh can source it.
+compose_unhealthy_services() {
+    local status rc
+    status=$(docker compose ps --format '{{.Service}}:{{.Health}}' 2>/dev/null)
+    rc=$?
+    if [ "${rc}" -ne 0 ] || [ -z "${status}" ]; then
+        echo "COMPOSE_STATUS_UNAVAILABLE"
+        return 0
+    fi
+    printf '%s\n' "${status}" | grep -Ev ':healthy$' || true
+}
+
 # Source only the helper, before .env, shell-option or deployment side effects.
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
     return 0
@@ -296,7 +310,7 @@ ELAPSED=0
 ALL_HEALTHY=false
 
 while [ $ELAPSED -lt $START_TIMEOUT ]; do
-    UNHEALTHY=$(docker compose ps --format '{{.Service}}:{{.Health}}' | grep -Ev ':healthy$' || true)
+    UNHEALTHY=$(compose_unhealthy_services)
     if [ -z "${UNHEALTHY}" ]; then
         ALL_HEALTHY=true
         break
@@ -770,10 +784,12 @@ VOLUME_BEFORE=$(snapshot_foreign_volume_states)
 bash deploy/docker/kafka/deployment-preflight.sh down > /dev/null 2>&1 || exit 1
 bash deploy/docker/kafka/deployment-preflight.sh up > /dev/null 2>&1 || exit 1
 
-# Wait for healthy
+# Wait for healthy (fail closed: a timeout is a failure of Test 20, not a pass)
+RESTART_CONVERGED=false
 for i in $(seq 1 45); do
-    UNHEALTHY=$(docker compose ps --format '{{.Service}}:{{.Health}}' 2>/dev/null | grep -Ev ':healthy$' || true)
+    UNHEALTHY=$(compose_unhealthy_services)
     if [ -z "${UNHEALTHY}" ]; then
+        RESTART_CONVERGED=true
         break
     fi
     sleep 2
@@ -1067,10 +1083,10 @@ if [ "${PG_RESTART_VAL}" = "1" ] && [ "${VALKEY_RESTART_VAL}" = "preserved_acros
 fi
 
 trap - EXIT
-if [ "${PERSIST_OK}" = "true" ] && [ "${LOGS_OK}" = "true" ] && [ "${FOREIGN_OK}" = "true" ] && [ "${HOST_ISOLATION_OK}" = "true" ]; then
+if [ "${PERSIST_OK}" = "true" ] && [ "${LOGS_OK}" = "true" ] && [ "${FOREIGN_OK}" = "true" ] && [ "${HOST_ISOLATION_OK}" = "true" ] && [ "${RESTART_CONVERGED}" = "true" ]; then
     pass ${TEST_NUM} "${TEST_DESC} (Persistence verified, JSON logs valid, ${FOREIGN_COUNT} foreign container(s) intact, ${ISOLATION_DETAIL})"
 else
-    fail ${TEST_NUM} "${TEST_DESC}" "Persistence: ${PERSIST_OK}, Logs: ${LOGS_OK}, Foreign: ${FOREIGN_OK}, ForeignDetail: ${FOREIGN_DETAIL:-none}, Isolation: ${HOST_ISOLATION_OK} (Pollution: ${HOST_POLLUTION}, SyntheticOK: ${SYNTHETIC_TEST_OK})"
+    fail ${TEST_NUM} "${TEST_DESC}" "Persistence: ${PERSIST_OK}, Logs: ${LOGS_OK}, Foreign: ${FOREIGN_OK}, ForeignDetail: ${FOREIGN_DETAIL:-none}, Isolation: ${HOST_ISOLATION_OK} (Pollution: ${HOST_POLLUTION}, SyntheticOK: ${SYNTHETIC_TEST_OK}), RestartConverged: ${RESTART_CONVERGED} (unhealthy: ${UNHEALTHY:-none})"
 fi
 
 echo "========================================================================"
