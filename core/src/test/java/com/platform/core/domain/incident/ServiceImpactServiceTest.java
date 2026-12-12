@@ -181,8 +181,14 @@ class ServiceImpactServiceTest {
         ));
         EntityTelemetrySnapshot freshM1 = new EntityTelemetrySnapshot(
                 M1, 1, NOW.minusSeconds(15), 1, "s1", "snmp", Map.of("cpu", 20.0), Map.of("cpu", 1));
+        // Lead-authorised fixture exception (F3): a proven fault needs current qualified evidence,
+        // so the faulted members M2/M3 carry fresh GOOD telemetry. Assertions are unchanged.
+        EntityTelemetrySnapshot freshM2Fault = new EntityTelemetrySnapshot(
+                M2, 1, NOW.minusSeconds(15), 1, "s1", "snmp", Map.of("cpu", 99.0), Map.of("cpu", 1));
+        EntityTelemetrySnapshot freshM3Fault = new EntityTelemetrySnapshot(
+                M3, 1, NOW.minusSeconds(15), 1, "s1", "snmp", Map.of("cpu", 99.0), Map.of("cpu", 1));
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
-                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, freshM1)));
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, freshM1, M2, freshM2Fault)));
 
         Map<String, Object> mixedPossible = service.assessImpactedServices(TENANT, Set.of(M2)).get(0);
         assertEquals("COMPONENT_FAILURE_SERVICE_IMPACT_UNVERIFIED", mixedPossible.get("redundancyStatus"));
@@ -217,7 +223,7 @@ class ServiceImpactServiceTest {
         EntityTelemetrySnapshot freshM2 = new EntityTelemetrySnapshot(
                 M2, 1, NOW.minusSeconds(15), 1, "s1", "snmp", Map.of("cpu", 25.0), Map.of("cpu", 1));
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
-                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, freshM1, M2, freshM2)));
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, freshM1, M2, freshM2, M3, freshM3Fault)));
 
         Map<String, Object> quorumMetRedundancyDegraded = service.assessImpactedServices(TENANT, Set.of(M3)).get(0);
         assertEquals("COMPONENT_FAILURE_REDUNDANCY_DEGRADED", quorumMetRedundancyDegraded.get("redundancyStatus"));

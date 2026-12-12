@@ -358,29 +358,6 @@ public class ServiceImpactService {
                         && !"RESOLVED".equalsIgnoreCase(a.lifecycleState())
                         && "EXPECTED_STATE".equals(a.semanticState()));
 
-                if (impaired) {
-                    impactedEntityIds.add(member.entityId().toString());
-                    if ("REDUNDANT".equals(member.role())) {
-                        impactedRedundantCount++;
-                    } else {
-                        impactedPrimaryCount++;
-                    }
-                    continue;
-                }
-
-                if (monitoringGapAlert) {
-                    unevaluatedCount++;
-                    unevaluatedEntityIds.add(member.entityId().toString());
-                    continue;
-                }
-
-                if (expectedStateActive) {
-                    expectedStateCount++;
-                    unevaluatedCount++;
-                    unevaluatedEntityIds.add(member.entityId().toString());
-                    continue;
-                }
-
                 // OI6-01 & "Good quality != healthy values":
                 // Require collector HEALTHY, fresh GOOD telemetry WITH actual monitored metric values,
                 // and no active policy evaluation showing TRUE (breaching) or UNKNOWN/stale.
@@ -404,6 +381,38 @@ public class ServiceImpactService {
                         && !snapshot.latestTimestamp().isAfter(now)
                         && Duration.between(snapshot.latestTimestamp(), now).compareTo(freshnessThreshold) <= 0
                         && snapshot.worstQuality() == 1;
+
+                // WP-F3 (LEAD-AUTHORED, NOT_CERTIFIED): an unresolved DOWN/DEGRADED alert is history, not current
+                // fault evidence. It counts as a proven current fault only with positive HEALTHY collector
+                // authority and fresh GOOD telemetry; otherwise the member is unevaluated (alert stays visible).
+                if (impaired && !(collectorHealthy && telemetryFreshAndGood)) {
+                    unevaluatedCount++;
+                    unevaluatedEntityIds.add(member.entityId().toString());
+                    continue;
+                }
+                if (impaired) {
+                    impactedEntityIds.add(member.entityId().toString());
+                    if ("REDUNDANT".equals(member.role())) {
+                        impactedRedundantCount++;
+                    } else {
+                        impactedPrimaryCount++;
+                    }
+                    continue;
+                }
+
+                if (monitoringGapAlert) {
+                    unevaluatedCount++;
+                    unevaluatedEntityIds.add(member.entityId().toString());
+                    continue;
+                }
+
+                if (expectedStateActive) {
+                    expectedStateCount++;
+                    unevaluatedCount++;
+                    unevaluatedEntityIds.add(member.entityId().toString());
+                    continue;
+                }
+
 
                 List<EvalStateSnapshot> memberEvals = activeEvalStates.getOrDefault(member.entityId(), List.of());
                 boolean anyPolicyBreached = memberEvals.stream()

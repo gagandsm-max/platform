@@ -166,6 +166,11 @@ class IncidentCorrelationAndRcaServiceTest {
         ));
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
                 new TelemetryEvidenceBatch(true, Map.of(
+                        // Lead-authorised fixture exception (F3): the proven-fault member needs current
+                        // qualified evidence (fresh GOOD telemetry); assertions are unchanged.
+                        UPSTREAM_ROUTER, new EntityTelemetrySnapshot(
+                                UPSTREAM_ROUTER, 2, NOW.minusSeconds(15), 1, "s1", "snmp",
+                                Map.of("cpu", 99.0), Map.of("cpu", 1)),
                         STANDBY_ROUTER, new EntityTelemetrySnapshot(
                                 STANDBY_ROUTER, 2, NOW.minusSeconds(15), 1, "s1", "snmp",
                                 Map.of("cpu", 12.0), Map.of("cpu", 1)))));
