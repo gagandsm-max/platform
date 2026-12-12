@@ -905,6 +905,144 @@ class OperationalIntelligenceEndToEndIntegrationTest {
         }
     }
 
+    @Test
+    void f1ActivationResetsBothPersistedEntityStreaksAndRequiresTwoNewClears(
+            org.junit.jupiter.api.TestReporter reporter) {
+        UUID tenant = UUID.randomUUID();
+        jdbc.update("""
+                INSERT INTO platform.tenant (tenant_id, name, mode, status, timezone, created_at, updated_at)
+                VALUES (?, 'pg-f1-activation', 'SINGLE', 'ACTIVE', 'UTC', NOW(), NOW())
+                """, tenant);
+        Site site = reqNewTx.execute(tx -> sites.create(tenant, null, "f1-site", null, "UTC"));
+        Entity a = reqNewTx.execute(tx -> entities.create(tenant, "server", "f1-a", null, null,
+                LifecycleState.ACTIVE, site.siteId(), null, null, null, null, "pg-test", List.of()));
+        Entity b = reqNewTx.execute(tx -> entities.create(tenant, "server", "f1-b", null, null,
+                LifecycleState.ACTIVE, site.siteId(), null, null, null, null, "pg-test", List.of()));
+        AlertPolicyDefinitionV1 v1 = new AlertPolicyDefinitionV1("1.0",
+                new SubjectSelectorV1("SITE", site.siteId(), "cpu.utilization", null, false), "CPU",
+                ThresholdExprV1.staticExpr("f1-cpu-v1", "cpu.utilization", ComparisonV1.simple("GT", 90.0, "%"),
+                        ComparisonV1.simple("LE", 75.0, "%")), null,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
+                new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300, 2), "pg-f1-v1", Map.of());
+        AlertPolicyDefinitionV1 v2 = new AlertPolicyDefinitionV1("1.0", v1.subjectSelector(), "CPU",
+                ThresholdExprV1.staticExpr("f1-cpu-v2", "cpu.utilization", ComparisonV1.simple("GT", 85.0, "%"),
+                        ComparisonV1.simple("LE", 70.0, "%")), null, v1.severityMapping(),
+                new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300, 2), "pg-f1-v2", Map.of());
+        UUID policy = reqNewTx.execute(tx -> policyService.create(tenant, "f1-activation", "CPU", Map.of(), v1, "alice"))
+                .policy().policyId();
+        progressF1Policy(tenant, policy, 1, "BACKTEST", "pg-bt-1");
+        progressF1Policy(tenant, policy, 1, "SHADOW", "pg-sh-1");
+        progressF1Policy(tenant, policy, 1, "ACTIVE", null);
+        reqNewTx.execute(tx -> policyService.createVersion(
+                tenant, policy, policyRepo.findPolicy(tenant, policy).orElseThrow().version(), v2));
+        progressF1Policy(tenant, policy, 2, "BACKTEST", "pg-bt-2");
+        progressF1Policy(tenant, policy, 2, "SHADOW", "pg-sh-2");
+
+        SimulatedTelemetry savedTelemetry = SIMULATED_TELEMETRY.get();
+        Map<UUID, String> savedCollector = SIMULATED_COLLECTOR.get();
+        try {
+            SIMULATED_COLLECTOR.set(Map.of(a.entityId(), CollectorHealthAssessment.HEALTHY,
+                    b.entityId(), CollectorHealthAssessment.HEALTHY));
+            Instant fireAt = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS);
+            var fired = evaluateF1PostgresTick(tenant, policy, a, b, fireAt, 99.0);
+            assertEquals(1, fired.versionNo());
+            assertEquals(2, fired.evaluatedEntities());
+            assertEquals(2, fired.alertsCreated());
+            Map<UUID, UUID> alertIds = fired.alerts().stream().collect(java.util.stream.Collectors.toMap(
+                    AlertCurrent::entityId, AlertCurrent::alertId));
+            assertEquals(java.util.Set.of(a.entityId(), b.entityId()), alertIds.keySet());
+
+            Instant v1ClearAt = fireAt.plus(1, java.time.temporal.ChronoUnit.MICROS);
+            var seeded = evaluateF1PostgresTick(tenant, policy, a, b, v1ClearAt, 20.0);
+            assertEquals(1, seeded.versionNo());
+            assertEquals(2, seeded.evaluatedEntities());
+            assertEquals(0, seeded.alertsResolved());
+            var v1Seed = new F1ActivationRow(1, v1ClearAt, v1ClearAt, v1ClearAt);
+            for (UUID entity : List.of(a.entityId(), b.entityId())) {
+                assertEquals(v1Seed, readF1ActivationRow(tenant, policy, entity));
+                assertEquals("NEW", alertRepo.findByTenantAndId(tenant, alertIds.get(entity)).orElseThrow().lifecycleState());
+            }
+
+            progressF1Policy(tenant, policy, 2, "ACTIVE", null);
+            Instant activatedAt = policyRepo.findVersion(tenant, policy, 2).orElseThrow().activatedAt();
+            assertTrue(activatedAt.isAfter(v1ClearAt), "v2 must activate after both v1 streak seeds");
+            var expectedReset = new F1ActivationRow(0, activatedAt, null, activatedAt);
+            var resetA = readF1ActivationRow(tenant, policy, a.entityId());
+            var resetB = readF1ActivationRow(tenant, policy, b.entityId());
+            reporter.publishEntry("activationReset", "A=" + resetA + " B=" + resetB);
+            org.junit.jupiter.api.Assertions.assertAll("both real rows reset before any v2 evaluation",
+                    () -> assertEquals(expectedReset, resetA),
+                    () -> assertEquals(expectedReset, resetB),
+                    () -> assertEquals(com.platform.core.domain.alert.TriState.UNKNOWN,
+                            policyRepo.loadEvalState(tenant, policy, a.entityId()).lastEvalResult()),
+                    () -> assertEquals(com.platform.core.domain.alert.TriState.UNKNOWN,
+                            policyRepo.loadEvalState(tenant, policy, b.entityId()).lastEvalResult()));
+
+            Instant firstClearAt = activatedAt.plusSeconds(60);
+            var first = evaluateF1PostgresTick(tenant, policy, a, b, firstClearAt, 20.0);
+            assertEquals(2, first.versionNo());
+            assertEquals(2, first.evaluatedEntities());
+            assertEquals(0, first.alertsResolved(), "first genuinely new v2 clear cannot resolve either alert");
+            var firstRow = new F1ActivationRow(1, firstClearAt, firstClearAt, firstClearAt);
+            for (UUID entity : List.of(a.entityId(), b.entityId())) {
+                assertEquals(firstRow, readF1ActivationRow(tenant, policy, entity));
+                assertEquals("NEW", alertRepo.findByTenantAndId(tenant, alertIds.get(entity)).orElseThrow().lifecycleState());
+            }
+
+            Instant secondClearAt = firstClearAt.plusSeconds(60);
+            var second = evaluateF1PostgresTick(tenant, policy, a, b, secondClearAt, 20.0);
+            assertEquals(2, second.versionNo());
+            assertEquals(2, second.evaluatedEntities());
+            assertEquals(2, second.alertsResolved());
+            for (UUID entity : List.of(a.entityId(), b.entityId())) {
+                UUID alertId = alertIds.get(entity);
+                AlertCurrent stored = alertRepo.findByTenantAndId(tenant, alertId).orElseThrow();
+                assertEquals("RESOLVED", stored.lifecycleState());
+                assertEquals(2, stored.policyVersionNo());
+                var resolutionTimes = alertEventRepo.listForAlert(tenant, alertId).stream()
+                        .filter(event -> "RESOLVED".equals(event.toState()))
+                        .map(com.platform.core.domain.alert.AlertLifecycleEvent::occurredAt)
+                        .toList();
+                assertEquals(List.of(secondClearAt), resolutionTimes);
+                reporter.publishEntry(entity.equals(a.entityId()) ? "entityAResolvedAt" : "entityBResolvedAt",
+                        resolutionTimes.get(0).toString());
+            }
+        } finally {
+            SIMULATED_TELEMETRY.set(savedTelemetry);
+            SIMULATED_COLLECTOR.set(savedCollector);
+        }
+    }
+
+    private static void progressF1Policy(UUID tenant, UUID policy, int version, String target, String evidence) {
+        reqNewTx.executeWithoutResult(tx -> {
+            long expected = policyRepo.findPolicy(tenant, policy).orElseThrow().version();
+            policyService.advanceLifecycle(tenant, policy, version, target, evidence, expected, "alice");
+        });
+    }
+
+    private static AlertGenerationService.PolicyEvaluationSummary evaluateF1PostgresTick(
+            UUID tenant, UUID policy, Entity a, Entity b, Instant tick, double cpu) {
+        SIMULATED_TELEMETRY.set(new SimulatedTelemetry(Map.of(a.entityId(), cpu, b.entityId(), cpu), tick));
+        return reqNewTx.execute(tx -> alertGeneration.evaluatePolicy(tenant, policy, tick, null, null, null, "pg-f1"));
+    }
+
+    private record F1ActivationRow(int count, Instant lastUnknownAt, Instant lastObservedAt, Instant updatedAt) {}
+
+    private static F1ActivationRow readF1ActivationRow(UUID tenant, UUID policy, UUID entity) {
+        return jdbc.queryForObject("""
+                SELECT consecutive_clear_count, last_unknown_at, last_observed_at, updated_at
+                  FROM platform.alert_policy_eval_state
+                 WHERE tenant_id = ? AND policy_id = ? AND entity_id = ?
+                """, (rs, index) -> {
+                    var marker = rs.getTimestamp("last_unknown_at");
+                    var watermark = rs.getTimestamp("last_observed_at");
+                    return new F1ActivationRow(rs.getInt("consecutive_clear_count"),
+                            marker == null ? null : marker.toInstant(),
+                            watermark == null ? null : watermark.toInstant(),
+                            rs.getTimestamp("updated_at").toInstant());
+                }, tenant, policy, entity);
+    }
+
     private static String snapshotDigest(ObjectMapper json, com.fasterxml.jackson.databind.JsonNode snapshot) throws Exception {
         Object javaValue = json.readValue(snapshot.toString(), Object.class);
         return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
