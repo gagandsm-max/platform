@@ -15,6 +15,7 @@ import java.util.TreeMap;
  * Approved multi-instance dimension labels are persisted (DEF-LNX-016).
  * Multi-key labels are stored as an unmodifiable TreeMap so canonical digests
  * are independent of insertion order and JVM Map.copyOf salt.
+ * Authoritative producer unit when present; null for historical/unknown. Never invent.
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record CanonicalObservation(
@@ -39,7 +40,8 @@ public record CanonicalObservation(
         @JsonFormat(shape = JsonFormat.Shape.STRING)
         Instant ingestTime,
         @JsonInclude(JsonInclude.Include.NON_EMPTY)
-        Map<String, String> labels
+        Map<String, String> labels,
+        String unit
 ) {
     public CanonicalObservation {
         if (labels == null || labels.isEmpty()) {
@@ -63,7 +65,7 @@ public record CanonicalObservation(
             String sourceProtocol
     ) {
         this(tenantId, entityId, metricId, sensorId, timestamp, value, quality, flags,
-                sequenceId, sourceProtocol, null, null, null, null, null, null, null, null, Map.of());
+                sequenceId, sourceProtocol, null, null, null, null, null, null, null, null, Map.of(), null);
     }
 
     /** Sensor/Agent path with explicit approved labels and no Agent Kafka provenance. */
@@ -81,6 +83,43 @@ public record CanonicalObservation(
             Map<String, String> labels
     ) {
         this(tenantId, entityId, metricId, sensorId, timestamp, value, quality, flags,
-                sequenceId, sourceProtocol, null, null, null, null, null, null, null, null, labels);
+                sequenceId, sourceProtocol, null, null, null, null, null, null, null, null, labels, null);
+    }
+
+    /** Sensor path with optional unit (additive A1) and no labels. */
+    public CanonicalObservation(
+            String tenantId,
+            String entityId,
+            String metricId,
+            String sensorId,
+            Instant timestamp,
+            double value,
+            int quality,
+            int flags,
+            String sequenceId,
+            String sourceProtocol,
+            String unit
+    ) {
+        this(tenantId, entityId, metricId, sensorId, timestamp, value, quality, flags,
+                sequenceId, sourceProtocol, null, null, null, null, null, null, null, null, Map.of(), unit);
+    }
+
+    /** Labels + unit without Agent Kafka provenance. */
+    public CanonicalObservation(
+            String tenantId,
+            String entityId,
+            String metricId,
+            String sensorId,
+            Instant timestamp,
+            double value,
+            int quality,
+            int flags,
+            String sequenceId,
+            String sourceProtocol,
+            Map<String, String> labels,
+            String unit
+    ) {
+        this(tenantId, entityId, metricId, sensorId, timestamp, value, quality, flags,
+                sequenceId, sourceProtocol, null, null, null, null, null, null, null, null, labels, unit);
     }
 }
