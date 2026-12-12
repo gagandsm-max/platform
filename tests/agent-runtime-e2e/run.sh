@@ -1065,4 +1065,27 @@ log "========================================================================"
 if [[ "${FAIL}" -gt 0 ]]; then
     exit 1
 fi
+
+# Optional identity-enabled authenticated API + UI readback (BLOCKER-CUR20-001).
+# Provenance: CUR23 1db4202c overlay on CI f8a46ddd run.sh (Kafka/CH/lifecycle contracts preserved).
+# Runs only after the mandatory suite passes, and before isolated cleanup.
+if [[ "${PLATFORM_E2E_IDENTITY:-0}" == "1" ]]; then
+    log "==> PLATFORM_E2E_IDENTITY=1: authenticated producer-to-UI readback"
+    if bash "${E2E_DIR}/authenticated_readback.sh"; then
+        record "authenticated-producer-to-ui-readback" "PASS" "see evidence/authenticated-readback/"
+        {
+            echo "pass=${PASS}"
+            echo "fail=${FAIL}"
+            printf '%s\n' "${RESULTS[@]}"
+        } | tee "${EVIDENCE_DIR}/summary.txt" "${ARTIFACT_DIR}/agent-runtime-e2e-summary.txt" >/dev/null
+    else
+        record "authenticated-producer-to-ui-readback" "FAIL" "see evidence/authenticated-readback/"
+        {
+            echo "pass=${PASS}"
+            echo "fail=${FAIL}"
+            printf '%s\n' "${RESULTS[@]}"
+        } | tee "${EVIDENCE_DIR}/summary.txt" "${ARTIFACT_DIR}/agent-runtime-e2e-summary.txt" >/dev/null
+        exit 1
+    fi
+fi
 exit 0

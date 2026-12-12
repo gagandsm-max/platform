@@ -110,7 +110,7 @@ func TestDurableSinkRoundTripPreservesFieldsAndRepeatedEvents(t *testing.T) {
 		t.Fatal("identical receptions were deduplicated")
 	}
 	env3164, got3164 := decodeRecord(t, batch.Records[0])
-	if env3164.Source.SensorID != "sensor-test" || env3164.Source.TenantID != "tenant-test" || env3164.Source.Transport != "UDP" || env3164.Source.SourceAddress != "127.0.0.1:55123" {
+	if env3164.Source.EntityID != "entity-syslog-test" || env3164.Source.SensorID != "sensor-test" || env3164.Source.TenantID != "tenant-test" || env3164.Source.Transport != "UDP" || env3164.Source.SourceAddress != "127.0.0.1:55123" {
 		t.Fatalf("source=%+v", env3164.Source)
 	}
 	if got3164.Facility != 1 || got3164.Severity != 5 || got3164.TimestampQuality != protocolsyslog.TimestampRFC3164Unresolved || got3164.EventTime != nil || got3164.ProcessID != "123" {
