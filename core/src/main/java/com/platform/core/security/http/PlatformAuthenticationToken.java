@@ -26,6 +26,12 @@ public final class PlatformAuthenticationToken extends AbstractAuthenticationTok
         setAuthenticated(true);
     }
 
+    /** Framework audit/controller actor names use the canonical Platform subject. */
+    @Override
+    public String getName() {
+        return principalContext.subjectId();
+    }
+
     @Override
     public Object getCredentials() {
         return "";
