@@ -95,6 +95,8 @@ export interface EvaluationCadence {
   readonly mode: string;
   readonly interval_seconds: number | null;
   readonly max_staleness_seconds: number | null;
+  /** POC WP-F1: optional recovery stability count. Preserved on round-trip; absent stays absent. */
+  readonly recovery_stability_count?: number;
 }
 
 /** A ThresholdExprV1 node, kept as its JSON object: the tree is recursive and Core validates it. */
@@ -271,6 +273,8 @@ export function parsePolicyDefinition(raw: unknown): AlertPolicyDefinition {
       mode: reqString(cadence, 'mode'),
       interval_seconds: optInteger(cadence, 'interval_seconds'),
       max_staleness_seconds: optInteger(cadence, 'max_staleness_seconds'),
+      ...(optInteger(cadence, 'recovery_stability_count') !== null
+        ? { recovery_stability_count: optInteger(cadence, 'recovery_stability_count') as number } : {}),
     },
     evidence_contract_ref: reqString(r, 'evidence_contract_ref'),
     metadata: optObject(r, 'metadata'),
