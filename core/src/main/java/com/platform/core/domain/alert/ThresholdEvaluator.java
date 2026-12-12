@@ -378,6 +378,12 @@ public final class ThresholdEvaluator {
                     ctx.evalState(), List.of(), false, true);
                     // WP-F2: absence-derived TRUE is not firm evidence; its negation must not qualify a recovery.
         }
+        // WP-F2 (review 34A): with no current sample, a saved observation time alone is not evidence of
+        // presence (it may be older than the policy's max staleness): UNKNOWN, never a qualified clear.
+        if (sample == null) {
+            return unknown("No current sample for " + expr.inputRef() + "; saved observation is not current evidence",
+                    ctx.evalState());
+        }
         // WP-F2 (review 30A): a quality-UNKNOWN (including staleness-downgraded) sample is unusable evidence:
         // UNKNOWN, never a qualified clear (composite/temporal wrappers rebuild qualification from FALSE).
         if (sample != null && sample.quality() == 0) {
