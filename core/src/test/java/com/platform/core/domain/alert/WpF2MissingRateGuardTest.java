@@ -28,11 +28,11 @@ class WpF2MissingRateGuardTest {
     }
 
     @Test
-    void missingWithStalenessDowngradedSampleDoesNotQualifyRecovery() {
+    void missingWithStalenessDowngradedSampleIsUnknown() {
         var expr = ThresholdExprV1.missing("miss", "m", 60, 1800);
         EvaluationDecision d = ThresholdEvaluator.evaluateNode(expr,
                 ctx(sample(0, NOW.minusSeconds(900), null), EvalStateSnapshot.initial()));
-        assertEquals(TriState.FALSE, d.outcome());
+        assertEquals(TriState.UNKNOWN, d.outcome());
         assertFalse(d.recoveryQualified(), "quality-0 presence must not qualify recovery");
     }
 
@@ -62,5 +62,19 @@ class WpF2MissingRateGuardTest {
         EvaluationDecision d = ThresholdEvaluator.evaluateNode(expr, ctx(sample(1, null, "5000"), prior));
         assertEquals(TriState.UNKNOWN, d.outcome());
         assertFalse(d.recoveryQualified());
+    }
+
+    @Test
+    void policyLevelMissingProjectionPreservesLeafRecoveryQualification() {
+        var expr = ThresholdExprV1.missing("miss", "m", 60, 1800);
+        var sev = new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE");
+        EvaluationDecision stale = ThresholdEvaluator.evaluatePolicy(expr, sev, "MISSING",
+                ctx(sample(0, NOW.minusSeconds(900), null), EvalStateSnapshot.initial()));
+        assertFalse(stale.recoveryQualified());
+        assertEquals(TriState.UNKNOWN, stale.outcome());
+        EvaluationDecision fresh = ThresholdEvaluator.evaluatePolicy(expr, sev, "MISSING",
+                ctx(sample(1, NOW.minusSeconds(10), null), EvalStateSnapshot.initial()));
+        assertEquals(TriState.FALSE, fresh.outcome());
+        assertTrue(fresh.recoveryQualified());
     }
 }

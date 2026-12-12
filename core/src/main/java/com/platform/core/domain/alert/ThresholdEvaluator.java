@@ -103,7 +103,7 @@ public final class ThresholdEvaluator {
             return new EvaluationDecision(
                     raw.outcome(), semanticState, severityMapping.onTrue(), confidence,
                     raw.measuredValue(), raw.reason(), updated, List.copyOf(flags),
-                    raw.outcome() == TriState.FALSE && !raw.pending(), raw.pending());
+                    raw.outcome() == TriState.FALSE && raw.recoveryQualified() && !raw.pending(), raw.pending());
         }
 
         if (raw.outcome() == TriState.TRUE) {
@@ -376,12 +376,14 @@ public final class ThresholdEvaluator {
                     "Telemetry age " + ageSeconds + "s exceeds deadline " + expr.freshnessDeadlineSeconds() + "s",
                     ctx.evalState(), List.of(), false);
         }
-        // WP-F2: a quality-UNKNOWN (including staleness-downgraded) sample shows data arrived but is not
-        // qualified evidence, so it must not qualify a recovery of an open alert.
-        boolean qualifiedPresence = sample == null || sample.quality() != 0;
+        // WP-F2 (review 30A): a quality-UNKNOWN (including staleness-downgraded) sample is unusable evidence:
+        // UNKNOWN, never a qualified clear (composite/temporal wrappers rebuild qualification from FALSE).
+        if (sample != null && sample.quality() == 0) {
+            return unknown("Unusable (quality UNKNOWN) observation for " + expr.inputRef(), ctx.evalState());
+        }
         return new EvaluationDecision(TriState.FALSE, "UP", null, "HIGH", (double) ageSeconds,
                 "Telemetry present within deadline (" + ageSeconds + "s)", ctx.evalState().withLastObserved(lastSeen),
-                List.of(), qualifiedPresence);
+                List.of(), true);
     }
 
     private static EvaluationDecision evalBaseline(ThresholdExprV1 expr, EvaluationContext ctx) {
