@@ -569,18 +569,11 @@ public class AlertGenerationService {
         if (required <= 1 || d.nextState() == null) {
             return d;
         }
-        // For an all-STATIC composite the evaluator stores the HIGH-WATER observation time of its leaves, so a
-        // metric that advanced (for example a still-breaching sibling) would make a distinct, still-fresh
-        // sibling observation look out of order on the next cycle. Persist the OLDEST leaf time instead, so
-        // each leaf is only compared with a time it has itself reached (replay of the same sample still equal).
-        if ("COMPOSITE".equals(root == null ? null : root.kind()) && allStaticLeaves(root)) {
-            Instant oldest = oldestLeafObservedAt(root, ctx);
-            if (oldest != null) {
-                d = new EvaluationDecision(d.outcome(), d.semanticState(), d.severity(), d.confidence(),
-                        d.measuredValue(), d.reason(), d.nextState().withLastObserved(oldest),
-                        d.overlayFlags(), d.recoveryQualified(), d.pending());
-            }
-        }
+        // lastObservedAt keeps ONE meaning for every consumer: the evaluation watermark (newest observation
+        // consumed). This gate must not repurpose it: HealthQueryService and ServiceImpactService compare it
+        // with the entity's latest telemetry. A composite whose lagged sibling is flagged out of order by the
+        // evaluator's per-sample guard behaves exactly as it does at count 1 (UNKNOWN, streak resets, never a
+        // premature resolve); correcting that needs per-node temporal state (WP-A2S backlog), not this gate.
         boolean qualifiedClear = d.outcome() == TriState.FALSE
                 && d.recoveryQualified()
                 && !d.pending()
@@ -647,22 +640,6 @@ public class AlertGenerationService {
             return best;
         }
         return oldestLeafObservedAt(e, ctx);
-    }
-
-    private static boolean allStaticLeaves(ThresholdExprV1 e) {
-        if (e == null || e.kind() == null) {
-            return false;
-        }
-        if ("STATIC".equals(e.kind())) {
-            return true;
-        }
-        if ("GROUP".equals(e.kind())) {
-            return allStaticLeaves(e.child());
-        }
-        if ("COMPOSITE".equals(e.kind()) && e.children() != null && !e.children().isEmpty()) {
-            return e.children().stream().allMatch(AlertGenerationService::allStaticLeaves);
-        }
-        return false;
     }
 
     private static Instant oldestLeafObservedAt(ThresholdExprV1 e, EvaluationContext ctx) {
