@@ -226,7 +226,7 @@ class JdbcMetricObservationErrorDispatchIntegrationTest {
                 null, null, null, null, null, FROM, FROM, "test", FROM, FROM));
         when(reader.read(any())).thenReturn(new MetricObservationPage(List.of(
                 new MetricObservationRow(FROM.plusSeconds(1), null, COUNTER, 1, 0,
-                        "http-dispatch-sensor", "7", "SNMP")), false));
+                        "http-dispatch-sensor", "7", "SNMP", null)), false));
         client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
                 .followRedirects(HttpClient.Redirect.NEVER).version(HttpClient.Version.HTTP_1_1)
                 .proxy(new ProxySelector() {
