@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"platform/sensor/internal/integration/typedwire"
 	"platform/sensor/internal/observation"
 	protocolsyslog "platform/sensor/internal/protocol/syslog"
 	"platform/sensor/internal/spool"
@@ -107,7 +108,7 @@ func (s *DurableSink) Accept(ctx context.Context, event protocolsyslog.Event) er
 		ReceivedAt:    event.ReceivedAt,
 		EventTime:     event.EventTime,
 		Source: observation.EventSource{
-			SensorID: s.cfg.SensorID, TenantID: resolution.TenantID,
+			SensorID: s.cfg.SensorID, TenantID: resolution.TenantID, EntityID: resolution.SourceEntityID,
 			Transport: string(event.Source.Transport), SourceAddress: event.Source.Address,
 		},
 		Protocol: "SYSLOG", Format: string(event.Format), Quality: string(event.Quality), StatusCode: string(event.StatusCode),
@@ -123,6 +124,11 @@ func (s *DurableSink) Accept(ctx context.Context, event protocolsyslog.Event) er
 	}
 	if err := contextError(ctx); err != nil {
 		return err
+	}
+	wireSize, wireErr := typedwire.MaximumRecordSize(spool.AppendRequest{Class: spool.ClassSyslog, Type: RecordTypeSyslogEvent, Payload: encoded, CreatedAt: event.ReceivedAt})
+	if wireErr != nil || wireSize > typedwire.MaxRecordBytes {
+		s.setFailure(CodeResourceLimit)
+		return &Error{Code: CodeResourceLimit, Message: "typed Syslog record exceeds Core serialized wire bound", Cause: wireErr}
 	}
 	_, err = s.spool.Append(spool.AppendRequest{Class: spool.ClassSyslog, Type: RecordTypeSyslogEvent, Payload: encoded, CreatedAt: event.ReceivedAt})
 	if err != nil {
