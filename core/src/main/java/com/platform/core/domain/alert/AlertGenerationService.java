@@ -382,6 +382,29 @@ public class AlertGenerationService {
 
         Instant now = evaluatedAtOverride == null ? Instant.now(clock) : evaluatedAtOverride;
         AlertPolicyDefinitionV1 def = version.definition();
+        // POC WP-A2S (LEAD-AUTHORED, NOT_CERTIFIED): fail closed for operational evaluation (live telemetry,
+        // or the scheduled prefetched cycle). A policy persisted before the admission guard may nest a
+        // CONSECUTIVE/DURATION inside a composite or temporal node; its state would be silently wrong, so it
+        // is not evaluated. Existing alerts and evidence are left untouched and other policies continue.
+        // Deterministic replay with caller-supplied samples (the test/replay seam) is exempt.
+        boolean operationalEvaluation = suppliedSamplesByEntity == null || !allowLiveTelemetryFetch;
+        if (operationalEvaluation) {
+            String unsupported = AlertPolicyValidator.unsupportedTemporalNestingPath(def.rootCondition(), "root_condition");
+            if (unsupported == null && def.recoveryCondition() != null) {
+                unsupported = AlertPolicyValidator.unsupportedTemporalNestingPath(def.recoveryCondition(), "recovery_condition");
+            }
+            if (unsupported != null) {
+                org.slf4j.LoggerFactory.getLogger(AlertGenerationService.class).warn(
+                        "policy {} version {} skipped: unsupported temporal nesting at {} (WP-A2S limitation)",
+                        policyId, verNo, unsupported);
+                if (suppliedSamplesByEntity == null) {
+                    throw new DomainException("POLICY_UNSUPPORTED_TEMPORAL_NESTING",
+                            "Policy uses CONSECUTIVE/DURATION nested in a composite or temporal node; not supported",
+                            Map.of(unsupported, "WP-A2S limitation"));
+                }
+                return new PolicyEvaluationSummary(policyId, verNo, 0, 0, 0, 0, List.of());
+            }
+        }
         List<Entity> targets = resolveScopedEntities(tenantId, def.subjectSelector());
         if (targets.isEmpty()) {
             return new PolicyEvaluationSummary(policyId, verNo, 0, 0, 0, 0, List.of());

@@ -364,10 +364,44 @@ public final class AlertPolicyValidator {
                 }
             }
         }
-        if (node.child() != null && !"GROUP".equals(node.kind())) {
+        if (node.child() != null) {
             return firstTemporalPath(node.child(), path + ".child");
         }
         return null;
+    }
+
+    /**
+     * POC WP-A2S: path of the first CONSECUTIVE/DURATION node nested inside a COMPOSITE or inside another
+     * CONSECUTIVE/DURATION node anywhere in the tree, or null when the tree is supported. Used at the
+     * operational evaluation boundary so a policy persisted before the admission guard cannot run.
+     */
+    public static String unsupportedTemporalNestingPath(ThresholdExprV1 root, String rootPath) {
+        if (root == null || root.kind() == null) {
+            return null;
+        }
+        if ("COMPOSITE".equals(root.kind()) && root.children() != null) {
+            for (int i = 0; i < root.children().size(); i++) {
+                String hit = firstTemporalPath(root.children().get(i), rootPath + ".children[" + i + "]");
+                if (hit != null) {
+                    return hit;
+                }
+            }
+        }
+        if (("CONSECUTIVE".equals(root.kind()) || "DURATION".equals(root.kind())) && root.child() != null) {
+            String hit = firstTemporalPath(root.child(), rootPath + ".child");
+            if (hit != null) {
+                return hit;
+            }
+        }
+        if (root.children() != null) {
+            for (int i = 0; i < root.children().size(); i++) {
+                String hit = unsupportedTemporalNestingPath(root.children().get(i), rootPath + ".children[" + i + "]");
+                if (hit != null) {
+                    return hit;
+                }
+            }
+        }
+        return root.child() == null ? null : unsupportedTemporalNestingPath(root.child(), rootPath + ".child");
     }
 
     private static void requireChild(

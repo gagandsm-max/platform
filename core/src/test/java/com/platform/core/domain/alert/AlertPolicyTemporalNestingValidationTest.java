@@ -98,4 +98,40 @@ class AlertPolicyTemporalNestingValidationTest {
         assertRejected(ThresholdExprV1.consecutive("c",
                 ThresholdExprV1.duration("d", cpu("a"), 120, "RESET", 0), 3, "RESET"));
     }
+
+    @Test
+    void temporalUnderGroupInsideCompositeIsRejected() {
+        ThresholdExprV1 group = ThresholdExprV1.group("g",
+                new SubjectSelectorV1("TENANT", null, "cpu.utilization", null, false),
+                ThresholdExprV1.consecutive("c", cpu("a"), 3, "RESET"), "ANY", 1, null, null, 60, 10);
+        assertRejected(ThresholdExprV1.composite("and", "AND", List.of(group, cpu("b"))));
+    }
+
+    @Test
+    void recoveryConditionWithNestedTemporalIsRejected() {
+        ThresholdExprV1 bad = ThresholdExprV1.composite("and", "AND",
+                List.of(ThresholdExprV1.consecutive("c", cpu("a"), 3, "RESET"), cpu("b")));
+        AlertPolicyDefinitionV1 d = new AlertPolicyDefinitionV1("1.0",
+                new SubjectSelectorV1("TENANT", null, "cpu.utilization", null, false),
+                "CPU", cpu("root"), bad, new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
+                new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300), "contract-cpu-v1", Map.of());
+        DomainException ex = assertThrows(DomainException.class, () -> AlertPolicyValidator.validateOrThrow(TENANT, d));
+        assertTrue(ex.getFieldErrors().keySet().stream().anyMatch(k -> k.startsWith("recovery_condition")),
+                "expected a recovery_condition path in " + ex.getFieldErrors());
+    }
+
+    @Test
+    void operationalBoundaryHelperFlagsPersistedUnsupportedTrees() {
+        ThresholdExprV1 bad = ThresholdExprV1.composite("and", "AND",
+                List.of(ThresholdExprV1.consecutive("c", cpu("a"), 3, "RESET"), cpu("b")));
+        org.junit.jupiter.api.Assertions.assertEquals("root.children[0]",
+                AlertPolicyValidator.unsupportedTemporalNestingPath(bad, "root"));
+        org.junit.jupiter.api.Assertions.assertNull(AlertPolicyValidator.unsupportedTemporalNestingPath(
+                ThresholdExprV1.consecutive("c", cpu("a"), 3, "RESET"), "root"));
+        org.junit.jupiter.api.Assertions.assertNull(AlertPolicyValidator.unsupportedTemporalNestingPath(
+                ThresholdExprV1.composite("and", "AND", List.of(cpu("a"), cpu("b"))), "root"));
+        org.junit.jupiter.api.Assertions.assertEquals("root.child",
+                AlertPolicyValidator.unsupportedTemporalNestingPath(ThresholdExprV1.duration("d",
+                        ThresholdExprV1.consecutive("c", cpu("a"), 3, "RESET"), 120, "RESET", 0), "root"));
+    }
 }
