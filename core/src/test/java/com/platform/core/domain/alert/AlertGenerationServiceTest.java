@@ -663,6 +663,139 @@ class AlertGenerationServiceTest {
         }
     }
 
+
+    // POC WP-A2N / NOT_CERTIFIED: preserve the distinction between an accumulating
+    // temporal breach and qualified recovery through composition (REQ-ALT-010).
+    @Test
+    void WP_A2N_andConsecutiveAccumulatingMustNotResolve() {
+        assertNestedRecovery("AND", "CONSECUTIVE", 95.0, false);
+    }
+
+    @Test
+    void WP_A2N_orDurationAccumulatingMustNotResolve() {
+        assertNestedRecovery("OR", "DURATION", 95.0, false);
+    }
+
+    @Test
+    void WP_A2N_notConsecutiveAccumulatingMustNotResolve() {
+        assertNestedRecovery("NOT", "CONSECUTIVE", 95.0, false);
+    }
+
+    @Test
+    void WP_A2N_doubleNotConsecutiveAccumulatingMustNotResolve() {
+        assertNestedRecovery("DOUBLE_NOT", "CONSECUTIVE", 95.0, false);
+    }
+
+    @Test
+    void WP_A2N_durationAroundConsecutiveAccumulatingMustNotResolve() {
+        assertNestedRecovery("DURATION", "CONSECUTIVE", 95.0, false);
+    }
+
+    @Test
+    void WP_A2N_consecutiveAroundDurationAccumulatingMustNotResolve() {
+        assertNestedRecovery("CONSECUTIVE", "DURATION", 95.0, false);
+    }
+
+    @Test
+    void WP_A2N_andConsecutiveQualifiedClearResolves() {
+        assertNestedRecovery("AND", "CONSECUTIVE", 45.0, true);
+    }
+
+    @Test
+    void WP_A2N_orDurationQualifiedClearResolves() {
+        assertNestedRecovery("OR", "DURATION", 45.0, true);
+    }
+
+    @Test
+    void WP_A2N_notQualifiedTemporalTrueResolves() {
+        assertNestedRecovery("NOT", "QUALIFIED_CONSECUTIVE", 95.0, true);
+    }
+
+    private void assertNestedRecovery(String wrapper, String kind, double value, boolean shouldResolve) {
+        ThresholdExprV1 leaf = ThresholdExprV1.staticExpr("a2n-cpu", "cpu.utilization",
+                ComparisonV1.simple("GT", 90.0, "%"), ComparisonV1.simple("LE", 75.0, "%"));
+        ThresholdExprV1 temporal = switch (kind) {
+            case "CONSECUTIVE" -> ThresholdExprV1.consecutive("a2n-streak", leaf, 3, "RESET");
+            case "QUALIFIED_CONSECUTIVE" -> ThresholdExprV1.consecutive("a2n-streak", leaf, 1, "RESET");
+            case "DURATION" -> ThresholdExprV1.duration("a2n-duration", leaf, 120, "RESET", 0);
+            default -> throw new IllegalArgumentException(kind);
+        };
+        // AND's sibling is TRUE for the accumulating fixture; OR's sibling is
+        // qualified FALSE. Thus the pending temporal child is decisive.
+        ThresholdExprV1 sibling = ThresholdExprV1.staticExpr("a2n-sibling", "cpu.utilization",
+                ComparisonV1.simple("GT", "OR".equals(wrapper) ? 100.0 : 90.0, "%"),
+                ComparisonV1.simple("LE", "OR".equals(wrapper) ? 100.0 : 75.0, "%"));
+        ThresholdExprV1 root = switch (wrapper) {
+            case "AND", "OR" -> ThresholdExprV1.composite("a2n-root", wrapper, List.of(temporal, sibling));
+            case "NOT" -> ThresholdExprV1.composite("a2n-root", "NOT", List.of(temporal));
+            case "DOUBLE_NOT" -> ThresholdExprV1.composite("a2n-root", "NOT",
+                    List.of(ThresholdExprV1.composite("a2n-inner-not", "NOT", List.of(temporal))));
+            case "DURATION" -> ThresholdExprV1.duration("a2n-root", temporal, 120, "RESET", 0);
+            case "CONSECUTIVE" -> ThresholdExprV1.consecutive("a2n-root", temporal, 3, "RESET");
+            default -> throw new IllegalArgumentException(wrapper);
+        };
+        SeverityMappingV1 severity = new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE");
+        AlertPolicyDefinitionV1 definition = new AlertPolicyDefinitionV1(
+                "1.0", new SubjectSelectorV1("TENANT", null, "cpu.utilization", null, false),
+                "CPU", root, null, severity, new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300),
+                "contract-cpu-v1", Map.of());
+        AlertPolicy policy = new AlertPolicy(POLICY, TENANT, "a2n-cpu", "CPU", Map.of(),
+                "ACTIVE", 1, 3L, NOW, NOW, "fixture");
+        AlertPolicyVersion version = new AlertPolicyVersion(POLICY, TENANT, 1, definition,
+                "contract-cpu-v1", new byte[]{1, 2}, "DRAFT", "bt-1", "sh-1", NOW, "fixture", NOW);
+        Entity entity = new Entity(ENTITY, TENANT, "server", "a2n-fixture", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
+        Instant old = NOW.minusSeconds(900);
+        AlertCurrent open = new AlertCurrent(UUID.fromString("018f0e0a-0000-7000-8000-00000000a220"),
+                TENANT, "policy:" + POLICY + "|entity:" + ENTITY, ENTITY, POLICY, 1,
+                "DEGRADED", "CRITICAL", "HIGH", "ACKNOWLEDGED", null, null, null,
+                List.of(), 1, old, old, "a2n-old-evidence", null, 1L, old, old);
+        // A restored or reset evaluator may have zero progress while an earlier alert is still open.
+        EvalStateSnapshot initial = EvalStateSnapshot.initial();
+        CollectorHealthAssessment collector = new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", NOW);
+        Map<String, MetricSample> samples = Map.of("cpu.utilization",
+                new MetricSample("cpu.utilization", value, null, 1, NOW, "%"));
+        EvaluationContext context = new EvaluationContext(TENANT, ENTITY, NOW, samples, collector, open, initial);
+        EvaluationDecision child = ThresholdEvaluator.evaluateNode(temporal, context);
+        boolean qualifiedTrue = "QUALIFIED_CONSECUTIVE".equals(kind);
+        assertEquals(qualifiedTrue ? TriState.TRUE : TriState.FALSE, child.outcome(),
+                "fixture: temporal child outcome");
+        assertEquals(shouldResolve && !qualifiedTrue, child.recoveryQualified(),
+                "fixture: temporal child clear qualification");
+        if (!shouldResolve) {
+            assertEquals(1, child.nextState().consecutiveTrueCount(), "fixture: one accumulating breach");
+        }
+
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(policy));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(version));
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(entity), 1, 500, 1, false));
+        when(collectorPort.assessEntities(eq(TENANT), any(), eq(NOW))).thenReturn(Map.of(ENTITY, collector));
+        when(policies.loadEvalState(TENANT, POLICY, ENTITY)).thenReturn(initial);
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, open.alertKey())).thenReturn(Optional.of(open));
+        // The broken path really can persist a resolution; do not make a mock failure hide it.
+        org.mockito.Mockito.lenient().when(alertRepo.updateAlertWithExpectedVersion(any(), anyLong())).thenReturn(1);
+        org.mockito.Mockito.lenient().when(eventRepo.nextSeqForAlert(eq(TENANT), any())).thenReturn(1L);
+
+        var summary = generationService.evaluatePolicy(TENANT, POLICY, NOW,
+                Map.of(ENTITY, samples), null, null, "fixture");
+        assertEquals(shouldResolve ? 1 : 0, summary.alertsResolved(),
+                "WP-A2N " + wrapper + "/" + kind + ": only a qualified clear may resolve");
+        EvaluationDecision decision = ThresholdEvaluator.evaluatePolicy(root, severity, "CPU", context);
+        assertEquals("NOT".equals(wrapper) && !qualifiedTrue ? TriState.TRUE : TriState.FALSE,
+                decision.outcome(), "preserve normative tri-state outcome");
+        assertEquals(shouldResolve, decision.recoveryQualified(), "WP-A2N recovery qualification");
+        if (shouldResolve || "NOT".equals(wrapper)) {
+            ArgumentCaptor<AlertCurrent> captured = ArgumentCaptor.forClass(AlertCurrent.class);
+            verify(alertRepo).updateAlertWithExpectedVersion(captured.capture(), eq(open.version()));
+            assertEquals(open.alertId(), captured.getValue().alertId());
+            assertEquals(shouldResolve ? "RESOLVED" : "ACKNOWLEDGED", captured.getValue().lifecycleState());
+        } else {
+            verify(alertRepo, org.mockito.Mockito.never()).updateAlertWithExpectedVersion(any(), anyLong());
+            verify(evidenceRepo, org.mockito.Mockito.never()).insert(any());
+            org.mockito.Mockito.verifyNoInteractions(eventRepo);
+        }
+    }
+
     private static AlertPolicyDefinitionV1 cpuPolicyDef() {
         return new AlertPolicyDefinitionV1(
                 "1.0",
