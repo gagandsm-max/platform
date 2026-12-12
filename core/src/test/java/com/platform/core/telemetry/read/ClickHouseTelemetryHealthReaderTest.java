@@ -50,6 +50,9 @@ class ClickHouseTelemetryHealthReaderTest {
         assertEquals(Instant.parse("2026-12-07T11:59:45Z"), snap.latestTimestamp());
         assertEquals(68.5, snap.numericMetrics().get("cpu.utilization"));
         assertEquals("18446744073709551605", snap.counterMetrics().get("if.in_octets"));
+        // WP-F2: per-metric observation times are preserved (not collapsed to the entity-level latest).
+        assertEquals(Instant.parse("2026-12-07T11:59:30Z"), snap.metricTimestamps().get("cpu.utilization"));
+        assertEquals(Instant.parse("2026-12-07T11:59:45Z"), snap.metricTimestamps().get("if.in_octets"));
     }
 
     @Test

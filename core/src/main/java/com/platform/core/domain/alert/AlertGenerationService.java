@@ -450,6 +450,9 @@ public class AlertGenerationService {
         if (!storeAvailable) {
             throw new DomainException("ALERT_STORE_UNAVAILABLE", "Telemetry store unavailable for policy evaluation");
         }
+        if (operationalEvaluation) {
+            samplesMap = applyFreshness(samplesMap, def.evaluationCadence(), now);
+        }
 
         // Remote evidence acquisition above must finish before taking the policy authority lock.
         // A concurrent activation either waits for this evaluation or invalidates its source version.
@@ -850,6 +853,40 @@ public class AlertGenerationService {
         throw new DomainException("VALIDATION_FAILED", "Unsupported alert policy scope kind: " + selector.scopeKind());
     }
 
+    /** Per-metric observation time when known; otherwise the entity-level latest timestamp (compat). */
+    private static Instant observedAtFor(EntityTelemetrySnapshot snap, String metricId) {
+        Instant t = snap.metricTimestamps().get(metricId);
+        return t != null ? t : snap.latestTimestamp();
+    }
+
+    /**
+     * WP-F2 (LEAD-AUTHORED, NOT_CERTIFIED): operational evidence older than the policy's max staleness
+     * (default 300 s when absent or non-positive), or timestamped after evaluation time, is not current
+     * evidence. Such a sample becomes quality UNKNOWN: it can neither fire nor qualify a recovery.
+     * A missing timestamp is left to the evaluator, which already returns UNKNOWN.
+     */
+    private static Map<UUID, Map<String, MetricSample>> applyFreshness(
+            Map<UUID, Map<String, MetricSample>> samplesByEntity, EvaluationCadenceV1 cadence, Instant now) {
+        int maxStale = cadence == null || cadence.maxStalenessSeconds() == null || cadence.maxStalenessSeconds() <= 0
+                ? DEFAULT_MAX_STALENESS_SECONDS : cadence.maxStalenessSeconds();
+        Instant oldest = now.minusSeconds(maxStale);
+        Map<UUID, Map<String, MetricSample>> out = new HashMap<>();
+        for (Map.Entry<UUID, Map<String, MetricSample>> e : samplesByEntity.entrySet()) {
+            Map<String, MetricSample> fresh = new HashMap<>();
+            for (Map.Entry<String, MetricSample> m : e.getValue().entrySet()) {
+                MetricSample s = m.getValue();
+                boolean unusable = s.observedAt() != null && (s.observedAt().isAfter(now) || s.observedAt().isBefore(oldest));
+                fresh.put(m.getKey(), unusable
+                        ? new MetricSample(s.metricId(), s.numericValue(), s.counterValue(), 0, s.observedAt(), s.unit())
+                        : s);
+            }
+            out.put(e.getKey(), fresh);
+        }
+        return out;
+    }
+
+    private static final int DEFAULT_MAX_STALENESS_SECONDS = 300;
+
     private static Map<UUID, Map<String, MetricSample>> toSamplesMap(Map<UUID, EntityTelemetrySnapshot> snapshots) {
         Map<UUID, Map<String, MetricSample>> map = new HashMap<>();
         for (Map.Entry<UUID, EntityTelemetrySnapshot> entry : snapshots.entrySet()) {
@@ -859,13 +896,13 @@ public class AlertGenerationService {
                 int q = snap.metricQualities().getOrDefault(m.getKey(), snap.worstQuality());
                 String counterVal = snap.counterMetrics().get(m.getKey());
                 entitySamples.put(m.getKey(), new MetricSample(
-                        m.getKey(), m.getValue(), counterVal, q, snap.latestTimestamp(), null));
+                        m.getKey(), m.getValue(), counterVal, q, observedAtFor(snap, m.getKey()), null));
             }
             for (Map.Entry<String, String> c : snap.counterMetrics().entrySet()) {
                 if (!entitySamples.containsKey(c.getKey())) {
                     int q = snap.metricQualities().getOrDefault(c.getKey(), snap.worstQuality());
                     entitySamples.put(c.getKey(), new MetricSample(
-                            c.getKey(), null, c.getValue(), q, snap.latestTimestamp(), null));
+                            c.getKey(), null, c.getValue(), q, observedAtFor(snap, c.getKey()), null));
                 }
             }
             map.put(entry.getKey(), entitySamples);

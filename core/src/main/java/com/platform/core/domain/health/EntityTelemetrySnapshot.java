@@ -18,8 +18,25 @@ public record EntityTelemetrySnapshot(
         String sourceProtocol,
         Map<String, Double> numericMetrics,
         Map<String, Integer> metricQualities,
-        Map<String, String> counterMetrics
+        Map<String, String> counterMetrics,
+        Map<String, Instant> metricTimestamps
 ) {
+    /** Compatibility: no per-metric observation times (callers fall back to the entity-level latestTimestamp). */
+    public EntityTelemetrySnapshot(
+            UUID entityId,
+            int sampleCount,
+            Instant latestTimestamp,
+            int worstQuality,
+            String latestSensorId,
+            String sourceProtocol,
+            Map<String, Double> numericMetrics,
+            Map<String, Integer> metricQualities,
+            Map<String, String> counterMetrics
+    ) {
+        this(entityId, sampleCount, latestTimestamp, worstQuality, latestSensorId, sourceProtocol,
+                numericMetrics, metricQualities, counterMetrics, Map.of());
+    }
+
     public EntityTelemetrySnapshot(
             UUID entityId,
             int sampleCount,
@@ -31,12 +48,13 @@ public record EntityTelemetrySnapshot(
             Map<String, Integer> metricQualities
     ) {
         this(entityId, sampleCount, latestTimestamp, worstQuality, latestSensorId, sourceProtocol,
-                numericMetrics, metricQualities, Map.of());
+                numericMetrics, metricQualities, Map.of(), Map.of());
     }
 
     public EntityTelemetrySnapshot {
         numericMetrics = numericMetrics == null ? Map.of() : Map.copyOf(numericMetrics);
         metricQualities = metricQualities == null ? Map.of() : Map.copyOf(metricQualities);
         counterMetrics = counterMetrics == null ? Map.of() : Map.copyOf(counterMetrics);
+        metricTimestamps = metricTimestamps == null ? Map.of() : Map.copyOf(metricTimestamps);
     }
 }
