@@ -27,6 +27,23 @@ class Day02RunnerIsolationTests(unittest.TestCase):
         self.raw = SCRIPT.read_text(encoding="utf-8")
         self.body = _executable_lines(self.raw)
 
+    def test_direct_postgres_lifecycle_tests_belong_to_mandatory_gate(self) -> None:
+        """Real PostgreSQL lifecycles must not escape into the unit container."""
+        lifecycle_tests = []
+        for path in (REPO_ROOT / "core/src/test/java").rglob("*Test.java"):
+            source = path.read_text(encoding="utf-8")
+            if "new PostgresTestSupport(" not in source:
+                continue
+            if not re.search(r"\.\s*start\s*\(", source):
+                continue  # Configuration-only harness tests never start a database.
+            lifecycle_tests.append(path)
+            with self.subTest(path=str(path.relative_to(REPO_ROOT))):
+                self.assertRegex(source, r'@(?:org\.junit\.jupiter\.api\.)?Tag\("postgres"\)')
+        self.assertGreater(len(lifecycle_tests), 0)
+        unit_runner = (REPO_ROOT / "tests/run-unit-tests.sh").read_text(encoding="utf-8")
+        self.assertIn("-DexcludedGroups=postgres", unit_runner)
+        self.assertIn("-Dgroups=postgres -DfailIfNoSpecifiedTests=true test", self.body)
+
     def test_core_source_is_readonly_and_copied(self) -> None:
         self.assertIn('-v "${ROOT_DIR}/core:/src:ro"', self.body)
         self.assertRegex(self.body, r"cp -r /src /build")

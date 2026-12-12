@@ -329,6 +329,72 @@ class AuthorizationRouteMapperIdentifierTest {
         );
     }
 
+    @Test
+    void meIsAuthenticatedSelfReadWithoutTenantPermission() {
+        PrincipalContext emptyScopes = new PrincipalContext(
+                "subject",
+                AuthenticationState.AUTHENTICATED,
+                Set.of(),
+                Set.of()
+        );
+        assertAllowed(emptyScopes, "GET", "/api/v1/me");
+        assertDenied(emptyScopes, "POST", "/api/v1/me");
+        assertDenied(emptyScopes, "PUT", "/api/v1/me");
+    }
+
+    @Test
+    void healthQueryRequiresHealthReadOnTenant() {
+        PrincipalContext reader = principal(
+                TENANT,
+                new PermissionGrant(
+                        TENANT,
+                        PlatformPermissions.HEALTH_READ,
+                        ResourceScope.tenantWide(ResourceType.TENANT)
+                )
+        );
+        PrincipalContext entityOnly = principal(
+                TENANT,
+                new PermissionGrant(
+                        TENANT,
+                        PlatformPermissions.ENTITY_READ,
+                        ResourceScope.tenantWide(ResourceType.ENTITY)
+                )
+        );
+        String summary = "/api/v1/tenants/" + TENANT + "/query/health:summary";
+        String grid = "/api/v1/tenants/" + TENANT + "/query/health:grid";
+        assertAllowed(reader, "GET", summary);
+        assertAllowed(reader, "GET", grid);
+        assertDenied(entityOnly, "GET", summary);
+        assertDenied(reader, "POST", summary);
+    }
+
+    @Test
+    void alertsReadAllowsListAndGetWithoutMutation() {
+        PrincipalContext reader = principal(
+                TENANT,
+                new PermissionGrant(
+                        TENANT,
+                        PlatformPermissions.ALERTS_READ,
+                        ResourceScope.tenantWide(ResourceType.TENANT)
+                )
+        );
+        PrincipalContext entityOnly = principal(
+                TENANT,
+                new PermissionGrant(
+                        TENANT,
+                        PlatformPermissions.ENTITY_READ,
+                        ResourceScope.tenantWide(ResourceType.ENTITY)
+                )
+        );
+        String list = "/api/v1/tenants/" + TENANT + "/alerts";
+        String get = "/api/v1/tenants/" + TENANT + "/alerts/" + ENTITY;
+        assertAllowed(reader, "GET", list);
+        assertAllowed(reader, "GET", get);
+        assertDenied(entityOnly, "GET", list);
+        assertDenied(reader, "POST", list);
+        assertDenied(reader, "POST", get + ":acknowledge");
+    }
+
     private void assertAllowed(PrincipalContext principal, String method, String path) {
         Optional<AuthorizationDecision> decision = mapper.evaluate(principal, method, path);
         assertTrue(decision.isPresent());
