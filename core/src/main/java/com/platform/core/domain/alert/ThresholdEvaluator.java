@@ -102,7 +102,8 @@ public final class ThresholdEvaluator {
             }
             return new EvaluationDecision(
                     raw.outcome(), semanticState, severityMapping.onTrue(), confidence,
-                    raw.measuredValue(), raw.reason(), updated, List.copyOf(flags), raw.outcome() == TriState.FALSE);
+                    raw.measuredValue(), raw.reason(), updated, List.copyOf(flags),
+                    raw.outcome() == TriState.FALSE && !raw.pending(), raw.pending());
         }
 
         if (raw.outcome() == TriState.TRUE) {
@@ -129,7 +130,8 @@ public final class ThresholdEvaluator {
                 updated,
                 List.copyOf(flags),
                 // FALSE while a temporal breach is accumulating is not qualified recovery.
-                raw.outcome() == TriState.FALSE && raw.recoveryQualified()
+                raw.outcome() == TriState.FALSE && raw.recoveryQualified(),
+                raw.pending()
         );
     }
 
@@ -225,7 +227,7 @@ public final class ThresholdEvaluator {
                 return new EvaluationDecision(TriState.TRUE, childDecision.semanticState(), null, "HIGH",
                         childDecision.measuredValue(),
                         "Duration breached for " + elapsed + "s >= " + requiredSeconds + "s",
-                        next, List.of(), false);
+                        next, List.of(), false, childDecision.pending());
             }
             return new EvaluationDecision(TriState.FALSE, "UP", null, "MEDIUM",
                     childDecision.measuredValue(),
@@ -285,7 +287,7 @@ public final class ThresholdEvaluator {
             if (count >= required) {
                 return new EvaluationDecision(TriState.TRUE, child.semanticState(), null, "HIGH",
                         child.measuredValue(), "Consecutive streak " + count + "/" + required + " met",
-                        next, List.of(), false);
+                        next, List.of(), false, child.pending());
             }
             return new EvaluationDecision(TriState.FALSE, "UP", null, "MEDIUM",
                     child.measuredValue(), "Consecutive streak accumulating (" + count + "/" + required + ")",

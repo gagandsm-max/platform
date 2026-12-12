@@ -463,7 +463,7 @@ public class AlertGenerationService {
                 decision = new EvaluationDecision(
                         decision.outcome(), decision.semanticState(), decision.severity(),
                         decision.confidence(), decision.measuredValue(), decision.reason(),
-                        decision.nextState(), List.copyOf(withMuted), decision.recoveryQualified());
+                        decision.nextState(), List.copyOf(withMuted), decision.recoveryQualified(), decision.pending());
             }
 
             policies.saveEvalState(tenantId, policyId, eid, decision.nextState(), now);
