@@ -35,6 +35,7 @@ import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.persistence.AlertCurrentRepository;
 import com.platform.core.persistence.AlertLifecycleEventRepository;
 import com.platform.core.persistence.AlertPolicyRepository;
+import com.platform.core.persistence.AlertPolicyRepository.ActivePolicyEvalEvidence;
 import com.platform.core.persistence.IncidentRepository;
 import com.platform.core.persistence.MembershipRepository;
 import com.platform.core.persistence.RcaRepository;
@@ -205,6 +206,21 @@ class OperationalIntelligenceFullLifecycleTest {
             for (UUID eid : eids) {
                 if (activeEvalStates.containsKey(eid)) {
                     out.put(eid, activeEvalStates.get(eid));
+                }
+            }
+            return out;
+        });
+        lenient().when(policyRepo.listActivePolicyEvalEvidenceByEntity(any(), any())).thenAnswer(inv -> {
+            UUID tid = inv.getArgument(0);
+            Collection<UUID> eids = inv.getArgument(1);
+            if (!TENANT_A.equals(tid) || eids == null) {
+                return Map.of();
+            }
+            Map<UUID, List<ActivePolicyEvalEvidence>> out = new HashMap<>();
+            for (UUID eid : eids) {
+                if (activeEvalStates.containsKey(eid)) {
+                    out.put(eid, activeEvalStates.get(eid).stream()
+                            .map(state -> new ActivePolicyEvalEvidence(POLICY_ID, 1, state)).toList());
                 }
             }
             return out;

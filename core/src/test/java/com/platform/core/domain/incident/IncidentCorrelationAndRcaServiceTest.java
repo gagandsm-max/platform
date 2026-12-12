@@ -9,6 +9,7 @@ import com.platform.core.domain.health.TelemetryEvidenceBatch;
 import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.persistence.AlertCurrentRepository;
+import com.platform.core.persistence.AlertPolicyRepository.ActivePolicyEvalEvidence;
 import com.platform.core.persistence.IncidentRepository;
 import com.platform.core.persistence.RcaRepository;
 import com.platform.core.persistence.TopologyDependencyRepository;
@@ -166,6 +167,11 @@ class IncidentCorrelationAndRcaServiceTest {
         ));
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
                 new TelemetryEvidenceBatch(true, Map.of(
+                        // Lead-authorised fixture exception (F3): the proven-fault member needs current
+                        // qualified evidence (fresh GOOD telemetry); assertions are unchanged.
+                        UPSTREAM_ROUTER, new EntityTelemetrySnapshot(
+                                UPSTREAM_ROUTER, 2, NOW.minusSeconds(15), 1, "s1", "snmp",
+                                Map.of("cpu", 99.0), Map.of("cpu", 1)),
                         STANDBY_ROUTER, new EntityTelemetrySnapshot(
                                 STANDBY_ROUTER, 2, NOW.minusSeconds(15), 1, "s1", "snmp",
                                 Map.of("cpu", 12.0), Map.of("cpu", 1)))));
@@ -182,6 +188,17 @@ class IncidentCorrelationAndRcaServiceTest {
         when(rcaRepo.findByTenantAndIncident(TENANT, incId)).thenReturn(Optional.empty());
         when(incidentRepo.updateIncidentStateWithVersionCheck(eq(TENANT), eq(incId), any(), any(), any(), any(), any(), any(), eq(1L), any()))
                 .thenReturn(1);
+
+        var policyEvidence = org.mockito.Mockito.mock(com.platform.core.persistence.AlertPolicyRepository.class);
+        var upstreamBreach = new com.platform.core.domain.alert.EvalStateSnapshot(
+                2, 0, NOW.minusSeconds(60), null, com.platform.core.domain.alert.TriState.TRUE,
+                NOW.minusSeconds(20), null, 99.0, 0, null, false);
+        when(policyEvidence.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(UPSTREAM_ROUTER, List.of(new ActivePolicyEvalEvidence(POLICY_ID, 1, upstreamBreach))));
+        serviceImpact = new ServiceImpactService(topologyRepo, alertRepo, collectorPort, telemetryPort,
+                policyEvidence, 300L, Clock.fixed(NOW, ZoneOffset.UTC));
+        rcaService = new RcaEngineService(tenants, incidentRepo, alertRepo, rcaRepo, topologyRepo,
+                collectorPort, serviceImpact, changePort, Clock.fixed(NOW, ZoneOffset.UTC));
 
         RcaRevision rev = rcaService.evaluateIncidentRca(TENANT, incId, "rca-engine");
         assertEquals("CONCLUDED", rev.outcome());
@@ -299,8 +316,8 @@ class IncidentCorrelationAndRcaServiceTest {
         var primaryClear = new com.platform.core.domain.alert.EvalStateSnapshot(
                 0, 1, null, null, com.platform.core.domain.alert.TriState.FALSE,
                 NOW.minusSeconds(15), null, 12.0, 0, null, false);
-        when(policyEvidence.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
-                .thenReturn(Map.of(UPSTREAM_ROUTER, List.of(primaryClear)));
+        when(policyEvidence.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(UPSTREAM_ROUTER, List.of(new ActivePolicyEvalEvidence(POLICY_ID, 1, primaryClear))));
         serviceImpact = new ServiceImpactService(topologyRepo, alertRepo, collectorPort, telemetryPort,
                 policyEvidence, 300L, Clock.fixed(NOW, ZoneOffset.UTC));
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(

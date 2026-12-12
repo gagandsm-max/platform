@@ -10,6 +10,7 @@ import com.platform.core.domain.health.TelemetryEvidenceBatch;
 import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.persistence.AlertCurrentRepository;
 import com.platform.core.persistence.AlertPolicyRepository;
+import com.platform.core.persistence.AlertPolicyRepository.ActivePolicyEvalEvidence;
 import com.platform.core.persistence.TopologyDependencyRepository;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -24,6 +25,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -323,9 +325,9 @@ public class ServiceImpactService {
                     ? telemetryBatch.snapshotsByEntity()
                     : Map.of();
 
-            Map<UUID, List<EvalStateSnapshot>> activeEvalStates = policyRepo == null
+            Map<UUID, List<ActivePolicyEvalEvidence>> activeEvalStates = policyRepo == null
                     ? Map.of()
-                    : safeEvalMap(policyRepo.listActivePolicyEvalStatesByEntity(tenantId, memberIds));
+                    : safeEvalMap(policyRepo.listActivePolicyEvalEvidenceByEntity(tenantId, memberIds));
 
             int healthyCount = 0;
             int unevaluatedCount = 0;
@@ -338,14 +340,15 @@ public class ServiceImpactService {
             for (ServiceMember member : members) {
                 List<AlertCurrent> memberAlerts = alertRepo.listFiltered(
                         tenantId, null, null, null, member.entityId(), null, null, null, 100, 0L);
-                boolean impaired = memberAlerts.stream().anyMatch(a ->
+                List<AlertCurrent> faultAlerts = memberAlerts.stream().filter(a ->
                         !"CLOSED".equalsIgnoreCase(a.lifecycleState())
                         && !"RESOLVED".equalsIgnoreCase(a.lifecycleState())
                         && !"EXPECTED_STATE".equalsIgnoreCase(a.semanticState())
                         && ("DOWN".equals(a.semanticState())
                             || "DEGRADED".equals(a.semanticState())
                             || "SLA_DEGRADED".equals(a.semanticState())
-                            || "REDUNDANCY_LOST".equals(a.semanticState())));
+                            || "REDUNDANCY_LOST".equals(a.semanticState()))).toList();
+                boolean impaired = !faultAlerts.isEmpty();
                 boolean monitoringGapAlert = !impaired && memberAlerts.stream().anyMatch(a ->
                         !"CLOSED".equalsIgnoreCase(a.lifecycleState())
                         && !"RESOLVED".equalsIgnoreCase(a.lifecycleState())
@@ -357,29 +360,6 @@ public class ServiceImpactService {
                         !"CLOSED".equalsIgnoreCase(a.lifecycleState())
                         && !"RESOLVED".equalsIgnoreCase(a.lifecycleState())
                         && "EXPECTED_STATE".equals(a.semanticState()));
-
-                if (impaired) {
-                    impactedEntityIds.add(member.entityId().toString());
-                    if ("REDUNDANT".equals(member.role())) {
-                        impactedRedundantCount++;
-                    } else {
-                        impactedPrimaryCount++;
-                    }
-                    continue;
-                }
-
-                if (monitoringGapAlert) {
-                    unevaluatedCount++;
-                    unevaluatedEntityIds.add(member.entityId().toString());
-                    continue;
-                }
-
-                if (expectedStateActive) {
-                    expectedStateCount++;
-                    unevaluatedCount++;
-                    unevaluatedEntityIds.add(member.entityId().toString());
-                    continue;
-                }
 
                 // OI6-01 & "Good quality != healthy values":
                 // Require collector HEALTHY, fresh GOOD telemetry WITH actual monitored metric values,
@@ -405,13 +385,54 @@ public class ServiceImpactService {
                         && Duration.between(snapshot.latestTimestamp(), now).compareTo(freshnessThreshold) <= 0
                         && snapshot.worstQuality() == 1;
 
-                List<EvalStateSnapshot> memberEvals = activeEvalStates.getOrDefault(member.entityId(), List.of());
-                boolean anyPolicyBreached = memberEvals.stream()
-                        .anyMatch(es -> es.lastEvalResult() == TriState.TRUE);
-                boolean anyPolicyUnverified = snapshot != null && memberEvals.stream()
-                        .anyMatch(es -> es.lastEvalResult() == TriState.UNKNOWN
-                                || es.lastObservedAt() == null
-                                || es.lastObservedAt().isBefore(snapshot.latestTimestamp()));
+                List<ActivePolicyEvalEvidence> policyEvidence = activeEvalStates.getOrDefault(member.entityId(), List.of());
+                // Historical alerts remain visible. Only a current TRUE belonging to this alert's
+                // own active policy/version can prove it; neither unrelated CLEAR nor TRUE is authority.
+                boolean provenOpenFault = impaired && collectorHealthy && telemetryFreshAndGood
+                        && faultAlerts.stream().anyMatch(alert -> policyEvidence.stream().anyMatch(row ->
+                                Objects.equals(alert.policyId(), row.policyId())
+                                        && Objects.equals(alert.policyVersionNo(), row.activeVersionNo())
+                                        && isCurrentBreach(row, now, freshnessThreshold)));
+                if (impaired && !provenOpenFault) {
+                    unevaluatedCount++;
+                    unevaluatedEntityIds.add(member.entityId().toString());
+                    continue;
+                }
+                if (provenOpenFault) {
+                    impactedEntityIds.add(member.entityId().toString());
+                    if ("REDUNDANT".equals(member.role())) {
+                        impactedRedundantCount++;
+                    } else {
+                        impactedPrimaryCount++;
+                    }
+                    continue;
+                }
+
+                if (monitoringGapAlert) {
+                    unevaluatedCount++;
+                    unevaluatedEntityIds.add(member.entityId().toString());
+                    continue;
+                }
+
+                if (expectedStateActive) {
+                    expectedStateCount++;
+                    unevaluatedCount++;
+                    unevaluatedEntityIds.add(member.entityId().toString());
+                    continue;
+                }
+
+
+                // Persisted TRUE counts only with current collector/telemetry authority and an evaluation that is
+                // non-future and fresh in absolute terms (32A: not before freshness checks, not tied to other metrics).
+                boolean anyPolicyBreached = collectorHealthy && telemetryFreshAndGood && policyEvidence.stream()
+                        .anyMatch(row -> isCurrentBreach(row, now, freshnessThreshold));
+                boolean anyPolicyUnverified = telemetryFreshAndGood && policyEvidence.stream().anyMatch(row -> {
+                    EvalStateSnapshot state = row.state();
+                    Instant observedAt = state.lastObservedAt();
+                    return row.activeVersionNo() == null || state.lastEvalResult() == TriState.UNKNOWN
+                            || observedAt == null || observedAt.isAfter(now)
+                            || observedAt.isBefore(snapshot.latestTimestamp());
+                });
 
                 if (anyPolicyBreached) {
                     impactedEntityIds.add(member.entityId().toString());
@@ -498,11 +519,19 @@ public class ServiceImpactService {
         return new ServiceImpactAssessmentResult(impacts, servicesTruncated, anyMembersTruncated);
     }
 
+    private static boolean isCurrentBreach(ActivePolicyEvalEvidence row, Instant now, Duration freshness) {
+        EvalStateSnapshot state = row.state();
+        Instant observedAt = state.lastObservedAt();
+        return row.activeVersionNo() != null && state.lastEvalResult() == TriState.TRUE
+                && observedAt != null && !observedAt.isAfter(now)
+                && Duration.between(observedAt, now).compareTo(freshness) <= 0;
+    }
+
     private static Map<UUID, CollectorHealthAssessment> safeCollectorMap(Map<UUID, CollectorHealthAssessment> raw) {
         return raw == null ? Map.of() : raw;
     }
 
-    private static Map<UUID, List<EvalStateSnapshot>> safeEvalMap(Map<UUID, List<EvalStateSnapshot>> raw) {
+    private static Map<UUID, List<ActivePolicyEvalEvidence>> safeEvalMap(Map<UUID, List<ActivePolicyEvalEvidence>> raw) {
         return raw == null ? Map.of() : raw;
     }
 }

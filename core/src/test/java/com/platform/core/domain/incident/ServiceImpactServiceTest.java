@@ -10,6 +10,7 @@ import com.platform.core.domain.health.TelemetryEvidenceBatch;
 import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.persistence.AlertCurrentRepository;
 import com.platform.core.persistence.AlertPolicyRepository;
+import com.platform.core.persistence.AlertPolicyRepository.ActivePolicyEvalEvidence;
 import com.platform.core.persistence.TopologyDependencyRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -154,6 +155,16 @@ class ServiceImpactServiceTest {
 
     @Test
     void oi602_distinguishesPossibleFromProvenInsufficiencyWithMixedFaultAndUnknownMembers() {
+        var policyEvidence = org.mockito.Mockito.mock(AlertPolicyRepository.class);
+        service = new ServiceImpactService(topologyRepo, alertRepo, collectorPort, telemetryPort,
+                policyEvidence, 300L, Clock.fixed(NOW, ZoneOffset.UTC));
+        var breach = new EvalStateSnapshot(
+                2, 0, NOW.minusSeconds(60), null, TriState.TRUE, NOW.minusSeconds(15), null, 99.0, 0, null, false);
+        var currentFault = new ActivePolicyEvalEvidence(GOVERNING, 1, breach);
+        when(policyEvidence.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M2, List.of(currentFault)),
+                        Map.of(M1, List.of(currentFault), M2, List.of(currentFault)),
+                        Map.of(M3, List.of(currentFault)));
         ServiceDefinition quorumTwo = new ServiceDefinition(SVC_ID, TENANT, "Edge Pool", "HIGH", 2, 1L, NOW, NOW);
         when(topologyRepo.listServicesForEntitiesBounded(
                 eq(TENANT), any(), eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1)))
@@ -181,8 +192,14 @@ class ServiceImpactServiceTest {
         ));
         EntityTelemetrySnapshot freshM1 = new EntityTelemetrySnapshot(
                 M1, 1, NOW.minusSeconds(15), 1, "s1", "snmp", Map.of("cpu", 20.0), Map.of("cpu", 1));
+        // Lead-authorised fixture exception (F3): a proven fault needs current qualified evidence,
+        // so the faulted members M2/M3 carry fresh GOOD telemetry. Assertions are unchanged.
+        EntityTelemetrySnapshot freshM2Fault = new EntityTelemetrySnapshot(
+                M2, 1, NOW.minusSeconds(15), 1, "s1", "snmp", Map.of("cpu", 99.0), Map.of("cpu", 1));
+        EntityTelemetrySnapshot freshM3Fault = new EntityTelemetrySnapshot(
+                M3, 1, NOW.minusSeconds(15), 1, "s1", "snmp", Map.of("cpu", 99.0), Map.of("cpu", 1));
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
-                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, freshM1)));
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, freshM1, M2, freshM2Fault)));
 
         Map<String, Object> mixedPossible = service.assessImpactedServices(TENANT, Set.of(M2)).get(0);
         assertEquals("COMPONENT_FAILURE_SERVICE_IMPACT_UNVERIFIED", mixedPossible.get("redundancyStatus"));
@@ -217,13 +234,124 @@ class ServiceImpactServiceTest {
         EntityTelemetrySnapshot freshM2 = new EntityTelemetrySnapshot(
                 M2, 1, NOW.minusSeconds(15), 1, "s1", "snmp", Map.of("cpu", 25.0), Map.of("cpu", 1));
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
-                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, freshM1, M2, freshM2)));
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, freshM1, M2, freshM2, M3, freshM3Fault)));
 
         Map<String, Object> quorumMetRedundancyDegraded = service.assessImpactedServices(TENANT, Set.of(M3)).get(0);
         assertEquals("COMPONENT_FAILURE_REDUNDANCY_DEGRADED", quorumMetRedundancyDegraded.get("redundancyStatus"));
         assertEquals("REDUNDANCY_LOST", quorumMetRedundancyDegraded.get("semanticState"));
         assertEquals(Boolean.FALSE, quorumMetRedundancyDegraded.get("serviceInsufficiencyProven"));
         assertEquals(Boolean.FALSE, quorumMetRedundancyDegraded.get("restorationVerified"));
+    }
+
+    /** 32A: an open DOWN alert contradicted by a fresh qualified CLEAR evaluation is not a proven current fault. */
+    @Test
+    void openDownAlertContradictedByFreshClearEvaluationIsNotCurrentFault() {
+        assertGuardedMember(List.of(alert(M1, "DOWN", "NEW")), TriState.FALSE, NOW.minusSeconds(5), 10.0, 0, 1);
+    }
+
+    /** 32A: a persisted TRUE evaluation older than the freshness window is not current fault evidence. */
+    @Test
+    void staleTrueEvaluationWithoutAlertIsNotCurrentFault() {
+        assertGuardedMember(List.of(), TriState.TRUE, NOW.minusSeconds(900), 98.0, 0, 1);
+    }
+
+    @Test
+    void futureTrueOrFalseDoesNotVerifyRestorationWithoutOpenAlerts() {
+        assertGuardedMember(List.of(), TriState.TRUE, NOW.plusSeconds(1), 98.0, 0, 1);
+        assertGuardedMember(List.of(), TriState.FALSE, NOW.plusSeconds(1), 10.0, 0, 1);
+    }
+
+    /** Positive control: open DOWN alert, fresh TRUE evaluation, healthy collector, fresh GOOD telemetry. */
+    @Test
+    void openDownAlertWithFreshTrueEvaluationIsCurrentFault() {
+        assertGuardedMember(List.of(alert(M1, "DOWN", "NEW")), TriState.TRUE, NOW.minusSeconds(5), 98.0, 1, 0);
+    }
+
+    private static final UUID GOVERNING = UUID.fromString("018f0e0a-0000-7000-8000-00000000f501");
+    private static final UUID OTHER = UUID.fromString("018f0e0a-0000-7000-8000-00000000f502");
+
+    private record PolicyFixture(UUID policyId, int activeVersion, EvalStateSnapshot state) {}
+
+    @Test
+    void unrelatedFreshClearDoesNotSuppressCurrentGoverningBreach() {
+        assertPolicyBoundFault(List.of(policyRow(GOVERNING, 1, TriState.TRUE),
+                policyRow(OTHER, 1, TriState.FALSE)), 1, 0);
+    }
+
+    @Test
+    void unrelatedFreshBreachDoesNotProveHistoricalAlert() {
+        assertPolicyBoundFault(List.of(policyRow(OTHER, 1, TriState.TRUE)), 0, 1);
+    }
+
+    @Test
+    void currentBreachOfDifferentPolicyVersionDoesNotProveHistoricalAlert() {
+        assertPolicyBoundFault(List.of(policyRow(GOVERNING, 2, TriState.TRUE)), 0, 1);
+    }
+
+    private static PolicyFixture policyRow(UUID policyId, int version, TriState outcome) {
+        return new PolicyFixture(policyId, version, new EvalStateSnapshot(
+                outcome == TriState.TRUE ? 2 : 0, outcome == TriState.FALSE ? 1 : 0, null, null,
+                outcome, NOW.minusSeconds(30), null, 98.0, 0, null, false));
+    }
+
+    private void assertPolicyBoundFault(List<PolicyFixture> rows, int impacted, int unevaluated) {
+        var policyEvidence = org.mockito.Mockito.mock(AlertPolicyRepository.class);
+        var guarded = new ServiceImpactService(topologyRepo, alertRepo, collectorPort, telemetryPort,
+                policyEvidence, 300L, Clock.fixed(NOW, ZoneOffset.UTC));
+        var svc = new ServiceDefinition(SVC_ID, TENANT, "Policy evidence", "CRITICAL", 1, 1L, NOW, NOW);
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(),
+                eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembersBounded(TENANT, SVC_ID, ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(List.of(new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW)));
+        Instant old = NOW.minusSeconds(900);
+        var historical = new AlertCurrent(UUID.randomUUID(), TENANT, "policy:" + GOVERNING + "|entity:" + M1,
+                M1, GOVERNING, 1, "DOWN", "CRITICAL", "HIGH", "ACKNOWLEDGED", null, null, null,
+                List.of(), 1, old, old, "ev:historical", null, 1L, old, old);
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(),
+                any(Integer.class), anyLong())).thenReturn(List.of(historical));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(M1,
+                new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(M1, new EntityTelemetrySnapshot(
+                        M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp", Map.of("cpu", 10.0), Map.of("cpu", 1)))));
+        when(policyEvidence.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, rows.stream().map(row ->
+                        new ActivePolicyEvalEvidence(row.policyId(), row.activeVersion(), row.state())).toList()));
+        var result = guarded.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(impacted, result.get("impactedMembers"), "only the governing policy and version prove this fault");
+        assertEquals(unevaluated, result.get("unevaluatedMembers"));
+        assertEquals(Boolean.FALSE, result.get("restorationVerified"));
+        assertEquals("ACKNOWLEDGED", historical.lifecycleState());
+    }
+
+    private void assertGuardedMember(List<AlertCurrent> alerts, TriState evalResult, Instant evalObservedAt,
+                                     double cpu, int expectedImpacted, int expectedUnevaluated) {
+        AlertPolicyRepository policyRepo = org.mockito.Mockito.mock(AlertPolicyRepository.class);
+        ServiceImpactService guarded = new ServiceImpactService(
+                topologyRepo, alertRepo, collectorPort, telemetryPort, policyRepo,
+                300L, Clock.fixed(NOW, ZoneOffset.UTC));
+        ServiceDefinition svc = new ServiceDefinition(SVC_ID, TENANT, "F3 guarded", "CRITICAL", 1, 1L, NOW, NOW);
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(),
+                eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembersBounded(TENANT, SVC_ID,
+                ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(List.of(new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW)));
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(),
+                any(Integer.class), anyLong())).thenReturn(alerts);
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(M1,
+                new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1,
+                        new EntityTelemetrySnapshot(M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp",
+                                Map.of("cpu", cpu), Map.of("cpu", 1), Map.of()))));
+        EvalStateSnapshot eval = new EvalStateSnapshot(
+                2, 0, NOW.minusSeconds(60), null, evalResult, evalObservedAt, null, cpu, 0, null, false);
+        when(policyRepo.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, List.of(new ActivePolicyEvalEvidence(GOVERNING, 1, eval))));
+        Map<String, Object> row = guarded.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(expectedImpacted, row.get("impactedMembers"));
+        assertEquals(expectedUnevaluated, row.get("unevaluatedMembers"));
+        assertEquals(Boolean.FALSE, row.get("restorationVerified"));
     }
 
     @Test
@@ -250,7 +378,7 @@ class ServiceImpactServiceTest {
                 M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp", Map.of(), Map.of(), Map.of());
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
                 .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, emptyMetricsSnap)));
-        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any())).thenReturn(Map.of());
+        when(policyRepo.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any())).thenReturn(Map.of());
         Map<String, Object> emptyRes = guardedService.assessImpactedServices(TENANT, Set.of(M1)).get(0);
         assertEquals(0, emptyRes.get("healthyMembers"));
         assertEquals(1, emptyRes.get("unevaluatedMembers"));
@@ -263,8 +391,8 @@ class ServiceImpactServiceTest {
                 .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, highCpuSnap)));
         EvalStateSnapshot breached = new EvalStateSnapshot(
                 2, 0, NOW.minusSeconds(60), null, TriState.TRUE, NOW.minusSeconds(5), null, 98.0, 0, null, false);
-        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
-                .thenReturn(Map.of(M1, List.of(breached)));
+        when(policyRepo.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, List.of(new ActivePolicyEvalEvidence(GOVERNING, 1, breached))));
         Map<String, Object> breachedRes = guardedService.assessImpactedServices(TENANT, Set.of(M1)).get(0);
         assertEquals(0, breachedRes.get("healthyMembers"));
         assertEquals(1, breachedRes.get("impactedMembers"));
@@ -273,8 +401,8 @@ class ServiceImpactServiceTest {
         // Case 3: active policy eval UNKNOWN or stale behind telemetry -> NOT verified healthy
         EvalStateSnapshot unknownEval = new EvalStateSnapshot(
                 0, 0, null, NOW.minusSeconds(5), TriState.UNKNOWN, NOW.minusSeconds(30), null, null, 0, null, false);
-        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
-                .thenReturn(Map.of(M1, List.of(unknownEval)));
+        when(policyRepo.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, List.of(new ActivePolicyEvalEvidence(GOVERNING, 1, unknownEval))));
         Map<String, Object> unknownRes = guardedService.assessImpactedServices(TENANT, Set.of(M1)).get(0);
         assertEquals(0, unknownRes.get("healthyMembers"));
         assertEquals(1, unknownRes.get("unevaluatedMembers"));
@@ -285,8 +413,10 @@ class ServiceImpactServiceTest {
                 0, 2, null, null, TriState.FALSE, NOW.minusSeconds(5), null, 18.0, 0, null, false);
         EvalStateSnapshot missingSecondPolicy = new EvalStateSnapshot(
                 0, 0, null, null, TriState.UNKNOWN, null, null, null, 0, null, false);
-        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
-                .thenReturn(Map.of(M1, List.of(validClear, missingSecondPolicy)));
+        when(policyRepo.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, List.of(
+                        new ActivePolicyEvalEvidence(GOVERNING, 1, validClear),
+                        new ActivePolicyEvalEvidence(OTHER, 1, missingSecondPolicy))));
         Map<String, Object> partialCoverageRes = guardedService.assessImpactedServices(TENANT, Set.of(M1)).get(0);
         assertEquals(0, partialCoverageRes.get("healthyMembers"));
         assertEquals(1, partialCoverageRes.get("unevaluatedMembers"));
@@ -300,8 +430,8 @@ class ServiceImpactServiceTest {
                 M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp", Map.of("cpu", 18.0), Map.of("cpu", 1), Map.of());
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
                 .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1, healthyCpuSnap)));
-        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
-                .thenReturn(Map.of(M1, List.of(clearEval)));
+        when(policyRepo.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, List.of(new ActivePolicyEvalEvidence(GOVERNING, 1, clearEval))));
         Map<String, Object> verifiedRes = guardedService.assessImpactedServices(TENANT, Set.of(M1)).get(0);
         assertEquals(1, verifiedRes.get("healthyMembers"));
         assertEquals("HEALTHY", verifiedRes.get("redundancyStatus"));
@@ -343,9 +473,50 @@ class ServiceImpactServiceTest {
         assertEquals("MONITORING_DEGRADED", row.get("semanticState"));
     }
 
+
+    @Test
+    void historicalDownWithStaleEvidenceIsNotCurrentImpairment() {
+        assertHistoricalFaultUnqualified("DOWN", "HEALTHY", NOW.minusSeconds(900));
+    }
+
+    @Test
+    void historicalDegradedWithUnknownCollectorIsNotCurrentImpairment() {
+        assertHistoricalFaultUnqualified("DEGRADED", "UNKNOWN", NOW.minusSeconds(10));
+    }
+
+    @Test
+    void historicalDownWithFutureEvidenceIsNotCurrentImpairment() {
+        assertHistoricalFaultUnqualified("DOWN", "HEALTHY", NOW.plusSeconds(60));
+    }
+
+    private void assertHistoricalFaultUnqualified(String semantic, String collector, Instant observed) {
+        ServiceDefinition svc = new ServiceDefinition(SVC_ID, TENANT, "F3 fixture", "CRITICAL", 1, 1L, NOW, NOW);
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(),
+                eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembersBounded(TENANT, SVC_ID,
+                ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(List.of(new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW)));
+        AlertCurrent historical = alert(M1, semantic, "ACKNOWLEDGED");
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(),
+                any(Integer.class), anyLong())).thenReturn(List.of(historical));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(M1,
+                new CollectorHealthAssessment(collector, "FIXTURE", "s1", NOW)));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1,
+                        new EntityTelemetrySnapshot(M1, 1, observed, 1, "s1", "snmp",
+                                Map.of("cpu", 10.0), Map.of("cpu", 1)))));
+        Map<String, Object> row = service.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(0, row.get("impactedMembers"), "historical alert alone is not current fault evidence");
+        assertEquals(1, row.get("unevaluatedMembers"));
+        assertEquals(0, row.get("healthyMembers"));
+        assertEquals(Boolean.FALSE, row.get("serviceInsufficiencyProven"));
+        assertEquals(Boolean.FALSE, row.get("restorationVerified"));
+        assertEquals("ACKNOWLEDGED", historical.lifecycleState());
+    }
+
     private static AlertCurrent alert(UUID entityId, String semantic, String lifecycle) {
         return new AlertCurrent(
-                UUID.randomUUID(), TENANT, "policy|entity:" + entityId, entityId, UUID.randomUUID(), 1,
+                UUID.randomUUID(), TENANT, "policy|entity:" + entityId, entityId, GOVERNING, 1,
                 semantic, "CRITICAL", "HIGH", lifecycle, null, null, null, List.of(),
                 1, NOW.minusSeconds(60), NOW, "ev:1", null, 1L, NOW.minusSeconds(60), NOW);
     }
