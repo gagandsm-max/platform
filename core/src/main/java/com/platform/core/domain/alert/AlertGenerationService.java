@@ -553,8 +553,8 @@ public class AlertGenerationService {
      * qualified, non-pending, distinct clear observations before an open alert may resolve. The streak is
      * the persisted {@code consecutiveClearCount}. Any other cycle (TRUE, UNKNOWN, pending, stale, future,
      * maintenance, mute, dependency suppression) resets it to 0; a replayed or pre-activation observation
-     * neither adds nor resets, and after a reset the first clear must consume an observation newer than the
-     * persisted evaluation watermark so already-counted evidence can never start the next streak.
+     * neither adds nor resets, and a reset keeps the proof time of the last counted clear as a replay floor
+     * (in {@code lastUnknownAt}) so already-counted evidence can never start the next streak.
      * Non-final ticks leave the alert, its lifecycle and evidence untouched because
      * the returned decision is not recovery-qualified. Count 1 (or absent) returns the decision unchanged.
      */
@@ -583,10 +583,11 @@ public class AlertGenerationService {
                 && d.overlayFlags().stream().noneMatch(RECOVERY_STABILITY_RESET_FLAGS::contains);
         boolean hasOpenAlert = existingOpen != null && !"RESOLVED".equals(existingOpen.lifecycleState());
         if (!qualifiedClear) {
-            return withStability(d, 0, false, null);
+            // A reset zeroes the streak but keeps the replay floor (see withStability).
+            return withStability(d, 0, false, null, previous.lastUnknownAt());
         }
         if (!hasOpenAlert) {
-            return withStability(d, 0, d.recoveryQualified(), null);
+            return withStability(d, 0, d.recoveryQualified(), null, null);
         }
         // The streak's reference is the proof time of the last counted clear (stored in lastUnknownAt), not the
         // evaluator's high-water lastObservedAt, which an unrelated metric can advance. A streak whose marker
@@ -597,32 +598,41 @@ public class AlertGenerationService {
             prior = 0;
             marker = null;
         }
-        Instant reference = prior > 0 ? (marker != null ? marker : previous.lastObservedAt()) : null;
+        // Replay after a reset (D-F1-02): a reset zeroes the streak, but the proof time of the last counted clear
+        // stays in lastUnknownAt (withStability carries it), so after a reset the reference is that floor and a
+        // still-fresh, already-counted clear cannot start the next streak, whether or not an unrelated sibling
+        // advanced the watermark meanwhile. Floors only ever lag or equal real time, so a stale floor is harmless;
+        // a floor above a late-arriving proof costs at most one extra sample (fail-closed).
+        Instant reference = prior > 0
+                ? (marker != null ? marker : previous.lastObservedAt())
+                : previous.lastUnknownAt();
         Instant proof = clearProofObservedAt(root, ctx);
         boolean eligible = proof != null && (versionActivatedAt == null || !proof.isBefore(versionActivatedAt));
-        // Replay after a reset: any reset leaves streak 0 and no marker, so a still-fresh clear that was already
-        // counted (collector UNKNOWN, maintenance, mute, activation) would count as new and the next genuinely
-        // new clear would resolve one clear early. A streak may therefore only START on a cycle that consumed an
-        // observation newer than the persisted evaluation watermark (lastObservedAt, one meaning, unchanged).
-        // Mid-streak distinctness keeps using the proof marker. Fail-closed cost: the first clear after a reset
-        // must be a newer observation than anything already consumed (at most one extra sample).
-        Instant watermarkBefore = previous.lastObservedAt();
-        Instant watermarkNow = d.nextState().lastObservedAt();
-        boolean consumedNewObservation = prior > 0 || watermarkBefore == null
-                || (watermarkNow != null && watermarkNow.isAfter(watermarkBefore));
-        boolean distinct = eligible && consumedNewObservation && (reference == null || proof.isAfter(reference));
+        boolean distinct = eligible && (reference == null || proof.isAfter(reference));
         int count = distinct ? prior + 1 : prior;
         if (count >= required) {
-            return withStability(d, 0, true, null);
+            return withStability(d, 0, true, null, null);
         }
-        return withStability(d, count, false, distinct ? proof : marker);
+        return withStability(d, count, false, distinct ? proof : marker, reference);
     }
 
+    /**
+     * Applies the recovery streak to the next state. At streak 0 the replay floor (the last counted proof time,
+     * or whatever the previous row held) is carried in {@code lastUnknownAt} so the evaluator's own writes cannot
+     * drop it (duration and consecutive clears null that field). It is carried only while no breach accumulation
+     * is in progress, because the evaluator reads {@code lastUnknownAt} as "unknown since" for a PAUSE only when
+     * {@code conditionStartedAt} is set; it never replaces a later value.
+     */
     private static EvaluationDecision withStability(EvaluationDecision d, int clearCount, boolean recoveryQualified,
-                                                    Instant proofMarker) {
+                                                    Instant proofMarker, Instant replayFloor) {
+        EvalStateSnapshot next = d.nextState().withClearStreak(clearCount, proofMarker);
+        if (clearCount == 0 && replayFloor != null
+                && next.conditionStartedAt() == null && next.consecutiveTrueCount() == 0
+                && (next.lastUnknownAt() == null || next.lastUnknownAt().isBefore(replayFloor))) {
+            next = next.withLastUnknown(replayFloor);
+        }
         return new EvaluationDecision(d.outcome(), d.semanticState(), d.severity(), d.confidence(),
-                d.measuredValue(), d.reason(), d.nextState().withClearStreak(clearCount, proofMarker),
-                d.overlayFlags(), recoveryQualified, d.pending());
+                d.measuredValue(), d.reason(), next, d.overlayFlags(), recoveryQualified, d.pending());
     }
 
     /**
