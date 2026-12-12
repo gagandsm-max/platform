@@ -406,6 +406,8 @@ public class HealthQueryService {
         String freshness;
         if (!telemetryStoreAvailable || snapshot == null || snapshot.sampleCount() == 0 || snapshot.latestTimestamp() == null) {
             freshness = FRESHNESS_MISSING;
+        } else if (snapshot.latestTimestamp().isAfter(windowEnd)) {
+            freshness = FRESHNESS_MISSING;
         } else if (historicalWindow) {
             freshness = FRESHNESS_HISTORICAL;
         } else {
@@ -423,6 +425,8 @@ public class HealthQueryService {
         boolean anyPolicyUnknownOrStale = snapshot != null && entityEvals.stream().anyMatch(es ->
                 es.lastEvalResult() == TriState.UNKNOWN
                 || es.lastObservedAt() == null
+                || snapshot.latestTimestamp() == null
+                || es.lastObservedAt().isAfter(windowEnd)
                 || es.lastObservedAt().isBefore(snapshot.latestTimestamp()));
 
         // Current state derived from current evidence only (never from alert history).
@@ -446,6 +450,9 @@ public class HealthQueryService {
             derivedState = SEMANTIC_UNKNOWN;
         } else if (FRESHNESS_STALE.equals(freshness)) {
             derivedState = SEMANTIC_STALE;
+        } else if (!CollectorHealthAssessment.HEALTHY.equals(collectorStatus)
+                || !FRESHNESS_FRESH.equals(freshness)) {
+            derivedState = SEMANTIC_UNKNOWN;
         } else if (anyPolicyBreached) {
             derivedState = SEMANTIC_DEGRADED;
         } else if (anyPolicyUnknownOrStale) {
