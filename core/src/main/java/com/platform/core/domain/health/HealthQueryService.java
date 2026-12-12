@@ -467,12 +467,13 @@ public class HealthQueryService {
                             .thenComparingInt(a -> severityRank(a.severity())))
                     .orElse(openAlerts.get(0));
             topSeverity = dominant.severity();
-            boolean currentEvidenceWithdrawsDown = "DOWN".equals(dominant.semanticState())
-                    && (SEMANTIC_STALE.equals(derivedState)
-                        || SEMANTIC_UNKNOWN.equals(derivedState)
-                        || SEMANTIC_NO_DATA.equals(derivedState)
-                        || SEMANTIC_MONITORING_DEGRADED.equals(derivedState));
-            semanticState = currentEvidenceWithdrawsDown ? derivedState : dominant.semanticState();
+            // Until qualified availability evidence is wired, an open DOWN alone is history,
+            // not a current failure assertion. A fresh unrelated metric is not qualified recovery.
+            if (SEMANTIC_DOWN.equals(dominant.semanticState())) {
+                semanticState = SEMANTIC_UP.equals(derivedState) ? SEMANTIC_UNKNOWN : derivedState;
+            } else {
+                semanticState = dominant.semanticState();
+            }
         } else {
             semanticState = derivedState;
         }
@@ -614,7 +615,9 @@ public class HealthQueryService {
     private static List<Map<String, Object>> buildTopRisks(List<EvaluatedEntity> evaluated) {
         return evaluated.stream()
                 .filter(e -> !SEMANTIC_UP.equals(e.gridItem().semanticState())
-                        && !SEMANTIC_NO_DATA.equals(e.gridItem().semanticState()))
+                        && (!SEMANTIC_NO_DATA.equals(e.gridItem().semanticState())
+                            || (e.gridItem().openAlerts() != null && e.gridItem().openAlerts() > 0)
+                            || (e.gridItem().openIncidents() != null && e.gridItem().openIncidents() > 0)))
                 .sorted(Comparator
                         .comparingInt((EvaluatedEntity e) -> semanticRank(e.gridItem().semanticState())).reversed()
                         .thenComparing(Comparator.comparingInt((EvaluatedEntity e) ->

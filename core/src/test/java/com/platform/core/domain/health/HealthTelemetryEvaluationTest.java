@@ -431,6 +431,52 @@ class HealthTelemetryEvaluationTest {
                 "AVL-T5: current evidence invalidates DOWN without resolving history: " + grid.items().get(0).semanticState());
     }
 
+    // POC / NOT_CERTIFIED; Platform_22 sections 4 and 5: generic fresh data is not qualified DOWN or recovery.
+    @Test
+    void AVL_REVIEW395_freshUnrelatedTelemetryCannotReviveHistoricalDown() {
+        Entity target = entity(ENTITY_UP, "poc-router", "network_device");
+        AlertPolicyRepository policyRepo = org.mockito.Mockito.mock(AlertPolicyRepository.class);
+        HealthQueryService projection = new HealthQueryService(tenants, entities, alerts, telemetryPort,
+                collectorHealthPort, memberships, Clock.fixed(NOW, ZoneOffset.UTC), 300L, null, policyRepo);
+        Instant old = NOW.minusSeconds(900);
+        AlertCurrent history = new AlertCurrent(UUID.fromString("018f0e0a-0000-7000-8000-00000000a395"),
+                TENANT, "policy:" + POLICY_ID + "|entity:" + ENTITY_UP, ENTITY_UP, POLICY_ID, 1,
+                "DOWN", "CRITICAL", "HIGH", "ACKNOWLEDGED", null, null, null, List.of(), 1,
+                old.minusSeconds(60), old, "poc-old-evidence", INCIDENT_ID, 1L, old.minusSeconds(60), old);
+        when(entities.list(eq(TENANT), anyInt(), anyInt()))
+                .thenReturn(new PageResult<>(List.of(target), 1, 50, 1L, false));
+        when(alerts.listFiltered(eq(TENANT), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), isNull(), anyInt(), anyLong()))
+                .thenReturn(List.of(), List.of(history));
+        when(collectorHealthPort.assessEntities(eq(TENANT), eq(List.of(ENTITY_UP)), eq(NOW)))
+                .thenReturn(Map.of(ENTITY_UP, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", NOW.minusSeconds(5))));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), eq(List.of(ENTITY_UP)), any(), eq(NOW)))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(ENTITY_UP,
+                        new EntityTelemetrySnapshot(ENTITY_UP, 1, NOW.minusSeconds(5), 1, "sensor-1", "SNMP",
+                                Map.of("cpu.utilization", 15.0), Map.of("cpu.utilization", 1)))));
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), eq(List.of(ENTITY_UP))))
+                .thenReturn(Map.of());
+        var healthy = projection.grid(TENANT, null, null, null, null, null, null, 50, null).items().get(0);
+        assertEquals("UP", healthy.semanticState(), "positive control without historical alert");
+        var unresolved = projection.grid(TENANT, null, null, null, null, null, null, 50, null).items().get(0);
+        assertEquals("FRESH", unresolved.freshness());
+        assertEquals(1, unresolved.openAlerts());
+        assertEquals(1, unresolved.openIncidents());
+        assertEquals("UNKNOWN", unresolved.semanticState(), "unqualified historical DOWN cannot be current truth");
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), eq(List.of(ENTITY_UP))))
+                .thenReturn(Map.of(ENTITY_UP, List.of(new EvalStateSnapshot(
+                        1, 0, NOW.minusSeconds(5), null, TriState.TRUE, NOW.minusSeconds(5), null, 95.0, 0, null, false))));
+        var breached = projection.grid(TENANT, null, null, null, null, null, null, 50, null).items().get(0);
+        assertEquals("DEGRADED", breached.semanticState(), "a generic breach is not qualified device DOWN");
+        when(telemetryPort.readLatestForEntities(eq(TENANT), eq(List.of(ENTITY_UP)), any(), eq(NOW)))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of()));
+        HealthSummaryDto summary = projection.summary(TENANT, null, null, null, null, null);
+        assertEquals("NO_DATA", summary.semanticState());
+        assertEquals(1L, summary.countsByState().get("NO_DATA"));
+        assertEquals(1, summary.topRisks().size(), "unresolved critical incident must remain visible despite missing data");
+        assertEquals("NO_DATA", summary.topRisks().get(0).get("semanticState"));
+        assertEquals(1, summary.topRisks().get(0).get("openIncidents"));
+    }
+
     private static Entity entity(UUID id, String name, String type) {
         return new Entity(id, TENANT, type, name, null, null, LifecycleState.ACTIVE,
                 null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
