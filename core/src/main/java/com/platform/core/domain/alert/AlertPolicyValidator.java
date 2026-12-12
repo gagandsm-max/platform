@@ -249,6 +249,7 @@ public final class AlertPolicyValidator {
                 }
                 if (expr.children() != null) {
                     for (int i = 0; i < expr.children().size(); i++) {
+                        rejectSharedTemporalState(expr.children().get(i), path + ".children[" + i + "]", "COMPOSITE", errors);
                         validateExpr(expr.children().get(i), path + ".children[" + i + "]",
                                 depth + 1, nodeCount, exprIds, errors);
                     }
@@ -332,6 +333,43 @@ public final class AlertPolicyValidator {
         }
     }
 
+    /**
+     * POC WP-A2S (LEAD-AUTHORED, NOT_CERTIFIED), fail closed. Evaluation state is persisted as ONE snapshot
+     * per (tenant, policy, entity), so a CONSECUTIVE or DURATION node inside a composite or inside another
+     * temporal node cannot keep its own counter: it would silently never fire or borrow a sibling's history
+     * (observed by ChatGPT tests in PR #405 and by Duet loop E). Until per-node state exists (design item,
+     * needs a schema decision), such policies are rejected instead of silently misbehaving.
+     */
+    private static void rejectSharedTemporalState(
+            ThresholdExprV1 node, String path, String parentKind, Map<String, String> errors) {
+        String offender = firstTemporalPath(node, path);
+        if (offender != null) {
+            errors.put(offender, "CONSECUTIVE/DURATION cannot be nested inside " + parentKind
+                    + " in this release: evaluation state is kept once per policy and entity (WP-A2S limitation)");
+        }
+    }
+
+    private static String firstTemporalPath(ThresholdExprV1 node, String path) {
+        if (node == null || node.kind() == null) {
+            return null;
+        }
+        if ("CONSECUTIVE".equals(node.kind()) || "DURATION".equals(node.kind())) {
+            return path;
+        }
+        if (node.children() != null) {
+            for (int i = 0; i < node.children().size(); i++) {
+                String hit = firstTemporalPath(node.children().get(i), path + ".children[" + i + "]");
+                if (hit != null) {
+                    return hit;
+                }
+            }
+        }
+        if (node.child() != null && !"GROUP".equals(node.kind())) {
+            return firstTemporalPath(node.child(), path + ".child");
+        }
+        return null;
+    }
+
     private static void requireChild(
             ThresholdExprV1 expr,
             String path,
@@ -343,6 +381,9 @@ public final class AlertPolicyValidator {
         if (expr.child() == null) {
             errors.put(path + ".child", "child expression is required");
         } else {
+            if ("DURATION".equals(expr.kind()) || "CONSECUTIVE".equals(expr.kind())) {
+                rejectSharedTemporalState(expr.child(), path + ".child", expr.kind(), errors);
+            }
             validateExpr(expr.child(), path + ".child", depth + 1, nodeCount, exprIds, errors);
         }
     }
