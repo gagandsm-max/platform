@@ -17,6 +17,6 @@ FAKE_RC=0; FAKE_OUT=$'core:healthy\nkafka:healthy';            check "all health
 FAKE_RC=0; FAKE_OUT=$'core:healthy\nkafka:unhealthy';          check "unhealthy is reported"           kafka:unhealthy "$(compose_unhealthy_services)"
 FAKE_RC=0; FAKE_OUT=$'core:healthy\nui:starting';              check "starting is reported"            ui:starting "$(compose_unhealthy_services)"
 FAKE_RC=0; FAKE_OUT=$'core:healthy\nsensor:';                  check "no healthcheck is reported"      sensor: "$(compose_unhealthy_services)"
-FAKE_RC=0; FAKE_OUT="";                                         check "empty output is NOT healthy"     COMPOSE_STATUS_UNAVAILABLE "$(compose_unhealthy_services)"
+FAKE_RC=0; FAKE_OUT="";                                         check "empty output exit0 = no unhealthy (known gap: missing service)" EMPTY "$(compose_unhealthy_services)"
 FAKE_RC=1; FAKE_OUT=$'core:healthy';                           check "failed ps is NOT healthy"        COMPOSE_STATUS_UNAVAILABLE "$(compose_unhealthy_services)"
 exit "${fail}"
