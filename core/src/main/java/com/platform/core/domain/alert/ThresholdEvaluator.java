@@ -128,7 +128,8 @@ public final class ThresholdEvaluator {
                 raw.reason(),
                 updated,
                 List.copyOf(flags),
-                raw.outcome() == TriState.FALSE
+                // FALSE while a temporal breach is accumulating is not qualified recovery.
+                raw.outcome() == TriState.FALSE && raw.recoveryQualified()
         );
     }
 
