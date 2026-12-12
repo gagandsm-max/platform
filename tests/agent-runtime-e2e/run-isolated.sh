@@ -2,13 +2,20 @@
 # Invoke only after Issue #211 runtime admission. Never reuse a prior run namespace.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+# AUD-CUR-028 ownership overlay: verify inherited runtime context (no second acquisition).
+python3 "$ROOT/scripts/runtime_owner.py" --check-context --root "$ROOT"
 : "${PLATFORM_E2E_RUN_DIR:?Set a new durable evidence directory for this run}"
 [[ $PLATFORM_E2E_RUN_DIR == /* && ! -e $PLATFORM_E2E_RUN_DIR ]] || { echo 'Run directory must be absolute and new' >&2; exit 1; }
+[[ ${COMPOSE_FILE:-} == "$PLATFORM_E2E_RUN_DIR/compose.json" ]] || { echo 'Admitted Compose path must equal the new run compose.json' >&2; exit 1; }
 mkdir -m 0700 "$PLATFORM_E2E_RUN_DIR"
 if [[ ${PLATFORM_E2E_REAL_SENSOR_GAP:-0} == 1 ]]; then
     : > "$PLATFORM_E2E_RUN_DIR/timesync-marker"
 fi
-export PLATFORM_E2E_PREFIX="agent-e2e-$(date -u +%Y%m%d%H%M%S)-$$"
+if [[ -n ${COMPOSE_PROJECT_NAME:-} ]]; then
+    export PLATFORM_E2E_PREFIX="$COMPOSE_PROJECT_NAME"
+else
+    export PLATFORM_E2E_PREFIX="agent-e2e-$(date -u +%Y%m%d%H%M%S)-$$"
+fi
 export PLATFORM_E2E_CA_DIR="$PLATFORM_E2E_RUN_DIR/pki/deploy/docker/certs"
 export PLATFORM_E2E_CERT_DIR="$PLATFORM_E2E_RUN_DIR/agent-certs"
 export PLATFORM_E2E_ISOLATED_CONFIG="$PLATFORM_E2E_RUN_DIR/compose.json"
@@ -20,14 +27,56 @@ while :; do
     PLATFORM_KAFKA_CLUSTER_ID=$(openssl rand -base64 16 | tr '+/' '-_' | tr -d '=\n')
     [[ $PLATFORM_KAFKA_CLUSTER_ID != -* ]] && break
 done
-export COMPOSE_PROFILES=dev COMPOSE_PARALLEL_LIMIT=1
+export COMPOSE_PARALLEL_LIMIT=1
+# Default Agent E2E: profiles=dev only. Identity profile adds Keycloak/browser-session.
+# Provenance: CUR23 1db4202c identity overlay on CI f8a46ddd run-isolated (owned-session safeguards preserved).
+if [[ ${PLATFORM_E2E_IDENTITY:-0} == 1 ]]; then
+    export PLATFORM_E2E_IDENTITY=1
+    export COMPOSE_PROFILES=dev,identity
+    # Exclusive-lease ports (do not collide with retained amrudai-dev 23000/28443).
+    export PLATFORM_UI_HOST_PORT="${PLATFORM_UI_HOST_PORT:-23010}"
+    export PLATFORM_CORE_HOST_PORT="${PLATFORM_CORE_HOST_PORT:-28453}"
+    export PLATFORM_KEYCLOAK_HTTPS_HOST_PORT="${PLATFORM_KEYCLOAK_HTTPS_HOST_PORT:-28445}"
+    export PLATFORM_KEYCLOAK_POSTGRES_HOST_PORT="${PLATFORM_KEYCLOAK_POSTGRES_HOST_PORT:-25433}"
+    export PLATFORM_OIDC_ISSUER_URI="${PLATFORM_OIDC_ISSUER_URI:-https://auth.platform.test:28445/realms/platform}"
+    export PLATFORM_OIDC_AUDIENCE="${PLATFORM_OIDC_AUDIENCE:-platform-core-api}"
+    export PLATFORM_OIDC_PROVIDER_INSTANCE_ID="${PLATFORM_OIDC_PROVIDER_INSTANCE_ID:-platform-keycloak-synthetic}"
+    export PLATFORM_BROWSER_SESSION_ENABLED=true
+    export PLATFORM_BROWSER_OIDC_CLIENT_ID="${PLATFORM_BROWSER_OIDC_CLIENT_ID:-platform-ui}"
+    export PLATFORM_BROWSER_OIDC_CLIENT_SECRET="${PLATFORM_BROWSER_OIDC_CLIENT_SECRET:-synthetic-platform-ui-client-secret}"
+    export PLATFORM_BROWSER_COOKIE_SECURE=true
+    export PLATFORM_BROWSER_SESSION_TIMEOUT_MINUTES=30
+    export PLATFORM_SECURITY_DIRECTORIES_PERSISTENCE_ENABLED=true
+    COMPOSE_FILES=(-f compose.yaml -f compose.kafka-guarded.yaml -f compose.keycloak.yaml -f tests/agent-runtime-e2e/compose.override.yaml)
+else
+    export PLATFORM_E2E_IDENTITY=0
+    export COMPOSE_PROFILES=dev
+    COMPOSE_FILES=(-f compose.yaml -f compose.kafka-guarded.yaml -f tests/agent-runtime-e2e/compose.override.yaml)
+fi
 cd "$ROOT"
 git rev-parse HEAD 'HEAD^{tree}' > "$PLATFORM_E2E_RUN_DIR/source-head.txt"
 git status --porcelain=v1 > "$PLATFORM_E2E_RUN_DIR/source-status.txt"
 git diff --binary > "$PLATFORM_E2E_RUN_DIR/source.diff"
 git ls-files -co --exclude-standard -z | xargs -0 sha256sum > "$PLATFORM_E2E_RUN_DIR/source-files.sha256"
 date -u +%FT%TZ > "$PLATFORM_E2E_RUN_DIR/start.utc"
-docker compose --env-file .env.example -f compose.yaml -f compose.kafka-guarded.yaml -f tests/agent-runtime-e2e/compose.override.yaml config --format json > "$PLATFORM_E2E_RUN_DIR/rendered-original.json"
+# Record exclusive-lease ports + OIDC endpoints with the identity profile (AUD-CUR-023).
+if [[ ${PLATFORM_E2E_IDENTITY:-0} == 1 ]]; then
+    export PLATFORM_OIDC_JWK_SET_URI="${PLATFORM_OIDC_JWK_SET_URI:-https://keycloak-proxy:8443/realms/platform/protocol/openid-connect/certs}"
+    export PLATFORM_OIDC_INTERNAL_BASE_URI="${PLATFORM_OIDC_INTERNAL_BASE_URI:-https://keycloak-proxy:8443/realms/platform}"
+    {
+      printf 'PLATFORM_E2E_IDENTITY=%s\n' "$PLATFORM_E2E_IDENTITY"
+      printf 'COMPOSE_PROFILES=%s\n' "$COMPOSE_PROFILES"
+      printf 'PLATFORM_UI_HOST_PORT=%s\n' "$PLATFORM_UI_HOST_PORT"
+      printf 'PLATFORM_CORE_HOST_PORT=%s\n' "$PLATFORM_CORE_HOST_PORT"
+      printf 'PLATFORM_KEYCLOAK_HTTPS_HOST_PORT=%s\n' "$PLATFORM_KEYCLOAK_HTTPS_HOST_PORT"
+      printf 'PLATFORM_OIDC_ISSUER_URI=%s\n' "$PLATFORM_OIDC_ISSUER_URI"
+      printf 'PLATFORM_OIDC_JWK_SET_URI=%s\n' "$PLATFORM_OIDC_JWK_SET_URI"
+      printf 'PLATFORM_OIDC_INTERNAL_BASE_URI=%s\n' "$PLATFORM_OIDC_INTERNAL_BASE_URI"
+    } > "$PLATFORM_E2E_RUN_DIR/identity-profile.txt"
+else
+    printf 'PLATFORM_E2E_IDENTITY=%s\nCOMPOSE_PROFILES=%s\n' "$PLATFORM_E2E_IDENTITY" "$COMPOSE_PROFILES" > "$PLATFORM_E2E_RUN_DIR/identity-profile.txt"
+fi
+docker compose --env-file .env.example "${COMPOSE_FILES[@]}" config --format json > "$PLATFORM_E2E_RUN_DIR/rendered-original.json"
 python3 tests/agent-runtime-e2e/isolation.py render "$PLATFORM_E2E_RUN_DIR/rendered-original.json" "$PLATFORM_E2E_PREFIX" "$ROOT" "$PLATFORM_E2E_RUN_DIR" > "$PLATFORM_E2E_ISOLATED_CONFIG"
 python3 tests/agent-runtime-e2e/isolation.py verify "$PLATFORM_E2E_ISOLATED_CONFIG" "$PLATFORM_E2E_PREFIX"
 DC=(docker compose -p "$PLATFORM_E2E_PREFIX" -f "$PLATFORM_E2E_ISOLATED_CONFIG")
@@ -120,7 +169,11 @@ run_owned bash "$PLATFORM_E2E_RUN_DIR/pki/scripts/generate-dev-certs.sh" > "$PLA
 run_owned bash tests/agent-runtime-e2e/generate-certs.sh >> "$PLATFORM_E2E_RUN_DIR/pki.log" 2>&1
 run_owned bash deploy/docker/kafka/deployment-preflight.sh provision -p "$PLATFORM_E2E_PREFIX" -f "$PLATFORM_E2E_ISOLATED_CONFIG" > "$PLATFORM_E2E_RUN_DIR/kafka-provision.log" 2>&1
 # Buildx may parallelize a multi-service build even with COMPOSE_PARALLEL_LIMIT.
-for service in core sensor-infra agent-runtime; do
+BUILD_SERVICES=(core sensor-infra agent-runtime)
+if [[ ${PLATFORM_E2E_IDENTITY:-0} == 1 ]]; then
+    BUILD_SERVICES+=(ui)
+fi
+for service in "${BUILD_SERVICES[@]}"; do
     run_owned "${DC[@]}" build "$service" > "$PLATFORM_E2E_RUN_DIR/build-$service.log" 2>&1
 done
 phase=workload
