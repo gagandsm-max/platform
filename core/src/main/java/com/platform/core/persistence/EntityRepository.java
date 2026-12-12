@@ -87,23 +87,86 @@ public class EntityRepository {
     }
 
     public List<Entity> listByTenant(UUID tenantId, int limit, long offset) {
+        return listByTenantFiltered(tenantId, null, null, null, limit, offset);
+    }
+
+    public List<Entity> listByTenantFiltered(
+            UUID tenantId,
+            String displayNameQuery,
+            LifecycleState lifecycleState,
+            UUID siteId,
+            int limit,
+            long offset
+    ) {
+        MapSqlParameterSource params = filterParams(tenantId, displayNameQuery, lifecycleState, siteId);
+        params.addValue("limit", limit);
+        params.addValue("offset", offset);
         return jdbc.query("""
                 SELECT * FROM platform.entity
                  WHERE tenant_id = :tenantId
+                """ + filterClause(displayNameQuery, lifecycleState, siteId) + """
                  ORDER BY created_at ASC, entity_id ASC
                  LIMIT :limit OFFSET :offset
                 """,
-                Map.of("tenantId", tenantId, "limit", limit, "offset", offset),
+                params,
                 MAPPER);
     }
 
     public long countByTenant(UUID tenantId) {
+        return countByTenantFiltered(tenantId, null, null, null);
+    }
+
+    public long countByTenantFiltered(
+            UUID tenantId,
+            String displayNameQuery,
+            LifecycleState lifecycleState,
+            UUID siteId
+    ) {
         Long count = jdbc.queryForObject(
-                "SELECT COUNT(*) FROM platform.entity WHERE tenant_id = :tenantId",
-                Map.of("tenantId", tenantId),
+                "SELECT COUNT(*) FROM platform.entity WHERE tenant_id = :tenantId"
+                        + filterClause(displayNameQuery, lifecycleState, siteId),
+                filterParams(tenantId, displayNameQuery, lifecycleState, siteId),
                 Long.class
         );
         return count == null ? 0L : count;
+    }
+
+    private static String filterClause(String displayNameQuery, LifecycleState lifecycleState, UUID siteId) {
+        StringBuilder clause = new StringBuilder();
+        if (displayNameQuery != null) {
+            clause.append("""
+                     AND (
+                          LOWER(display_name) LIKE LOWER(:displayNameQuery) ESCAPE '\\'
+                       OR (discovered_name IS NOT NULL AND LOWER(discovered_name) LIKE LOWER(:displayNameQuery) ESCAPE '\\')
+                     )
+                    """);
+        }
+        if (lifecycleState != null) {
+            clause.append(" AND lifecycle_state = :lifecycleState");
+        }
+        if (siteId != null) {
+            clause.append(" AND site_id = :siteId");
+        }
+        return clause.toString();
+    }
+
+    private static MapSqlParameterSource filterParams(
+            UUID tenantId,
+            String displayNameQuery,
+            LifecycleState lifecycleState,
+            UUID siteId
+    ) {
+        MapSqlParameterSource params = new MapSqlParameterSource().addValue("tenantId", tenantId);
+        if (displayNameQuery != null) {
+            params.addValue("displayNameQuery", displayNameQuery);
+        }
+        if (lifecycleState != null) {
+            params.addValue("lifecycleState", lifecycleState.name());
+        }
+        if (siteId != null) {
+            params.addValue("siteId", siteId);
+        }
+        return params;
     }
 
     private static MapSqlParameterSource params(Entity entity) {
