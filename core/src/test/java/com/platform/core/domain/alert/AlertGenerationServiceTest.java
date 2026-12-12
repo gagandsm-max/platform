@@ -577,6 +577,92 @@ class AlertGenerationServiceTest {
         verify(policies).updatePolicyLifecycleWithVersionCheck(TENANT, POLICY, "ACTIVE", 2, 6L, NOW);
     }
 
+    // POC WP-A2R / NOT_CERTIFIED: Platform_22 §6.1.1, §6.1.3–4; a pending breach is not recovery.
+    @Test
+    void WP_A2R_consecutiveAccumulatingMustNotResolveOpenAlert() {
+        assertTemporalRecovery("CONSECUTIVE", 95.0, false);
+    }
+
+    @Test
+    void WP_A2R_durationAccumulatingMustNotResolveOpenAlert() {
+        assertTemporalRecovery("DURATION", 95.0, false);
+    }
+
+    @Test
+    void WP_A2R_consecutiveGenuinelyClearResolvesOpenAlert() {
+        assertTemporalRecovery("CONSECUTIVE", 45.0, true);
+    }
+
+    @Test
+    void WP_A2R_durationGenuinelyClearResolvesOpenAlert() {
+        assertTemporalRecovery("DURATION", 45.0, true);
+    }
+
+    private void assertTemporalRecovery(String kind, double value, boolean shouldResolve) {
+        ThresholdExprV1 leaf = ThresholdExprV1.staticExpr("a2r-cpu", "cpu.utilization",
+                ComparisonV1.simple("GT", 90.0, "%"), ComparisonV1.simple("LE", 75.0, "%"));
+        ThresholdExprV1 root = "CONSECUTIVE".equals(kind)
+                ? ThresholdExprV1.consecutive("a2r-streak", leaf, 3, "RESET")
+                : ThresholdExprV1.duration("a2r-duration", leaf, 120, "RESET", 0);
+        SeverityMappingV1 severity = new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE");
+        AlertPolicyDefinitionV1 definition = new AlertPolicyDefinitionV1(
+                "1.0", new SubjectSelectorV1("TENANT", null, "cpu.utilization", null, false),
+                "CPU", root, null, severity, new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300),
+                "contract-cpu-v1", Map.of());
+        AlertPolicy policy = new AlertPolicy(POLICY, TENANT, "a2r-cpu", "CPU", Map.of(),
+                "ACTIVE", 1, 3L, NOW, NOW, "fixture");
+        AlertPolicyVersion version = new AlertPolicyVersion(POLICY, TENANT, 1, definition,
+                "contract-cpu-v1", new byte[]{1, 2}, "DRAFT", "bt-1", "sh-1", NOW, "fixture", NOW);
+        Entity entity = new Entity(ENTITY, TENANT, "server", "a2r-fixture", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, NOW, NOW, "system", NOW, NOW);
+        Instant old = NOW.minusSeconds(900);
+        AlertCurrent open = new AlertCurrent(UUID.fromString("018f0e0a-0000-7000-8000-00000000a220"),
+                TENANT, "policy:" + POLICY + "|entity:" + ENTITY, ENTITY, POLICY, 1,
+                "DEGRADED", "CRITICAL", "HIGH", "ACKNOWLEDGED", null, null, null,
+                List.of(), 1, old, old, "a2r-old-evidence", null, 1L, old, old);
+        // A restored or reset evaluator may have zero progress while an earlier alert is still open.
+        EvalStateSnapshot initial = EvalStateSnapshot.initial();
+        CollectorHealthAssessment collector = new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", NOW);
+        Map<String, MetricSample> samples = Map.of("cpu.utilization",
+                new MetricSample("cpu.utilization", value, null, 1, NOW, "%"));
+        EvaluationContext context = new EvaluationContext(TENANT, ENTITY, NOW, samples, collector, open, initial);
+        EvaluationDecision raw = ThresholdEvaluator.evaluateNode(root, context);
+        assertEquals(TriState.FALSE, raw.outcome(), "positive fixture control: root returns FALSE");
+        assertEquals(shouldResolve, raw.recoveryQualified(), "positive fixture control: raw clear eligibility");
+        if (!shouldResolve) {
+            assertEquals(1, raw.nextState().consecutiveTrueCount(), "one accumulating breach");
+        }
+
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(policy));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(version));
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(entity), 1, 500, 1, false));
+        when(collectorPort.assessEntities(eq(TENANT), any(), eq(NOW))).thenReturn(Map.of(ENTITY, collector));
+        when(policies.loadEvalState(TENANT, POLICY, ENTITY)).thenReturn(initial);
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, open.alertKey())).thenReturn(Optional.of(open));
+        // The broken path really can persist a resolution; do not make a mock failure hide it.
+        org.mockito.Mockito.lenient().when(alertRepo.updateAlertWithExpectedVersion(any(), anyLong())).thenReturn(1);
+        org.mockito.Mockito.lenient().when(eventRepo.nextSeqForAlert(eq(TENANT), any())).thenReturn(1L);
+
+        var summary = generationService.evaluatePolicy(TENANT, POLICY, NOW,
+                Map.of(ENTITY, samples), null, null, "fixture");
+        assertEquals(shouldResolve ? 1 : 0, summary.alertsResolved(),
+                "WP-A2R " + kind + (shouldResolve ? " qualified clear must resolve open alert" : " accumulating breach must not resolve open alert"));
+        EvaluationDecision decision = ThresholdEvaluator.evaluatePolicy(root, severity, "CPU", context);
+        assertEquals(TriState.FALSE, decision.outcome(), "preserve threshold outcome");
+        assertEquals(shouldResolve, decision.recoveryQualified(), "WP-A2R " + kind + " recovery qualification");
+        if (shouldResolve) {
+            ArgumentCaptor<AlertCurrent> captured = ArgumentCaptor.forClass(AlertCurrent.class);
+            verify(alertRepo).updateAlertWithExpectedVersion(captured.capture(), eq(open.version()));
+            assertEquals(open.alertId(), captured.getValue().alertId());
+            assertEquals("RESOLVED", captured.getValue().lifecycleState());
+            assertEquals("UP", captured.getValue().semanticState());
+        } else {
+            verify(alertRepo, org.mockito.Mockito.never()).updateAlertWithExpectedVersion(any(), anyLong());
+            verify(evidenceRepo, org.mockito.Mockito.never()).insert(any());
+            org.mockito.Mockito.verifyNoInteractions(eventRepo);
+        }
+    }
+
     private static AlertPolicyDefinitionV1 cpuPolicyDef() {
         return new AlertPolicyDefinitionV1(
                 "1.0",
