@@ -232,6 +232,54 @@ class ServiceImpactServiceTest {
         assertEquals(Boolean.FALSE, quorumMetRedundancyDegraded.get("restorationVerified"));
     }
 
+    /** 32A: an open DOWN alert contradicted by a fresh qualified CLEAR evaluation is not a proven current fault. */
+    @Test
+    void openDownAlertContradictedByFreshClearEvaluationIsNotCurrentFault() {
+        assertGuardedMember(List.of(alert(M1, "DOWN", "NEW")), TriState.FALSE, NOW.minusSeconds(5), 10.0, 0, 1);
+    }
+
+    /** 32A: a persisted TRUE evaluation older than the freshness window is not current fault evidence. */
+    @Test
+    void staleTrueEvaluationWithoutAlertIsNotCurrentFault() {
+        assertGuardedMember(List.of(), TriState.TRUE, NOW.minusSeconds(900), 98.0, 0, 1);
+    }
+
+    /** Positive control: open DOWN alert, fresh TRUE evaluation, healthy collector, fresh GOOD telemetry. */
+    @Test
+    void openDownAlertWithFreshTrueEvaluationIsCurrentFault() {
+        assertGuardedMember(List.of(alert(M1, "DOWN", "NEW")), TriState.TRUE, NOW.minusSeconds(5), 98.0, 1, 0);
+    }
+
+    private void assertGuardedMember(List<AlertCurrent> alerts, TriState evalResult, Instant evalObservedAt,
+                                     double cpu, int expectedImpacted, int expectedUnevaluated) {
+        AlertPolicyRepository policyRepo = org.mockito.Mockito.mock(AlertPolicyRepository.class);
+        ServiceImpactService guarded = new ServiceImpactService(
+                topologyRepo, alertRepo, collectorPort, telemetryPort, policyRepo,
+                300L, Clock.fixed(NOW, ZoneOffset.UTC));
+        ServiceDefinition svc = new ServiceDefinition(SVC_ID, TENANT, "F3 guarded", "CRITICAL", 1, 1L, NOW, NOW);
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(),
+                eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembersBounded(TENANT, SVC_ID,
+                ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(List.of(new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW)));
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(),
+                any(Integer.class), anyLong())).thenReturn(alerts);
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(M1,
+                new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1,
+                        new EntityTelemetrySnapshot(M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp",
+                                Map.of("cpu", cpu), Map.of("cpu", 1), Map.of()))));
+        EvalStateSnapshot eval = new EvalStateSnapshot(
+                2, 0, NOW.minusSeconds(60), null, evalResult, evalObservedAt, null, cpu, 0, null, false);
+        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, List.of(eval)));
+        Map<String, Object> row = guarded.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(expectedImpacted, row.get("impactedMembers"));
+        assertEquals(expectedUnevaluated, row.get("unevaluatedMembers"));
+        assertEquals(Boolean.FALSE, row.get("restorationVerified"));
+    }
+
     @Test
     void requiresMonitoredValuesAndClearActivePolicyEvalBeforeVerifiedHealthyOrRestored() {
         AlertPolicyRepository policyRepo = org.mockito.Mockito.mock(AlertPolicyRepository.class);

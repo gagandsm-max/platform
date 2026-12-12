@@ -382,10 +382,19 @@ public class ServiceImpactService {
                         && Duration.between(snapshot.latestTimestamp(), now).compareTo(freshnessThreshold) <= 0
                         && snapshot.worstQuality() == 1;
 
+                List<EvalStateSnapshot> memberEvals = activeEvalStates.getOrDefault(member.entityId(), List.of());
+                // A fresh, non-future, qualified CLEAR evaluation contradicts an open alert (ChatGPT 32A):
+                // the alert is then unverified history, not a current fault. Freshness is absolute (not
+                // relative to an unrelated metric's timestamp).
+                boolean freshClearContradiction = memberEvals.stream().anyMatch(es ->
+                        es.lastEvalResult() == TriState.FALSE
+                                && es.lastObservedAt() != null
+                                && !es.lastObservedAt().isAfter(now)
+                                && Duration.between(es.lastObservedAt(), now).compareTo(freshnessThreshold) <= 0);
                 // WP-F3 (LEAD-AUTHORED, NOT_CERTIFIED): an unresolved DOWN/DEGRADED alert is history, not current
                 // fault evidence. It counts as a proven current fault only with positive HEALTHY collector
                 // authority and fresh GOOD telemetry; otherwise the member is unevaluated (alert stays visible).
-                if (impaired && !(collectorHealthy && telemetryFreshAndGood)) {
+                if (impaired && (!(collectorHealthy && telemetryFreshAndGood) || freshClearContradiction)) {
                     unevaluatedCount++;
                     unevaluatedEntityIds.add(member.entityId().toString());
                     continue;
@@ -414,9 +423,13 @@ public class ServiceImpactService {
                 }
 
 
-                List<EvalStateSnapshot> memberEvals = activeEvalStates.getOrDefault(member.entityId(), List.of());
-                boolean anyPolicyBreached = memberEvals.stream()
-                        .anyMatch(es -> es.lastEvalResult() == TriState.TRUE);
+                // Persisted TRUE counts only with current collector/telemetry authority and an evaluation that is
+                // non-future and fresh in absolute terms (32A: not before freshness checks, not tied to other metrics).
+                boolean anyPolicyBreached = collectorHealthy && telemetryFreshAndGood && memberEvals.stream()
+                        .anyMatch(es -> es.lastEvalResult() == TriState.TRUE
+                                && es.lastObservedAt() != null
+                                && !es.lastObservedAt().isAfter(now)
+                                && Duration.between(es.lastObservedAt(), now).compareTo(freshnessThreshold) <= 0);
                 boolean anyPolicyUnverified = snapshot != null && memberEvals.stream()
                         .anyMatch(es -> es.lastEvalResult() == TriState.UNKNOWN
                                 || es.lastObservedAt() == null
