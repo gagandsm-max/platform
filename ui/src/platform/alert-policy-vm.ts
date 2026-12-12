@@ -248,6 +248,8 @@ export interface PolicyFormDraft {
   readonly cadenceMode: string;
   readonly intervalSeconds: string;
   readonly maxStalenessSeconds: string;
+  /** POC WP-F1: preserve-only (not editable here); '' means absent. */
+  readonly recoveryStabilityCount?: string;
   readonly conditionMode: ConditionMode;
   readonly wrapper: ConditionWrapper;
   readonly wrapperExprId: string;
@@ -481,6 +483,8 @@ export function definitionFromDraft(draft: PolicyFormDraft): AlertPolicyDefiniti
       mode: draft.cadenceMode,
       interval_seconds: draft.cadenceMode === 'FIXED_INTERVAL' ? intOf(draft.intervalSeconds) : null,
       max_staleness_seconds: intOf(draft.maxStalenessSeconds),
+      ...(intOf(draft.recoveryStabilityCount ?? '') !== null
+        ? { recovery_stability_count: intOf(draft.recoveryStabilityCount ?? '') as number } : {}),
     },
     evidence_contract_ref: draft.evidenceContractRef.trim(),
     metadata: null,
@@ -522,6 +526,7 @@ export function draftFromDefinition(definition: AlertPolicyDefinition, name = ''
     cadenceMode: d.evaluation_cadence.mode,
     intervalSeconds: str(d.evaluation_cadence.interval_seconds),
     maxStalenessSeconds: str(d.evaluation_cadence.max_staleness_seconds),
+    recoveryStabilityCount: str(d.evaluation_cadence.recovery_stability_count),
     recoveryConditionJson: d.recovery_condition ? JSON.stringify(d.recovery_condition, null, 2) : '',
   };
   const root = d.root_condition;

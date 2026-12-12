@@ -9,6 +9,7 @@ import {
   getAlertPolicy,
   listAlertPolicies,
   listAlertPolicyVersions,
+  parsePolicyDefinition,
   parsePolicyVersion,
   serializeAdvance,
   validateAlertPolicyVersion,
@@ -250,4 +251,16 @@ test('failure copy says nothing was applied and keeps raw codes out of the messa
   }
   assert.match(policyFailure(f('not-found'), 'advance').message, /may not be permitted/);
   assert.match(ACTIVE_NEW_VERSION_BLOCKED, /without backtest or shadow/);
+});
+
+// POC WP-F1 (LEAD-AUTHORED): the editor must preserve an API-configured recovery_stability_count.
+test('recovery_stability_count survives parse -> draft -> definition and absent stays absent', () => {
+  const withCount = { ...definition, evaluation_cadence: { ...definition.evaluation_cadence, recovery_stability_count: 3 } };
+  const parsed = parsePolicyDefinition(JSON.parse(JSON.stringify(withCount)));
+  assert.equal(parsed.evaluation_cadence.recovery_stability_count, 3);
+  assert.equal(definitionFromDraft(draftFromDefinition(parsed)).evaluation_cadence.recovery_stability_count, 3);
+  assert.deepEqual(definitionFromDraft(draftFromDefinition(parsed)), withCount);
+  const plain = definitionFromDraft(draftFromDefinition(parsePolicyDefinition(JSON.parse(JSON.stringify(definition)))));
+  assert.equal(Object.prototype.hasOwnProperty.call(plain.evaluation_cadence, 'recovery_stability_count'), false);
+  assert.deepEqual(plain, definition);
 });
