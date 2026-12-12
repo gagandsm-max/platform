@@ -37,4 +37,13 @@ public record EvalStateSnapshot(
                 flapTransitions, flapWindowStartedAt, flapping
         );
     }
+
+    /** POC WP-F1: copy with the recovery-stability streak replaced; every other field is preserved. */
+    public EvalStateSnapshot withConsecutiveClearCount(int clearCount) {
+        return new EvalStateSnapshot(
+                consecutiveTrueCount, clearCount, conditionStartedAt, lastUnknownAt,
+                lastEvalResult, lastObservedAt, lastCounterValue, lastNumericValue,
+                flapTransitions, flapWindowStartedAt, flapping
+        );
+    }
 }

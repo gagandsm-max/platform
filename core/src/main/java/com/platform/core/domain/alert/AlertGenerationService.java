@@ -475,6 +475,16 @@ public class AlertGenerationService {
         Set<UUID> mutedEntities = resolveMutedEntities(tenantId, now);
         Set<UUID> dependencySuppressedEntities = resolveDependencySuppressedEntities(tenantId, targetIds, now);
 
+        // POC WP-F1 (LEAD-AUTHORED, NOT_CERTIFIED): configured recovery stability. Absent or 1 keeps the
+        // legacy single-clear behaviour exactly; no policy state is read for it.
+        final int stabilityCount = def.evaluationCadence() == null
+                ? 1 : def.evaluationCadence().effectiveRecoveryStabilityCount();
+        // A streak persisted before this version was activated was built under another policy version
+        // and must not carry over (read once, before this cycle writes any state).
+        final boolean streakPredatesActivation = stabilityCount > 1 && version.activatedAt() != null
+                && policies.latestEvalUpdatedAtForPolicy(tenantId, policyId)
+                        .map(t -> t.isBefore(version.activatedAt())).orElse(false);
+
         for (Entity entity : targets) {
             UUID eid = entity.entityId();
             String alertKey = canonicalAlertKey(policyId, eid);
@@ -513,6 +523,9 @@ public class AlertGenerationService {
                         decision.nextState(), List.copyOf(withMuted), decision.recoveryQualified(), decision.pending());
             }
 
+            decision = applyRecoveryStability(stabilityCount, def.rootCondition(), version.activatedAt(),
+                    streakPredatesActivation, existingOpen.orElse(null), evalState, decision, ctx);
+
             policies.saveEvalState(tenantId, policyId, eid, decision.nextState(), now);
 
             AlertCurrent persisted = persistDecision(
@@ -530,6 +543,120 @@ public class AlertGenerationService {
         }
 
         return new PolicyEvaluationSummary(policyId, verNo, targets.size(), fired, updated, resolved, touchedAlerts);
+    }
+
+    private static final Set<String> RECOVERY_STABILITY_RESET_FLAGS = Set.of(
+            "MUTED", "MAINTENANCE_EXPECTED_STATE", "SUPPRESSED_MAINTENANCE", "SUPPRESSED_DEPENDENCY");
+
+    /**
+     * POC WP-F1 (LEAD-AUTHORED, NOT_CERTIFIED): requires {@code recovery_stability_count} consecutive fresh,
+     * qualified, non-pending, distinct clear observations before an open alert may resolve. The streak is
+     * the persisted {@code consecutiveClearCount}. Any other cycle (TRUE, UNKNOWN, pending, stale, future,
+     * maintenance, mute, dependency suppression) resets it to 0; a replayed or pre-activation observation
+     * neither adds nor resets. Non-final ticks leave the alert, its lifecycle and evidence untouched because
+     * the returned decision is not recovery-qualified. Count 1 (or absent) returns the decision unchanged.
+     */
+    private static EvaluationDecision applyRecoveryStability(
+            int required,
+            ThresholdExprV1 root,
+            Instant versionActivatedAt,
+            boolean streakPredatesActivation,
+            AlertCurrent existingOpen,
+            EvalStateSnapshot previous,
+            EvaluationDecision d,
+            EvaluationContext ctx
+    ) {
+        if (required <= 1 || d.nextState() == null) {
+            return d;
+        }
+        boolean qualifiedClear = d.outcome() == TriState.FALSE
+                && d.recoveryQualified()
+                && !d.pending()
+                && !"EXPECTED_STATE".equals(d.semanticState())
+                && d.overlayFlags().stream().noneMatch(RECOVERY_STABILITY_RESET_FLAGS::contains);
+        boolean hasOpenAlert = existingOpen != null && !"RESOLVED".equals(existingOpen.lifecycleState());
+        if (!qualifiedClear) {
+            return withStability(d, 0, false);
+        }
+        if (!hasOpenAlert) {
+            return withStability(d, 0, d.recoveryQualified());
+        }
+        int prior = streakPredatesActivation ? 0 : previous.consecutiveClearCount();
+        Instant proof = clearProofObservedAt(root, ctx);
+        boolean eligible = proof != null && (versionActivatedAt == null || !proof.isBefore(versionActivatedAt));
+        boolean distinct = eligible
+                && (previous.lastObservedAt() == null || proof.isAfter(previous.lastObservedAt()));
+        int count = distinct ? prior + 1 : prior;
+        if (count >= required) {
+            return withStability(d, 0, true);
+        }
+        return withStability(d, count, false);
+    }
+
+    private static EvaluationDecision withStability(EvaluationDecision d, int clearCount, boolean recoveryQualified) {
+        return new EvaluationDecision(d.outcome(), d.semanticState(), d.severity(), d.confidence(),
+                d.measuredValue(), d.reason(), d.nextState().withConsecutiveClearCount(clearCount),
+                d.overlayFlags(), recoveryQualified, d.pending());
+    }
+
+    /**
+     * Observation time of the evidence that proves the clear. For AND it is the freshest firm FALSE child, so a
+     * replayed proving child cannot be hidden behind a newer sibling; for every other composite it is the oldest
+     * leaf, because every leaf must be re-proven. Null when it cannot be established (never a clear).
+     */
+    private static Instant clearProofObservedAt(ThresholdExprV1 e, EvaluationContext ctx) {
+        if (e == null || e.kind() == null) {
+            return null;
+        }
+        if ("GROUP".equals(e.kind())) {
+            return clearProofObservedAt(e.child(), ctx);
+        }
+        if ("COMPOSITE".equals(e.kind()) && "AND".equals(e.operator()) && e.children() != null) {
+            Instant best = null;
+            for (ThresholdExprV1 child : e.children()) {
+                EvaluationDecision cd = ThresholdEvaluator.evaluateNode(child, ctx);
+                if (cd.outcome() == TriState.FALSE && !cd.pending()) {
+                    Instant t = "COMPOSITE".equals(child.kind()) || "GROUP".equals(child.kind())
+                            ? oldestLeafObservedAt(child, ctx) : leafObservedAt(child, ctx);
+                    if (t != null && (best == null || t.isAfter(best))) {
+                        best = t;
+                    }
+                }
+            }
+            return best;
+        }
+        return oldestLeafObservedAt(e, ctx);
+    }
+
+    private static Instant oldestLeafObservedAt(ThresholdExprV1 e, EvaluationContext ctx) {
+        if (e == null || e.kind() == null) {
+            return null;
+        }
+        if ("GROUP".equals(e.kind())) {
+            return oldestLeafObservedAt(e.child(), ctx);
+        }
+        if ("COMPOSITE".equals(e.kind())) {
+            if (e.children() == null || e.children().isEmpty()) {
+                return null;
+            }
+            Instant oldest = null;
+            for (ThresholdExprV1 child : e.children()) {
+                Instant t = oldestLeafObservedAt(child, ctx);
+                if (t == null) {
+                    return null;
+                }
+                if (oldest == null || t.isBefore(oldest)) {
+                    oldest = t;
+                }
+            }
+            return oldest;
+        }
+        return leafObservedAt(e, ctx);
+    }
+
+    private static Instant leafObservedAt(ThresholdExprV1 leaf, EvaluationContext ctx) {
+        EvaluationDecision d = ThresholdEvaluator.evaluateNode(leaf, ctx);
+        return d.nextState() == null ? null : d.nextState().lastObservedAt();
     }
 
     private AlertCurrent persistDecision(
