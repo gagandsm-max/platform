@@ -240,8 +240,9 @@ test('presentation restriction for workspace and primary destinations', () => {
 });
 
 test('capability PENDING and INTEGRATED never imply Normal data state', () => {
-  assert.equal(foundationDataStateForCapability('PENDING_BACKEND'), 'empty');
-  assert.equal(foundationDataStateForCapability('INTEGRATED'), 'empty');
+  assert.equal(foundationDataStateForCapability('PENDING_BACKEND'), 'source-unavailable');
+  assert.equal(foundationDataStateForCapability('INTEGRATED'), 'source-unavailable');
+  assert.notEqual(foundationDataStateForCapability('INTEGRATED'), 'empty');
   assert.equal(capabilityImpliesNormalDataState('PENDING_BACKEND'), false);
   assert.equal(capabilityImpliesNormalDataState('INTEGRATED'), false);
   assert.notEqual(foundationDataStateForCapability('INTEGRATED'), 'normal');
@@ -278,6 +279,15 @@ test('path normalization supports trailing slash without inventing aliases', () 
   assert.equal(normalizeWorkspacePath('/inventory///'), '/inventory');
   assert.equal(normalizeWorkspacePath('alerts/?tab=all'), '/alerts');
   assert.equal(findPrimaryNavByPath('/inventory/')?.id, 'inventory');
+});
+
+test('inventory primary nav is INTEGRATED for entity API binding without implying Normal data', () => {
+  const inventory = findPrimaryNavByPath('/inventory');
+  assert.ok(inventory);
+  assert.equal(inventory.id, 'inventory');
+  assert.equal(inventory.backendCapability, 'INTEGRATED');
+  assert.equal(foundationDataStateForCapability(inventory.backendCapability), 'source-unavailable');
+  assert.equal(capabilityImpliesNormalDataState(inventory.backendCapability), false);
 });
 
 test('required UI state contract contains every governed state name exactly once', () => {
