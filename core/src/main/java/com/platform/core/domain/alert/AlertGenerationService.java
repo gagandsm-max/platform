@@ -553,7 +553,9 @@ public class AlertGenerationService {
      * qualified, non-pending, distinct clear observations before an open alert may resolve. The streak is
      * the persisted {@code consecutiveClearCount}. Any other cycle (TRUE, UNKNOWN, pending, stale, future,
      * maintenance, mute, dependency suppression) resets it to 0; a replayed or pre-activation observation
-     * neither adds nor resets. Non-final ticks leave the alert, its lifecycle and evidence untouched because
+     * neither adds nor resets, and after a reset the first clear must consume an observation newer than the
+     * persisted evaluation watermark so already-counted evidence can never start the next streak.
+     * Non-final ticks leave the alert, its lifecycle and evidence untouched because
      * the returned decision is not recovery-qualified. Count 1 (or absent) returns the decision unchanged.
      */
     private static EvaluationDecision applyRecoveryStability(
@@ -598,7 +600,17 @@ public class AlertGenerationService {
         Instant reference = prior > 0 ? (marker != null ? marker : previous.lastObservedAt()) : null;
         Instant proof = clearProofObservedAt(root, ctx);
         boolean eligible = proof != null && (versionActivatedAt == null || !proof.isBefore(versionActivatedAt));
-        boolean distinct = eligible && (reference == null || proof.isAfter(reference));
+        // Replay after a reset: any reset leaves streak 0 and no marker, so a still-fresh clear that was already
+        // counted (collector UNKNOWN, maintenance, mute, activation) would count as new and the next genuinely
+        // new clear would resolve one clear early. A streak may therefore only START on a cycle that consumed an
+        // observation newer than the persisted evaluation watermark (lastObservedAt, one meaning, unchanged).
+        // Mid-streak distinctness keeps using the proof marker. Fail-closed cost: the first clear after a reset
+        // must be a newer observation than anything already consumed (at most one extra sample).
+        Instant watermarkBefore = previous.lastObservedAt();
+        Instant watermarkNow = d.nextState().lastObservedAt();
+        boolean consumedNewObservation = prior > 0 || watermarkBefore == null
+                || (watermarkNow != null && watermarkNow.isAfter(watermarkBefore));
+        boolean distinct = eligible && consumedNewObservation && (reference == null || proof.isAfter(reference));
         int count = distinct ? prior + 1 : prior;
         if (count >= required) {
             return withStability(d, 0, true, null);
