@@ -425,8 +425,40 @@ public class HealthQueryService {
                 || es.lastObservedAt() == null
                 || es.lastObservedAt().isBefore(snapshot.latestTimestamp()));
 
-        // Active alert semantic state takes precedence when persisted alerts exist,
-        // without collapsing degraded/stale states to generic DOWN.
+        // Current state derived from current evidence only (never from alert history).
+        String derivedState;
+        if (!telemetryStoreAvailable) {
+            derivedState = SEMANTIC_NO_DATA;
+        } else if (snapshot == null || snapshot.sampleCount() == 0) {
+            if (CollectorHealthAssessment.OFFLINE.equals(collectorStatus)
+                    || CollectorHealthAssessment.DEGRADED.equals(collectorStatus)) {
+                derivedState = SEMANTIC_MONITORING_DEGRADED;
+            } else {
+                derivedState = SEMANTIC_NO_DATA;
+            }
+        } else if (snapshot.worstQuality() == 2
+                || anyMetricDegradedQuality
+                || CollectorHealthAssessment.OFFLINE.equals(collectorStatus)
+                || CollectorHealthAssessment.DEGRADED.equals(collectorStatus)) {
+            derivedState = SEMANTIC_MONITORING_DEGRADED;
+        } else if (snapshot.worstQuality() == 0 || anyMetricUnknownQuality || !hasMonitoredValues) {
+            // Good telemetry quality alone without monitored metric values never establishes UP.
+            derivedState = SEMANTIC_UNKNOWN;
+        } else if (FRESHNESS_STALE.equals(freshness)) {
+            derivedState = SEMANTIC_STALE;
+        } else if (anyPolicyBreached) {
+            derivedState = SEMANTIC_DEGRADED;
+        } else if (anyPolicyUnknownOrStale) {
+            derivedState = SEMANTIC_UNKNOWN;
+        } else {
+            derivedState = SEMANTIC_UP;
+        }
+
+        // Open-alert semantic state takes precedence when persisted alerts exist, without collapsing
+        // degraded/stale states to generic DOWN. POC WP-A2F (LEAD-AUTHORED, NOT_CERTIFIED;
+        // Platform_02 s20, Platform_22 s4/s5/s6.1.1): a historical DOWN alert stays open and visible,
+        // but it must not assert DOWN as the CURRENT state while current evidence is stale, unknown,
+        // missing or monitoring-degraded.
         String semanticState;
         String topSeverity = null;
         if (!openAlerts.isEmpty()) {
@@ -434,33 +466,15 @@ public class HealthQueryService {
                     .max(Comparator.comparingInt((AlertCurrent a) -> semanticRank(a.semanticState()))
                             .thenComparingInt(a -> severityRank(a.severity())))
                     .orElse(openAlerts.get(0));
-            semanticState = dominant.semanticState();
             topSeverity = dominant.severity();
-        } else if (!telemetryStoreAvailable) {
-            semanticState = SEMANTIC_NO_DATA;
-        } else if (snapshot == null || snapshot.sampleCount() == 0) {
-            if (CollectorHealthAssessment.OFFLINE.equals(collectorStatus)
-                    || CollectorHealthAssessment.DEGRADED.equals(collectorStatus)) {
-                semanticState = SEMANTIC_MONITORING_DEGRADED;
-            } else {
-                semanticState = SEMANTIC_NO_DATA;
-            }
-        } else if (snapshot.worstQuality() == 2
-                || anyMetricDegradedQuality
-                || CollectorHealthAssessment.OFFLINE.equals(collectorStatus)
-                || CollectorHealthAssessment.DEGRADED.equals(collectorStatus)) {
-            semanticState = SEMANTIC_MONITORING_DEGRADED;
-        } else if (snapshot.worstQuality() == 0 || anyMetricUnknownQuality || !hasMonitoredValues) {
-            // Good telemetry quality alone without monitored metric values never establishes UP.
-            semanticState = SEMANTIC_UNKNOWN;
-        } else if (FRESHNESS_STALE.equals(freshness)) {
-            semanticState = SEMANTIC_STALE;
-        } else if (anyPolicyBreached) {
-            semanticState = SEMANTIC_DEGRADED;
-        } else if (anyPolicyUnknownOrStale) {
-            semanticState = SEMANTIC_UNKNOWN;
+            boolean currentEvidenceWithdrawsDown = "DOWN".equals(dominant.semanticState())
+                    && (SEMANTIC_STALE.equals(derivedState)
+                        || SEMANTIC_UNKNOWN.equals(derivedState)
+                        || SEMANTIC_NO_DATA.equals(derivedState)
+                        || SEMANTIC_MONITORING_DEGRADED.equals(derivedState));
+            semanticState = currentEvidenceWithdrawsDown ? derivedState : dominant.semanticState();
         } else {
-            semanticState = SEMANTIC_UP;
+            semanticState = derivedState;
         }
 
         HealthGridItemDto item = new HealthGridItemDto(

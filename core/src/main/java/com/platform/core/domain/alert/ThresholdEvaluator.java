@@ -106,9 +106,10 @@ public final class ThresholdEvaluator {
         }
 
         if (raw.outcome() == TriState.TRUE) {
-            boolean corroboratedMultiSource = "COMPOSITE".equals(kind)
-                    || (evidenceClass != null && evidenceClass.toUpperCase(Locale.ROOT).contains("CORROBORATED"));
-            semanticState = semanticFromEvidenceClass(evidenceClass, severityMapping.onTrue(), corroboratedMultiSource);
+            // POC WP-A2F (LEAD-AUTHORED, NOT_CERTIFIED): this evaluator has no qualified, independent
+            // evidence input (Platform_02 s20, Platform_22 s4/s5/s6.1.1). Neither a policy label nor an
+            // expression shape (COMPOSITE) is corroboration, so it can never assert DOWN by itself.
+            semanticState = semanticFromEvidenceClass(evidenceClass, severityMapping.onTrue());
             confidence = raw.overlayFlags().contains("SUPPRESSED_DEPENDENCY") ? "MEDIUM" : "HIGH";
         } else if (raw.outcome() == TriState.FALSE) {
             semanticState = "UP";
@@ -267,7 +268,14 @@ public final class ThresholdEvaluator {
         int required = expr.requiredTrueCount();
 
         if (child.outcome() == TriState.TRUE) {
-            int count = state.consecutiveTrueCount() + 1;
+            // POC WP-A2F: a cycle is a distinct observation. Re-evaluating an observation that was
+            // already consumed must not advance the streak (P-04: distinct failed cycles).
+            boolean replayOfConsumedObservation = observedAt != null
+                    && observedAt.equals(state.lastObservedAt())
+                    && state.consecutiveTrueCount() > 0;
+            int count = replayOfConsumedObservation
+                    ? state.consecutiveTrueCount()
+                    : state.consecutiveTrueCount() + 1;
             EvalStateSnapshot next = new EvalStateSnapshot(
                     count, 0, state.conditionStartedAt() != null ? state.conditionStartedAt() : now, null,
                     TriState.TRUE, observedAt, state.lastCounterValue(), child.measuredValue(),
@@ -607,13 +615,13 @@ public final class ThresholdEvaluator {
         );
     }
 
-    private static String semanticFromEvidenceClass(String evidenceClass, String severity, boolean corroboratedMultiSource) {
+    private static String semanticFromEvidenceClass(String evidenceClass, String severity) {
         if (evidenceClass == null) {
             return "DEGRADED";
         }
         String upper = evidenceClass.toUpperCase(Locale.ROOT);
         if (upper.contains("DEVICE_DOWN") && "CRITICAL".equalsIgnoreCase(severity)) {
-            return corroboratedMultiSource ? "DOWN" : "DEGRADED";
+            return "DEGRADED"; // DOWN requires qualified corroborated evidence, which is not available here.
         }
         if (upper.contains("REDUNDANCY")) {
             return "REDUNDANCY_LOST";
