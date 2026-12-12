@@ -343,6 +343,47 @@ class ServiceImpactServiceTest {
         assertEquals("MONITORING_DEGRADED", row.get("semanticState"));
     }
 
+
+    @Test
+    void historicalDownWithStaleEvidenceIsNotCurrentImpairment() {
+        assertHistoricalFaultUnqualified("DOWN", "HEALTHY", NOW.minusSeconds(900));
+    }
+
+    @Test
+    void historicalDegradedWithUnknownCollectorIsNotCurrentImpairment() {
+        assertHistoricalFaultUnqualified("DEGRADED", "UNKNOWN", NOW.minusSeconds(10));
+    }
+
+    @Test
+    void historicalDownWithFutureEvidenceIsNotCurrentImpairment() {
+        assertHistoricalFaultUnqualified("DOWN", "HEALTHY", NOW.plusSeconds(60));
+    }
+
+    private void assertHistoricalFaultUnqualified(String semantic, String collector, Instant observed) {
+        ServiceDefinition svc = new ServiceDefinition(SVC_ID, TENANT, "F3 fixture", "CRITICAL", 1, 1L, NOW, NOW);
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(),
+                eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembersBounded(TENANT, SVC_ID,
+                ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(List.of(new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW)));
+        AlertCurrent historical = alert(M1, semantic, "ACKNOWLEDGED");
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(),
+                any(Integer.class), anyLong())).thenReturn(List.of(historical));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(M1,
+                new CollectorHealthAssessment(collector, "FIXTURE", "s1", NOW)));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                .thenReturn(new TelemetryEvidenceBatch(true, Map.of(M1,
+                        new EntityTelemetrySnapshot(M1, 1, observed, 1, "s1", "snmp",
+                                Map.of("cpu", 10.0), Map.of("cpu", 1)))));
+        Map<String, Object> row = service.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(0, row.get("impactedMembers"), "historical alert alone is not current fault evidence");
+        assertEquals(1, row.get("unevaluatedMembers"));
+        assertEquals(0, row.get("healthyMembers"));
+        assertEquals(Boolean.FALSE, row.get("serviceInsufficiencyProven"));
+        assertEquals(Boolean.FALSE, row.get("restorationVerified"));
+        assertEquals("ACKNOWLEDGED", historical.lifecycleState());
+    }
+
     private static AlertCurrent alert(UUID entityId, String semantic, String lifecycle) {
         return new AlertCurrent(
                 UUID.randomUUID(), TENANT, "policy|entity:" + entityId, entityId, UUID.randomUUID(), 1,
