@@ -230,7 +230,7 @@ public final class ThresholdEvaluator {
             return new EvaluationDecision(TriState.FALSE, "UP", null, "MEDIUM",
                     childDecision.measuredValue(),
                     "Duration accumulating (" + elapsed + "s/" + requiredSeconds + "s)",
-                    next, List.of(), false);
+                    next, List.of(), false, true);
         }
         if (childDecision.outcome() == TriState.UNKNOWN) {
             if ("PAUSE".equals(expr.unknownBehavior()) && state.conditionStartedAt() != null) {
@@ -258,7 +258,8 @@ public final class ThresholdEvaluator {
                 state.lastCounterValue(), childDecision.measuredValue(),
                 state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
         return new EvaluationDecision(TriState.FALSE, "UP", null, "HIGH",
-                childDecision.measuredValue(), "Duration reset by healthy sample", cleared, List.of(), true);
+                childDecision.measuredValue(), "Duration reset by healthy sample", cleared, List.of(),
+                !childDecision.pending(), childDecision.pending());
     }
 
     private static EvaluationDecision evalConsecutive(ThresholdExprV1 expr, EvaluationContext ctx) {
@@ -288,7 +289,7 @@ public final class ThresholdEvaluator {
             }
             return new EvaluationDecision(TriState.FALSE, "UP", null, "MEDIUM",
                     child.measuredValue(), "Consecutive streak accumulating (" + count + "/" + required + ")",
-                    next, List.of(), false);
+                    next, List.of(), false, true);
         }
         if (child.outcome() == TriState.UNKNOWN) {
             int preservedCount = "SKIP".equals(expr.unknownBehavior()) ? state.consecutiveTrueCount() : 0;
@@ -304,7 +305,8 @@ public final class ThresholdEvaluator {
                 state.lastCounterValue(), child.measuredValue(),
                 state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
         return new EvaluationDecision(TriState.FALSE, "UP", null, "HIGH",
-                child.measuredValue(), "Consecutive streak reset by healthy sample", cleared, List.of(), true);
+                child.measuredValue(), "Consecutive streak reset by healthy sample", cleared, List.of(),
+                !child.pending(), child.pending());
     }
 
     private static EvaluationDecision evalRate(ThresholdExprV1 expr, EvaluationContext ctx) {
@@ -445,6 +447,7 @@ public final class ThresholdEvaluator {
             case "OR" -> kleeneOr(childResults);
             default -> TriState.UNKNOWN;
         };
+        boolean pendingResult = compositePending(expr.operator(), combined, childResults);
         return new EvaluationDecision(
                 combined,
                 combined == TriState.TRUE ? "DEGRADED" : (combined == TriState.FALSE ? "UP" : "UNKNOWN"),
@@ -454,8 +457,30 @@ public final class ThresholdEvaluator {
                 "Composite " + expr.operator() + " evaluated to " + combined,
                 state,
                 List.of(),
-                combined == TriState.FALSE
+                combined == TriState.FALSE && !pendingResult,
+                pendingResult
         );
+    }
+
+    /**
+     * POC WP-A2N: a composite result is "pending" when it depends on a temporal breach that is still
+     * accumulating, so it is not a qualified clear (REQ-ALT-010). A firm child that alone decides the
+     * result (a firm FALSE under AND, a firm TRUE under OR) keeps the result firm.
+     */
+    private static boolean compositePending(String operator, TriState combined, List<EvaluationDecision> children) {
+        if (combined == TriState.UNKNOWN) {
+            return false;
+        }
+        return switch (operator) {
+            case "NOT" -> children.get(0).pending();
+            case "AND" -> combined == TriState.FALSE
+                    ? children.stream().noneMatch(d -> d.outcome() == TriState.FALSE && !d.pending())
+                    : children.stream().anyMatch(EvaluationDecision::pending);
+            case "OR" -> combined == TriState.TRUE
+                    ? children.stream().noneMatch(d -> d.outcome() == TriState.TRUE && !d.pending())
+                    : children.stream().anyMatch(EvaluationDecision::pending);
+            default -> false;
+        };
     }
 
     private static EvaluationDecision evalDependency(ThresholdExprV1 expr, EvaluationContext ctx) {
@@ -483,7 +508,8 @@ public final class ThresholdEvaluator {
                 child.reason() + " [dependency=" + expr.dependencyAction() + "]",
                 child.nextState(),
                 List.copyOf(flags),
-                child.recoveryQualified()
+                child.recoveryQualified(),
+                child.pending()
         );
     }
 
