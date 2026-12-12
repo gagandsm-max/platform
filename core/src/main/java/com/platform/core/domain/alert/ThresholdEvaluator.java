@@ -320,6 +320,9 @@ public final class ThresholdEvaluator {
             return new EvaluationDecision(TriState.UNKNOWN, "MONITORING_DEGRADED", null, "LOW",
                     null, "Degraded quality Counter64 sample", ctx.evalState(), List.of(), false);
         }
+        if (sample.observedAt() == null) {
+            return unknown("Missing observation timestamp for RATE " + expr.inputRef(), ctx.evalState());
+        }
         EvalStateSnapshot prev = ctx.evalState();
         BigInteger currVal = new BigInteger(sample.counterValue());
         EvalStateSnapshot withCurrent = prev.withCounterSample(sample.observedAt(), currVal.toString());
@@ -364,14 +367,21 @@ public final class ThresholdEvaluator {
                     ctx.evalState(), List.of(), false);
         }
         long ageSeconds = Duration.between(lastSeen, ctx.evaluatedAt()).getSeconds();
+        if (ageSeconds < 0) {
+            // WP-F2: a future-dated observation is not evidence of presence (zero clock-skew tolerance, POC).
+            return unknown("Future-dated observation for " + expr.inputRef(), ctx.evalState());
+        }
         if (ageSeconds > expr.freshnessDeadlineSeconds()) {
             return new EvaluationDecision(TriState.TRUE, "STALE", null, "MEDIUM", (double) ageSeconds,
                     "Telemetry age " + ageSeconds + "s exceeds deadline " + expr.freshnessDeadlineSeconds() + "s",
                     ctx.evalState(), List.of(), false);
         }
+        // WP-F2: a quality-UNKNOWN (including staleness-downgraded) sample shows data arrived but is not
+        // qualified evidence, so it must not qualify a recovery of an open alert.
+        boolean qualifiedPresence = sample == null || sample.quality() != 0;
         return new EvaluationDecision(TriState.FALSE, "UP", null, "HIGH", (double) ageSeconds,
                 "Telemetry present within deadline (" + ageSeconds + "s)", ctx.evalState().withLastObserved(lastSeen),
-                List.of(), true);
+                List.of(), qualifiedPresence);
     }
 
     private static EvaluationDecision evalBaseline(ThresholdExprV1 expr, EvaluationContext ctx) {
