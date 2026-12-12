@@ -4,8 +4,12 @@ import com.platform.core.api.PageResult;
 import com.platform.core.domain.health.CollectorHealthAssessment;
 import com.platform.core.domain.health.CollectorHealthPort;
 import com.platform.core.domain.health.EntityTelemetrySnapshot;
+import com.platform.core.domain.health.HealthQueryService;
 import com.platform.core.domain.health.TelemetryEvidenceBatch;
 import com.platform.core.domain.health.TelemetryHealthEvidencePort;
+import com.platform.core.domain.incident.ServiceDefinition;
+import com.platform.core.domain.incident.ServiceImpactService;
+import com.platform.core.domain.incident.ServiceMember;
 import com.platform.core.domain.inventory.Entity;
 import com.platform.core.domain.inventory.EntityService;
 import com.platform.core.domain.inventory.LifecycleState;
@@ -15,6 +19,7 @@ import com.platform.core.persistence.AlertLifecycleEventRepository;
 import com.platform.core.persistence.AlertPolicyRepository;
 import com.platform.core.persistence.EvidenceRefRepository;
 import com.platform.core.persistence.MembershipRepository;
+import com.platform.core.persistence.TopologyDependencyRepository;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
@@ -25,8 +30,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -59,19 +66,93 @@ class WpF1ProofAndActivationTest {
 
     @ParameterizedTest
     @EnumSource(Path.class)
-    void andDistinctLaggedCpuProofIsNotBlockedByNonProvingMemoryHighWater(Path path) {
-        Fixture f = historyWithUnrelatedHighWater(path);
-        // CPU+30 is distinct from CPU+0 and still inside the 300s freshness window.
-        // MEMORY stays breached: neither its +60 high-water nor its newer +120 sample proves a clear.
-        f.evaluate(at(120), mixed(at(30), at(120)), path).expectResolved();
+    void andRejectsLaggedCpuProofWithoutResolvingOrKeepingAStreak(Path path) {
+        assertLaggedProofFailsClosed(historyWithUnrelatedHighWater(path), path);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void supportedGroupAndRejectsLaggedCpuProofWithoutResolvingOrKeepingAStreak(Path path) {
+        assertLaggedProofFailsClosed(historyWithUnrelatedHighWater(path, groupAnd()), path);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void supportedGroupAndDoesNotCountReplayButAcceptsContemporaneousProof(Path path) {
+        Fixture f = historyWithUnrelatedHighWater(path, groupAnd());
+        f.evaluate(at(120), mixed(at(120), at(120)), path).expectResolved();
+    }
+
+    private static void assertLaggedProofFailsClosed(Fixture f, Path path) {
+        // KNOWN_LIMITATION (D-F1-01 / WP-A2S): CPU@+30 is fresh and distinct from CPU@0,
+        // but already below the entity-wide high-water (+60 from still-breached memory).
+        // Liveness for this lagged clear awaits per-node state. UNKNOWN must reset without resolving.
+        var observations = mixed(at(30), at(120));
+        var samples = Map.of(
+                METRIC, new MetricSample(METRIC, 20.0, null, 1, at(30), "%"),
+                MEMORY, new MetricSample(MEMORY, 97.0, null, 1, at(120), "%"));
+        var context = new EvaluationContext(TENANT, ENTITY, at(120), samples,
+                new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "fixture-agent", at(120)),
+                f.alert, f.persisted, Map.of(), false, false, false, false);
+        var decision = ThresholdEvaluator.evaluatePolicy(
+                f.definition.rootCondition(), f.definition.severityMapping(), f.definition.evidenceClass(), context);
+        assertEquals(TriState.UNKNOWN, decision.outcome());
+        f.evaluate(at(120), observations, path).expectOpenWithCount(0);
+    }
+
+    private static ThresholdExprV1 and() {
+        return ThresholdExprV1.composite("cpu-and-memory", "AND", List.of(leaf(METRIC), leaf(MEMORY)));
+    }
+
+    private static ThresholdExprV1 groupAnd() {
+        return ThresholdExprV1.group("group-and", new SubjectSelectorV1("TENANT", null, METRIC, null, false),
+                and(), "ANY", 1, null, null, 300, 120);
     }
 
     private static Fixture historyWithUnrelatedHighWater(Path path) {
-        Fixture f = new Fixture(2, ThresholdExprV1.composite("cpu-and-memory", "AND",
-                List.of(leaf(METRIC), leaf(MEMORY))));
+        return historyWithUnrelatedHighWater(path, and());
+    }
+
+    private static Fixture historyWithUnrelatedHighWater(Path path, ThresholdExprV1 root) {
+        Fixture f = new Fixture(2, root);
         f.evaluate(at(0), mixed(at(0), at(0)), path).expectOpenWithCount(1);
         f.evaluate(at(60), mixed(at(0), at(60)), path).expectOpenWithCount(1);
         return f;
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void collectorUnknownResetCannotMakePreviouslyCountedClearNewAgain(Path path) {
+        Fixture f = new Fixture(2, leaf(METRIC));
+        f.evaluate(at(0), clear(at(0)), path).expectOpenWithCount(1);
+        f.collectorStatus = "OFFLINE";
+        f.evaluate(at(60), clear(at(0)), path).expectOpenWithCount(0);
+        f.collectorStatus = "HEALTHY";
+        Tick replay = f.evaluate(at(120), clear(at(0)), path);
+        Tick firstNew = f.evaluate(at(180), clear(at(180)), path);
+        Tick secondNew = f.evaluate(at(240), clear(at(240)), path);
+        assertAll("replay after reset and earliest legitimate recovery",
+                () -> replay.expectOpenWithCount(0),
+                () -> firstNew.expectOpenWithCount(1),
+                secondNew::expectResolved);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void staggeredQualifiedClearsPreserveWatermarkForRealBaselineHealthAndServiceReaders(Path path) {
+        Fixture f = new Fixture(2, ThresholdExprV1.composite("cpu-or-memory", "OR",
+                List.of(leaf(METRIC), leaf(MEMORY))));
+        // Use recent data within the real readers' public clock window. Both leaves are GOOD
+        // on both cycles, distinct, and staggered ten seconds; neither second sample is out of order.
+        Instant done = Instant.now().minusSeconds(1);
+        Instant first = done.minusSeconds(60);
+        f.evaluate(first, bothClear(first.minusSeconds(10), first), path).expectOpenWithCount(1);
+        f.evaluate(done, bothClear(done.minusSeconds(10), done), path).expectResolved();
+        f.expectCurrentProjectionHealthy(done);
+    }
+
+    private static Map<String, Observation> bothClear(Instant cpuAt, Instant memoryAt) {
+        return Map.of(METRIC, new Observation(20.0, cpuAt), MEMORY, new Observation(25.0, memoryAt));
     }
 
     @ParameterizedTest
@@ -188,6 +269,8 @@ class WpF1ProofAndActivationTest {
         private final AlertPolicyDefinitionV1 definition;
         private AlertPolicy active;
         private Instant siblingSavedAt;
+        private String collectorStatus = "HEALTHY";
+        private EntityTelemetrySnapshot latestSnapshot;
         private final List<AlertLifecycleEvent> events = new ArrayList<>();
         private EvalStateSnapshot persisted = EvalStateSnapshot.initial();
         private Instant savedAt;
@@ -200,6 +283,7 @@ class WpF1ProofAndActivationTest {
                     new SubjectSelectorV1("TENANT", null, METRIC, null, false), "CPU", root, null,
                     new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
                     new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300, count), "f1-test", Map.of());
+            AlertPolicyValidator.validateOrThrow(TENANT, definition);
             activate(1, at(-300));
             var entity = new Entity(ENTITY, TENANT, "server", "fixture", null, null,
                     LifecycleState.ACTIVE, null, null, null, null, null, START, START,
@@ -241,7 +325,7 @@ class WpF1ProofAndActivationTest {
 
         private AlertGenerationService service(Instant now) {
             when(collectors.assessEntities(eq(TENANT), any(), eq(now))).thenReturn(Map.of(ENTITY,
-                    new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "fixture-agent", now)));
+                    new CollectorHealthAssessment(collectorStatus, "AGENT_ACTIVE", "fixture-agent", now)));
             return new AlertGenerationService(tenants, entities, policies, alerts, lifecycle, evidence,
                     telemetry, collectors, memberships, Clock.fixed(now, ZoneOffset.UTC));
         }
@@ -256,10 +340,10 @@ class WpF1ProofAndActivationTest {
                 timestamps.put(key, observation.at());
             });
             Instant latest = timestamps.values().stream().max(Instant::compareTo).orElseThrow();
-            EntityTelemetrySnapshot snapshot = new EntityTelemetrySnapshot(ENTITY, 1, latest, 1,
+            latestSnapshot = new EntityTelemetrySnapshot(ENTITY, 1, latest, 1,
                     "fixture-agent", "AGENT", values, qualities, Map.of(), timestamps);
             when(telemetry.readLatestForEntities(eq(TENANT), any(), any(), eq(now))).thenReturn(
-                    new TelemetryEvidenceBatch(true, Map.of(ENTITY, snapshot)));
+                    new TelemetryEvidenceBatch(true, Map.of(ENTITY, latestSnapshot)));
         }
 
         AlertGenerationService.PrefetchedTenantTelemetry prefetch(Instant now, Map<String, Observation> observations) {
@@ -279,6 +363,41 @@ class WpF1ProofAndActivationTest {
                     ? runner.evaluatePolicy(TENANT, POLICY, now, null, null, null, "f1-probe").alertsResolved()
                     : runner.evaluateTenantPolicies(TENANT, now, "f1-probe", 10, false).alertsResolved();
             return tick(now, resolved);
+        }
+
+        // This checkout contains baseline F3 readers, not the separate #409/#415 candidate changes.
+        void expectCurrentProjectionHealthy(Instant evaluatedAt) {
+            var topology = mock(TopologyDependencyRepository.class);
+            UUID serviceId = new UUID(1, 5);
+            when(topology.listServicesForEntitiesBounded(
+                    TENANT, Set.of(ENTITY), ServiceImpactService.MAX_IMPACTED_SERVICES + 1))
+                    .thenReturn(List.of(new ServiceDefinition(serviceId, TENANT, "fixture-service",
+                            "HIGH", 1, 1L, evaluatedAt, evaluatedAt)));
+            when(topology.listServiceMembersBounded(TENANT, serviceId, ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                    .thenReturn(List.of(new ServiceMember(serviceId, TENANT, ENTITY, "PRIMARY", 1, evaluatedAt)));
+            // Both real readers consume the same row produced by the service and the same GOOD snapshot.
+            when(policies.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
+                    .thenAnswer(call -> Map.of(ENTITY, List.of(persisted)));
+            when(alerts.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), anyInt(), anyLong()))
+                    .thenAnswer(call -> List.of(alert));
+            when(telemetry.readLatestForEntities(eq(TENANT), any(), any(), any()))
+                    .thenReturn(new TelemetryEvidenceBatch(true, Map.of(ENTITY, latestSnapshot)));
+            when(collectors.assessEntities(eq(TENANT), any(), any())).thenAnswer(call -> Map.of(ENTITY,
+                    new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "fixture-agent", call.getArgument(2))));
+
+            var health = new HealthQueryService(tenants, entities, alerts, telemetry, collectors,
+                    memberships, topology, policies, 300L);
+            var item = health.grid(TENANT, null, null, null, null, null, null, 50, evaluatedAt).items().get(0);
+            var serviceImpact = new ServiceImpactService(topology, alerts, collectors, telemetry, policies, 300L);
+            var impact = serviceImpact.assessImpactedServices(TENANT, Set.of(ENTITY)).get(0);
+            assertAll("both projections must accept the post-recovery evaluation watermark",
+                    () -> assertEquals(evaluatedAt, persisted.lastObservedAt()),
+                    () -> assertEquals("UP", item.semanticState()),
+                    () -> assertEquals("FRESH", item.freshness()),
+                    () -> assertEquals("UP", impact.get("semanticState")),
+                    () -> assertEquals(1, impact.get("healthyMembers")),
+                    () -> assertEquals(0, impact.get("unevaluatedMembers")),
+                    () -> assertEquals(Boolean.TRUE, impact.get("restorationVerified")));
         }
 
         private Tick tick(Instant now, int resolved) {
