@@ -6,6 +6,32 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 target="$root/tests/run-all-tests.sh"
 sample=$'core:healthy\nkafka:unhealthy\nui:starting\nsensor:'
 fail=0
+# WP-A0b factored both call sites into a helper. Exercise the actual helper
+# when present; retain the original filter regression for earlier revisions.
+if grep -q '^compose_unhealthy_services() {' "$target"; then
+  source "$target" || exit 1
+  type compose_unhealthy_services >/dev/null 2>&1 || exit 1
+  count=$(grep -Fc 'UNHEALTHY=$(compose_unhealthy_services)' "$target" || true)
+  if [ "$count" -ne 2 ]; then
+    echo "FAIL: expected exactly two production helper call sites, got $count"
+    exit 1
+  fi
+  docker() { [ "$1 $2" = "compose ps" ] || return 99; printf '%s\n' "$sample"; }
+  out=$(compose_unhealthy_services)
+  for want in 'kafka:unhealthy' 'ui:starting' 'sensor:'; do
+    printf '%s\n' "$out" | grep -Fxq "$want" || { echo "FAIL: helper lost $want"; fail=1; }
+  done
+  if printf '%s\n' "$out" | grep -Fxq 'core:healthy'; then
+    echo "FAIL: helper kept core:healthy"
+    fail=1
+  fi
+  if [ "$fail" -eq 0 ]; then
+    echo 'PASS: both readiness call sites use the exercised helper'
+  else
+    exit 1
+  fi
+  exit 0
+fi
 count=0
 while IFS= read -r line; do
   count=$((count + 1))

@@ -140,21 +140,21 @@ platform_test19_kafka_health() (
     [[ $down_ok == true && $up_ok == true ]]
 )
 
-# Readiness helper (WP-A0b). Prints every service that is not exactly healthy. An unavailable,
-# failing or empty `docker compose ps` is NOT healthy: it prints COMPOSE_STATUS_UNAVAILABLE.
-# Defined before the source-only guard so tests/test-readiness-convergence.sh can source it.
+# Dev acceptance suite requires all nine long-running base-profile services.
+# Do not require the one-shot clickhouse-migrate container to remain running.
+# Additional visible non-healthy services also block convergence.
 compose_unhealthy_services() {
-    local status rc
-    status=$(docker compose ps --format '{{.Service}}:{{.Health}}' 2>/dev/null)
-    rc=$?
-    # Fail closed only on a failed `docker compose ps`. Empty output with exit 0 is accepted here because the
-    # existing Test19 static contract fixture (tests/test-kafka-health-probe-bounds.sh) relies on it;
-    # a missing expected service is a separate, still-open gap (see POC-08).
-    if [ "${rc}" -ne 0 ]; then
+    local status required
+    if ! status=$(docker compose ps --format '{{.Service}}:{{.Health}}' 2>/dev/null); then
         echo "COMPOSE_STATUS_UNAVAILABLE"
         return 0
     fi
     printf '%s\n' "${status}" | grep -Ev ':healthy$' || true
+    for required in postgres clickhouse kafka valkey core ui sensor-net sensor-infra analytics; do
+        if ! printf '%s\n' "${status}" | grep -Fxq "${required}:healthy"; then
+            printf 'MISSING_OR_UNHEALTHY:%s\n' "${required}"
+        fi
+    done
 }
 
 # Source only the helper, before .env, shell-option or deployment side effects.
