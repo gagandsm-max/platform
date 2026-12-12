@@ -530,7 +530,25 @@ class OperationalIntelligenceFullLifecycleTest {
         activeEvalStates.put(ROUTER_ID, List.of(new EvalStateSnapshot(
                 3, 0, faultAt, null, TriState.TRUE, faultAt.plusSeconds(20), null, 96.0, 0, null, false)));
 
-        assertEquals("DOWN", healthQueryService.summary(TENANT_A, null, null, null, null, null).semanticState());
+        // TC-0001: Platform_02 §20, Platform_22 §§4, 5, 6.1.1 and POC L4.
+        // The fixture has an open historical DOWN and a generic CPU breach, not qualified availability evidence.
+        // Preserve the incident/correlation path without asserting current target DOWN.
+        HealthSummaryDto faultSummary = healthQueryService.summary(TENANT_A, null, null, null, null, null);
+        assertEquals("DEGRADED", faultSummary.semanticState());
+        assertEquals(2L, faultSummary.countsByState().get("DEGRADED"));
+        assertFalse(faultSummary.countsByState().containsKey("DOWN"));
+        var faultGrid = healthQueryService.grid(TENANT_A, null, null, null, null, null, null, 50, null);
+        assertEquals(2, faultGrid.items().size());
+        var routerGrid = faultGrid.items().stream()
+                .filter(item -> ROUTER_ID.toString().equals(item.id())).findFirst().orElseThrow();
+        var switchGrid = faultGrid.items().stream()
+                .filter(item -> SWITCH_ID.toString().equals(item.id())).findFirst().orElseThrow();
+        assertEquals("DEGRADED", routerGrid.semanticState());
+        assertEquals(1, routerGrid.openAlerts());
+        assertEquals("DEGRADED", switchGrid.semanticState());
+        assertEquals(1, switchGrid.openAlerts());
+        assertEquals("DOWN", alertsById.get(aRouterId).semanticState());
+        assertEquals("ACKED", alertsById.get(aRouterId).lifecycleState());
         Map<String, Object> impactedSvc = serviceImpactService.assessImpactedServices(
                 TENANT_A, Set.of(ROUTER_ID, SWITCH_ID)).get(0);
         assertEquals("SERVICE_IMPACT", impactedSvc.get("redundancyStatus"));
