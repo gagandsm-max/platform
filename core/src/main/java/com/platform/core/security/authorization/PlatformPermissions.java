@@ -43,6 +43,48 @@ public final class PlatformPermissions {
     public static final Permission CAPABILITY_PACK_READ = Permission.of("capability_pack.read");
     public static final Permission CAPABILITY_PACK_MANAGE = Permission.of("capability_pack.manage");
 
+    /** DAF-HLT shared query reads (Platform_17 OP-DAF-HLT-SUMMARY / OP-DAF-HLT-GRID). */
+    public static final Permission HEALTH_READ = Permission.of("health.read");
+
+    /** Platform_17 OP-ALERT-LIST/GET (journey 119.4). */
+    public static final Permission ALERTS_READ = Permission.of("alerts.read");
+    public static final Permission ALERTS_ACK = Permission.of("alerts.ack");
+    public static final Permission ALERTS_ASSIGN = Permission.of("alerts.assign");
+    public static final Permission ALERTS_NOTE = Permission.of("alerts.note");
+    public static final Permission ALERTS_CLOSE = Permission.of("alerts.close");
+    public static final Permission ALERTS_MUTE = Permission.of("alerts.mute");
+
+    public static final Permission POLICY_READ = Permission.of("policy.read");
+    public static final Permission POLICY_MANAGE = Permission.of("policy.manage");
+    public static final Permission MAINTENANCE_MANAGE = Permission.of("maintenance.manage");
+
+    public static final Permission INCIDENTS_READ = Permission.of("incidents.read");
+    public static final Permission INCIDENTS_MANAGE = Permission.of("incidents.manage");
+    public static final Permission INCIDENTS_REOPEN = Permission.of("incidents.reopen");
+
+    public static final Permission RCA_VIEW = Permission.of("rca.view");
+    public static final Permission RCA_FEEDBACK = Permission.of("rca.feedback");
+
+    public static final Permission TOPOLOGY_READ = Permission.of("topology.read");
+
+    public static final Permission REPORTS_MANAGE = Permission.of("reports.manage");
+    public static final Permission REPORTS_RUN = Permission.of("reports.run");
+    public static final Permission REPORTS_DOWNLOAD = Permission.of("reports.download");
+
+    public static final Permission DISCOVERY_RUN = Permission.of("discovery.run");
+    public static final Permission ONBOARDING_REVIEW = Permission.of("onboarding.review");
+    public static final Permission EXCLUSION_REOPEN = Permission.of("onboarding.exclusion.reopen");
+    public static final Permission MONITORING_SCHEDULE_READ = Permission.of("monitoring.schedule.read");
+
+    public static final Permission AGENT_READ = Permission.of("agent.read");
+    public static final Permission MONITORING_SCHEDULE_ASSIGN = Permission.of("monitoring.schedule.assign");
+
+    public static final Permission LICENCE_READ=Permission.of("licence.read");
+    public static final Permission LICENCE_MANAGE=Permission.of("licence.manage");
+    public static final Permission PROFILE_READ=Permission.of("profile.read");
+    public static final Permission PROFILE_MANAGE=Permission.of("profile.manage");
+    public static final Permission PROFILE_ASSIGN=Permission.of("profile.assign");
+
     private PlatformPermissions() {
     }
 }

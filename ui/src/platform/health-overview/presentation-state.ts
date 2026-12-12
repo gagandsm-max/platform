@@ -17,13 +17,14 @@ export const HEALTH_OVERVIEW_PRESENTATION_STATES: readonly HealthOverviewPresent
   'normal',
   'source-unavailable',
   'unknown',
+  'no-data',
 ] as const;
 
 export const HEALTH_OVERVIEW_STATE_LABELS: Readonly<
   Record<HealthOverviewPresentationState, string>
 > = {
   loading: 'Loading',
-  empty: 'No monitoring data',
+  empty: 'Nothing in scope',
   partial: 'Partial evidence',
   stale: 'Stale data',
   'permission-restricted': 'Permission restricted',
@@ -34,18 +35,21 @@ export const HEALTH_OVERVIEW_STATE_LABELS: Readonly<
   normal: 'Data available',
   'source-unavailable': 'Source unavailable',
   unknown: 'Unknown',
+  'no-data': 'No data reported',
 };
 
 const baseEvidence = (
   domain: 'Network' | 'Infrastructure',
   input: HealthOverviewBuildInput,
 ): string[] => {
-  const bindingNote = input.dataBound
-    ? `${domain} health overview is presenting a bound provider data-state. Panel metrics remain placeholders until authenticated tenant-scoped Core evidence is returned (Issue #105); binding alone is not live customer telemetry.`
-    : `${domain} health overview is presentation-only until a tenant-scoped Core read API is bound.`;
+  const bindingNote = !input.dataBound
+    ? `${domain} health is not connected until a tenant-scoped Core read API is bound.`
+    : input.evidenceClass === 'LIVE_AUTHORIZED_CORE'
+      ? `${domain} health values come from the authenticated, tenant-scoped health query. Panels without measured evidence say so explicitly.`
+      : `${domain} health is showing a bound provider data-state from a controlled fixture; it is not live customer telemetry.`;
   const evidence = [
     bindingNote,
-    'FOUNDATION_ACCESS is not authorization; server-side tenant/RBAC remains authoritative.',
+    'Access is enforced by the server for your tenant and role; on-screen filtering is not access control.',
     'Missing collector or telemetry evidence must not be presented as device or host down.',
   ];
   if (input.affectedSource) {
@@ -87,9 +91,9 @@ export const buildHealthOverviewStateCopy = (
     case 'empty':
       return {
         kind,
-        title: 'No monitoring data',
-        explanation: `No ${subject} rows are available for the current presentation scope. This is not an outage assertion.`,
-        nextAction: `Confirm onboarding/discovery and monitoring assignment once Core inventory APIs are available. ${recoveryNotInteractive}`,
+        title: 'Nothing in scope',
+        explanation: `The health source answered and no ${subject} rows exist in your authorized scope. This is an authoritative empty result, not an outage.`,
+        nextAction: `Confirm that devices and hosts are onboarded and assigned to monitoring. ${recoveryNotInteractive}`,
         evidence,
         // No interactive Retry until Core handlers exist (#105).
         retryAvailable: false,
@@ -105,7 +109,7 @@ export const buildHealthOverviewStateCopy = (
           ...evidence,
           input.affectedSource
             ? `Partial source identified: ${input.affectedSource}`
-            : 'Affected source identity will come from the Core query contract when bound.',
+            : 'The affected source was not identified in this response.',
         ],
         retryAvailable: false,
         diagnosticAvailable: false,
@@ -114,8 +118,8 @@ export const buildHealthOverviewStateCopy = (
       return {
         kind,
         title: 'Stale data',
-        explanation: `Cached or last-known ${subject} evidence is older than the freshness contract. Stale evidence remains visible and labelled; it is not refreshed into a fabricated healthy zero.`,
-        nextAction: `Re-query when Core freshness metadata is available, or investigate collector lag. ${recoveryNotInteractive}`,
+        explanation: `Last-known ${subject} evidence is older than its freshness window. Stale evidence stays visible and labelled; it is never shown as a healthy zero.`,
+        nextAction: `Investigate collector lag, then reload this view. ${recoveryNotInteractive}`,
         evidence,
         retryAvailable: false,
         diagnosticAvailable: false,
@@ -124,8 +128,8 @@ export const buildHealthOverviewStateCopy = (
       return {
         kind,
         title: 'Permission restricted',
-        explanation: `The current presentation context cannot show this ${domain.toLowerCase()} health scope. UI filtering is not security enforcement.`,
-        nextAction: 'Request the required workspace permission from an authorized administrator; Core authz remains authoritative.',
+        explanation: `Your account cannot view this ${domain.toLowerCase()} health scope.`,
+        nextAction: 'Request the required workspace permission from an authorized administrator.',
         evidence,
         retryAvailable: false,
         diagnosticAvailable: false,
@@ -134,8 +138,8 @@ export const buildHealthOverviewStateCopy = (
       return {
         kind,
         title: 'Not licensed',
-        explanation: `This ${domain.toLowerCase()} health capability is not licensed for the current tenant. Not Licensed is distinct from Permission Restricted and must not ask the operator to request workspace permission.`,
-        nextAction: 'Review licence entitlement with an authorized administrator; Core licence authority remains authoritative.',
+        explanation: `This ${domain.toLowerCase()} health capability is not included in your current licence.`,
+        nextAction: 'Review licence entitlement with an authorized administrator.',
         evidence,
         retryAvailable: false,
         diagnosticAvailable: false,
@@ -144,8 +148,8 @@ export const buildHealthOverviewStateCopy = (
       return {
         kind,
         title: 'Query limited',
-        explanation: `The ${domain.toLowerCase()} health query hit a bounded row/scan limit. Results are truncated intentionally to protect large-estate browsers.`,
-        nextAction: `Narrow filters/site scope once server-side query contracts exist (see Issue #105). ${recoveryNotInteractive}`,
+        explanation: `The ${domain.toLowerCase()} health query reached its row limit. Results are truncated to keep large estates responsive.`,
+        nextAction: `Narrow the site or group scope. ${recoveryNotInteractive}`,
         evidence,
         retryAvailable: false,
         diagnosticAvailable: false,
@@ -164,7 +168,7 @@ export const buildHealthOverviewStateCopy = (
       return {
         kind,
         title: 'Monitoring degraded',
-        explanation: `Collector or telemetry quality for ${subject} is degraded. Monitoring degradation is distinct from target DOWN and must remain a first-class state.`,
+        explanation: `Collector or telemetry quality for ${subject} is degraded. Degraded monitoring is not the same as a device or host being down.`,
         nextAction: `Inspect Sensor/Agent health and evidence quality before changing operational severity. ${recoveryNotInteractive}`,
         evidence,
         retryAvailable: false,
@@ -184,8 +188,18 @@ export const buildHealthOverviewStateCopy = (
       return {
         kind,
         title: 'Source unavailable',
-        explanation: `No live Core read API is bound for ${subject}. Capability status may be pending; this foundation does not fabricate metrics, alerts, or availability.`,
-        nextAction: 'Keep this presentation preview; integrate only after authenticated tenant-scoped health read APIs exist.',
+        explanation: `Health evidence for ${subject} is not available from the server. No metrics, alerts or availability are shown in its place.`,
+        nextAction: 'Sign in, or ask an administrator to confirm the health service is running for your tenant.',
+        evidence,
+        retryAvailable: false,
+        diagnosticAvailable: false,
+      };
+    case 'no-data':
+      return {
+        kind,
+        title: 'No data reported',
+        explanation: `The health source is connected but has no evidence for ${subject} yet. No data is not the same as down or healthy.`,
+        nextAction: `Confirm that devices and hosts are onboarded and that collection has started. ${recoveryNotInteractive}`,
         evidence,
         retryAvailable: false,
         diagnosticAvailable: false,
@@ -194,7 +208,7 @@ export const buildHealthOverviewStateCopy = (
       return {
         kind,
         title: 'Unknown health evidence',
-        explanation: `Evidence quality for ${subject} is insufficient to classify operational state. UNKNOWN remains explicit and must not collapse into DOWN.`,
+        explanation: `Evidence for ${subject} is insufficient to classify its operational state. Unknown is shown explicitly and is never treated as down.`,
         nextAction: `Gather corroborating collector and reachability evidence before asserting failure. ${recoveryNotInteractive}`,
         evidence,
         retryAvailable: false,
