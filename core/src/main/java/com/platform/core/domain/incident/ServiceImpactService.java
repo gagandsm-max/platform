@@ -358,16 +358,6 @@ public class ServiceImpactService {
                         && !"RESOLVED".equalsIgnoreCase(a.lifecycleState())
                         && "EXPECTED_STATE".equals(a.semanticState()));
 
-                if (impaired) {
-                    impactedEntityIds.add(member.entityId().toString());
-                    if ("REDUNDANT".equals(member.role())) {
-                        impactedRedundantCount++;
-                    } else {
-                        impactedPrimaryCount++;
-                    }
-                    continue;
-                }
-
                 if (monitoringGapAlert) {
                     unevaluatedCount++;
                     unevaluatedEntityIds.add(member.entityId().toString());
@@ -406,11 +396,18 @@ public class ServiceImpactService {
                         && snapshot.worstQuality() == 1;
 
                 List<EvalStateSnapshot> memberEvals = activeEvalStates.getOrDefault(member.entityId(), List.of());
-                boolean anyPolicyBreached = memberEvals.stream()
-                        .anyMatch(es -> es.lastEvalResult() == TriState.TRUE);
+                // Historical alert state is not current fault evidence. Require current
+                // collector and telemetry authority plus a qualified active breach.
+                boolean anyPolicyBreached = collectorHealthy && telemetryFreshAndGood
+                        && memberEvals.stream().anyMatch(es -> es.lastEvalResult() == TriState.TRUE
+                                && es.lastObservedAt() != null
+                                && !es.lastObservedAt().isAfter(now)
+                                && !es.lastObservedAt().isBefore(snapshot.latestTimestamp()));
                 boolean anyPolicyUnverified = snapshot != null && memberEvals.stream()
                         .anyMatch(es -> es.lastEvalResult() == TriState.UNKNOWN
                                 || es.lastObservedAt() == null
+                                || snapshot.latestTimestamp() == null
+                                || es.lastObservedAt().isAfter(now)
                                 || es.lastObservedAt().isBefore(snapshot.latestTimestamp()));
 
                 if (anyPolicyBreached) {
@@ -420,7 +417,7 @@ public class ServiceImpactService {
                     } else {
                         impactedPrimaryCount++;
                     }
-                } else if (collectorHealthy && telemetryFreshAndGood && !anyPolicyUnverified) {
+                } else if (!impaired && collectorHealthy && telemetryFreshAndGood && !anyPolicyUnverified) {
                     healthyCount++;
                 } else {
                     unevaluatedCount++;
