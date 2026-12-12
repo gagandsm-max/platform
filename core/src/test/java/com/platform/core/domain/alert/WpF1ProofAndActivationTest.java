@@ -152,6 +152,78 @@ class WpF1ProofAndActivationTest {
         f.expectComposedProjectionsHealthy(done);
     }
 
+
+    enum ResetTick {
+        COLLECTOR_DEGRADED, MUTED, MAINTENANCE_EXPECTED, MAINTENANCE_SUPPRESSED,
+        TRUE, UNKNOWN, STALE
+    }
+
+    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> resetTicks() {
+        return java.util.Arrays.stream(Path.values()).flatMap(path -> java.util.Arrays.stream(ResetTick.values())
+                .map(reset -> org.junit.jupiter.params.provider.Arguments.of(path, reset)));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("resetTicks")
+    void resetTickDoesNotLetAnOldClearCountAgain(Path path, ResetTick reset) {
+        Fixture f = new Fixture(2, leaf(METRIC));
+        f.evaluate(at(0), clear(at(0)), path).expectOpenWithCount(1);
+        f.resetTick = reset;
+        int resetAt = reset == ResetTick.STALE ? 360 : 60;
+        var resetSamples = switch (reset) {
+            case TRUE -> Map.of(METRIC, new Observation(97.0, at(resetAt)));
+            case UNKNOWN -> Map.of(MEMORY, new Observation(97.0, at(resetAt)));
+            default -> clear(at(0));
+        };
+        f.evaluate(at(resetAt), resetSamples, path).expectOpenWithCount(0);
+        f.resetTick = null;
+        Tick replay = f.evaluate(at(resetAt + 60), clear(at(0)), path);
+        Tick firstNew = f.evaluate(at(resetAt + 120), clear(at(resetAt + 120)), path);
+        Tick secondNew = f.evaluate(at(resetAt + 180), clear(at(resetAt + 180)), path);
+        assertAll("reset must require two new clears",
+                () -> replay.expectOpenWithCount(0), () -> firstNew.expectOpenWithCount(1),
+                secondNew::expectResolved);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void newerNonProvingSiblingCannotRestartAResetStreak(Path path) {
+        Fixture f = new Fixture(2, ThresholdExprV1.composite("cpu-and-memory", "AND",
+                List.of(leaf(METRIC), leaf(MEMORY))));
+        f.evaluate(at(0), mixed(at(0), at(0)), path).expectOpenWithCount(1);
+        f.collectorStatus = "OFFLINE";
+        f.evaluate(at(60), mixed(at(0), at(0)), path).expectOpenWithCount(0);
+        f.collectorStatus = "HEALTHY";
+        // The CPU proof is a replay at exactly the prior watermark, not a lagged new sample.
+        // Only the memory sample advances and memory does not prove the AND clear.
+        Tick replay = f.evaluate(at(120), mixed(at(0), at(120)), path);
+        Tick firstNew = f.evaluate(at(180), mixed(at(180), at(180)), path);
+        assertAll("a new non-proving sample must not admit an old proof",
+                () -> replay.expectOpenWithCount(0),
+                () -> firstNew.expectOpenWithCount(1));
+    }
+
+    @org.junit.jupiter.api.Test
+    void scheduledRepeatOfFirstLiveClearDoesNotResolve() {
+        Fixture f = new Fixture(2, leaf(METRIC));
+        f.evaluate(at(0), clear(at(0)), Path.LIVE).expectOpenWithCount(1);
+        f.evaluate(at(60), clear(at(0)), Path.SCHEDULED).expectOpenWithCount(1);
+        f.evaluate(at(120), clear(at(120)), Path.SCHEDULED).expectResolved();
+    }
+
+    @org.junit.jupiter.api.Test
+    void replayOfTheSamePreResetClearAcrossLiveAndScheduledDoesNotSeedStreak() {
+        Fixture f = new Fixture(2, leaf(METRIC));
+        f.evaluate(at(0), clear(at(0)), Path.LIVE).expectOpenWithCount(1);
+        f.collectorStatus = "DEGRADED";
+        f.evaluate(at(60), clear(at(0)), Path.SCHEDULED).expectOpenWithCount(0);
+        f.collectorStatus = "HEALTHY";
+        f.evaluate(at(120), clear(at(0)), Path.LIVE).expectOpenWithCount(0);
+        f.evaluate(at(180), clear(at(0)), Path.SCHEDULED).expectOpenWithCount(0);
+        f.evaluate(at(240), clear(at(240)), Path.SCHEDULED).expectOpenWithCount(1);
+        f.evaluate(at(300), clear(at(300)), Path.SCHEDULED).expectResolved();
+    }
+
     private static Map<String, Observation> bothClear(Instant cpuAt, Instant memoryAt) {
         return Map.of(METRIC, new Observation(20.0, cpuAt), MEMORY, new Observation(25.0, memoryAt));
     }
@@ -267,6 +339,9 @@ class WpF1ProofAndActivationTest {
         private final TelemetryHealthEvidencePort telemetry = mock(TelemetryHealthEvidencePort.class);
         private final CollectorHealthPort collectors = mock(CollectorHealthPort.class);
         private final MembershipRepository memberships = mock(MembershipRepository.class);
+        private final com.platform.core.persistence.MaintenanceWindowRepository maintenance = mock(com.platform.core.persistence.MaintenanceWindowRepository.class);
+        private final com.platform.core.persistence.AlertMuteRepository mutes = mock(com.platform.core.persistence.AlertMuteRepository.class);
+        private ResetTick resetTick;
         private final AlertPolicyDefinitionV1 definition;
         private AlertPolicy active;
         private Instant siblingSavedAt;
@@ -326,9 +401,20 @@ class WpF1ProofAndActivationTest {
 
         private AlertGenerationService service(Instant now) {
             when(collectors.assessEntities(eq(TENANT), any(), eq(now))).thenReturn(Map.of(ENTITY,
-                    new CollectorHealthAssessment(collectorStatus, "AGENT_ACTIVE", "fixture-agent", now)));
+                    new CollectorHealthAssessment(resetTick == ResetTick.COLLECTOR_DEGRADED ? "DEGRADED" : collectorStatus,
+                            "AGENT_ACTIVE", "fixture-agent", now)));
+            when(mutes.listActive(TENANT, now)).thenReturn(resetTick == ResetTick.MUTED
+                    ? List.of(new AlertMute(new UUID(1, 8), TENANT, "fixture", null, "ENTITY",
+                            ENTITY.toString(), now.plusSeconds(30), "fixture", true, 1L, now, now))
+                    : List.of());
+            String effect = resetTick == ResetTick.MAINTENANCE_EXPECTED ? "EXPECTED_STATE"
+                    : resetTick == ResetTick.MAINTENANCE_SUPPRESSED ? "SUPPRESS_ALERTING" : null;
+            when(maintenance.listByTenant(TENANT, null)).thenReturn(effect == null ? List.of()
+                    : List.of(new MaintenanceWindow(new UUID(1, 7), TENANT, Map.of("entityId", ENTITY.toString()),
+                            "UTC", null, now.minusSeconds(1), now.plusSeconds(30), effect, "ACTIVE",
+                            "fixture", null, null, 1L, now, now, "fixture")));
             return new AlertGenerationService(tenants, entities, policies, alerts, lifecycle, evidence,
-                    telemetry, collectors, memberships, Clock.fixed(now, ZoneOffset.UTC));
+                    telemetry, collectors, memberships, maintenance, mutes, null, null, Clock.fixed(now, ZoneOffset.UTC));
         }
 
         private void arrangeTelemetry(Instant now, Map<String, Observation> observations) {
