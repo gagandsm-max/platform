@@ -250,6 +250,63 @@ class ServiceImpactServiceTest {
         assertGuardedMember(List.of(alert(M1, "DOWN", "NEW")), TriState.TRUE, NOW.minusSeconds(5), 98.0, 1, 0);
     }
 
+    private static final UUID GOVERNING = UUID.fromString("018f0e0a-0000-7000-8000-00000000f501");
+    private static final UUID OTHER = UUID.fromString("018f0e0a-0000-7000-8000-00000000f502");
+
+    private record PolicyFixture(UUID policyId, int activeVersion, EvalStateSnapshot state) {}
+
+    @Test
+    void unrelatedFreshClearDoesNotSuppressCurrentGoverningBreach() {
+        assertPolicyBoundFault(List.of(policyRow(GOVERNING, 1, TriState.TRUE),
+                policyRow(OTHER, 1, TriState.FALSE)), 1, 0);
+    }
+
+    @Test
+    void unrelatedFreshBreachDoesNotProveHistoricalAlert() {
+        assertPolicyBoundFault(List.of(policyRow(OTHER, 1, TriState.TRUE)), 0, 1);
+    }
+
+    @Test
+    void currentBreachOfDifferentPolicyVersionDoesNotProveHistoricalAlert() {
+        assertPolicyBoundFault(List.of(policyRow(GOVERNING, 2, TriState.TRUE)), 0, 1);
+    }
+
+    private static PolicyFixture policyRow(UUID policyId, int version, TriState outcome) {
+        return new PolicyFixture(policyId, version, new EvalStateSnapshot(
+                outcome == TriState.TRUE ? 2 : 0, outcome == TriState.FALSE ? 1 : 0, null, null,
+                outcome, NOW.minusSeconds(30), null, 98.0, 0, null, false));
+    }
+
+    private void assertPolicyBoundFault(List<PolicyFixture> rows, int impacted, int unevaluated) {
+        var policyEvidence = org.mockito.Mockito.mock(AlertPolicyRepository.class);
+        var guarded = new ServiceImpactService(topologyRepo, alertRepo, collectorPort, telemetryPort,
+                policyEvidence, 300L, Clock.fixed(NOW, ZoneOffset.UTC));
+        var svc = new ServiceDefinition(SVC_ID, TENANT, "Policy evidence", "CRITICAL", 1, 1L, NOW, NOW);
+        when(topologyRepo.listServicesForEntitiesBounded(eq(TENANT), any(),
+                eq(ServiceImpactService.MAX_IMPACTED_SERVICES + 1))).thenReturn(List.of(svc));
+        when(topologyRepo.listServiceMembersBounded(TENANT, SVC_ID, ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
+                .thenReturn(List.of(new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW)));
+        Instant old = NOW.minusSeconds(900);
+        var historical = new AlertCurrent(UUID.randomUUID(), TENANT, "policy:" + GOVERNING + "|entity:" + M1,
+                M1, GOVERNING, 1, "DOWN", "CRITICAL", "HIGH", "ACKNOWLEDGED", null, null, null,
+                List.of(), 1, old, old, "ev:historical", null, 1L, old, old);
+        when(alertRepo.listFiltered(eq(TENANT), any(), any(), any(), eq(M1), any(), any(), any(),
+                any(Integer.class), anyLong())).thenReturn(List.of(historical));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(M1,
+                new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(
+                new TelemetryEvidenceBatch(true, Map.of(M1, new EntityTelemetrySnapshot(
+                        M1, 1, NOW.minusSeconds(10), 1, "s1", "snmp", Map.of("cpu", 10.0), Map.of("cpu", 1)))));
+        // The original repository read strips the IDs these rows have in storage.
+        when(policyEvidence.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, rows.stream().map(PolicyFixture::state).toList()));
+        var result = guarded.assessImpactedServices(TENANT, Set.of(M1)).get(0);
+        assertEquals(impacted, result.get("impactedMembers"), "only the governing policy and version prove this fault");
+        assertEquals(unevaluated, result.get("unevaluatedMembers"));
+        assertEquals(Boolean.FALSE, result.get("restorationVerified"));
+        assertEquals("ACKNOWLEDGED", historical.lifecycleState());
+    }
+
     private void assertGuardedMember(List<AlertCurrent> alerts, TriState evalResult, Instant evalObservedAt,
                                      double cpu, int expectedImpacted, int expectedUnevaluated) {
         AlertPolicyRepository policyRepo = org.mockito.Mockito.mock(AlertPolicyRepository.class);
