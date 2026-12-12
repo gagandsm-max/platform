@@ -3702,7 +3702,7 @@ func TestDurableQueueRejectsOverMaxSafeOnRecover(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(tempDir, "quarantine"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	payload := fmt.Sprintf(`{"highestSequence":%d}`, MAX_SAFE_SEQUENCE+1)
+	payload := fmt.Sprintf(`{"highestSequence":%d}`, int64(MAX_SAFE_SEQUENCE+1))
 	if err := os.WriteFile(filepath.Join(tempDir, sequenceMetaFile), []byte(payload), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -3720,7 +3720,7 @@ func TestDurableQueueEnqueueExhaustion(t *testing.T) {
 		t.Fatal(err)
 	}
 	payload := fmt.Sprintf(`{"version":3,"agentStreamId":"stream-%s","highestSequence":%d,"lineageStart":%d}`,
-		strings.Repeat("ab", 16), MAX_SAFE_SEQUENCE, MAX_SAFE_SEQUENCE)
+		strings.Repeat("ab", 16), int64(MAX_SAFE_SEQUENCE), int64(MAX_SAFE_SEQUENCE))
 	if err := os.WriteFile(filepath.Join(tempDir, sequenceMetaFile), []byte(payload), 0600); err != nil {
 		t.Fatal(err)
 	}
