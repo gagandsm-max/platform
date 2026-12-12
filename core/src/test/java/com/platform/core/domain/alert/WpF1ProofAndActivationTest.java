@@ -40,6 +40,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.doAnswer;
 
@@ -139,7 +140,7 @@ class WpF1ProofAndActivationTest {
 
     @ParameterizedTest
     @EnumSource(Path.class)
-    void staggeredQualifiedClearsPreserveWatermarkForRealBaselineHealthAndServiceReaders(Path path) {
+    void staggeredQualifiedClearsPreserveWatermarkForComposedHealthAndServiceReaders(Path path) {
         Fixture f = new Fixture(2, ThresholdExprV1.composite("cpu-or-memory", "OR",
                 List.of(leaf(METRIC), leaf(MEMORY))));
         // Use recent data within the real readers' public clock window. Both leaves are GOOD
@@ -148,7 +149,7 @@ class WpF1ProofAndActivationTest {
         Instant first = done.minusSeconds(60);
         f.evaluate(first, bothClear(first.minusSeconds(10), first), path).expectOpenWithCount(1);
         f.evaluate(done, bothClear(done.minusSeconds(10), done), path).expectResolved();
-        f.expectCurrentProjectionHealthy(done);
+        f.expectComposedProjectionsHealthy(done);
     }
 
     private static Map<String, Observation> bothClear(Instant cpuAt, Instant memoryAt) {
@@ -365,7 +366,6 @@ class WpF1ProofAndActivationTest {
             return tick(now, resolved);
         }
 
-        // This checkout contains baseline F3 readers, not the separate #409/#415 candidate changes.
         void expectCurrentProjectionHealthy(Instant evaluatedAt) {
             var topology = mock(TopologyDependencyRepository.class);
             UUID serviceId = new UUID(1, 5);
@@ -378,6 +378,10 @@ class WpF1ProofAndActivationTest {
             // Both real readers consume the same row produced by the service and the same GOOD snapshot.
             when(policies.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
                     .thenAnswer(call -> Map.of(ENTITY, List.of(persisted)));
+            when(policies.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any()))
+                    .thenAnswer(call -> Map.of(ENTITY, List.of(
+                            new AlertPolicyRepository.ActivePolicyEvalEvidence(
+                                    alert.policyId(), alert.policyVersionNo(), persisted))));
             when(alerts.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), anyInt(), anyLong()))
                     .thenAnswer(call -> List.of(alert));
             when(telemetry.readLatestForEntities(eq(TENANT), any(), any(), any()))
@@ -390,7 +394,10 @@ class WpF1ProofAndActivationTest {
             var item = health.grid(TENANT, null, null, null, null, null, null, 50, evaluatedAt).items().get(0);
             var serviceImpact = new ServiceImpactService(topology, alerts, collectors, telemetry, policies, 300L);
             var impact = serviceImpact.assessImpactedServices(TENANT, Set.of(ENTITY)).get(0);
+            verify(policies).listActivePolicyEvalStatesByEntity(eq(TENANT), any());
+            verify(policies).listActivePolicyEvalEvidenceByEntity(eq(TENANT), any());
             assertAll("both projections must accept the post-recovery evaluation watermark",
+                    () -> assertEquals(TriState.FALSE, persisted.lastEvalResult()),
                     () -> assertEquals(evaluatedAt, persisted.lastObservedAt()),
                     () -> assertEquals("UP", item.semanticState()),
                     () -> assertEquals("FRESH", item.freshness()),
