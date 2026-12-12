@@ -153,6 +153,12 @@ public final class AlertPolicyValidator {
         if (cadence.maxStalenessSeconds() == null || cadence.maxStalenessSeconds() <= 0) {
             errors.put(path + ".max_staleness_seconds", "max_staleness_seconds must be > 0");
         }
+        if (cadence.recoveryStabilityCount() != null
+                && (cadence.recoveryStabilityCount() < 1
+                    || cadence.recoveryStabilityCount() > EvaluationCadenceV1.MAX_RECOVERY_STABILITY_COUNT)) {
+            errors.put(path + ".recovery_stability_count",
+                    "recovery_stability_count must be between 1 and " + EvaluationCadenceV1.MAX_RECOVERY_STABILITY_COUNT);
+        }
     }
 
     private static void validateExpr(
