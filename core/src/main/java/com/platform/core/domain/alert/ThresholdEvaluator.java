@@ -364,7 +364,8 @@ public final class ThresholdEvaluator {
         if (lastSeen == null) {
             return new EvaluationDecision(TriState.TRUE, "NO_DATA", null, "MEDIUM", null,
                     "No telemetry observed within freshness deadline " + expr.freshnessDeadlineSeconds() + "s",
-                    ctx.evalState(), List.of(), false);
+                    ctx.evalState(), List.of(), false, true);
+                    // WP-F2: absence-derived TRUE is not firm evidence; its negation must not qualify a recovery.
         }
         long ageSeconds = Duration.between(lastSeen, ctx.evaluatedAt()).getSeconds();
         if (ageSeconds < 0) {
@@ -374,7 +375,8 @@ public final class ThresholdEvaluator {
         if (ageSeconds > expr.freshnessDeadlineSeconds()) {
             return new EvaluationDecision(TriState.TRUE, "STALE", null, "MEDIUM", (double) ageSeconds,
                     "Telemetry age " + ageSeconds + "s exceeds deadline " + expr.freshnessDeadlineSeconds() + "s",
-                    ctx.evalState(), List.of(), false);
+                    ctx.evalState(), List.of(), false, true);
+                    // WP-F2: absence-derived TRUE is not firm evidence; its negation must not qualify a recovery.
         }
         // WP-F2 (review 30A): a quality-UNKNOWN (including staleness-downgraded) sample is unusable evidence:
         // UNKNOWN, never a qualified clear (composite/temporal wrappers rebuild qualification from FALSE).
