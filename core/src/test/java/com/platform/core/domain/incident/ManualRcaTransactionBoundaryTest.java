@@ -13,6 +13,7 @@ import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.persistence.AlertCurrentRepository;
 import com.platform.core.persistence.AlertPolicyRepository;
+import com.platform.core.persistence.AlertPolicyRepository.ActivePolicyEvalEvidence;
 import com.platform.core.persistence.IncidentRepository;
 import com.platform.core.persistence.RcaRepository;
 import com.platform.core.persistence.TopologyDependencyRepository;
@@ -68,6 +69,7 @@ class ManualRcaTransactionBoundaryTest {
     private static final UUID INCIDENT_ID = UUID.fromString("018f0e0a-0000-7000-8000-000000000201");
     private static final UUID RCA_ID = UUID.fromString("018f0e0a-0000-7000-8000-000000000301");
     private static final UUID SVC_ID = UUID.fromString("018f0e0a-0000-7000-8000-000000000401");
+    private static final UUID POLICY_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000f511");
     private static final UUID ALERT_1 = UUID.fromString("018f0e0a-0000-7000-8000-000000000501");
     private static final UUID M1 = UUID.fromString("018f0e0a-0000-7000-8000-000000000601");
     private static final UUID M2 = UUID.fromString("018f0e0a-0000-7000-8000-000000000602");
@@ -110,9 +112,9 @@ class ManualRcaTransactionBoundaryTest {
         when(topologyRepo.listServiceMembersBounded(TENANT, SVC_ID, ServiceImpactService.MAX_MEMBERS_PER_SERVICE + 1))
                 .thenReturn(List.of(new ServiceMember(SVC_ID, TENANT, M1, "PRIMARY", 1, NOW)));
         when(topologyRepo.listActiveEdges(TENANT)).thenReturn(List.of());
-        when(policyRepo.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
-                .thenReturn(Map.of(M1, List.of(new EvalStateSnapshot(
-                        2, 0, NOW.minusSeconds(60), null, TriState.TRUE, NOW.minusSeconds(5), null, 95.0, 0, null, false))));
+        when(policyRepo.listActivePolicyEvalEvidenceByEntity(eq(TENANT), any()))
+                .thenReturn(Map.of(M1, List.of(new ActivePolicyEvalEvidence(POLICY_1, 1, new EvalStateSnapshot(
+                        2, 0, NOW.minusSeconds(60), null, TriState.TRUE, NOW.minusSeconds(5), null, 95.0, 0, null, false)))));
         when(collectorPort.assessEntities(eq(TENANT), any(), any()))
                 .thenReturn(Map.of(M1, new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "s1", NOW)));
         when(incidentRepo.updateIncidentStateWithVersionCheck(
@@ -230,7 +232,7 @@ class ManualRcaTransactionBoundaryTest {
 
     private static AlertCurrent alert(UUID alertId, UUID entityId) {
         return new AlertCurrent(
-                alertId, TENANT, "policy:" + entityId, entityId, UUID.randomUUID(), 1,
+                alertId, TENANT, "policy:" + entityId, entityId, POLICY_1, 1,
                 "DOWN", "CRITICAL", "HIGH", "NEW", null, null, null,
                 List.of(), 1, NOW.minusSeconds(60), NOW.minusSeconds(10), "ev:1", INCIDENT_ID, 1L, NOW, NOW);
     }

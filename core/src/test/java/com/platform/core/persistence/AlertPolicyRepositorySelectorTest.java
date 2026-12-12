@@ -81,6 +81,7 @@ class AlertPolicyRepositorySelectorTest {
                 ResultSet rs = mock(ResultSet.class);
                 when(rs.getObject("entity_id", UUID.class)).thenReturn(E1);
                 when(rs.getObject("policy_id", UUID.class)).thenReturn(P_TENANT);
+                when(rs.getObject("active_version_no", Integer.class)).thenReturn(2);
                 when(rs.getTimestamp("version_activated_at")).thenReturn(Timestamp.from(NOW.minusSeconds(120)));
                 when(rs.getTimestamp("last_observed_at")).thenReturn(Timestamp.from(NOW.minusSeconds(5)));
                 when(rs.getTimestamp("updated_at")).thenReturn(Timestamp.from(NOW.minusSeconds(5)));
@@ -121,6 +122,14 @@ class AlertPolicyRepositorySelectorTest {
         assertEquals(1, e1States.stream().filter(s -> s.lastEvalResult() == TriState.FALSE).count());
         assertEquals(3, e1States.stream().filter(s -> s.lastEvalResult() == TriState.UNKNOWN).count());
         assertFalse(e1States.stream().allMatch(s -> s.lastEvalResult() == TriState.FALSE));
+
+        var keyed = repo.listActivePolicyEvalEvidenceByEntity(TENANT, List.of(E1)).get(E1);
+        var persisted = keyed.stream().filter(row -> P_TENANT.equals(row.policyId())).findFirst().orElseThrow();
+        assertEquals(Integer.valueOf(2), persisted.activeVersionNo());
+        assertEquals(TriState.FALSE, persisted.state().lastEvalResult());
+        var missing = keyed.stream().filter(row -> P_SITE.equals(row.policyId())).findFirst().orElseThrow();
+        assertEquals(Integer.valueOf(1), missing.activeVersionNo());
+        assertEquals(TriState.UNKNOWN, missing.state().lastEvalResult());
     }
 
     @Test
@@ -139,6 +148,7 @@ class AlertPolicyRepositorySelectorTest {
     private static ResultSet policyRow(UUID policyId, String defJson) throws Exception {
         ResultSet rs = mock(ResultSet.class);
         when(rs.getObject("policy_id", UUID.class)).thenReturn(policyId);
+        when(rs.getObject("active_version_no", Integer.class)).thenReturn(1);
         when(rs.getString("definition")).thenReturn(defJson);
         return rs;
     }

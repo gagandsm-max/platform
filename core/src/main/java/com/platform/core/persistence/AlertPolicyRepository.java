@@ -348,7 +348,10 @@ public class AlertPolicyRepository {
     private static final EvalStateSnapshot MISSING_EVAL_UNKNOWN_SNAPSHOT = new EvalStateSnapshot(
             0, 0, null, null, TriState.UNKNOWN, null, null, null, 0, null, false);
 
-    private record ActivePolicySelector(UUID policyId, AlertPolicyDefinitionV1 definition) {
+    /** Existing evaluation storage is tenant/policy/entity keyed; retain that provenance on reads. */
+    public record ActivePolicyEvalEvidence(UUID policyId, Integer activeVersionNo, EvalStateSnapshot state) {}
+
+    private record ActivePolicySelector(UUID policyId, Integer activeVersionNo, AlertPolicyDefinitionV1 definition) {
     }
 
     /**
@@ -357,6 +360,20 @@ public class AlertPolicyRepository {
      * so un-evaluated required coverage never silently degrades into healthy / UP (OI-CUM-01).
      */
     public Map<UUID, List<EvalStateSnapshot>> listActivePolicyEvalStatesByEntity(
+            UUID tenantId,
+            Collection<UUID> entityIds
+    ) {
+        Map<UUID, List<EvalStateSnapshot>> states = new HashMap<>();
+        listActivePolicyEvalEvidenceByEntity(tenantId, entityIds).forEach((entityId, rows) -> {
+            List<EvalStateSnapshot> snapshots = new ArrayList<>(rows.size());
+            rows.forEach(row -> snapshots.add(row.state()));
+            states.put(entityId, snapshots);
+        });
+        return states;
+    }
+
+    /** Same coverage and activation handling as the legacy read, without losing policy/version identity. */
+    public Map<UUID, List<ActivePolicyEvalEvidence>> listActivePolicyEvalEvidenceByEntity(
             UUID tenantId,
             Collection<UUID> entityIds
     ) {
@@ -370,6 +387,7 @@ public class AlertPolicyRepository {
 
         List<ActivePolicySelector> activePolicies = jdbc.query("""
                 SELECT p.policy_id,
+                       v.version_no AS active_version_no,
                        v.definition
                   FROM platform.alert_policy p
                   LEFT JOIN platform.alert_policy_version v
@@ -390,16 +408,18 @@ public class AlertPolicyRepository {
                             def = null;
                         }
                     }
-                    return new ActivePolicySelector(rs.getObject("policy_id", UUID.class), def);
+                    return new ActivePolicySelector(rs.getObject("policy_id", UUID.class),
+                             rs.getObject("active_version_no", Integer.class), def);
                 });
         if (activePolicies.isEmpty()) {
             return Map.of();
         }
 
-        Map<UUID, List<EvalStateSnapshot>> byEntity = new HashMap<>();
+        Map<UUID, List<ActivePolicyEvalEvidence>> byEntity = new HashMap<>();
         Map<UUID, Set<UUID>> evaluatedPoliciesByEntity = new HashMap<>();
         jdbc.query("""
                 SELECT s.*,
+                       v.version_no AS active_version_no,
                        v.activated_at AS version_activated_at
                   FROM platform.alert_policy_eval_state s
                   JOIN platform.alert_policy p
@@ -440,7 +460,8 @@ public class AlertPolicyRepository {
                             JdbcTime.instant(rs.getTimestamp("flap_window_started_at")),
                             rs.getBoolean("flapping")
                     );
-                    byEntity.computeIfAbsent(entityId, k -> new ArrayList<>()).add(snap);
+                    byEntity.computeIfAbsent(entityId, k -> new ArrayList<>()).add(new ActivePolicyEvalEvidence(
+                             policyId, rs.getObject("active_version_no", Integer.class), snap));
                     evaluatedPoliciesByEntity.computeIfAbsent(entityId, k -> new HashSet<>()).add(policyId);
                 });
 
@@ -470,7 +491,8 @@ public class AlertPolicyRepository {
                     continue;
                 }
                 if (policyAppliesToEntity(ap.definition(), entityId, entitySites, entityGroups, entityServices)) {
-                    byEntity.computeIfAbsent(entityId, k -> new ArrayList<>()).add(MISSING_EVAL_UNKNOWN_SNAPSHOT);
+                    byEntity.computeIfAbsent(entityId, k -> new ArrayList<>()).add(
+                             new ActivePolicyEvalEvidence(ap.policyId(), ap.activeVersionNo(), MISSING_EVAL_UNKNOWN_SNAPSHOT));
                 }
             }
         }
