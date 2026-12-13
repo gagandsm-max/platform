@@ -138,6 +138,22 @@ class WpF1BusinessTimeHoldTest {
                 """.formatted(id, applicability, id, MISSING_CHILD.formatted(id + "-child")));
     }
 
+    private static ThresholdExprV1 dependencyHold() {
+        return parse("""
+                {
+                  "expr_id": "dependency",
+                  "kind": "DEPENDENCY",
+                  "dependency_relationship_id": "00000000-0000-0001-0000-000000000009",
+                  "dependency_min_confidence": "HIGH",
+                  "dependency_max_age_seconds": 300,
+                  "dependency_semantic_states": ["DOWN"],
+                  "dependency_combine": "ANY",
+                  "dependency_action": "SUPPRESS",
+                  "child": %s
+                }
+                """.formatted(JSON.valueToTree(hold("hold")).toString()));
+    }
+
     private static ThresholdExprV1 hold(String id) {
         return businessTime(id, "OUTSIDE_WINDOW");
     }
@@ -167,6 +183,10 @@ class WpF1BusinessTimeHoldTest {
     private static Map<String, ThresholdExprV1> heldShapes() {
         Map<String, ThresholdExprV1> shapes = new LinkedHashMap<>();
         shapes.put("ROOT hold", hold("hold"));
+        shapes.put("DEPENDENCY(hold)", dependencyHold());
+        shapes.put("GROUP(hold)", ThresholdExprV1.group("group",
+                new SubjectSelectorV1("TENANT", null, METRIC, null, false),
+                hold("hold"), "ANY", 1, null, null, 300, 120));
         shapes.put("NOT(hold)", not("not", hold("hold")));
         shapes.put("OR(hold, hold)", or("or", hold("hold-a"), hold("hold-b")));
         shapes.put("OR(hold, healthy STATIC)", or("or", hold("hold"), staticX("x")));
@@ -325,6 +345,74 @@ class WpF1BusinessTimeHoldTest {
         f.evaluate(START.plus(Duration.ofHours(24)).plusSeconds(60), GOOD, X_HEALTHY, path).expectResolved();
     }
 
+    @Test
+    void heldNodePreservesEveryPopulatedStateFieldAndRawChildChangesAtWindowBoundary() {
+        var state = new EvalStateSnapshot(7, 2, START.minusSeconds(90), START.minusSeconds(60),
+                TriState.TRUE, START.minusSeconds(30), "123456", 42.5, 5, START.minusSeconds(120), true);
+        var root = businessTime("in", "IN_WINDOW");
+        Instant closing = Instant.parse("2026-12-12T18:00:00Z");
+        Instant before = closing.minusSeconds(1);
+        var applicable = ctx(before, GOOD, X_HEALTHY, state);
+        var rawGood = ThresholdEvaluator.evaluateNode(root.child(), applicable);
+        assertEquals(TriState.FALSE, rawGood.outcome());
+        assertTrue(rawGood.recoveryQualified());
+        assertEquals(rawGood, ThresholdEvaluator.evaluateNode(root, applicable));
+
+        var closed = ctx(closing, GOOD, X_HEALTHY, rawGood.nextState());
+        var rawStillGood = ThresholdEvaluator.evaluateNode(root.child(), closed);
+        assertEquals(TriState.FALSE, rawStillGood.outcome());
+        assertTrue(rawStillGood.recoveryQualified());
+        var held = ThresholdEvaluator.evaluateNode(root, closed);
+        assertEquals(TriState.UNKNOWN, held.outcome());
+        assertFalse(held.recoveryQualified());
+        assertTrue(held.overlayFlags().contains("BUSINESS_TIME_HOLD"));
+        assertEquals(rawGood.nextState(), held.nextState());
+
+        var degraded = ctx(START, DEGRADED, X_HEALTHY, state);
+        var rawDegraded = ThresholdEvaluator.evaluateNode(root.child(), degraded);
+        assertEquals(TriState.UNKNOWN, rawDegraded.outcome());
+        assertFalse(rawDegraded.recoveryQualified());
+        assertEquals(state, rawDegraded.nextState());
+        var heldDegraded = ThresholdEvaluator.evaluateNode(hold("out"), degraded);
+        assertEquals(TriState.UNKNOWN, heldDegraded.outcome());
+        assertFalse(heldDegraded.recoveryQualified());
+        assertTrue(heldDegraded.overlayFlags().contains("BUSINESS_TIME_HOLD"));
+        assertEquals(state, heldDegraded.nextState());
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void degradedHoldWithMaintenanceOrCollectorOverlayNeverCompletesRecovery(Path path) {
+        for (String overlay : List.of("EXPECTED_STATE", "SUPPRESS_ALERTING", "OFFLINE", "DEGRADED")) {
+            Fixture f = new Fixture(3, businessTime("in", "IN_WINDOW"));
+            f.evaluate(START, GOOD, X_HEALTHY, path).expectOpenWithCount(1);
+            f.evaluate(START.plusSeconds(60), GOOD, X_HEALTHY, path).expectOpenWithCount(2);
+            if ("OFFLINE".equals(overlay) || "DEGRADED".equals(overlay)) f.collectorStatus = overlay;
+            else f.maintenanceEffect = overlay;
+            f.evaluate(START.plus(Duration.ofHours(8)), DEGRADED, X_HEALTHY, path).expectOpenWithCount(0);
+            f.collectorStatus = "HEALTHY";
+            f.maintenanceEffect = null;
+            Instant reopened = START.plus(Duration.ofHours(24));
+            f.evaluate(reopened, GOOD, X_HEALTHY, path).expectOpenWithCount(1);
+            f.evaluate(reopened.plusSeconds(60), GOOD, X_HEALTHY, path).expectOpenWithCount(2);
+            f.evaluate(reopened.plusSeconds(120), GOOD, X_HEALTHY, path).expectResolved();
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void heldDegradedMissingBreaksCountThreeAndRequiresThreeNewClears(Path path) {
+        Fixture f = new Fixture(3, businessTime("in", "IN_WINDOW"));
+        f.evaluate(START, GOOD, X_HEALTHY, path).expectOpenWithCount(1);
+        f.evaluate(START.plusSeconds(60), GOOD, X_HEALTHY, path).expectOpenWithCount(2);
+        f.evaluate(START.plus(Duration.ofHours(8)), DEGRADED, X_HEALTHY, path).expectOpenWithCount(0);
+        Instant reopened = START.plus(Duration.ofHours(24));
+        f.evaluate(reopened, DEGRADED, X_HEALTHY, path).expectOpenWithCount(0);
+        f.evaluate(reopened.plusSeconds(60), GOOD, X_HEALTHY, path).expectOpenWithCount(1);
+        f.evaluate(reopened.plusSeconds(120), GOOD, X_HEALTHY, path).expectOpenWithCount(2);
+        f.evaluate(reopened.plusSeconds(180), GOOD, X_HEALTHY, path).expectResolved();
+    }
+
     private record Tick(int resolved, EvalStateSnapshot state, AlertCurrent alert,
                         List<AlertLifecycleEvent> events) {
         void expectOpenWithCount(int count) {
@@ -371,6 +459,8 @@ class WpF1BusinessTimeHoldTest {
         private final List<AlertLifecycleEvent> events = new ArrayList<>();
         private EvalStateSnapshot persisted = EvalStateSnapshot.initial();
         private Instant savedAt;
+        private String collectorStatus = "HEALTHY";
+        private String maintenanceEffect;
         private AlertCurrent alert = new AlertCurrent(ALERT, TENANT, KEY, ENTITY, POLICY, 1,
                 "STALE", "CRITICAL", "MEDIUM", "ACKNOWLEDGED", null, null, null, List.of(), 1,
                 START.minusSeconds(600), START.minusSeconds(120), "fixture-before", null, 1L, START, START);
@@ -420,7 +510,11 @@ class WpF1BusinessTimeHoldTest {
                     telemetry, collectors, memberships, maintenance, null, null, null,
                     Clock.fixed(now, ZoneOffset.UTC));
             when(collectors.assessEntities(eq(TENANT), any(), eq(now))).thenReturn(Map.of(ENTITY,
-                    new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "fixture-agent", now)));
+                    new CollectorHealthAssessment(collectorStatus, "AGENT_ACTIVE", "fixture-agent", now)));
+            when(maintenance.listByTenant(TENANT, null)).thenReturn(maintenanceEffect == null ? List.of()
+                    : List.of(new MaintenanceWindow(new UUID(1, 7), TENANT, Map.of("entityId", ENTITY.toString()),
+                            "UTC", null, now.minusSeconds(1), now.plusSeconds(30), maintenanceEffect, "ACTIVE",
+                            "fixture", null, null, 1L, now, now, "fixture")));
             Map<UUID, EntityTelemetrySnapshot> snapshots = Map.of(ENTITY,
                     new EntityTelemetrySnapshot(ENTITY, 1, now, missingQuality, "fixture-agent", "AGENT",
                             Map.of(METRIC, 20.0, XREF, xValue),
