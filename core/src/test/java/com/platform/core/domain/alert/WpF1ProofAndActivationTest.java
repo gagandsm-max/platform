@@ -122,7 +122,7 @@ class WpF1ProofAndActivationTest {
 
     @ParameterizedTest
     @EnumSource(Path.class)
-    void collectorUnknownResetCannotMakePreviouslyCountedClearNewAgain(Path path) {
+    void collectorOfflineResetCannotMakePreviouslyCountedClearNewAgain(Path path) {
         Fixture f = new Fixture(2, leaf(METRIC));
         f.evaluate(at(0), clear(at(0)), path).expectOpenWithCount(1);
         f.collectorStatus = "OFFLINE";
@@ -139,7 +139,27 @@ class WpF1ProofAndActivationTest {
 
     @ParameterizedTest
     @EnumSource(Path.class)
-    void staggeredQualifiedClearsPreserveWatermarkForRealBaselineHealthAndServiceReaders(Path path) {
+    void literalUnknownCollectorDoesNotBlockGoodClearD_F1_03(Path path) {
+        Fixture f = new Fixture(2, leaf(METRIC));
+        // D-F1-03: UNKNOWN is not OFFLINE or DEGRADED; fresh GOOD evidence counts.
+        f.collectorStatus = "UNKNOWN";
+        f.evaluate(at(0), clear(at(0)), path).expectOpenWithCount(1);
+        f.evaluate(at(60), clear(at(60)), path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void absentCollectorRecordDoesNotBlockGoodClearD_F1_03(Path path) {
+        Fixture f = new Fixture(2, leaf(METRIC));
+        // D-F1-03: no assigned collector record does not disqualify a GOOD clear.
+        f.collectorStatus = null;
+        f.evaluate(at(0), clear(at(0)), path).expectOpenWithCount(1);
+        f.evaluate(at(60), clear(at(60)), path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void staggeredQualifiedClearsPreserveWatermarkForRealComposedHealthAndServiceReaders(Path path) {
         Fixture f = new Fixture(2, ThresholdExprV1.composite("cpu-or-memory", "OR",
                 List.of(leaf(METRIC), leaf(MEMORY))));
         // Use recent data within the real readers' public clock window. Both leaves are GOOD
@@ -399,9 +419,11 @@ class WpF1ProofAndActivationTest {
         }
 
         private AlertGenerationService service(Instant now) {
-            when(collectors.assessEntities(eq(TENANT), any(), eq(now))).thenReturn(Map.of(ENTITY,
+            when(collectors.assessEntities(eq(TENANT), any(), eq(now))).thenReturn(
+                    collectorStatus == null ? Map.of() : Map.of(ENTITY,
                     new CollectorHealthAssessment(resetTick == ResetTick.COLLECTOR_DEGRADED ? "DEGRADED" : collectorStatus,
-                            "AGENT_ACTIVE", "fixture-agent", now)));
+                            "UNKNOWN".equals(collectorStatus) ? "NO_ASSIGNED_COLLECTOR" : "AGENT_ACTIVE",
+                            "fixture-agent", now)));
             when(mutes.listActive(TENANT, now)).thenReturn(resetTick == ResetTick.MUTED
                     ? List.of(new AlertMute(new UUID(1, 8), TENANT, "fixture", null, "ENTITY",
                             ENTITY.toString(), now.plusSeconds(30), "fixture", true, 1L, now, now))
@@ -451,7 +473,7 @@ class WpF1ProofAndActivationTest {
             return tick(now, resolved);
         }
 
-        // This checkout contains baseline F3 readers, not the separate #409/#415 candidate changes.
+        // Composed candidate: exercise both real F3 readers with the same persisted row.
         void expectCurrentProjectionHealthy(Instant evaluatedAt) {
             var topology = mock(TopologyDependencyRepository.class);
             UUID serviceId = new UUID(1, 5);
@@ -464,6 +486,9 @@ class WpF1ProofAndActivationTest {
             // Both real readers consume the same row produced by the service and the same GOOD snapshot.
             when(policies.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
                     .thenAnswer(call -> Map.of(ENTITY, List.of(persisted)));
+            when(policies.listActivePolicyEvalEvidenceByEntity(eq(TENANT), eq(Set.of(ENTITY))))
+                    .thenAnswer(call -> Map.of(ENTITY, List.of(
+                            new AlertPolicyRepository.ActivePolicyEvalEvidence(POLICY, 1, persisted))));
             when(alerts.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), anyInt(), anyLong()))
                     .thenAnswer(call -> List.of(alert));
             when(telemetry.readLatestForEntities(eq(TENANT), any(), any(), any()))
@@ -484,6 +509,31 @@ class WpF1ProofAndActivationTest {
                     () -> assertEquals(1, impact.get("healthyMembers")),
                     () -> assertEquals(0, impact.get("unevaluatedMembers")),
                     () -> assertEquals(Boolean.TRUE, impact.get("restorationVerified")));
+            org.mockito.Mockito.verify(policies).listActivePolicyEvalEvidenceByEntity(TENANT, Set.of(ENTITY));
+
+            // Withhold the actual persisted row, retaining the applicable ACTIVE policy.
+            // Mirror the real repository's missing-row UNKNOWN sentinel (empty map means no applicable policy).
+            var missing = new EvalStateSnapshot(0, 0, null, null, TriState.UNKNOWN, null,
+                    null, null, 0, null, false);
+            when(policies.listActivePolicyEvalEvidenceByEntity(eq(TENANT), eq(Set.of(ENTITY))))
+                    .thenReturn(Map.of(ENTITY, List.of(
+                            new AlertPolicyRepository.ActivePolicyEvalEvidence(POLICY, 1, missing))));
+            var withheld = serviceImpact.assessImpactedServices(TENANT, Set.of(ENTITY)).get(0);
+            assertAll("applicable policy without persisted evidence must not verify restoration",
+                    () -> assertEquals("MONITORING_DEGRADED", withheld.get("semanticState")),
+                    () -> assertEquals(0, withheld.get("healthyMembers")),
+                    () -> assertEquals(1, withheld.get("unevaluatedMembers")),
+                    () -> assertEquals(Boolean.FALSE, withheld.get("restorationVerified")));
+
+            when(policies.listActivePolicyEvalEvidenceByEntity(eq(TENANT), eq(Set.of(ENTITY))))
+                    .thenReturn(Map.of(ENTITY, List.of(new AlertPolicyRepository.ActivePolicyEvalEvidence(
+                            POLICY, 1, persisted.withLastObserved(evaluatedAt.minusSeconds(10))))));
+            var stale = serviceImpact.assessImpactedServices(TENANT, Set.of(ENTITY)).get(0);
+            assertAll("stale evaluation watermark must not verify restoration",
+                    () -> assertEquals("MONITORING_DEGRADED", stale.get("semanticState")),
+                    () -> assertEquals(0, stale.get("healthyMembers")),
+                    () -> assertEquals(1, stale.get("unevaluatedMembers")),
+                    () -> assertEquals(Boolean.FALSE, stale.get("restorationVerified")));
         }
 
         private Tick tick(Instant now, int resolved) {
