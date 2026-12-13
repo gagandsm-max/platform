@@ -584,14 +584,50 @@ public final class ThresholdEvaluator {
                 // version of this comment wrongly said a hold lends none, and the gate did take one). A genuinely
                 // qualified sibling still decides wherever Kleene logic allows it (AND with a FALSE, OR with a TRUE).
                 // At a root, UNKNOWN leaves an open alert untouched (HOLD_STATE: prior alert state is preserved).
+                //
+                // POC WP-F1-09 (LEAD-AUTHORED, NOT_CERTIFIED; Platform_22 s6.1.3 and s6.1.10): the one exception to
+                // "leaves the evaluation state unchanged" is a DURATION clock that is running underneath this node.
+                // A hold never evaluates the wrapped child, so a DURATION below it keeps conditionStartedAt with no
+                // UNKNOWN marker, and the first applicable sample after the window reopens would measure
+                // now - conditionStartedAt, counting the whole closed interval as continuous qualified TRUE time (found
+                // by ChatGPT in PR #440, source-traced by the Lead). The closed window interrupts the continuous
+                // interval, so the clock restarts: conditionStartedAt and the TRUE count are cleared and every other
+                // field (clear streak, F1 marker and replay floor, lastEvalResult, watermark, counters, flap state) is
+                // carried unchanged. Fails closed (a later fire, never an earlier one). CONSECUTIVE counts evaluations,
+                // not wall time, and is NOT changed here (open question D-F1-07 for the auditors).
+                EvalStateSnapshot held = ctx.evalState();
+                if (held.conditionStartedAt() != null && containsKind(expr.child(), "DURATION")) {
+                    held = new EvalStateSnapshot(0, held.consecutiveClearCount(), null, held.lastUnknownAt(),
+                            held.lastEvalResult(), held.lastObservedAt(), held.lastCounterValue(),
+                            held.lastNumericValue(), held.flapTransitions(), held.flapWindowStartedAt(),
+                            held.flapping());
+                }
                 return new EvaluationDecision(TriState.UNKNOWN, "EXPECTED_STATE", null, "LOW",
                         null, "Outside configured business-time applicability window (" + zone + "); held, no evidence",
-                        ctx.evalState(), List.of("BUSINESS_TIME_HOLD"), false);
+                        held, List.of("BUSINESS_TIME_HOLD"), false);
             }
             return evaluateNode(expr.child(), ctx);
         } catch (Exception ex) {
             return unknown("Invalid timezone/calendar " + tz, ctx.evalState());
         }
+    }
+
+    /** True when {@code node} or any descendant (via child or children) has the given kind. */
+    private static boolean containsKind(ThresholdExprV1 node, String kind) {
+        if (node == null) {
+            return false;
+        }
+        if (kind.equals(node.kind())) {
+            return true;
+        }
+        if (node.children() != null) {
+            for (ThresholdExprV1 c : node.children()) {
+                if (containsKind(c, kind)) {
+                    return true;
+                }
+            }
+        }
+        return containsKind(node.child(), kind);
     }
 
     private static TriState kleeneAnd(List<EvaluationDecision> children) {
