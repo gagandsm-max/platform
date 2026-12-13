@@ -175,6 +175,20 @@ class WpF1MissingQualityTest {
 
     @ParameterizedTest
     @EnumSource(Path.class)
+    void degradedAfterVersionTwoActuallyUpdatesOpenAlertCannotCount(Path path) {
+        Fixture f = new Fixture(2);
+        f.evaluate(START, GOOD, START, path).expectOpenWithCount(1);
+        f.activate(2, START.plusSeconds(1));
+        // Force the v2 MISSING condition to fire on the existing alert before sending degraded presence.
+        f.evaluate(START.plusSeconds(360), GOOD, START, path).expectOpenWithCount(0);
+        assertEquals(2, f.alert.policyVersionNo(), "the open alert must now belong to active v2");
+        f.evaluate(START.plusSeconds(420), DEGRADED, START.plusSeconds(420), path).expectOpenWithCount(0);
+        f.evaluate(START.plusSeconds(480), GOOD, START.plusSeconds(480), path).expectOpenWithCount(1);
+        f.evaluate(START.plusSeconds(540), GOOD, START.plusSeconds(540), path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
     void degradedCycleWithMaintenanceOrCollectorOverlayCannotCompleteRecovery(Path path) {
         for (String overlay : List.of("EXPECTED_STATE", "SUPPRESS_ALERTING", "OFFLINE", "DEGRADED")) {
             Fixture f = new Fixture(2);
