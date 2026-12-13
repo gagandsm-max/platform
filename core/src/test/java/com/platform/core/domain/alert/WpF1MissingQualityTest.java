@@ -227,6 +227,38 @@ class WpF1MissingQualityTest {
         }
     }
 
+    // Failing-first independent safety probe: an inapplicable business-time child must not
+    // become a qualified operational clear via an AND composite, especially with degraded evidence.
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void compositeExpectedStateAndDegradedMissingMustNotResolveAtCountOne(Path path) throws Exception {
+        var held = new com.fasterxml.jackson.databind.ObjectMapper().readValue("""
+                {
+                  "expr_id": "hold",
+                  "kind": "BUSINESS_TIME",
+                  "calendar_id": "00000000-0000-0001-0000-000000000007",
+                  "calendar_version_no": 1,
+                  "applicability": "OUTSIDE_WINDOW",
+                  "gap_behavior": "OUTSIDE_WINDOW",
+                  "fold_behavior": "EARLIER_OFFSET",
+                  "timezone": "UTC",
+                  "child": {
+                    "expr_id": "held-missing",
+                    "kind": "MISSING",
+                    "input_ref": "cpu.utilization",
+                    "expected_cadence_seconds": 60,
+                    "freshness_deadline_seconds": 300
+                  }
+                }
+                """, ThresholdExprV1.class);
+        var missing = ThresholdExprV1.missing("missing", METRIC, 60, 300);
+        var root = ThresholdExprV1.composite("and", "AND", List.of(missing, held));
+        Fixture f = new Fixture(1, root);
+        // START is noon UTC: outside-window policy is inapplicable (EXPECTED_STATE).
+        // There is no GOOD sample for any leaf. Neither UNKNOWN nor hold may establish restoration.
+        f.evaluate(START, DEGRADED, START, path).expectOpenWithCount(0);
+    }
+
     // ---- Service level: the Codex F1-01 sequence ---------------------------------------------------------------
 
     @ParameterizedTest
@@ -326,11 +358,15 @@ class WpF1MissingQualityTest {
                 START.minusSeconds(600), START.minusSeconds(120), "fixture-before", null, 1L, START, START);
 
         Fixture(Integer count) {
-            ThresholdExprV1 root = ThresholdExprV1.missing("missing-cpu", METRIC, 60, 300);
+            this(count, ThresholdExprV1.missing("missing-cpu", METRIC, 60, 300));
+        }
+
+        Fixture(Integer count, ThresholdExprV1 root) {
             definition = new AlertPolicyDefinitionV1("1.0",
                     new SubjectSelectorV1("TENANT", null, METRIC, null, false), "CPU", root, null,
                     new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
                     new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300, count), "f1-test", Map.of());
+            AlertPolicyValidator.validateOrThrow(TENANT, definition);
             activate(1, START);
             var entity = new Entity(ENTITY, TENANT, "server", "fixture", null, null,
                     LifecycleState.ACTIVE, null, null, null, null, null, START, START,
