@@ -474,6 +474,181 @@ class WpF1BusinessTimeHoldTest {
         f.evaluate(START.plusSeconds(120), GOOD, X_HEALTHY, path).expectResolved();
     }
 
+
+    // Platform_22 §6.1.3, lines 238–244: only qualified continuous time advances DURATION.
+    // §6.1.10, lines 366–376: a closed applicability window cannot fire or clear.
+    private static final Instant WINDOW_CLOSE = Instant.parse("2026-12-12T18:00:00Z");
+    private static final Instant WINDOW_REOPEN = Instant.parse("2026-12-13T08:00:00Z");
+
+    private static ThresholdExprV1 windowOver(String id, String childJson, String zone,
+                                              String calendarId, String foldBehavior) {
+        return parse("""
+                {
+                  "expr_id": "%s", "kind": "BUSINESS_TIME", "calendar_id": "%s",
+                  "calendar_version_no": 1, "applicability": "IN_WINDOW",
+                  "gap_behavior": "OUTSIDE_WINDOW", "fold_behavior": "%s",
+                  "timezone": "%s", "child": %s
+                }
+                """.formatted(id, calendarId, foldBehavior, zone, childJson));
+    }
+
+    private static final String STATIC_WINDOW_CHILD = """
+            {
+              "expr_id": "window-static", "kind": "STATIC", "input_ref": "memory.utilization",
+              "fire": {"operator": "GT", "threshold": 90.0, "unit": "%"},
+              "clear": {"operator": "LE", "threshold": 75.0, "unit": "%"}
+            }
+            """;
+
+    private static ThresholdExprV1 staticWindow() {
+        return windowOver("window", STATIC_WINDOW_CHILD, "UTC",
+                "00000000-0000-0001-0000-000000000007", "EARLIER_OFFSET");
+    }
+
+    private static EvaluationDecision breachCycle(ThresholdExprV1 root, Instant at, EvalStateSnapshot previous) {
+        return ThresholdEvaluator.evaluateNode(root, ctx(at, GOOD, X_BREACHING, previous));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"PAUSE", "RESET"})
+    void durationCannotCountWallTimeSpentInAHeldChild(String behavior) {
+        var root = ThresholdExprV1.duration("duration", staticWindow(), 300, behavior,
+                "PAUSE".equals(behavior) ? 51_000 : 0);
+        var start = breachCycle(root, WINDOW_CLOSE.minusSeconds(120), EvalStateSnapshot.initial());
+        var accumulated = breachCycle(root, WINDOW_CLOSE.minusSeconds(60), start.nextState());
+        assertTrue(accumulated.pending(), "the pre-hold qualified minute is below the threshold");
+        assertEquals(2, accumulated.nextState().consecutiveTrueCount(), "require populated pre-hold state");
+        var held = breachCycle(root, WINDOW_CLOSE, accumulated.nextState());
+        assertEquals(TriState.UNKNOWN, held.outcome());
+        assertFalse(held.recoveryQualified());
+        assertEquals("PAUSE".equals(behavior) ? 2 : 0, held.nextState().consecutiveTrueCount());
+        var resumed = breachCycle(root, WINDOW_REOPEN, held.nextState());
+        var eventually = breachCycle(root, WINDOW_REOPEN.plusSeconds(300), resumed.nextState());
+        org.junit.jupiter.api.Assertions.assertAll("only qualified elapsed time can advance the threshold",
+                () -> assertEquals(TriState.FALSE, resumed.outcome(), "held wall time cannot fire a duration threshold"),
+                () -> assertTrue(resumed.pending(), "reopen must resume accumulation, not meet the threshold"),
+                () -> assertEquals(TriState.TRUE, eventually.outcome(), "fresh qualifying time must still eventually fire"));
+    }
+
+    @Test
+    void durationPauseAfterGraceMustNotReuseTheOldClockOnTheFirstResumedSample() {
+        var root = ThresholdExprV1.duration("duration", staticWindow(), 300, "PAUSE", 120);
+        var first = breachCycle(root, WINDOW_CLOSE.minusSeconds(120), EvalStateSnapshot.initial());
+        var populated = breachCycle(root, WINDOW_CLOSE.minusSeconds(60), first.nextState());
+        var held = breachCycle(root, WINDOW_CLOSE, populated.nextState());
+        assertEquals(TriState.UNKNOWN, held.outcome());
+        assertEquals(2, held.nextState().consecutiveTrueCount());
+        // No intervening evaluation after grace expired: the first resumed observation must check the grace too.
+        var resumed = breachCycle(root, WINDOW_REOPEN, held.nextState());
+        org.junit.jupiter.api.Assertions.assertAll("expired grace cannot reuse pre-hold duration",
+                () -> assertTrue(resumed.pending()),
+                () -> assertEquals(WINDOW_REOPEN, resumed.nextState().conditionStartedAt()),
+                () -> assertEquals(1, resumed.nextState().consecutiveTrueCount()));
+    }
+
+    // Platform_22 §6.1.4, lines 246–253: SKIP preserves populated count but does not increment it.
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"SKIP", "RESET"})
+    void populatedConsecutiveCounterCannotAdvanceDuringHeldChild(String behavior) {
+        var root = ThresholdExprV1.consecutive("counter", staticWindow(), 3, behavior);
+        var first = breachCycle(root, WINDOW_CLOSE.minusSeconds(120), EvalStateSnapshot.initial());
+        var second = breachCycle(root, WINDOW_CLOSE.minusSeconds(60), first.nextState());
+        assertTrue(second.pending());
+        assertEquals(2, second.nextState().consecutiveTrueCount());
+        var held = breachCycle(root, WINDOW_CLOSE, second.nextState());
+        assertEquals(TriState.UNKNOWN, held.outcome());
+        assertFalse(held.recoveryQualified());
+        assertEquals("SKIP".equals(behavior) ? 2 : 0, held.nextState().consecutiveTrueCount());
+        var resumed = breachCycle(root, WINDOW_REOPEN, held.nextState());
+        assertEquals("SKIP".equals(behavior) ? TriState.TRUE : TriState.FALSE, resumed.outcome());
+        assertEquals("SKIP".equals(behavior) ? 3 : 1, resumed.nextState().consecutiveTrueCount());
+    }
+
+    @Test
+    void businessTimeOverConsecutiveHoldsPopulatedChildUntilWindowReopens() {
+        var root = windowOver("window", """
+                {
+                  "expr_id": "consecutive", "kind": "CONSECUTIVE", "required_true_count": 3,
+                  "unknown_behavior": "SKIP", "child": %s
+                }
+                """.formatted(STATIC_WINDOW_CHILD), "UTC",
+                "00000000-0000-0001-0000-000000000007", "EARLIER_OFFSET");
+        var first = breachCycle(root, WINDOW_CLOSE.minusSeconds(120), EvalStateSnapshot.initial());
+        var second = breachCycle(root, WINDOW_CLOSE.minusSeconds(60), first.nextState());
+        assertTrue(second.pending());
+        assertEquals(2, second.nextState().consecutiveTrueCount());
+        var held = breachCycle(root, WINDOW_CLOSE, second.nextState());
+        assertEquals(TriState.UNKNOWN, held.outcome());
+        assertFalse(held.recoveryQualified());
+        assertEquals(second.nextState(), held.nextState(), "held wrapper cannot consume the third breach");
+        var resumed = breachCycle(root, WINDOW_REOPEN, held.nextState());
+        assertEquals(TriState.TRUE, resumed.outcome(), "only a new applicable breach can be the third count");
+        assertEquals(3, resumed.nextState().consecutiveTrueCount());
+    }
+
+    private static ThresholdExprV1 dependency(String childJson) {
+        return parse("""
+                {
+                  "expr_id": "dependency", "kind": "DEPENDENCY",
+                  "dependency_relationship_id": "00000000-0000-0001-0000-000000000009",
+                  "dependency_max_age_seconds": 300, "dependency_min_confidence": "HIGH",
+                  "dependency_semantic_states": ["DOWN"], "dependency_combine": "ANY",
+                  "dependency_action": "SUPPRESS", "child": %s
+                }
+                """.formatted(childJson));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void dependencyWrappingHeldChildCannotSupplyAnyOfThreeRecoveryProofs(Path path) {
+        // Platform_22 §§6.1.9–10 (307, 368–376): dependency never proves child health.
+        var root = dependency(JSON.valueToTree(businessTime("window", "IN_WINDOW")).toString());
+        Fixture f = new Fixture(3, root);
+        f.evaluate(WINDOW_CLOSE.minusSeconds(120), GOOD, X_HEALTHY, path).expectOpenWithCount(1);
+        f.evaluate(WINDOW_CLOSE.minusSeconds(60), GOOD, X_HEALTHY, path).expectOpenWithCount(2);
+        for (int cycle = 0; cycle < 4; cycle++) {
+            Tick held = f.evaluate(WINDOW_CLOSE.plusSeconds(60L * cycle), GOOD, X_HEALTHY, path);
+            held.expectOpenWithCount(0);
+            held.expectUntouched();
+        }
+        f.evaluate(WINDOW_REOPEN, GOOD, X_HEALTHY, path).expectOpenWithCount(1);
+        f.evaluate(WINDOW_REOPEN.plusSeconds(60), GOOD, X_HEALTHY, path).expectOpenWithCount(2);
+        f.evaluate(WINDOW_REOPEN.plusSeconds(120), GOOD, X_HEALTHY, path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void anOpaqueDependencyWrapperCannotCountANewerNonProvingSibling(Path path) {
+        var cpu = ThresholdExprV1.staticExpr("cpu", METRIC,
+                ComparisonV1.simple("GT", 90.0, "%"), ComparisonV1.simple("LE", 75.0, "%"));
+        var root = dependency(JSON.valueToTree(and("and", cpu, staticX("x"))).toString());
+        for (int count : new int[]{2, 3}) {
+            Fixture f = new Fixture(count, root);
+            f.evaluate(START, GOOD, X_BREACHING, path).expectOpenWithCount(1);
+            Instant later = START.plusSeconds(60);
+            Tick replay = f.evaluateSampleTimes(later, START, later, GOOD, X_BREACHING, path);
+            int required = count;
+            org.junit.jupiter.api.Assertions.assertAll("count " + required + ": technical evidence from the deciding child",
+                    () -> replay.expectOpenWithCount(1),
+                    () -> assertEquals(START, replay.state().lastUnknownAt(), "replayed CPU must remain the only proof"));
+        }
+    }
+
+    @Test
+    void CHARACTERIZATION_calendarIdentityAndFoldAreNotAQualificationReceipt() {
+        // Observed implementation only, not a calendar/DST oracle: there is no actual calendar in this fixture.
+        // Platform_22 §6.1.10 lines 370–376 require a bound calendar and persisted DST policy in real acceptance.
+        Instant fold = Instant.parse("2026-11-01T06:30:00Z");
+        var earlier = windowOver("window", STATIC_WINDOW_CHILD, "America/New_York",
+                "00000000-0000-0001-0000-000000000007", "EARLIER_OFFSET");
+        var later = windowOver("window", STATIC_WINDOW_CHILD, "America/New_York",
+                "00000000-0000-0001-0000-000000000008", "LATER_OFFSET");
+        var first = breachCycle(earlier, fold, EvalStateSnapshot.initial());
+        var second = breachCycle(later, fold, EvalStateSnapshot.initial());
+        assertEquals(first.outcome(), second.outcome(), "characterizes this implementation, not correct fold semantics");
+        assertEquals(first.overlayFlags(), second.overlayFlags());
+    }
+
     private record Tick(int resolved, int created, EvalStateSnapshot state, AlertCurrent alert,
                         List<AlertLifecycleEvent> events) {
         void expectOpenWithCount(int count) {
@@ -586,6 +761,11 @@ class WpF1BusinessTimeHoldTest {
         }
 
         Tick evaluateObservedAt(Instant now, Instant observedAt, int missingQuality, double xValue, Path path) {
+            return evaluateSampleTimes(now, observedAt, observedAt, missingQuality, xValue, path);
+        }
+
+        Tick evaluateSampleTimes(Instant now, Instant cpuAt, Instant memoryAt, int missingQuality, double xValue, Path path) {
+            Instant observedAt = cpuAt.isAfter(memoryAt) ? cpuAt : memoryAt;
             var service = new AlertGenerationService(tenants, entities, policies, alerts, lifecycle, evidence,
                     telemetry, collectors, memberships, maintenance, null, null, null,
                     Clock.fixed(now, ZoneOffset.UTC));
@@ -596,7 +776,7 @@ class WpF1BusinessTimeHoldTest {
                             Map.of(METRIC, 20.0, XREF, xValue),
                             Map.of(METRIC, missingQuality, XREF, GOOD),
                             Map.of(),
-                            Map.of(METRIC, observedAt, XREF, observedAt)));
+                            Map.of(METRIC, cpuAt, XREF, memoryAt)));
             when(telemetry.readLatestForEntities(eq(TENANT), any(), any(), eq(now)))
                     .thenReturn(new TelemetryEvidenceBatch(true, snapshots));
             int resolved;
