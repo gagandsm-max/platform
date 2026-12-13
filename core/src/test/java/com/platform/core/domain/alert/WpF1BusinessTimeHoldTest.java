@@ -183,10 +183,6 @@ class WpF1BusinessTimeHoldTest {
     private static Map<String, ThresholdExprV1> heldShapes() {
         Map<String, ThresholdExprV1> shapes = new LinkedHashMap<>();
         shapes.put("ROOT hold", hold("hold"));
-        shapes.put("DEPENDENCY(hold)", dependencyHold());
-        shapes.put("GROUP(hold)", ThresholdExprV1.group("group",
-                new SubjectSelectorV1("TENANT", null, METRIC, null, false),
-                hold("hold"), "ANY", 1, null, null, 300, 120));
         shapes.put("NOT(hold)", not("not", hold("hold")));
         shapes.put("OR(hold, hold)", or("or", hold("hold-a"), hold("hold-b")));
         shapes.put("OR(hold, healthy STATIC)", or("or", hold("hold"), staticX("x")));
@@ -194,6 +190,13 @@ class WpF1BusinessTimeHoldTest {
         shapes.put("DURATION(hold)", ThresholdExprV1.duration("duration", hold("hold"), 300, "RESET", 0));
         shapes.put("CONSECUTIVE(hold)", ThresholdExprV1.consecutive("consecutive", hold("hold"), 2, "RESET"));
         shapes.put("BUSINESS_TIME(DURATION(MISSING)) hold", businessTimeAroundDuration("hold", "OUTSIDE_WINDOW"));
+        shapes.put("DEPENDENCY(hold)", dependencyHold());
+        shapes.put("GROUP(hold), grace 120", ThresholdExprV1.group("group",
+                new SubjectSelectorV1("TENANT", null, METRIC, null, false),
+                hold("hold"), "ANY", 1, null, null, 300, 120));
+        // Duet P40 item 3 (d): GROUP(BT OUT) resolved an open alert on the unfixed baseline.
+        shapes.put("GROUP(hold)", ThresholdExprV1.group("group", new SubjectSelectorV1("TENANT", null, METRIC, null, false),
+                hold("hold"), "ANY", 1, null, null, 300, 0));
         return shapes;
     }
 
@@ -209,6 +212,11 @@ class WpF1BusinessTimeHoldTest {
             }
         }
         return args.stream();
+    }
+
+    /** A null recovery_stability_count behaves as 1. */
+    private static int effective(Integer count) {
+        return count == null ? 1 : count;
     }
 
     // ---- Evaluator level ---------------------------------------------------------------------------------------
@@ -291,11 +299,14 @@ class WpF1BusinessTimeHoldTest {
     @ParameterizedTest
     @EnumSource(Path.class)
     void aHoldNeverResolvesAnAlertWhoseOtherConditionIsStillBreaching(Path path) {
-        for (Integer count : new Integer[]{1, null, 2}) {
+        // Duet P40 item 3 (b): on the unfixed baseline count 1 resolved on tick 1 and count 2 resolved on tick 3.
+        for (Integer count : new Integer[]{1, null, 2, 3}) {
             Fixture f = new Fixture(count, and("and", hold("hold"), staticX("x")));
-            Tick tick = f.evaluate(START, GOOD, X_BREACHING, path);
-            tick.expectOpenWithCount(0);
-            tick.expectUntouched();
+            for (int cycle = 0; cycle <= effective(count) + 1; cycle++) {
+                Tick tick = f.evaluate(START.plusSeconds(60L * cycle), GOOD, X_BREACHING, path);
+                tick.expectOpenWithCount(0);
+                tick.expectUntouched();
+            }
         }
     }
 
@@ -312,6 +323,66 @@ class WpF1BusinessTimeHoldTest {
                 tick.expectUntouched();
             }
         }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void anInsideWindowNodeHeldAfterHoursNeverResolvesABreachingAlert(Path path) {
+        // Duet P40 item 3 (f): IN_WINDOW is a hold at 20:00 UTC (the window is 08:00-18:00); a breaching sibling must not
+        // be turned into a firm FALSE by it. The unfixed baseline resolved this at count 1 on both paths.
+        Instant afterHours = START.plus(Duration.ofHours(8));
+        for (Integer count : new Integer[]{1, null, 2, 3}) {
+            Fixture f = new Fixture(count, and("and", businessTime("in", "IN_WINDOW"), staticX("x")));
+            for (int cycle = 0; cycle <= effective(count) + 1; cycle++) {
+                Tick tick = f.evaluate(afterHours.plusSeconds(60L * cycle), GOOD, X_BREACHING, path);
+                tick.expectOpenWithCount(0);
+                tick.expectUntouched();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void aHoldBesideADegradedMissingNeverResolves(Path path) {
+        // Duet P40 item 2 cross-reference: AND(MISSING quality 2, BUSINESS_TIME hold) resolved at count 1 with no GOOD
+        // sample on the unfixed baseline.
+        for (Integer count : new Integer[]{1, null, 2, 3}) {
+            Fixture f = new Fixture(count, and("and", missing("m"), hold("hold")));
+            for (int cycle = 0; cycle <= effective(count) + 1; cycle++) {
+                Tick tick = f.evaluate(START.plusSeconds(60L * cycle), DEGRADED, X_HEALTHY, path);
+                tick.expectOpenWithCount(0);
+                tick.expectUntouched();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void aHoldNeverFiresANewAlertThroughANot(Path path) {
+        // Duet P40 item 3 (c): with NO open alert, NOT(BT OUT) and AND(breaching, NOT(BT OUT)) created a NEW alert from a hold.
+        Map<String, ThresholdExprV1> shapes = new LinkedHashMap<>();
+        shapes.put("NOT(hold)", not("not", hold("hold")));
+        shapes.put("AND(breaching STATIC, NOT(hold))", and("and", staticX("x"), not("not", hold("hold"))));
+        for (Map.Entry<String, ThresholdExprV1> shape : shapes.entrySet()) {
+            for (Integer count : new Integer[]{1, null, 2}) {
+                Fixture f = new Fixture(count, shape.getValue(), false);
+                Tick tick = f.evaluate(START, GOOD, X_BREACHING, path);
+                assertEquals(0, tick.created(), shape.getKey() + ": a hold must never create an alert");
+                assertEquals("RESOLVED", tick.alert().lifecycleState(), shape.getKey() + ": no alert may be opened");
+                assertTrue(tick.events().isEmpty(), shape.getKey() + ": no lifecycle event may be appended");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void theNoOpenAlertFixtureCanObserveACreation(Path path) {
+        // Negative control for the test above: a firm TRUE sibling beside a hold DOES fire a new alert, so a zero in the
+        // previous test is a real absence and not a fixture that cannot create.
+        Fixture f = new Fixture(1, or("or", hold("hold"), staticX("x")), false);
+        Tick tick = f.evaluate(START, GOOD, X_BREACHING, path);
+        assertEquals(1, tick.created(), "a firm TRUE sibling must still fire");
+        assertFalse("RESOLVED".equals(tick.alert().lifecycleState()), "the created alert is open");
     }
 
     @ParameterizedTest
@@ -343,6 +414,84 @@ class WpF1BusinessTimeHoldTest {
         // the next day at noon the window is open again: two GOOD clears are needed again
         f.evaluate(START.plus(Duration.ofHours(24)), GOOD, X_HEALTHY, path).expectOpenWithCount(1);
         f.evaluate(START.plus(Duration.ofHours(24)).plusSeconds(60), GOOD, X_HEALTHY, path).expectResolved();
+    }
+
+    // Failing-first: D-F1-05's UNKNOWN outcome must not lend an inherited timestamp
+    // to the proof calculation of a decisive sibling under a negated composite.
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void heldLeafCannotMakeOneBreachingSiblingObservationCountTwiceUnderNotOr(Path path) {
+        var root = not("not", or("or", hold("hold"), staticX("x")));
+        Fixture f = new Fixture(2, root);
+        Tick seed = f.evaluate(START, GOOD, X_HEALTHY, path);
+        seed.expectOpenWithCount(0);
+        seed.expectUntouched();
+        assertEquals(START, seed.state().lastObservedAt(), "seed a real prior evaluation watermark");
+
+        Instant proof = START.plusSeconds(60);
+        Tick first = f.evaluate(proof, GOOD, X_BREACHING, path);
+        first.expectOpenWithCount(1);
+        assertEquals(proof, first.state().lastObservedAt(), "decisive sibling watermark");
+
+        // Exact same observations, still fresh. No new recovery proof.
+        Tick replay = f.evaluateObservedAt(START.plusSeconds(120), proof, GOOD, X_BREACHING, path);
+        Tick genuinelyNew = f.evaluate(START.plusSeconds(180), GOOD, X_BREACHING, path);
+        org.junit.jupiter.api.Assertions.assertAll("one observation is one recovery count",
+                () -> assertEquals(proof, first.state().lastUnknownAt(), "marker must identify actual proof"),
+                () -> replay.expectOpenWithCount(1),
+                genuinelyNew::expectResolved);
+    }
+
+    // ---- WP-F1-06 additions (LEAD-AUTHORED, NOT_CERTIFIED), next to the ChatGPT failing-first test above -------------
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void aGenuinelyNewObservationStillCountsUnderNotOr(Path path) {
+        // Control for the failing-first test: the earliest LEGITIMATE resolution at count 2 is the second distinct
+        // decisive observation, so the proof rule must not have become so strict that it never resolves.
+        Fixture f = new Fixture(2, not("not", or("or", hold("hold"), staticX("x"))));
+        f.evaluate(START, GOOD, X_HEALTHY, path).expectOpenWithCount(0);
+        f.evaluate(START.plusSeconds(60), GOOD, X_BREACHING, path).expectOpenWithCount(1);
+        f.evaluate(START.plusSeconds(120), GOOD, X_BREACHING, path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void anExactReplayNeverAdvancesTheStreakAtCountThree(Path path) {
+        Fixture f = new Fixture(3, not("not", or("or", hold("hold"), staticX("x"))));
+        f.evaluate(START, GOOD, X_HEALTHY, path).expectOpenWithCount(0);
+        Instant proof = START.plusSeconds(60);
+        f.evaluate(proof, GOOD, X_BREACHING, path).expectOpenWithCount(1);
+        for (int replay = 1; replay <= 3; replay++) {
+            f.evaluateObservedAt(proof.plusSeconds(60L * replay), proof, GOOD, X_BREACHING, path).expectOpenWithCount(1);
+        }
+        f.evaluate(proof.plusSeconds(240), GOOD, X_BREACHING, path).expectOpenWithCount(2);
+        f.evaluate(proof.plusSeconds(300), GOOD, X_BREACHING, path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void aDegradedMissingSiblingCannotLendItsWatermarkUnderNotOrEither(Path path) {
+        // Same defect class without BUSINESS_TIME: an UNKNOWN node (here a quality-2 MISSING) returns the state it was
+        // given, so its lastObservedAt is a copy of an earlier watermark and must not become the proof time.
+        Fixture f = new Fixture(2, not("not", or("or", missing("m"), staticX("x"))));
+        f.evaluate(START, DEGRADED, X_HEALTHY, path).expectOpenWithCount(0);
+        Instant proof = START.plusSeconds(60);
+        f.evaluate(proof, DEGRADED, X_BREACHING, path).expectOpenWithCount(1);
+        f.evaluateObservedAt(START.plusSeconds(120), proof, DEGRADED, X_BREACHING, path).expectOpenWithCount(1);
+        f.evaluate(START.plusSeconds(180), DEGRADED, X_BREACHING, path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void aReplayedDecidingChildCannotBeLiftedByAHeldOrDegradedSiblingUnderAnd(Path path) {
+        // Existing AND rule kept: the freshest FIRM FALSE child proves; a held sibling is UNKNOWN and lends nothing.
+        // AND(hold, healthy STATIC) is FALSE through the STATIC child alone; replaying its sample must not count twice.
+        Fixture f = new Fixture(2, and("and", hold("hold"), staticX("x")));
+        Instant proof = START;
+        f.evaluate(proof, GOOD, X_HEALTHY, path).expectOpenWithCount(1);
+        f.evaluateObservedAt(START.plusSeconds(60), proof, GOOD, X_HEALTHY, path).expectOpenWithCount(1);
+        f.evaluate(START.plusSeconds(120), GOOD, X_HEALTHY, path).expectResolved();
     }
 
     @Test
@@ -413,7 +562,7 @@ class WpF1BusinessTimeHoldTest {
         f.evaluate(reopened.plusSeconds(180), GOOD, X_HEALTHY, path).expectResolved();
     }
 
-    private record Tick(int resolved, EvalStateSnapshot state, AlertCurrent alert,
+    private record Tick(int resolved, int created, EvalStateSnapshot state, AlertCurrent alert,
                         List<AlertLifecycleEvent> events) {
         void expectOpenWithCount(int count) {
             assertEquals(0, resolved, "no recovery without the configured number of qualified clears");
@@ -465,7 +614,19 @@ class WpF1BusinessTimeHoldTest {
                 "STALE", "CRITICAL", "MEDIUM", "ACKNOWLEDGED", null, null, null, List.of(), 1,
                 START.minusSeconds(600), START.minusSeconds(120), "fixture-before", null, 1L, START, START);
 
+        private int created;
+
         Fixture(Integer count, ThresholdExprV1 root) {
+            this(count, root, true);
+        }
+
+        /** {@code openAlert=false} starts with a RESOLVED alert, so the policy has no open alert to preserve or resolve. */
+        Fixture(Integer count, ThresholdExprV1 root, boolean openAlert) {
+            if (!openAlert) {
+                alert = new AlertCurrent(ALERT, TENANT, KEY, ENTITY, POLICY, 1,
+                        "UP", "CRITICAL", "HIGH", "RESOLVED", null, null, null, List.of(), 1,
+                        START.minusSeconds(900), START.minusSeconds(800), "fixture-before", null, 1L, START, START);
+            }
             var definition = new AlertPolicyDefinitionV1("1.0",
                     new SubjectSelectorV1("TENANT", null, METRIC, null, false), "CPU", root, null,
                     new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
@@ -497,6 +658,11 @@ class WpF1BusinessTimeHoldTest {
                 alert = call.getArgument(0);
                 return 1;
             });
+            when(alerts.insertIfNoOpenConflict(any())).thenAnswer(call -> {
+                alert = call.getArgument(0);
+                created++;
+                return true;
+            });
             when(lifecycle.nextSeqForAlert(TENANT, ALERT)).thenAnswer(call -> (long) events.size() + 1L);
             doAnswer(call -> {
                 events.add(call.getArgument(0));
@@ -506,6 +672,10 @@ class WpF1BusinessTimeHoldTest {
 
         /** One cycle at {@code now}: the MISSING input has the given quality, the STATIC input is GOOD at the given value. */
         Tick evaluate(Instant now, int missingQuality, double xValue, Path path) {
+            return evaluateObservedAt(now, now, missingQuality, xValue, path);
+        }
+
+        Tick evaluateObservedAt(Instant now, Instant observedAt, int missingQuality, double xValue, Path path) {
             var service = new AlertGenerationService(tenants, entities, policies, alerts, lifecycle, evidence,
                     telemetry, collectors, memberships, maintenance, null, null, null,
                     Clock.fixed(now, ZoneOffset.UTC));
@@ -516,18 +686,26 @@ class WpF1BusinessTimeHoldTest {
                             "UTC", null, now.minusSeconds(1), now.plusSeconds(30), maintenanceEffect, "ACTIVE",
                             "fixture", null, null, 1L, now, now, "fixture")));
             Map<UUID, EntityTelemetrySnapshot> snapshots = Map.of(ENTITY,
-                    new EntityTelemetrySnapshot(ENTITY, 1, now, missingQuality, "fixture-agent", "AGENT",
+                    new EntityTelemetrySnapshot(ENTITY, 1, observedAt, missingQuality, "fixture-agent", "AGENT",
                             Map.of(METRIC, 20.0, XREF, xValue),
                             Map.of(METRIC, missingQuality, XREF, GOOD),
                             Map.of(),
-                            Map.of(METRIC, now, XREF, now)));
+                            Map.of(METRIC, observedAt, XREF, observedAt)));
             when(telemetry.readLatestForEntities(eq(TENANT), any(), any(), eq(now)))
                     .thenReturn(new TelemetryEvidenceBatch(true, snapshots));
-            int resolved = path == Path.LIVE
-                    ? service.evaluatePolicy(TENANT, POLICY, now, null, null, null, "f1-test").alertsResolved()
-                    : service.evaluateTenantPolicies(TENANT, now, "f1-test", 10, true).alertsResolved();
+            int resolved;
+            int createdNow;
+            if (path == Path.LIVE) {
+                var summary = service.evaluatePolicy(TENANT, POLICY, now, null, null, null, "f1-test");
+                resolved = summary.alertsResolved();
+                createdNow = summary.alertsCreated();
+            } else {
+                var summary = service.evaluateTenantPolicies(TENANT, now, "f1-test", 10, true);
+                resolved = summary.alertsResolved();
+                createdNow = summary.alertsCreated();
+            }
             assertEquals(now, savedAt, "policy/entity must actually evaluate and save its state");
-            return new Tick(resolved, persisted, alert, List.copyOf(events));
+            return new Tick(resolved, createdNow, persisted, alert, List.copyOf(events));
         }
     }
 }

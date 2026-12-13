@@ -558,9 +558,12 @@ public final class ThresholdEvaluator {
                 // way. It used to return a firm, recovery-qualified FALSE, which was read as a clear (at the root it is
                 // remapped to UP; under AND/OR/DURATION/CONSECUTIVE it is a FALSE sibling) and, under NOT, as a TRUE. A
                 // hold is UNKNOWN: it never fires, never resolves, never counts toward a recovery streak and leaves the
-                // evaluation state unchanged (so it can lend no proof time). A genuinely qualified sibling still decides
-                // wherever Kleene logic allows it (AND with a FALSE, OR with a TRUE). At a root, UNKNOWN leaves an open
-                // alert untouched (HOLD_STATE: prior alert state is preserved).
+                // evaluation state unchanged. That state's lastObservedAt is an EARLIER watermark, not evidence of this
+                // cycle, so the node must never be the source of a recovery proof time: the F1 gate takes proof only
+                // from a node that has the wanted outcome (AlertGenerationService.proofObservedAt, F1-06; an earlier
+                // version of this comment wrongly said a hold lends none, and the gate did take one). A genuinely
+                // qualified sibling still decides wherever Kleene logic allows it (AND with a FALSE, OR with a TRUE).
+                // At a root, UNKNOWN leaves an open alert untouched (HOLD_STATE: prior alert state is preserved).
                 return new EvaluationDecision(TriState.UNKNOWN, "EXPECTED_STATE", null, "LOW",
                         null, "Outside configured business-time applicability window (" + zone + "); held, no evidence",
                         ctx.evalState(), List.of("BUSINESS_TIME_HOLD"), false);
