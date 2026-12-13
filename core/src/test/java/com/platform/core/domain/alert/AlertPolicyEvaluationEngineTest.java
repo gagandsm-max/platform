@@ -113,10 +113,32 @@ class AlertPolicyEvaluationEngineTest {
                 ctxWithSample("cpu.utilization", null, T0.plusSeconds(40), d1.nextState()));
         assertEquals(TriState.UNKNOWN, d2.outcome());
 
-        // Tick 3 at T0+130s: breach resumes -> total breach span exceeds 120s -> FIRES TRUE
+        // TEST_CHANGE (Lead, WP-F1-08; for independent audit): this test used to resume at T0+130s and expect TRUE
+        // because the wall-clock span T0..T0+130 exceeded 120s. Platform_22 s6.1.3 and Platform_17 DurationThresholdV1
+        // say UNKNOWN time does not advance the clock and PAUSE preserves elapsed time only while the UNKNOWN
+        // interval is <= the grace (here 60s); a 90s UNKNOWN (T0+40..T0+130) exceeds it, so the clock must restart.
+
+        // Tick 3 at T0+90s: breach resumes after a 50s UNKNOWN, inside the 60s grace. The 50s is not counted: 40s
+        // of qualified TRUE time (T0..T0+40) has elapsed, not 90s, so the 120s threshold has not been met.
         EvaluationDecision d3 = ThresholdEvaluator.evaluateNode(duration,
+                ctxWithSample("cpu.utilization", 91.0, T0.plusSeconds(90), d2.nextState()));
+        assertEquals(TriState.FALSE, d3.outcome());
+        assertTrue(d3.pending());
+        assertEquals(T0.plusSeconds(50), d3.nextState().conditionStartedAt());
+
+        // Tick 4 at T0+170s: 40s before the gap + 80s after it = 120s of qualified TRUE time -> FIRES TRUE
+        EvaluationDecision d4 = ThresholdEvaluator.evaluateNode(duration,
+                ctxWithSample("cpu.utilization", 92.0, T0.plusSeconds(170), d3.nextState()));
+        assertEquals(TriState.TRUE, d4.outcome());
+
+        // A 90s UNKNOWN exceeds the 60s grace: resuming at T0+130s restarts the clock, although no UNKNOWN
+        // evaluation happened to observe the grace expire.
+        EvaluationDecision expired = ThresholdEvaluator.evaluateNode(duration,
                 ctxWithSample("cpu.utilization", 91.0, T0.plusSeconds(130), d2.nextState()));
-        assertEquals(TriState.TRUE, d3.outcome());
+        assertEquals(TriState.FALSE, expired.outcome());
+        assertTrue(expired.pending());
+        assertEquals(T0.plusSeconds(130), expired.nextState().conditionStartedAt());
+        assertEquals(1, expired.nextState().consecutiveTrueCount());
 
         // Consecutive 3 with RESET on UNKNOWN
         ThresholdExprV1 consec = ThresholdExprV1.consecutive("consec-1", baseStatic, 3, "RESET");

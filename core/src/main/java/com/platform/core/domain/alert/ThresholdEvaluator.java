@@ -217,10 +217,30 @@ public final class ThresholdEvaluator {
 
         if (childDecision.outcome() == TriState.TRUE) {
             Instant startedAt = state.conditionStartedAt() != null ? state.conditionStartedAt() : now;
-            // Subtract grace only via boundary check: if previously PAUSED within grace, preserve startedAt.
+            int priorTrueCount = state.consecutiveTrueCount();
+            // POC WP-F1-08 (LEAD-AUTHORED, NOT_CERTIFIED; Platform_22 s6.1.3 and Platform_17 DurationThresholdV1):
+            // the previous evaluation was a PAUSED UNKNOWN (conditionStartedAt kept, lastUnknownAt = when the UNKNOWN
+            // began, lastEvalResult = UNKNOWN). UNKNOWN time does not advance the clock, so a resume within the grace
+            // moves the start forward by the UNKNOWN interval (the pre-hold elapsed is kept, the hold is not counted);
+            // a resume after the grace has passed restarts the clock, even when no UNKNOWN evaluation happened to
+            // observe the grace expiring (a hold can end on the first resumed sample).
+            if (state.conditionStartedAt() != null && state.lastUnknownAt() != null
+                    && state.lastEvalResult() == TriState.UNKNOWN) {
+                long heldSeconds = Math.max(0L, Duration.between(state.lastUnknownAt(), now).getSeconds());
+                long graceSeconds = expr.unknownGraceSeconds() == null ? 0L : expr.unknownGraceSeconds();
+                if ("PAUSE".equals(expr.unknownBehavior()) && heldSeconds <= graceSeconds) {
+                    startedAt = startedAt.plusSeconds(heldSeconds);
+                    if (startedAt.isAfter(now)) {
+                        startedAt = now; // a stale or odd marker can never put the start in the future
+                    }
+                } else {
+                    startedAt = now;
+                    priorTrueCount = 0;
+                }
+            }
             long elapsed = Duration.between(startedAt, now).getSeconds();
             EvalStateSnapshot next = new EvalStateSnapshot(
-                    state.consecutiveTrueCount() + 1, 0, startedAt, null, TriState.TRUE,
+                    priorTrueCount + 1, 0, startedAt, null, TriState.TRUE,
                     observedAt, state.lastCounterValue(), childDecision.measuredValue(),
                     state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
             if (elapsed >= requiredSeconds) {
