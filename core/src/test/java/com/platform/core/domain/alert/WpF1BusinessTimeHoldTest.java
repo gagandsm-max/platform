@@ -325,6 +325,32 @@ class WpF1BusinessTimeHoldTest {
         f.evaluate(START.plus(Duration.ofHours(24)).plusSeconds(60), GOOD, X_HEALTHY, path).expectResolved();
     }
 
+    // Failing-first: D-F1-05's UNKNOWN outcome must not lend an inherited timestamp
+    // to the proof calculation of a decisive sibling under a negated composite.
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void heldLeafCannotMakeOneBreachingSiblingObservationCountTwiceUnderNotOr(Path path) {
+        var root = not("not", or("or", hold("hold"), staticX("x")));
+        Fixture f = new Fixture(2, root);
+        Tick seed = f.evaluate(START, GOOD, X_HEALTHY, path);
+        seed.expectOpenWithCount(0);
+        seed.expectUntouched();
+        assertEquals(START, seed.state().lastObservedAt(), "seed a real prior evaluation watermark");
+
+        Instant proof = START.plusSeconds(60);
+        Tick first = f.evaluate(proof, GOOD, X_BREACHING, path);
+        first.expectOpenWithCount(1);
+        assertEquals(proof, first.state().lastObservedAt(), "decisive sibling watermark");
+
+        // Exact same observations, still fresh. No new recovery proof.
+        Tick replay = f.evaluateObservedAt(START.plusSeconds(120), proof, GOOD, X_BREACHING, path);
+        Tick genuinelyNew = f.evaluate(START.plusSeconds(180), GOOD, X_BREACHING, path);
+        org.junit.jupiter.api.Assertions.assertAll("one observation is one recovery count",
+                () -> assertEquals(proof, first.state().lastUnknownAt(), "marker must identify actual proof"),
+                () -> replay.expectOpenWithCount(1),
+                genuinelyNew::expectResolved);
+    }
+
     private record Tick(int resolved, EvalStateSnapshot state, AlertCurrent alert,
                         List<AlertLifecycleEvent> events) {
         void expectOpenWithCount(int count) {
@@ -416,17 +442,21 @@ class WpF1BusinessTimeHoldTest {
 
         /** One cycle at {@code now}: the MISSING input has the given quality, the STATIC input is GOOD at the given value. */
         Tick evaluate(Instant now, int missingQuality, double xValue, Path path) {
+            return evaluateObservedAt(now, now, missingQuality, xValue, path);
+        }
+
+        Tick evaluateObservedAt(Instant now, Instant observedAt, int missingQuality, double xValue, Path path) {
             var service = new AlertGenerationService(tenants, entities, policies, alerts, lifecycle, evidence,
                     telemetry, collectors, memberships, maintenance, null, null, null,
                     Clock.fixed(now, ZoneOffset.UTC));
             when(collectors.assessEntities(eq(TENANT), any(), eq(now))).thenReturn(Map.of(ENTITY,
                     new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "fixture-agent", now)));
             Map<UUID, EntityTelemetrySnapshot> snapshots = Map.of(ENTITY,
-                    new EntityTelemetrySnapshot(ENTITY, 1, now, missingQuality, "fixture-agent", "AGENT",
+                    new EntityTelemetrySnapshot(ENTITY, 1, observedAt, missingQuality, "fixture-agent", "AGENT",
                             Map.of(METRIC, 20.0, XREF, xValue),
                             Map.of(METRIC, missingQuality, XREF, GOOD),
                             Map.of(),
-                            Map.of(METRIC, now, XREF, now)));
+                            Map.of(METRIC, observedAt, XREF, observedAt)));
             when(telemetry.readLatestForEntities(eq(TENANT), any(), any(), eq(now)))
                     .thenReturn(new TelemetryEvidenceBatch(true, snapshots));
             int resolved = path == Path.LIVE
