@@ -486,7 +486,7 @@ class WpF1ProofAndActivationTest {
             // Both real readers consume the same row produced by the service and the same GOOD snapshot.
             when(policies.listActivePolicyEvalStatesByEntity(eq(TENANT), any()))
                     .thenAnswer(call -> Map.of(ENTITY, List.of(persisted)));
-            when(policies.listActivePolicyEvalEvidenceByEntity(eq(TENANT), eq(Set.of(ENTITY))))
+            when(policies.listActivePolicyEvalEvidenceByEntity(eq(TENANT), eq(List.of(ENTITY))))
                     .thenAnswer(call -> Map.of(ENTITY, List.of(
                             new AlertPolicyRepository.ActivePolicyEvalEvidence(POLICY, 1, persisted))));
             when(alerts.listFiltered(eq(TENANT), any(), any(), any(), any(), any(), any(), any(), anyInt(), anyLong()))
@@ -509,13 +509,13 @@ class WpF1ProofAndActivationTest {
                     () -> assertEquals(1, impact.get("healthyMembers")),
                     () -> assertEquals(0, impact.get("unevaluatedMembers")),
                     () -> assertEquals(Boolean.TRUE, impact.get("restorationVerified")));
-            org.mockito.Mockito.verify(policies).listActivePolicyEvalEvidenceByEntity(TENANT, Set.of(ENTITY));
+            org.mockito.Mockito.verify(policies).listActivePolicyEvalEvidenceByEntity(TENANT, List.of(ENTITY));
 
             // Withhold the actual persisted row, retaining the applicable ACTIVE policy.
             // Mirror the real repository's missing-row UNKNOWN sentinel (empty map means no applicable policy).
             var missing = new EvalStateSnapshot(0, 0, null, null, TriState.UNKNOWN, null,
                     null, null, 0, null, false);
-            when(policies.listActivePolicyEvalEvidenceByEntity(eq(TENANT), eq(Set.of(ENTITY))))
+            when(policies.listActivePolicyEvalEvidenceByEntity(eq(TENANT), eq(List.of(ENTITY))))
                     .thenReturn(Map.of(ENTITY, List.of(
                             new AlertPolicyRepository.ActivePolicyEvalEvidence(POLICY, 1, missing))));
             var withheld = serviceImpact.assessImpactedServices(TENANT, Set.of(ENTITY)).get(0);
@@ -525,7 +525,7 @@ class WpF1ProofAndActivationTest {
                     () -> assertEquals(1, withheld.get("unevaluatedMembers")),
                     () -> assertEquals(Boolean.FALSE, withheld.get("restorationVerified")));
 
-            when(policies.listActivePolicyEvalEvidenceByEntity(eq(TENANT), eq(Set.of(ENTITY))))
+            when(policies.listActivePolicyEvalEvidenceByEntity(eq(TENANT), eq(List.of(ENTITY))))
                     .thenReturn(Map.of(ENTITY, List.of(new AlertPolicyRepository.ActivePolicyEvalEvidence(
                             POLICY, 1, persisted.withLastObserved(evaluatedAt.minusSeconds(10))))));
             var stale = serviceImpact.assessImpactedServices(TENANT, Set.of(ENTITY)).get(0);
