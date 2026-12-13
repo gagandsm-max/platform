@@ -652,8 +652,13 @@ public class AlertGenerationService {
      * Proof time of {@code e} having the outcome {@code wanted} (TRUE or FALSE). AND is FALSE through its freshest firm
      * FALSE child, OR is TRUE through its freshest firm TRUE child (a replayed deciding child cannot be hidden behind a
      * newer sibling, and an UNKNOWN sibling lends nothing); AND-TRUE and OR-FALSE need every child, so the oldest child
-     * proof applies; NOT proves its child with the opposite outcome; GROUP is transparent. Any other node proves
-     * {@code wanted} only if it evaluates to it, firm and not pending, and then by its own observation time.
+     * proof applies; NOT proves its child with the opposite outcome; GROUP is transparent. A wrapper that passes its
+     * child's decision through (DEPENDENCY, an applicable BUSINESS_TIME, DURATION, CONSECUTIVE) proves {@code wanted}
+     * only if the wrapper itself evaluates to it, firm and not pending, and then takes the proof from its CHILD with the
+     * same polarity (POC WP-F1-07, ChatGPT 13 Dec 2026 handoff (4); LEAD-AUTHORED, NOT_CERTIFIED): a wrapper's own
+     * state watermark is the maximum over every leaf beneath it, including siblings that decide nothing, so reading
+     * it let a replayed deciding leaf be lifted by a newer breaching sibling. Any other node proves {@code wanted} only
+     * if it evaluates to it, firm and not pending, and then by its own observation time.
      */
     private static Instant proofObservedAt(ThresholdExprV1 e, EvaluationContext ctx, TriState wanted) {
         if (e == null || e.kind() == null) {
@@ -707,7 +712,20 @@ public class AlertGenerationService {
         if (d.outcome() != wanted || d.pending() || d.nextState() == null) {
             return null;
         }
+        if (isPassThroughWrapper(e.kind())) {
+            // The wrapper decides exactly as its child does (a held BUSINESS_TIME is UNKNOWN and returned above), so
+            // the evidence that decides is the child's, with the same polarity. An unqualified or inactive DEPENDENCY
+            // returns its child's decision unchanged; an active one only adds overlay flags, which the gate reads
+            // from the decision, not from this walk, so suppression is unaffected.
+            return proofObservedAt(e.child(), ctx, wanted);
+        }
         return d.nextState().lastObservedAt();
+    }
+
+    /** Wrapper kinds whose outcome, pending flag and evidence are their single child's (see proofObservedAt). */
+    private static boolean isPassThroughWrapper(String kind) {
+        return "DEPENDENCY".equals(kind) || "BUSINESS_TIME".equals(kind)
+                || "DURATION".equals(kind) || "CONSECUTIVE".equals(kind);
     }
 
     private AlertCurrent persistDecision(
