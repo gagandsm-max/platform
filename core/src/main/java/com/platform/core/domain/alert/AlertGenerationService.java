@@ -636,48 +636,64 @@ public class AlertGenerationService {
     }
 
     /**
-     * Observation time of the evidence that proves the clear. For AND it is the freshest firm FALSE child, so a
-     * replayed proving child cannot be hidden behind a newer sibling; for every other composite it is the oldest
-     * leaf, because every leaf must be re-proven. Null when it cannot be established (never a clear).
+     * Observation time of the evidence that proves the clear (POC WP-F1-06, Codex and ChatGPT 13 Dec 2026;
+     * LEAD-AUTHORED, NOT_CERTIFIED). It is taken from the evidence that DECIDES the expression, with polarity followed
+     * through NOT, never from a node that supplies no evidence of the wanted outcome. A node that is UNKNOWN (a
+     * BUSINESS_TIME hold, a degraded or missing input) returns the evaluation state it was given, so its
+     * {@code lastObservedAt} is a copy of an EARLIER watermark, not an observation of this cycle; counting it let one
+     * decisive observation advance the streak twice (NOT(OR(hold, STATIC)): the held leaf lent the previous watermark
+     * on the first clear and the replayed watermark on the second). Null when no sound proof exists (never a clear).
      */
     private static Instant clearProofObservedAt(ThresholdExprV1 e, EvaluationContext ctx) {
-        if (e == null || e.kind() == null) {
-            return null;
-        }
-        if ("GROUP".equals(e.kind())) {
-            return clearProofObservedAt(e.child(), ctx);
-        }
-        if ("COMPOSITE".equals(e.kind()) && "AND".equals(e.operator()) && e.children() != null) {
-            Instant best = null;
-            for (ThresholdExprV1 child : e.children()) {
-                EvaluationDecision cd = ThresholdEvaluator.evaluateNode(child, ctx);
-                if (cd.outcome() == TriState.FALSE && !cd.pending()) {
-                    Instant t = "COMPOSITE".equals(child.kind()) || "GROUP".equals(child.kind())
-                            ? oldestLeafObservedAt(child, ctx) : leafObservedAt(child, ctx);
-                    if (t != null && (best == null || t.isAfter(best))) {
-                        best = t;
-                    }
-                }
-            }
-            return best;
-        }
-        return oldestLeafObservedAt(e, ctx);
+        return proofObservedAt(e, ctx, TriState.FALSE);
     }
 
-    private static Instant oldestLeafObservedAt(ThresholdExprV1 e, EvaluationContext ctx) {
+    /**
+     * Proof time of {@code e} having the outcome {@code wanted} (TRUE or FALSE). AND is FALSE through its freshest firm
+     * FALSE child, OR is TRUE through its freshest firm TRUE child (a replayed deciding child cannot be hidden behind a
+     * newer sibling, and an UNKNOWN sibling lends nothing); AND-TRUE and OR-FALSE need every child, so the oldest child
+     * proof applies; NOT proves its child with the opposite outcome; GROUP is transparent. Any other node proves
+     * {@code wanted} only if it evaluates to it, firm and not pending, and then by its own observation time.
+     */
+    private static Instant proofObservedAt(ThresholdExprV1 e, EvaluationContext ctx, TriState wanted) {
         if (e == null || e.kind() == null) {
             return null;
         }
         if ("GROUP".equals(e.kind())) {
-            return oldestLeafObservedAt(e.child(), ctx);
+            return proofObservedAt(e.child(), ctx, wanted);
         }
         if ("COMPOSITE".equals(e.kind())) {
-            if (e.children() == null || e.children().isEmpty()) {
+            List<ThresholdExprV1> children = e.children();
+            if (children == null || children.isEmpty()) {
+                return null;
+            }
+            String op = e.operator();
+            if ("NOT".equals(op)) {
+                return children.size() == 1
+                        ? proofObservedAt(children.get(0), ctx, wanted == TriState.TRUE ? TriState.FALSE : TriState.TRUE)
+                        : null;
+            }
+            boolean anAndIsFalseOrAnOrIsTrue = ("AND".equals(op) && wanted == TriState.FALSE)
+                    || ("OR".equals(op) && wanted == TriState.TRUE);
+            if (anAndIsFalseOrAnOrIsTrue) {
+                Instant freshest = null;
+                for (ThresholdExprV1 child : children) {
+                    EvaluationDecision cd = ThresholdEvaluator.evaluateNode(child, ctx);
+                    if (cd.outcome() == wanted && !cd.pending()) {
+                        Instant t = proofObservedAt(child, ctx, wanted);
+                        if (t != null && (freshest == null || t.isAfter(freshest))) {
+                            freshest = t;
+                        }
+                    }
+                }
+                return freshest;
+            }
+            if (!"AND".equals(op) && !"OR".equals(op)) {
                 return null;
             }
             Instant oldest = null;
-            for (ThresholdExprV1 child : e.children()) {
-                Instant t = oldestLeafObservedAt(child, ctx);
+            for (ThresholdExprV1 child : children) {
+                Instant t = proofObservedAt(child, ctx, wanted);
                 if (t == null) {
                     return null;
                 }
@@ -687,12 +703,11 @@ public class AlertGenerationService {
             }
             return oldest;
         }
-        return leafObservedAt(e, ctx);
-    }
-
-    private static Instant leafObservedAt(ThresholdExprV1 leaf, EvaluationContext ctx) {
-        EvaluationDecision d = ThresholdEvaluator.evaluateNode(leaf, ctx);
-        return d.nextState() == null ? null : d.nextState().lastObservedAt();
+        EvaluationDecision d = ThresholdEvaluator.evaluateNode(e, ctx);
+        if (d.outcome() != wanted || d.pending() || d.nextState() == null) {
+            return null;
+        }
+        return d.nextState().lastObservedAt();
     }
 
     private AlertCurrent persistDecision(

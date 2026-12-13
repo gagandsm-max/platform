@@ -422,6 +422,58 @@ class WpF1BusinessTimeHoldTest {
                 genuinelyNew::expectResolved);
     }
 
+    // ---- WP-F1-06 additions (LEAD-AUTHORED, NOT_CERTIFIED), next to the ChatGPT failing-first test above -------------
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void aGenuinelyNewObservationStillCountsUnderNotOr(Path path) {
+        // Control for the failing-first test: the earliest LEGITIMATE resolution at count 2 is the second distinct
+        // decisive observation, so the proof rule must not have become so strict that it never resolves.
+        Fixture f = new Fixture(2, not("not", or("or", hold("hold"), staticX("x"))));
+        f.evaluate(START, GOOD, X_HEALTHY, path).expectOpenWithCount(0);
+        f.evaluate(START.plusSeconds(60), GOOD, X_BREACHING, path).expectOpenWithCount(1);
+        f.evaluate(START.plusSeconds(120), GOOD, X_BREACHING, path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void anExactReplayNeverAdvancesTheStreakAtCountThree(Path path) {
+        Fixture f = new Fixture(3, not("not", or("or", hold("hold"), staticX("x"))));
+        f.evaluate(START, GOOD, X_HEALTHY, path).expectOpenWithCount(0);
+        Instant proof = START.plusSeconds(60);
+        f.evaluate(proof, GOOD, X_BREACHING, path).expectOpenWithCount(1);
+        for (int replay = 1; replay <= 3; replay++) {
+            f.evaluateObservedAt(proof.plusSeconds(60L * replay), proof, GOOD, X_BREACHING, path).expectOpenWithCount(1);
+        }
+        f.evaluate(proof.plusSeconds(240), GOOD, X_BREACHING, path).expectOpenWithCount(2);
+        f.evaluate(proof.plusSeconds(300), GOOD, X_BREACHING, path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void aDegradedMissingSiblingCannotLendItsWatermarkUnderNotOrEither(Path path) {
+        // Same defect class without BUSINESS_TIME: an UNKNOWN node (here a quality-2 MISSING) returns the state it was
+        // given, so its lastObservedAt is a copy of an earlier watermark and must not become the proof time.
+        Fixture f = new Fixture(2, not("not", or("or", missing("m"), staticX("x"))));
+        f.evaluate(START, DEGRADED, X_HEALTHY, path).expectOpenWithCount(0);
+        Instant proof = START.plusSeconds(60);
+        f.evaluate(proof, DEGRADED, X_BREACHING, path).expectOpenWithCount(1);
+        f.evaluateObservedAt(START.plusSeconds(120), proof, DEGRADED, X_BREACHING, path).expectOpenWithCount(1);
+        f.evaluate(START.plusSeconds(180), DEGRADED, X_BREACHING, path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void aReplayedDecidingChildCannotBeLiftedByAHeldOrDegradedSiblingUnderAnd(Path path) {
+        // Existing AND rule kept: the freshest FIRM FALSE child proves; a held sibling is UNKNOWN and lends nothing.
+        // AND(hold, healthy STATIC) is FALSE through the STATIC child alone; replaying its sample must not count twice.
+        Fixture f = new Fixture(2, and("and", hold("hold"), staticX("x")));
+        Instant proof = START;
+        f.evaluate(proof, GOOD, X_HEALTHY, path).expectOpenWithCount(1);
+        f.evaluateObservedAt(START.plusSeconds(60), proof, GOOD, X_HEALTHY, path).expectOpenWithCount(1);
+        f.evaluate(START.plusSeconds(120), GOOD, X_HEALTHY, path).expectResolved();
+    }
+
     private record Tick(int resolved, int created, EvalStateSnapshot state, AlertCurrent alert,
                         List<AlertLifecycleEvent> events) {
         void expectOpenWithCount(int count) {
