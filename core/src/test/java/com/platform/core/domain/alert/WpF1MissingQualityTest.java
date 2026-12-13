@@ -95,6 +95,100 @@ class WpF1MissingQualityTest {
         assertEquals(START.minusSeconds(10), d.nextState().lastObservedAt());
     }
 
+    @Test
+    void degradedPastDeadlineCannotQualifyNegatedMissingRecovery() {
+        var missing = ThresholdExprV1.missing("miss", "m", 60, 1800);
+        var state = EvalStateSnapshot.initial().withLastObserved(START.minusSeconds(1900));
+        var context = ctx(sample(DEGRADED, START.minusSeconds(1801)), state);
+        var leaf = ThresholdEvaluator.evaluateNode(missing, context);
+        assertEquals(TriState.TRUE, leaf.outcome());
+        assertTrue(leaf.pending(), "absence-derived TRUE is not affirmative recovery evidence");
+        assertFalse(leaf.recoveryQualified());
+        assertEquals(state, leaf.nextState());
+        var negated = ThresholdEvaluator.evaluateNode(
+                ThresholdExprV1.composite("not-miss", "NOT", List.of(missing)), context);
+        assertEquals(TriState.FALSE, negated.outcome());
+        assertTrue(negated.pending());
+        assertFalse(negated.recoveryQualified());
+    }
+
+    @Test
+    void freshDegradedMissingUnderNotAndOrGroupCannotSupplyClearProof() {
+        var missing = ThresholdExprV1.missing("miss", "m", 60, 1800);
+        var sibling = ThresholdExprV1.staticExpr("sibling", "s",
+                ComparisonV1.simple("GT", 90.0, "%"), ComparisonV1.simple("LE", 75.0, "%"));
+        var unknownSibling = new MetricSample("s", 20.0, null, DEGRADED, START.minusSeconds(5), "%");
+        var context = new EvaluationContext(TENANT, ENTITY, START,
+                Map.of("m", sample(DEGRADED, START.minusSeconds(10)), "s", unknownSibling),
+                new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", START),
+                null, EvalStateSnapshot.initial());
+        for (var root : List.of(
+                ThresholdExprV1.composite("not", "NOT", List.of(missing)),
+                ThresholdExprV1.composite("and", "AND", List.of(missing, sibling)),
+                ThresholdExprV1.composite("or", "OR", List.of(missing, sibling)),
+                ThresholdExprV1.group("group", new SubjectSelectorV1("TENANT", null, "m", null, false),
+                        missing, "ANY", 1, null, null, 300, 120))) {
+            var d = ThresholdEvaluator.evaluateNode(root, context);
+            assertEquals(TriState.UNKNOWN, d.outcome(), root.exprId());
+            assertFalse(d.recoveryQualified(), root.exprId());
+            assertNull(d.nextState().lastObservedAt(), root.exprId());
+        }
+        // A separate firm GOOD FALSE may decide AND, but not OR. The degraded leaf is not the proof.
+        var goodSibling = new MetricSample("s", 20.0, null, GOOD, START.minusSeconds(5), "%");
+        var goodContext = new EvaluationContext(TENANT, ENTITY, START,
+                Map.of("m", sample(DEGRADED, START.minusSeconds(10)), "s", goodSibling),
+                new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", START),
+                null, EvalStateSnapshot.initial());
+        var and = ThresholdEvaluator.evaluateNode(
+                ThresholdExprV1.composite("and-good", "AND", List.of(missing, sibling)), goodContext);
+        assertEquals(TriState.FALSE, and.outcome());
+        assertTrue(and.recoveryQualified());
+        assertEquals(START.minusSeconds(5), and.nextState().lastObservedAt());
+        var or = ThresholdEvaluator.evaluateNode(
+                ThresholdExprV1.composite("or-good", "OR", List.of(missing, sibling)), goodContext);
+        assertEquals(TriState.UNKNOWN, or.outcome());
+        assertFalse(or.recoveryQualified());
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void degradedResetsCountThreeAndRequiresThreeNewGoodClears(Path path) {
+        Fixture f = new Fixture(3);
+        f.evaluate(START, GOOD, START, path).expectOpenWithCount(1);
+        f.evaluate(START.plusSeconds(60), GOOD, START.plusSeconds(60), path).expectOpenWithCount(2);
+        f.evaluate(START.plusSeconds(120), DEGRADED, START.plusSeconds(120), path).expectOpenWithCount(0);
+        f.evaluate(START.plusSeconds(180), GOOD, START.plusSeconds(180), path).expectOpenWithCount(1);
+        f.evaluate(START.plusSeconds(240), GOOD, START.plusSeconds(240), path).expectOpenWithCount(2);
+        f.evaluate(START.plusSeconds(300), GOOD, START.plusSeconds(300), path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void degradedAfterActivationCannotInheritVersionOneStreak(Path path) {
+        Fixture f = new Fixture(2);
+        f.evaluate(START, GOOD, START, path).expectOpenWithCount(1);
+        f.activate(2, START.plusSeconds(1));
+        f.evaluate(START.plusSeconds(60), DEGRADED, START.plusSeconds(60), path).expectOpenWithCount(0);
+        f.evaluate(START.plusSeconds(120), GOOD, START.plusSeconds(120), path).expectOpenWithCount(1);
+        f.evaluate(START.plusSeconds(180), GOOD, START.plusSeconds(180), path).expectResolved();
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void degradedCycleWithMaintenanceOrCollectorOverlayCannotCompleteRecovery(Path path) {
+        for (String overlay : List.of("EXPECTED_STATE", "SUPPRESS_ALERTING", "OFFLINE", "DEGRADED")) {
+            Fixture f = new Fixture(2);
+            f.evaluate(START, GOOD, START, path).expectOpenWithCount(1);
+            if ("OFFLINE".equals(overlay) || "DEGRADED".equals(overlay)) f.collectorStatus = overlay;
+            else f.maintenanceEffect = overlay;
+            f.evaluate(START.plusSeconds(60), DEGRADED, START.plusSeconds(60), path).expectOpenWithCount(0);
+            f.collectorStatus = "HEALTHY";
+            f.maintenanceEffect = null;
+            f.evaluate(START.plusSeconds(120), GOOD, START.plusSeconds(120), path).expectOpenWithCount(1);
+            f.evaluate(START.plusSeconds(180), GOOD, START.plusSeconds(180), path).expectResolved();
+        }
+    }
+
     // ---- Service level: the Codex F1-01 sequence ---------------------------------------------------------------
 
     @ParameterizedTest
@@ -185,28 +279,28 @@ class WpF1MissingQualityTest {
         private final List<AlertLifecycleEvent> events = new ArrayList<>();
         private EvalStateSnapshot persisted = EvalStateSnapshot.initial();
         private Instant savedAt;
+        private AlertPolicy active;
+        private final AlertPolicyDefinitionV1 definition;
+        private String collectorStatus = "HEALTHY";
+        private String maintenanceEffect;
         private AlertCurrent alert = new AlertCurrent(ALERT, TENANT, KEY, ENTITY, POLICY, 1,
                 "STALE", "CRITICAL", "MEDIUM", "ACKNOWLEDGED", null, null, null, List.of(), 1,
                 START.minusSeconds(600), START.minusSeconds(120), "fixture-before", null, 1L, START, START);
 
         Fixture(Integer count) {
             ThresholdExprV1 root = ThresholdExprV1.missing("missing-cpu", METRIC, 60, 300);
-            var definition = new AlertPolicyDefinitionV1("1.0",
+            definition = new AlertPolicyDefinitionV1("1.0",
                     new SubjectSelectorV1("TENANT", null, METRIC, null, false), "CPU", root, null,
                     new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
                     new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300, count), "f1-test", Map.of());
-            var policy = new AlertPolicy(POLICY, TENANT, "f1", "CPU", Map.of(), "ACTIVE", 1, 3L,
-                    START, START, "fixture");
-            var version = new AlertPolicyVersion(POLICY, TENANT, 1, definition, "f1-test",
-                    new byte[]{1, 2}, "ACTIVE", "bt-1", "sh-1", START, "fixture", START);
+            activate(1, START);
             var entity = new Entity(ENTITY, TENANT, "server", "fixture", null, null,
                     LifecycleState.ACTIVE, null, null, null, null, null, START, START,
                     "fixture", START, START);
             when(entities.list(eq(TENANT), eq(1), anyInt()))
                     .thenReturn(new PageResult<>(List.of(entity), 1, 500, 1, false));
-            when(policies.listPolicies(eq(TENANT), eq("ACTIVE"), anyInt(), anyLong())).thenReturn(List.of(policy));
-            when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(policy));
-            when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(version));
+            when(policies.listPolicies(eq(TENANT), eq("ACTIVE"), anyInt(), anyLong())).thenAnswer(call -> List.of(active));
+            when(policies.findPolicy(TENANT, POLICY)).thenAnswer(call -> Optional.of(active));
             when(policies.loadEvalState(TENANT, POLICY, ENTITY)).thenAnswer(call -> persisted);
             when(policies.latestEvalUpdatedAtForPolicy(TENANT, POLICY)).thenAnswer(call -> Optional.ofNullable(savedAt));
             doAnswer(call -> {
@@ -228,12 +322,24 @@ class WpF1MissingQualityTest {
             }).when(lifecycle).append(any(AlertLifecycleEvent.class));
         }
 
+        void activate(int version, Instant activatedAt) {
+            active = new AlertPolicy(POLICY, TENANT, "f1", "CPU", Map.of(), "ACTIVE", version, 3L,
+                    START, activatedAt, "fixture");
+            var revision = new AlertPolicyVersion(POLICY, TENANT, version, definition, "f1-test",
+                    new byte[]{1, (byte) version}, "ACTIVE", "bt-1", "sh-1", activatedAt, "fixture", activatedAt);
+            when(policies.findVersion(TENANT, POLICY, version)).thenReturn(Optional.of(revision));
+        }
+
         Tick evaluate(Instant now, int quality, Instant observedAt, Path path) {
             var service = new AlertGenerationService(tenants, entities, policies, alerts, lifecycle, evidence,
                     telemetry, collectors, memberships, maintenance, null, null, null,
                     Clock.fixed(now, ZoneOffset.UTC));
             when(collectors.assessEntities(eq(TENANT), any(), eq(now))).thenReturn(Map.of(ENTITY,
-                    new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "fixture-agent", now)));
+                    new CollectorHealthAssessment(collectorStatus, "AGENT_ACTIVE", "fixture-agent", now)));
+            when(maintenance.listByTenant(TENANT, null)).thenReturn(maintenanceEffect == null ? List.of()
+                    : List.of(new MaintenanceWindow(new UUID(1, 7), TENANT, Map.of("entityId", ENTITY.toString()),
+                            "UTC", null, now.minusSeconds(1), now.plusSeconds(30), maintenanceEffect, "ACTIVE",
+                            "fixture", null, null, 1L, now, now, "fixture")));
             Map<UUID, EntityTelemetrySnapshot> snapshots = Map.of(ENTITY,
                     new EntityTelemetrySnapshot(ENTITY, 1, observedAt, quality, "fixture-agent", "AGENT",
                             Map.of(METRIC, 20.0), Map.of(METRIC, quality), Map.of(), Map.of(METRIC, observedAt)));
