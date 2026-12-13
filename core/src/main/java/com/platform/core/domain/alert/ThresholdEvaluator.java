@@ -389,6 +389,14 @@ public final class ThresholdEvaluator {
         if (sample != null && sample.quality() == 0) {
             return unknown("Unusable (quality UNKNOWN) observation for " + expr.inputRef(), ctx.evalState());
         }
+        // WP-F1 (Codex F1-01): a degraded (quality 2) observation is not firm evidence of presence either. Static,
+        // rate and baseline already refuse it; without this guard N distinct degraded observations counted as
+        // N qualified clears and resolved an open MISSING alert. UNKNOWN: it neither fires, resolves, counts toward a
+        // recovery streak, nor advances the watermark (the state is returned unchanged).
+        if (sample.quality() == 2) {
+            return unknown("Degraded (quality 2) observation for " + expr.inputRef() + "; not a qualified clear",
+                    ctx.evalState());
+        }
         return new EvaluationDecision(TriState.FALSE, "UP", null, "HIGH", (double) ageSeconds,
                 "Telemetry present within deadline (" + ageSeconds + "s)", ctx.evalState().withLastObserved(lastSeen),
                 List.of(), true);
