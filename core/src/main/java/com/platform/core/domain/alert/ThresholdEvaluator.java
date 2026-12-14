@@ -70,10 +70,11 @@ public final class ThresholdEvaluator {
                 || CollectorHealthAssessment.DEGRADED.equals(collector.status()))) {
             EvalStateSnapshot collectorState = ctx.evalState();
             if (recoveryCondition != null
-                    && (!isSupportedRecoveryCondition(recoveryCondition)
+                    && collectorState.consecutiveClearCount() > 0
+                    && (collectorState.recoveryLastObservedAt() == null
+                    || !isSupportedRecoveryCondition(recoveryCondition)
                     || ("CONSECUTIVE".equals(recoveryCondition.kind())
-                    && "RESET".equals(recoveryCondition.unknownBehavior())))
-                    && collectorState.consecutiveClearCount() > 0) {
+                    && "RESET".equals(recoveryCondition.unknownBehavior())))) {
                 collectorState = collectorState.withConsecutiveClearCount(0);
             }
             return new EvaluationDecision(
@@ -116,8 +117,10 @@ public final class ThresholdEvaluator {
                         ? recoveryCondition.child()
                         : recoveryCondition;
                 Instant recoveryWatermark = ctx.evalState().recoveryLastObservedAt();
+                // Fail closed on upgraded/legacy rows with count > 0 and NULL recovery_last_observed_at (R450-UPGRADE-01).
+                int priorClearCount = recoveryWatermark == null ? 0 : ctx.evalState().consecutiveClearCount();
                 EvalStateSnapshot recoveryState = new EvalStateSnapshot(
-                        ctx.evalState().consecutiveClearCount(),
+                        priorClearCount,
                         0,
                         null,
                         null,
@@ -135,7 +138,7 @@ public final class ThresholdEvaluator {
                 if (recCore.outcome() == TriState.TRUE) {
                     Instant consumedAt = freshProofTimestamp(coreExpr, TriState.TRUE, recoveryCtx, recoveryWatermark);
                     if (consumedAt != null) {
-                        int nextClearCount = ctx.evalState().consecutiveClearCount() + 1;
+                        int nextClearCount = priorClearCount + 1;
                         int required = "CONSECUTIVE".equals(recoveryCondition.kind())
                                 ? recoveryCondition.requiredTrueCount()
                                 : 1;
@@ -145,7 +148,7 @@ public final class ThresholdEvaluator {
                                 .withRecoveryLastObserved(consumedAt);
                     } else {
                         recoveryQualified = false;
-                        updated = updated.withConsecutiveClearCount(ctx.evalState().consecutiveClearCount());
+                        updated = updated.withConsecutiveClearCount(priorClearCount);
                     }
                 } else if (recCore.outcome() == TriState.FALSE) {
                     recoveryQualified = false;
@@ -154,7 +157,7 @@ public final class ThresholdEvaluator {
                     recoveryQualified = false;
                     int nextClearCount = "CONSECUTIVE".equals(recoveryCondition.kind())
                             && "SKIP".equals(recoveryCondition.unknownBehavior())
-                            ? ctx.evalState().consecutiveClearCount()
+                            ? priorClearCount
                             : 0;
                     updated = updated.withConsecutiveClearCount(nextClearCount);
                 }
