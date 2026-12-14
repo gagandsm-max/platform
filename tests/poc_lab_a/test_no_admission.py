@@ -47,6 +47,10 @@ class NoAdmissionTests(unittest.TestCase):
                 with self.assertRaises(Blocked): assess_ingress_denial(**{**args, **update})
         # A local TLS client failure does not prove rejection by the server.
         with self.assertRaises(Blocked): assess_ingress_denial(**{**args, "denial": {"tls_error": "NO_CIPHERS_AVAILABLE"}})
+        self.assertTrue(assess_ingress_denial(**{**args, "denial": {"tls_server_alert": "TLSV1_ALERT_UNKNOWN_CA"}})["component_assertions_satisfied"])
+        with self.assertRaises(Blocked): assess_ingress_denial(**{**args, "test_id": "POC-ENR-03", "denial": {"tls_server_alert": "TLSV1_ALERT_UNKNOWN_CA"}})
+        self.assertTrue(assess_ingress_denial(**{**args, "test_id": "POC-ENR-03", "denial": {"tls_server_alert": "SSLV3_ALERT_CERTIFICATE_EXPIRED"}})["component_assertions_satisfied"])
+        with self.assertRaises(Blocked): assess_ingress_denial(**{**args, "test_id": "POC-ENR-04", "denial": {"tls_server_alert": "TLSV1_ALERT_UNKNOWN_CA"}})
 
     def test_anonymous_protection_needs_both_directions_on_all_four_routes(self):
         routes = [{"name": name, "anonymous_status": 401, "authenticated_status": status}

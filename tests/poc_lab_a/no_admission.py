@@ -122,11 +122,16 @@ def assess_ingress_denial(*, test_id, denial, positive, denial_route, positive_r
         raise Blocked("positive and negative must use the actual same Sensor upload route")
     if not isinstance(positive, dict) or type(positive.get("status")) is not int or positive["status"] != 200:
         raise Blocked("valid enrolled same-route positive upload required")
-    if (not isinstance(denial, dict) or type(denial.get("status")) is not int
-            or denial["status"] not in (401, 403)):
-        # Actual TLS alerts need a separate transport parser; generic exception
-        # strings, client setup failure and 404 do not establish server rejection.
-        raise Blocked("actual401/403 denial required; TLS-only path awaits server-alert capture adapter")
+    peer_alert = {"POC-ENR-02": "TLSV1_ALERT_UNKNOWN_CA",
+                  "POC-ENR-03": "SSLV3_ALERT_CERTIFICATE_EXPIRED"}.get(test_id)
+    http_denied = (isinstance(denial, dict) and type(denial.get("status")) is int
+                   and denial["status"] in (401, 403))
+    tls_denied = (isinstance(denial, dict) and peer_alert is not None
+                  and set(denial) == {"tls_server_alert"} and denial["tls_server_alert"] == peer_alert)
+    if not (http_denied or tls_denied):
+        # Structured alerts are emitted only by the contained461 transport. Raw
+        # local exception strings, generic TLS failure and404 are not proof.
+        raise Blocked("actual401/403 or exact case-appropriate peer certificate alert required")
     if type(persisted_for_rejected_identity) is not int or persisted_for_rejected_identity != 0:
         raise Blocked("zero persisted records for rejected identity required")
     digest = unchanged(before, after, ("entities", "sensors", "observations"))
