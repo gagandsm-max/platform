@@ -113,6 +113,33 @@ def add_simulators(config, run, root, repo, subnet):
     return config
 
 
+def add_pki_projection(config, run, root, repo):
+    prefix = PROJECT + "-" + run + "-"
+    config["services"]["pki-permissions"] = {
+        "image": "python@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1", "container_name": prefix + "pki-permissions",
+        "labels": {OWNER: PROJECT, RUN: run}, "profiles": ["dev"], "user": "0:0", "read_only": True,
+        "environment": {"POC_LAB_RUN": run, "PYTHONDONTWRITEBYTECODE": "1"},
+        "security_opt": ["no-new-privileges:true"],
+        "cap_drop": ["AUDIT_WRITE", "FSETID", "KILL", "MKNOD", "NET_BIND_SERVICE", "NET_RAW",
+                     "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT"],
+        "command": ["python", "/opt/poc/projection_permissions.py"],
+        "volumes": [
+            {"type": "bind", "source": str(root / "certs/readers"), "target": "/run/poc/readers"},
+            {"type": "bind", "source": str(repo / "tests/poc_lab/projection_permissions.py"),
+             "target": "/opt/poc/projection_permissions.py", "read_only": True}],
+        "networks": {"platform_net": {}}, "cpus": 0.1, "mem_limit": "64m", "pids_limit": 32,
+        "logging": {"driver": "json-file", "options": {"max-size": "1m", "max-file": "2"}},
+    }
+    for name in ("core", "sensor-net", "sensor-infra", "sensor-net-02", "ui"):
+        if name in config["services"]:
+            config["services"][name].setdefault("depends_on", {})["pki-permissions"] = {
+                "condition": "service_completed_successfully"}
+    config["services"]["core"]["volumes"].append({
+        "type": "bind", "source": str(root / "certs/readers/core/sensor-net-02.crt"),
+        "target": "/certs/sensor-net-02.crt", "read_only": True})
+    return config
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True)
@@ -141,6 +168,7 @@ def main():
         raise SystemExit("Compose rendering failed; no runtime action attempted")
     config = transform(json.loads(result.stdout), args.run, root, repo, values)
     config = add_simulators(config, args.run, root, repo, args.subnet)
+    config = add_pki_projection(config, args.run, root, repo)
     validate_config(PROJECT, args.run, config, root, repo)
     private_write(root / "compose.poc-lab.json", json.dumps(config, indent=2) + "\n")
     private_write(root / "source.json", json.dumps({

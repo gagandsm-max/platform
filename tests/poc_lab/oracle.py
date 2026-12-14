@@ -1,5 +1,6 @@
 """Synthetic Lab-sheet model. Counters use integer nanosecond arithmetic only."""
 from dataclasses import dataclass
+import os
 
 
 @dataclass(frozen=True)
@@ -46,9 +47,10 @@ def interface_speed(device_id, interface):
     d = DEVICES[device_id]
     if not 1 <= interface <= d.interfaces:
         raise ValueError("unknown interface")
-    if device_id == "D06" and interface == 1:
+    fixed = os.environ.get("POC_VALID_SPEED") == "1"
+    if device_id == "D06" and interface == 1 and not fixed:
         return 0
-    if device_id == "D06" and interface == 2:
+    if device_id == "D06" and interface == 2 and not fixed:
         return None  # OID absent, distinct from zero.
     return d.speed
 

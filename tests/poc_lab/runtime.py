@@ -17,10 +17,34 @@ import os
 
 from guard import (CanonicalLock, OWNER, PROJECT, RUN, Refused, require_project,
                    require_run, validate_config, validate_inventory)
+from oracle import DEVICES
 
 REPOSITORY = "gagandsm-max/platform"
 PROTECTED_PROJECT = "amrudai-dev-20261201-lr02"
 FAULTS = {"stop", "start", "restart", "pause", "unpause"}
+MODEL_ACTIONS = {"model-rate": "POC_RATE_OCTETS_PER_SECOND", "model-name": "POC_SYS_NAME",
+                 "model-interfaces": "POC_INTERFACE_COUNT", "model-speed-fixed": "POC_VALID_SPEED"}
+
+
+def model_value(action, service, value):
+    device = DEVICES.get(service.upper())
+    if device is None or device.snmp == "none":
+        raise Refused("model action requires D01–D09")
+    if action == "model-name":
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", value):
+            raise Refused("invalid model sysName")
+    elif action == "model-rate":
+        if not re.fullmatch(r"[0-9]{1,12}", value) or not 0 <= int(value) <= device.speed // 8:
+            raise Refused("model rate exceeds link capacity")
+    elif action == "model-interfaces":
+        if not re.fullmatch(r"[0-9]{1,3}", value) or not 1 <= int(value) <= 256:
+            raise Refused("model interface count outside 1..256")
+    elif action == "model-speed-fixed":
+        if service != "d06" or value not in {"0", "1"}:
+            raise Refused("speed correction applies to D06 with 0 or 1")
+    else:
+        raise Refused("unsupported model action")
+    return value
 
 
 def read_command(argv):
@@ -117,16 +141,32 @@ def authority(comment, candidate, host):
         raise Refused("approval is not from the Lead account")
     body = comment.get("body", "")
     lines = body.splitlines()
-    if not lines or not re.match(r"^STAGE B GO\b", lines[0].strip()):
+    if not lines or not re.match(r"^STAGE B GO\b", lines[0].strip().lstrip("#* ")):
         raise Refused("comment is not an explicit Stage B GO")
     quoted = "\n".join(line.lstrip()[1:] for line in lines if line.lstrip().startswith(">"))
-    if candidate not in quoted or not re.search(r"(?<![\w.-])" + re.escape(host) + r"(?![\w.-])", quoted) or "Founder" not in body:
+    host_matches = re.search(r"(?<![\w.-])" + re.escape(host) + r"(?![\w.-])", quoted)
+    host_matches = host_matches or ("this laptop" in quoted.lower() and host == socket.gethostname())
+    if candidate not in quoted or not host_matches or "Founder" not in body:
         raise Refused("approval does not pin Founder, host and candidate")
     if not any(line.lstrip().startswith(">") for line in lines):
         raise Refused("Founder decision must be quoted")
     if "poc-lab" not in quoted or "fault" not in quoted.lower():
         raise Refused("approval does not include the requested lab/fault scope")
+    if re.search(r"\b(?:no|without|excluded?)\s+fault|\bfault(?:s| injection)?\s+(?:are |is )?(?:not|excluded|forbidden)", quoted, re.I):
+        raise Refused("approval excludes faults; this session includes fault commands")
     return body
+
+
+def coexistence_authorised(body):
+    quoted = "\n".join(line.lstrip()[1:] for line in body.splitlines() if line.lstrip().startswith(">"))
+    # Require an affirmative decision, not a proposal containing an 'or' fallback.
+    if re.search(r"\bor\b|\bif\b", quoted, re.I):
+        return False
+    return bool(re.search(
+        r"\b(?:dev stack|amrudai-dev-20261201-lr02)\s+(?:(?:must|will|shall)\s+)?(?:stay|remain)\s+running\b"
+        r"|\bkeep (?:the |my )?dev stack running\b"
+        r"|\bI (?:need|require|want) (?:the |my )?dev stack (?:to remain |to stay |kept )?running\b",
+        quoted, re.I))
 
 
 def planned(config):
@@ -151,9 +191,30 @@ def check_subnets(config, resources, routes):
             raise Refused("simulator subnet overlaps an existing Docker network or host route")
 
 
+def require_lab_checkout(repo, candidate):
+    if repo.resolve() == Path("/home/gagan/nms").resolve() or not (repo / ".git").is_dir():
+        raise Refused("Stage B requires a separate fresh clone, not a development checkout/worktree")
+    if read_command(["git", "-C", str(repo), "rev-parse", "HEAD"]).strip() != candidate:
+        raise Refused("lab HEAD must equal the approved candidate")
+    status = read_command(["git", "-C", str(repo), "status", "--porcelain"])
+    for line in status.splitlines():
+        # When testing the AS-IS baseline, reviewed harness files may be supplied
+        # separately. Product/build changes and other untracked files refuse.
+        if not line.startswith("?? tests/poc_lab/"):
+            raise Refused("lab clone is dirty outside separately supplied harness")
+    worktrees = read_command(["git", "-C", str(repo), "worktree", "list", "--porcelain"])
+    if sum(line.startswith("worktree ") for line in worktrees.splitlines()) != 1:
+        raise Refused("lab clone must not share worktrees with another lane")
+
+
 class Session:
     def __init__(self, backend, config, run):
         self.backend, self.config, self.run = backend, config, run
+        self.startup_attempted = False
+
+    def cleanup_if_started(self):
+        if self.startup_attempted:
+            self.act("down")
 
     def inspect(self):
         resources = self.backend.inventory()
@@ -163,7 +224,7 @@ class Session:
                               "affected_id": r["id"]}, sort_keys=True))
         return resources, owned
 
-    def act(self, action, service=None):
+    def act(self, action, service=None, argument=None):
         _, current = self.inspect()  # Live re-attestation before EACH mutation.
         if action == "up":
             if current:
@@ -180,9 +241,18 @@ class Session:
             if not any(r["kind"] == "container" and r["name"] == target for r in current):
                 raise Refused("fault target does not exist in owned inventory")
             args = [action, service]
+        elif action in MODEL_ACTIONS and service in self.config["services"] and isinstance(argument, str):
+            value = model_value(action, service, argument)
+            target = self.config["services"][service]["container_name"]
+            if not any(r["kind"] == "container" and r["name"] == target for r in current):
+                raise Refused("model target does not exist in owned inventory")
+            self.config["services"][service].setdefault("environment", {})[MODEL_ACTIONS[action]] = value
+            args = ["up", "-d", "--no-build", "--no-deps", "--force-recreate", service]
         else:
             raise Refused("unsupported action/service")
         print(json.dumps({"guarded_action": args}))
+        if action == "up":
+            self.startup_attempted = True
         self.backend.mutate(self.config, args)
 
 
@@ -219,6 +289,7 @@ def main():
             return 0
         if not args.approval_comment:
             raise Refused("Stage B GO comment required")
+        require_lab_checkout(repo, args.candidate)
         comment = json.loads(read_command(["gh", "api", f"repos/{REPOSITORY}/issues/comments/{args.approval_comment}"]))
         # Bind the comment to #391, not a GO-looking comment on another issue.
         if not comment.get("issue_url", "").endswith("/issues/391"):
@@ -226,12 +297,14 @@ def main():
         body = authority(comment, args.candidate, socket.gethostname())
         with CanonicalLock() as lease:
             backend.lease, backend.approved = lease, True
-            resources, _ = session.inspect()
+            resources, initial = session.inspect()
+            if initial:
+                raise Refused("existing run requires an explicit handoff; no adoption or cleanup")
             routes = json.loads(read_command(["ip", "-json", "route", "show", "table", "all"]))
             check_subnets(config, resources, routes)
             dev_running = any(r["kind"] == "container" and r.get("running") and
                               r["labels"].get("com.docker.compose.project") == PROTECTED_PROJECT for r in resources)
-            if dev_running and "COEXISTENCE EXPLICITLY AUTHORISED" not in body:
+            if dev_running and not coexistence_authorised(body):
                 raise Refused("Founder must stop dev stack, or explicitly authorise coexistence")
             for service in config["services"].values():
                 for mount in service.get("volumes", []):
@@ -246,7 +319,7 @@ def main():
             before = foreign_digest(resources, args.run, config)
             try:
                 session.act("up")
-                print("Session holds canonical lock. Commands: stop/start/restart/pause/unpause SERVICE; exit.")
+                print("Session holds canonical lock. Commands: stop/start/restart/pause/unpause SERVICE; model-* SERVICE VALUE; exit.")
                 while True:
                     try:
                         words = input("poc-lab> ").split()
@@ -254,12 +327,22 @@ def main():
                         break
                     if words == ["exit"]:
                         break
-                    if len(words) != 2 or words[0] not in FAULTS:
+                    if not ((len(words) == 2 and words[0] in FAULTS) or
+                            (len(words) == 3 and words[0] in MODEL_ACTIONS)):
                         print("REFUSED: action must be allowlisted with one service")
                         continue
+                    if words[1] not in config["services"]:
+                        print("REFUSED: unknown service; session preserved")
+                        continue
+                    if words[0] in MODEL_ACTIONS:
+                        try:
+                            model_value(*words)
+                        except Refused as exc:
+                            print("REFUSED: " + str(exc))
+                            continue
                     session.act(*words)
             finally:
-                session.act("down")
+                session.cleanup_if_started()
                 after, remaining = session.inspect()
                 if remaining or before != foreign_digest(after, args.run, config):
                     raise Refused("cleanup residual or foreign inventory changed; preserve evidence and escalate")

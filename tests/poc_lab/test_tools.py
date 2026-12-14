@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import runpy
 from unittest.mock import patch
 from pathlib import Path
 
@@ -11,8 +12,9 @@ from guard import (CanonicalLock, OWNER, RUN, Refused, validate_config,
                    validate_inventory)
 from oracle import DEVICES, counter, interface_speed, oper_status, records
 from readiness import REQUIRED, check
-from runtime import Docker, Session, affected, authority, foreign_digest, check_subnets
+from runtime import Docker, Session, affected, authority, foreign_digest, check_subnets, require_lab_checkout, coexistence_authorised, model_value
 from prepare import add_simulators, transform
+from projection_permissions import FILES, plan as projection_plan
 
 
 class GuardTest(unittest.TestCase):
@@ -145,6 +147,9 @@ class SimulatorTest(unittest.TestCase):
         self.assertIsNone(interface_speed("D06", 2))
         self.assertEqual(375_000_000, counter("D06", 30_000_000_000, 2))
         self.assertEqual(0, counter("D06", 30_000_000_000, 3))
+        with patch.dict("os.environ", {"POC_VALID_SPEED": "1"}):
+            self.assertEqual(10**9, interface_speed("D06", 1))
+            self.assertEqual(10**9, interface_speed("D06", 2))
 
     def test_flap_two_cycles_down_two_up(self):
         self.assertEqual([2, 2, 1, 1, 2, 2, 1, 1],
@@ -158,6 +163,17 @@ class SimulatorTest(unittest.TestCase):
             self.assertEqual(sorted(set(oids)), oids)
         self.assertNotIn("1.3.6.1.2.1.25.3.3", records("D07"))
         self.assertNotIn("1.3.6.1.2.1.2.2.1.5.2|", records("D06"))
+
+    def test_variation_clock_preserves_exact_odd_counter64(self):
+        with tempfile.TemporaryDirectory() as directory:
+            clock = Path(directory) / "clock.json"
+            clock.write_text(json.dumps({"elapsed_ns": 0}))
+            module = runpy.run_path(str(Path(__file__).parent / "variation/poc.py"))
+            with patch.dict("os.environ", {"POC_MODEL_CLOCK_FILE": str(clock)}):
+                module["init"]()
+            self.assertEqual(("oid", "70", "9007199254753337"), module["variate"]("oid", "70", "D03,counter,1"))
+            clock.write_text(json.dumps({"elapsed_ns": 200_000_000}))
+            self.assertEqual(("oid", "70", "9007199267253337"), module["variate"]("oid", "70", "D03,counter,1"))
 
 
 class ReadinessTest(unittest.TestCase):
@@ -195,6 +211,14 @@ class ReadinessTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(json.dumps(self.rows[:-1]), 0)
 
+    def test_secondary_sensor_and_pki_are_required_for_lab_profile(self):
+        required, completed = REQUIRED + ("sensor-net-02",), ("clickhouse-migrate", "pki-permissions")
+        with self.assertRaises(ValueError):
+            check(json.dumps(self.rows), 0, required, completed)
+        self.rows += [{"Service": "sensor-net-02", "State": "running", "Health": "healthy"},
+                      {"Service": "pki-permissions", "State": "exited", "ExitCode": 0}]
+        self.assertEqual(8, check(json.dumps(self.rows), 0, required, completed))
+
 
 class RuntimeGuardTest(unittest.TestCase):
     setUp = GuardTest.setUp
@@ -229,6 +253,15 @@ class RuntimeGuardTest(unittest.TestCase):
         Session(backend, self.config, self.run).act("down")
         self.assertEqual([["down", "--volumes", "--remove-orphans"]], backend.calls)
 
+    def test_refused_start_does_not_cleanup_existing_labelled_run(self):
+        backend = self.backend([self.resource])
+        session = Session(backend, self.config, self.run)
+        with self.assertRaises(Refused):
+            session.act("up")
+        session.cleanup_if_started()
+        self.assertFalse(session.startup_attempted)
+        self.assertEqual([], backend.calls)
+
     def test_fault_allowlist_and_owned_target(self):
         row = copy.deepcopy(self.resource)
         row.update(kind="container", name="poc-lab-fixture-core")
@@ -240,6 +273,23 @@ class RuntimeGuardTest(unittest.TestCase):
         self.assertEqual([], backend.calls)
         session.act("stop", "core")
         self.assertEqual([["stop", "core"]], backend.calls)
+
+    def test_model_controls_are_bounded_and_recreate_only_owned_simulator(self):
+        self.assertEqual("1250000", model_value("model-rate", "d02", "1250000"))
+        for action, service, value in (("model-rate", "d02", "12500001"),
+                ("model-rate", "d02", "9" * 1000), ("model-name", "d01", "bad;command"),
+                ("model-interfaces", "d01", "0"), ("model-speed-fixed", "d01", "1"),
+                ("model-rate", "d10", "1")):
+            with self.subTest(action=action, service=service), self.assertRaises(Refused):
+                model_value(action, service, value)
+        self.config["services"]["d02"] = copy.deepcopy(self.config["services"]["core"])
+        self.config["services"]["d02"]["container_name"] = "poc-lab-fixture-d02"
+        resource = copy.deepcopy(self.resource)
+        resource.update(kind="container", name="poc-lab-fixture-d02")
+        backend = self.backend([resource])
+        Session(backend, self.config, self.run).act("model-rate", "d02", "1250000")
+        self.assertEqual([["up", "-d", "--no-build", "--no-deps", "--force-recreate", "d02"]], backend.calls)
+        self.assertEqual("1250000", self.config["services"]["d02"]["environment"]["POC_RATE_OCTETS_PER_SECOND"])
 
     def test_other_run_same_compose_project_refused(self):
         row = copy.deepcopy(self.resource)
@@ -272,6 +322,19 @@ class RuntimeGuardTest(unittest.TestCase):
             with self.assertRaises(Refused):
                 authority(comment, bad_sha, bad_host)
         comment["body"] = "No Stage B GO. " + comment["body"]
+        with self.assertRaises(Refused):
+            authority(comment, sha, "fixture-host")
+
+    def test_this_laptop_and_unambiguous_coexistence_decisions(self):
+        sha = "a" * 40
+        comment = {"user": {"login": "gagandsm-max"},
+                   "body": f"STAGE B GO\nFounder:\n> This laptop; candidate {sha}; poc-lab startup and faults. The dev stack must remain running."}
+        with patch("runtime.socket.gethostname", return_value="fixture-host"):
+            authority(comment, sha, "fixture-host")
+        self.assertTrue(coexistence_authorised(comment["body"]))
+        self.assertFalse(coexistence_authorised("> Stop dev stack or I need my dev stack running"))
+        self.assertFalse(coexistence_authorised("> The dev stack must not remain running"))
+        comment["body"] = f"STAGE B GO\nFounder:\n> fixture-host {sha}; poc-lab starts; no faults."
         with self.assertRaises(Refused):
             authority(comment, sha, "fixture-host")
 
@@ -333,6 +396,41 @@ class RuntimeGuardTest(unittest.TestCase):
             with self.assertRaises(Refused):
                 Docker().mutate(self.config, ["up", "-d"])
             run.assert_not_called()
+
+    def test_real_start_requires_fresh_clone_and_exact_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(Refused):
+                require_lab_checkout(root, "a" * 40)
+            (root / ".git").mkdir()
+            with patch("runtime.read_command", side_effect=["a" * 40 + "\n", "?? tests/poc_lab/\n", "worktree /fixture\n"]):
+                require_lab_checkout(root, "a" * 40)
+            for responses in (["b" * 40], ["a" * 40, " M core/pom.xml"],
+                              ["a" * 40, "", "worktree /fixture\nworktree /foreign\n"]):
+                with patch("runtime.read_command", side_effect=responses), self.assertRaises(Refused):
+                    require_lab_checkout(root, "a" * 40)
+
+    def test_projection_plan_refuses_unknown_owner_extra_file_and_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".poc-owner.json").write_text(json.dumps({"project": "poc-lab", "run": self.run}))
+            for role, names in FILES.items():
+                (root / role).mkdir()
+                for name in names:
+                    (root / role / name).write_bytes(b"synthetic-public-fixture")
+            self.assertEqual(sum(map(len, FILES.values())), len(projection_plan(root, self.run)))
+            with self.assertRaises(ValueError):
+                projection_plan(root, "different-run")
+            extra = root / "unexpected"
+            extra.write_bytes(b"foreign")
+            with self.assertRaises(ValueError):
+                projection_plan(root, self.run)
+            extra.unlink()  # Scratch fixture only, never runtime/protected files.
+            original = root / "core/ca.crt"
+            original.unlink()
+            original.symlink_to(root / "ui/ca.crt")
+            with self.assertRaises(ValueError):
+                projection_plan(root, self.run)
 
 
 if __name__ == "__main__":
