@@ -419,6 +419,14 @@ public class HealthQueryService {
                 && snapshot.metricQualities().values().stream().anyMatch(q -> q != null && q == 2);
         boolean anyMetricUnknownQuality = snapshot != null
                 && snapshot.metricQualities().values().stream().anyMatch(q -> q == null || q == 0);
+        boolean anyMetricGoodQuality = snapshot != null
+                && snapshot.metricQualities().values().stream().anyMatch(q -> q != null && q == 1);
+        Double icmpReachability = snapshot == null ? null : snapshot.numericMetrics().get("icmp.reachability");
+        Integer icmpQuality = snapshot == null ? null : snapshot.metricQualities().get("icmp.reachability");
+        boolean hasNonIcmpGood = snapshot != null && snapshot.metricQualities().entrySet().stream()
+                .anyMatch(e -> !e.getKey().startsWith("icmp.") && e.getValue() != null && e.getValue() == 1);
+        boolean icmpUnavailableWhileOtherReachable = hasNonIcmpGood && icmpReachability != null
+                && (icmpReachability == 0.0 || icmpQuality == null || icmpQuality != 1);
         boolean anyPolicyBreached = entityEvals.stream().anyMatch(es -> es.lastEvalResult() == TriState.TRUE);
         boolean anyPolicyUnknownOrStale = snapshot != null && entityEvals.stream().anyMatch(es ->
                 es.lastEvalResult() == TriState.UNKNOWN
@@ -449,6 +457,9 @@ public class HealthQueryService {
                 || anyMetricDegradedQuality
                 || CollectorHealthAssessment.OFFLINE.equals(collectorStatus)
                 || CollectorHealthAssessment.DEGRADED.equals(collectorStatus)) {
+            semanticState = SEMANTIC_MONITORING_DEGRADED;
+        } else if (icmpUnavailableWhileOtherReachable
+                || (anyMetricGoodQuality && anyMetricUnknownQuality && !anyPolicyBreached && !anyPolicyUnknownOrStale)) {
             semanticState = SEMANTIC_MONITORING_DEGRADED;
         } else if (snapshot.worstQuality() == 0 || anyMetricUnknownQuality || !hasMonitoredValues) {
             // Good telemetry quality alone without monitored metric values never establishes UP.

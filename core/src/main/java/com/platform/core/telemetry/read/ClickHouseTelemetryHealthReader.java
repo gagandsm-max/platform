@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.core.domain.health.EntityTelemetrySnapshot;
 import com.platform.core.domain.health.TelemetryEvidenceBatch;
 import com.platform.core.domain.health.TelemetryHealthEvidencePort;
+import com.platform.core.ingestion.icmp.IcmpObservationDecoder;
+import com.platform.core.ingestion.icmp.IcmpObservationV1;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -162,7 +164,8 @@ public class ClickHouseTelemetryHealthReader implements TelemetryHealthEvidenceP
     }
 
     /**
-     * Static SQL querying latest metric sample per (entity_id, metric_id) across canonical FINAL views.
+     * Static SQL querying latest metric & typed ICMP sample per (entity_id, metric_id/sensor_id)
+     * across canonical FINAL views ({@code metric_numeric}, {@code metric_counter}, {@code icmp_observation}).
      */
     static String buildStaticLatestSql() {
         return """
@@ -189,6 +192,20 @@ public class ClickHouseTelemetryHealthReader implements TelemetryHealthEvidenceP
                            AND has({entity_ids:Array(String)}, entity_id)
                            AND ts >= toDateTime64({from_ts:String}, 3, 'UTC')
                            AND ts < toDateTime64({to_ts:String}, 3, 'UTC')
+                        UNION ALL
+                        SELECT toString(entity_id) AS entity_id,
+                               concat('icmp.observation@', sensor_id) AS metric_id,
+                               toDateTime64(ts, 3, 'UTC') AS ts,
+                               if(status = 'COLLECTED', 1.0, 0.0) AS value_num,
+                               payload_json AS counter_raw,
+                               multiIf(quality = 'GOOD', 1, quality = 'PARTIAL', 2, 0) AS quality,
+                               sensor_id,
+                               source_protocol
+                          FROM platform.icmp_observation
+                         WHERE tenant_id = toUUID({tenant_id:String})
+                           AND has({entity_ids:Array(String)}, toString(entity_id))
+                           AND ts >= toDateTime64({from_ts:String}, 3, 'UTC')
+                           AND ts < toDateTime64({to_ts:String}, 3, 'UTC')
                   )
                  GROUP BY entity_id, metric_id
                  ORDER BY entity_id ASC, metric_id ASC
@@ -197,11 +214,12 @@ public class ClickHouseTelemetryHealthReader implements TelemetryHealthEvidenceP
                 """.trim();
     }
 
-    Map<UUID, EntityTelemetrySnapshot> parseSnapshots(String body) throws IOException {
+    public Map<UUID, EntityTelemetrySnapshot> parseSnapshots(String body) throws IOException {
         Map<UUID, Accumulator> byEntity = new LinkedHashMap<>();
         if (body == null || body.isBlank()) {
             return Map.of();
         }
+        IcmpObservationDecoder icmpDecoder = new IcmpObservationDecoder(objectMapper);
         try (BufferedReader reader = new BufferedReader(new StringReader(body))) {
             String line;
             while ((line = reader.readLine()) != null) {
@@ -230,6 +248,12 @@ public class ClickHouseTelemetryHealthReader implements TelemetryHealthEvidenceP
                         acc.sourceProtocol = protocol;
                     }
                 }
+
+                if (metricId.startsWith("icmp.observation@")) {
+                    projectTypedIcmpObservation(acc, icmpDecoder, sensorId, metricId, value, quality, counterRaw);
+                    continue;
+                }
+
                 acc.worstQuality = combineQuality(acc.worstQuality, quality);
                 acc.metrics.put(metricId, value);
                 acc.qualities.put(metricId, quality);
@@ -254,6 +278,79 @@ public class ClickHouseTelemetryHealthReader implements TelemetryHealthEvidenceP
             ));
         }
         return snapshots;
+    }
+
+    private static void projectTypedIcmpObservation(
+            Accumulator acc,
+            IcmpObservationDecoder icmpDecoder,
+            String sensorId,
+            String metricId,
+            double fallbackReachable,
+            int fallbackQuality,
+            String payloadJson
+    ) {
+        String effectiveSensor = (sensorId != null && !sensorId.isBlank())
+                ? sensorId.trim()
+                : metricId.substring("icmp.observation@".length());
+        double reachability = fallbackReachable;
+        int projectedQuality = fallbackQuality;
+        Double lossPct = null;
+        Double avgRttMs = null;
+
+        if (payloadJson != null && !payloadJson.isBlank()) {
+            try {
+                IcmpObservationV1 decoded = icmpDecoder.decode(payloadJson);
+                String status = decoded.status();
+                var ev = decoded.evidence();
+                if ("COLLECTED".equals(status)) {
+                    reachability = 1.0;
+                    projectedQuality = 1;
+                } else if ("COLLECTED_WITH_LOSS".equals(status)) {
+                    if (ev != null && ev.received() > 0) {
+                        reachability = 1.0;
+                        projectedQuality = 2; // partial loss: target reachable, quality degraded
+                    } else {
+                        reachability = 0.0;
+                        projectedQuality = (ev != null && ev.packetLossPct() != null && ev.packetLossPct() >= 100.0)
+                                ? 1 // observed 100% loss without local collection error
+                                : 0;
+                    }
+                } else {
+                    // COLLECTION_FAILED or PARTIAL (ICMP_UNREACHABLE / socket error)
+                    reachability = 0.0;
+                    projectedQuality = 0;
+                }
+                if (ev != null) {
+                    lossPct = ev.packetLossPct();
+                    if (ev.avgRttMicros() != null) {
+                        avgRttMs = ev.avgRttMicros() / 1000.0;
+                    }
+                }
+            } catch (RuntimeException ex) {
+                log.debug("Failed to decode typed ICMP payload for sensor={} failureClass={}",
+                        effectiveSensor, ex.getClass().getSimpleName());
+                reachability = 0.0;
+                projectedQuality = 0;
+            }
+        }
+
+        acc.worstQuality = combineQuality(acc.worstQuality, projectedQuality);
+        acc.metrics.put("icmp.reachability@" + effectiveSensor, reachability);
+        acc.qualities.put("icmp.reachability@" + effectiveSensor, projectedQuality);
+        // Preserve positive reachability if another vantage succeeded, otherwise surface latest
+        Double existingReach = acc.metrics.get("icmp.reachability");
+        if (existingReach == null || reachability > existingReach) {
+            acc.metrics.put("icmp.reachability", reachability);
+            acc.qualities.put("icmp.reachability", projectedQuality);
+        }
+        if (lossPct != null) {
+            acc.metrics.put("icmp.packet_loss_pct", lossPct);
+            acc.qualities.put("icmp.packet_loss_pct", projectedQuality);
+        }
+        if (avgRttMs != null) {
+            acc.metrics.put("icmp.avg_rtt_ms", avgRttMs);
+            acc.qualities.put("icmp.avg_rtt_ms", projectedQuality);
+        }
     }
 
     private static int combineQuality(int current, int next) {
