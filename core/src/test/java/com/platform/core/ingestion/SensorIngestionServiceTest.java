@@ -685,9 +685,13 @@ class SensorIngestionServiceTest {
         TelemetryBatchRequest req = new ObjectMapper().readValue(json, TelemetryBatchRequest.class);
         byte[] rawBody = json.getBytes(StandardCharsets.UTF_8);
 
-        IngestionException ex = assertThrows(IngestionException.class, () ->
-                realService.ingestTelemetry(rawBody, req, "b-icmp-svc", cert));
-        assertUnsupportedIcmpBeforeDurableSideEffects(ex);
+        // Historical name retained; source-faithful typed evidence now reaches the existing durable ACK boundary.
+        TelemetryAckResponse ack = realService.ingestTelemetry(rawBody, req, "b-icmp-svc", cert);
+        assertEquals("ACCEPTED", ack.status());assertEquals(1L,ack.acceptedThroughSequence());
+        var captured = org.mockito.ArgumentCaptor.forClass(TelemetryObservationBatch.class);
+        verify(kafkaProducer).publishBatchTransactionally(captured.capture());
+        assertEquals(1,captured.getValue().typedObservations().size());assertEquals(0,captured.getValue().numericObservations().size());
+        verify(watermarkStore).finalizeReservedBatch(any(),anyString(),anyString(),eq(1L),eq(1L),anyString(),anyString(),any(),anyLong());
     }
 
     @Test
@@ -705,10 +709,8 @@ class SensorIngestionServiceTest {
                 + mixedChecksum + "\",\"records\":[" + snmpFirst + "," + icmpSecond + "]}";
         TelemetryBatchRequest mixedReq = mapper.readValue(mixedJson, TelemetryBatchRequest.class);
 
-        IngestionException mixedEx = assertThrows(IngestionException.class, () ->
-                realService.ingestTelemetry(mixedJson.getBytes(StandardCharsets.UTF_8), mixedReq, "b-icmp-mixed", cert));
-        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", mixedEx.getCode());
-        assertTrue(mixedEx.getMessage().contains("unsupported telemetry payload shape"));
+        TelemetryAckResponse mixedAck = realService.ingestTelemetry(mixedJson.getBytes(StandardCharsets.UTF_8), mixedReq, "b-icmp-mixed", cert);
+        assertEquals("ACCEPTED",mixedAck.status());assertEquals(2L,mixedAck.acceptedThroughSequence());
 
         // Authentic Go spool ascending wire order: ICMP seq=1 then SNMP seq=2 (ICMP-first vs mixed above).
         // CURRENT LIMITATION: characterization only — does not certify typed ICMP delivery.
@@ -722,11 +724,12 @@ class SensorIngestionServiceTest {
         assertEquals("icmp_observation_v1", reverseReq.records().get(0).path("type").asText(),
                 "records[] must be ascending spool order [icmpFirst, snmpSecond]");
 
-        IngestionException reverseEx = assertThrows(IngestionException.class, () ->
-                realService.ingestTelemetry(reverseJson.getBytes(StandardCharsets.UTF_8), reverseReq, "b-icmp-rev", cert));
-        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", reverseEx.getCode());
-        assertTrue(reverseEx.getMessage().contains("unsupported telemetry payload shape"));
-
-        assertNoDurableSideEffects();
+        TelemetryAckResponse reverseAck = realService.ingestTelemetry(reverseJson.getBytes(StandardCharsets.UTF_8), reverseReq, "b-icmp-rev", cert);
+        assertEquals("ACCEPTED",reverseAck.status());assertEquals(2L,reverseAck.acceptedThroughSequence());
+        var captured = org.mockito.ArgumentCaptor.forClass(TelemetryObservationBatch.class);
+        verify(kafkaProducer,times(2)).publishBatchTransactionally(captured.capture());
+        for(var accepted:captured.getAllValues()) {assertEquals(1,accepted.typedObservations().size());assertEquals(1,accepted.numericObservations().size());assertEquals(2,accepted.size());}
+        verify(watermarkStore,times(2)).reserveBatch(any(),anyString(),anyString(),eq(1L),eq(2L),anyString(),anyString());
+        verify(watermarkStore,times(2)).finalizeReservedBatch(any(),anyString(),anyString(),eq(1L),eq(2L),anyString(),anyString(),any(),anyLong());
     }
 }
