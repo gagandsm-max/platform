@@ -944,13 +944,11 @@ class WpF1BusinessTimeHoldTest {
         assertEquals(state, held.nextState());
     }
 
-    @Test
-    void CHARACTERIZATION_outerBusinessTimeWithResetConsecutivePreservesCountWhileHeld() {
-        // D-F1-07: §6.1.4 RESET applies to UNKNOWN/unqualified child evaluations.
-        // §6.1.10 does not explicitly define whether an inapplicable outer wrapper is such
-        // an evaluation or no child evaluation. Pin observed RESET behavior for adjudication,
-        // not a normative acceptance oracle. SKIP counterpart already exists in #438.
-        var root = wrapApplicable("window", ThresholdExprV1.consecutive("consecutive", staticX("x"), 3, "RESET"));
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"RESET", "SKIP"})
+    void outerBusinessTimeConsecutiveHonorsConfiguredUnknownBehavior(String behavior) {
+        // D-F1-07 Lead adjudication, Platform_22 §§6.1.4,6.1.10; Platform_17 ConsecutiveThresholdV1.
+        var root = wrapApplicable("window", ThresholdExprV1.consecutive("consecutive", staticX("x"), 3, behavior));
         var first = breachCycle(root, WINDOW_CLOSE.minusSeconds(120), EvalStateSnapshot.initial());
         var second = breachCycle(root, WINDOW_CLOSE.minusSeconds(60), first.nextState());
         assertTrue(second.pending());
@@ -958,10 +956,21 @@ class WpF1BusinessTimeHoldTest {
         var held = breachCycle(root, WINDOW_CLOSE, second.nextState());
         assertEquals(TriState.UNKNOWN, held.outcome());
         assertFalse(held.recoveryQualified());
-        assertEquals(second.nextState(), held.nextState());
+        boolean reset = "RESET".equals(behavior);
+        assertEquals(reset ? 0 : 2, held.nextState().consecutiveTrueCount(),
+                "outer hold must honor configured RESET/SKIP");
         var reopened = breachCycle(root, WINDOW_REOPEN, held.nextState());
-        assertEquals(TriState.TRUE, reopened.outcome(), "characterizes preservation, not policy adjudication");
-        assertEquals(3, reopened.nextState().consecutiveTrueCount());
+        assertEquals(reset ? TriState.FALSE : TriState.TRUE, reopened.outcome());
+        assertEquals(reset ? 1 : 3, reopened.nextState().consecutiveTrueCount());
+        if (reset) {
+            assertTrue(reopened.pending());
+            var next = breachCycle(root, WINDOW_REOPEN.plusSeconds(60), reopened.nextState());
+            assertTrue(next.pending());
+            assertEquals(2, next.nextState().consecutiveTrueCount());
+            var third = breachCycle(root, WINDOW_REOPEN.plusSeconds(120), next.nextState());
+            assertEquals(TriState.TRUE, third.outcome());
+            assertEquals(3, third.nextState().consecutiveTrueCount());
+        }
     }
 
     private static ThresholdExprV1 durationForGap(String behavior, int grace, int seconds) {
