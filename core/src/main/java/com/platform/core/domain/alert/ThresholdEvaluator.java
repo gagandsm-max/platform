@@ -66,6 +66,9 @@ public final class ThresholdEvaluator {
         if (collector != null
                 && (CollectorHealthAssessment.OFFLINE.equals(collector.status())
                 || CollectorHealthAssessment.DEGRADED.equals(collector.status()))) {
+            EvalStateSnapshot blockedState = isDeviceDownClass(evidenceClass)
+                    ? resetTrueStreak(ctx.evalState())
+                    : ctx.evalState();
             return new EvaluationDecision(
                     TriState.UNKNOWN,
                     "MONITORING_DEGRADED",
@@ -73,7 +76,7 @@ public final class ThresholdEvaluator {
                     "LOW",
                     null,
                     "Collector health is " + collector.status() + " (" + collector.reason() + "); blocking target assertion",
-                    ctx.evalState(),
+                    blockedState,
                     List.of("COLLECTOR_" + collector.status()),
                     false
             );
@@ -156,9 +159,18 @@ public final class ThresholdEvaluator {
         if (raw.outcome() == TriState.FALSE) {
             boolean priorDown = ctx.priorAlertState() != null
                     && "DOWN".equalsIgnoreCase(ctx.priorAlertState().semanticState());
-            if (priorDown && updated.consecutiveClearCount() < MIN_DOWN_RECOVERY_CYCLES) {
+            EvalStateSnapshot recoveryState = updated;
+            if (priorDown && !hasFreshHealthyRecoveryLeaf(root, ctx)) {
+                int unchangedClearCount = ctx.evalState().consecutiveClearCount();
+                recoveryState = new EvalStateSnapshot(
+                        0, unchangedClearCount,
+                        null, null, updated.lastEvalResult(), updated.lastObservedAt(),
+                        updated.lastCounterValue(), updated.lastNumericValue(),
+                        updated.flapTransitions(), updated.flapWindowStartedAt(), updated.flapping());
+            }
+            if (priorDown && recoveryState.consecutiveClearCount() < MIN_DOWN_RECOVERY_CYCLES) {
                 Map<String, Object> detail = Map.of(
-                        "recoveryConsecutiveGoodCycles", updated.consecutiveClearCount(),
+                        "recoveryConsecutiveGoodCycles", recoveryState.consecutiveClearCount(),
                         "requiredRecoveryCycles", MIN_DOWN_RECOVERY_CYCLES
                 );
                 return new EvaluationDecision(
@@ -167,9 +179,9 @@ public final class ThresholdEvaluator {
                         severityMapping.onTrue(),
                         "HIGH",
                         raw.measuredValue(),
-                        "Recovery accumulating (" + updated.consecutiveClearCount() + "/"
+                        "Recovery accumulating (" + recoveryState.consecutiveClearCount() + "/"
                                 + MIN_DOWN_RECOVERY_CYCLES + " consecutive fresh good observations)",
-                        updated,
+                        recoveryState,
                         List.copyOf(flags),
                         false,
                         detail
@@ -182,7 +194,7 @@ public final class ThresholdEvaluator {
                     "HIGH",
                     raw.measuredValue(),
                     raw.reason(),
-                    updated,
+                    recoveryState,
                     List.copyOf(flags),
                     true
             );
@@ -200,7 +212,7 @@ public final class ThresholdEvaluator {
                     "LOW",
                     raw.measuredValue(),
                     raw.reason(),
-                    updated,
+                    resetTrueStreak(updated),
                     List.copyOf(flags),
                     false
             );
@@ -221,7 +233,7 @@ public final class ThresholdEvaluator {
         detail.put("referenceConfidence", ctx.referenceConfidence() == null ? "UNKNOWN" : ctx.referenceConfidence());
         detail.put("consecutiveFailedCycles", updated.consecutiveTrueCount());
 
-        // Non-CRITICAL DEVICE_DOWN never yields DOWN.
+        // Non-CRITICAL DEVICE_DOWN never yields DOWN (explicit POC-AVL-13G contract).
         if (!"CRITICAL".equalsIgnoreCase(severityMapping.onTrue())) {
             return new EvaluationDecision(
                     TriState.TRUE, "DEGRADED", severityMapping.onTrue(), "MEDIUM",
@@ -229,7 +241,7 @@ public final class ThresholdEvaluator {
                     updated, List.copyOf(flags), false, detail);
         }
 
-        // Collector health MUST be positively HEALTHY (UNKNOWN / null withholds DOWN).
+        // Collector health MUST be positively HEALTHY (UNKNOWN / null withholds DOWN and resets qualified DOWN streak).
         if (collector == null || !CollectorHealthAssessment.HEALTHY.equals(collector.status())) {
             String collectorStatus = collector == null ? CollectorHealthAssessment.UNKNOWN : collector.status();
             List<String> nextFlags = new ArrayList<>(flags);
@@ -238,6 +250,7 @@ public final class ThresholdEvaluator {
                 nextFlags.add(collectorFlag);
             }
             detail.put("withheldReason", "COLLECTOR_NOT_HEALTHY");
+            detail.put("consecutiveFailedCycles", 0);
             return new EvaluationDecision(
                     TriState.UNKNOWN,
                     "UNKNOWN",
@@ -245,7 +258,7 @@ public final class ThresholdEvaluator {
                     "LOW",
                     null,
                     "Collector health is " + collectorStatus + "; withholding DOWN",
-                    updated,
+                    resetTrueStreak(updated),
                     List.copyOf(nextFlags),
                     false,
                     detail
@@ -259,6 +272,7 @@ public final class ThresholdEvaluator {
                 nextFlags.add("SHARED_FAILURE_DOMAIN_UNCERTAIN");
             }
             detail.put("withheldReason", "SHARED_FAILURE_DOMAIN_OR_REFERENCE_UNCERTAIN");
+            detail.put("consecutiveFailedCycles", 0);
             return new EvaluationDecision(
                     TriState.UNKNOWN,
                     "MONITORING_DEGRADED",
@@ -267,7 +281,7 @@ public final class ThresholdEvaluator {
                     raw.measuredValue(),
                     "Shared failure domain or reference target uncertain (referenceConfidence="
                             + detail.get("referenceConfidence") + "); withholding DOWN",
-                    updated,
+                    resetTrueStreak(updated),
                     List.copyOf(nextFlags),
                     false,
                     detail
@@ -298,7 +312,7 @@ public final class ThresholdEvaluator {
             );
         }
 
-        // At least 2 distinct qualified failing sources required (label text / expression structure never suffice).
+        // At least 2 distinct qualified failing sources required (label text / expression structure / untyped metrics never suffice).
         if (distinctSourceKeys.size() < MIN_DOWN_DISTINCT_SOURCES) {
             detail.put("withheldReason", "INSUFFICIENT_DISTINCT_SOURCES");
             return new EvaluationDecision(
@@ -308,7 +322,7 @@ public final class ThresholdEvaluator {
                     "MEDIUM",
                     raw.measuredValue(),
                     "Insufficient distinct qualified sources (" + distinctSourceKeys.size() + "/"
-                            + MIN_DOWN_DISTINCT_SOURCES + "); single-source or duplicate evidence cannot declare DOWN",
+                            + MIN_DOWN_DISTINCT_SOURCES + "); single-source or untyped evidence cannot declare DOWN",
                     updated,
                     List.copyOf(flags),
                     false,
@@ -383,6 +397,74 @@ public final class ThresholdEvaluator {
         return next;
     }
 
+    private static EvalStateSnapshot resetTrueStreak(EvalStateSnapshot state) {
+        if (state == null || state.consecutiveTrueCount() == 0) {
+            return state;
+        }
+        return new EvalStateSnapshot(
+                0,
+                state.consecutiveClearCount(),
+                null,
+                state.lastUnknownAt(),
+                state.lastEvalResult(),
+                state.lastObservedAt(),
+                state.lastCounterValue(),
+                state.lastNumericValue(),
+                state.flapTransitions(),
+                state.flapWindowStartedAt(),
+                state.flapping()
+        );
+    }
+
+    private static boolean hasFreshHealthyRecoveryLeaf(ThresholdExprV1 root, EvaluationContext ctx) {
+        Instant prevObs = ctx.evalState() == null ? null : ctx.evalState().lastObservedAt();
+        return collectFreshHealthyLeaf(root, ctx, false, prevObs);
+    }
+
+    private static boolean collectFreshHealthyLeaf(
+            ThresholdExprV1 expr,
+            EvaluationContext ctx,
+            boolean insideNot,
+            Instant prevObs
+    ) {
+        if (expr == null || expr.kind() == null) {
+            return false;
+        }
+        return switch (expr.kind()) {
+            case "STATIC", "RATE", "BASELINE" -> {
+                if (insideNot) {
+                    yield false;
+                }
+                MetricSample sample = ctx.samples() == null ? null : ctx.samples().get(expr.inputRef());
+                if (!isSampleQualified(sample, ctx)) {
+                    yield false;
+                }
+                EvaluationDecision leaf = evaluateNode(expr, ctx);
+                if (leaf.outcome() != TriState.FALSE) {
+                    yield false;
+                }
+                yield prevObs == null || sample.observedAt().isAfter(prevObs);
+            }
+            case "CONSECUTIVE", "DURATION", "DEPENDENCY", "GROUP", "BUSINESS_TIME" ->
+                    collectFreshHealthyLeaf(expr.child(), ctx, insideNot, prevObs);
+            case "COMPOSITE" -> {
+                boolean nextInsideNot = insideNot || "NOT".equals(expr.operator());
+                if (expr.children() == null) {
+                    yield false;
+                }
+                boolean found = false;
+                for (ThresholdExprV1 child : expr.children()) {
+                    if (collectFreshHealthyLeaf(child, ctx, nextInsideNot, prevObs)) {
+                        found = true;
+                        break;
+                    }
+                }
+                yield found;
+            }
+            default -> false;
+        };
+    }
+
     private static void collectEvidenceFromTree(
             ThresholdExprV1 expr,
             EvaluationContext ctx,
@@ -405,7 +487,13 @@ public final class ThresholdEvaluator {
                 EvaluationDecision leafDecision = evaluateNode(expr, ctx);
                 if (!insideNot && leafDecision.outcome() == TriState.TRUE) {
                     String sourceKey = canonicalSourceKey(sample, collector);
-                    String protocol = inferProtocol(sample);
+                    if (sourceKey == null) {
+                        return;
+                    }
+                    String protocol = inferReachabilityProtocol(sample);
+                    if (protocol == null) {
+                        protocol = "TYPED_SOURCE";
+                    }
                     String vantage = normalizedVantage(sample, collector);
                     String domain = sample.failureDomain() != null && !sample.failureDomain().isBlank()
                             ? sample.failureDomain()
@@ -511,7 +599,11 @@ public final class ThresholdEvaluator {
         if (sample.sourceId() != null && !sample.sourceId().isBlank()) {
             return sample.sourceId().trim().toUpperCase(Locale.ROOT) + "|" + vantage;
         }
-        return inferProtocol(sample) + "|" + vantage;
+        String protocol = inferReachabilityProtocol(sample);
+        if (protocol == null) {
+            return null;
+        }
+        return protocol + "|" + vantage;
     }
 
     private static String normalizedVantage(MetricSample sample, CollectorHealthAssessment collector) {
@@ -524,7 +616,7 @@ public final class ThresholdEvaluator {
         return "default-vantage";
     }
 
-    private static String inferProtocol(MetricSample sample) {
+    private static String inferReachabilityProtocol(MetricSample sample) {
         String metric = sample.metricId() == null ? "" : sample.metricId().trim().toLowerCase(Locale.ROOT);
         if (metric.startsWith("icmp.") || metric.contains("icmp")) {
             return "ICMP";
@@ -535,7 +627,10 @@ public final class ThresholdEvaluator {
         if (metric.startsWith("tcp.") || metric.contains("tcp")) {
             return "TCP";
         }
-        return metric.isEmpty() ? "UNKNOWN" : metric.toUpperCase(Locale.ROOT);
+        if (metric.startsWith("synthetic.") || metric.contains("synthetic")) {
+            return "SYNTHETIC";
+        }
+        return null;
     }
 
     private static boolean isDeviceDownClass(String evidenceClass) {

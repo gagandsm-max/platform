@@ -39,6 +39,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -212,7 +213,7 @@ public class AlertGenerationService {
                 throw new DomainException("ALERT_STORE_UNAVAILABLE", "Telemetry store unavailable for policy evaluation");
             }
             byPolicy.put(policy.policyId(), new PrefetchedPolicySnapshot(
-                    now, Set.copyOf(targetIds), toSamplesMap(batch.snapshotsByEntity())));
+                    now, Set.copyOf(targetIds), toSamplesMap(tenantId, batch.snapshotsByEntity())));
         }
         return new PrefetchedTenantTelemetry(Map.copyOf(byPolicy));
     }
@@ -392,8 +393,10 @@ public class AlertGenerationService {
 
         Map<UUID, Map<String, MetricSample>> samplesMap;
         boolean storeAvailable = true;
+        final Map<UUID, EntityTelemetrySnapshot> snapshotsByEntity;
         if (suppliedSamplesByEntity != null) {
             samplesMap = suppliedSamplesByEntity;
+            snapshotsByEntity = Map.of();
         } else {
             if (!allowLiveTelemetryFetch) {
                 throw new DomainException("ALERT_STORE_UNAVAILABLE", "Telemetry prefetch missing for fenced evaluation");
@@ -401,7 +404,8 @@ public class AlertGenerationService {
             TelemetryEvidenceBatch batch = telemetryPort.readLatestForEntities(
                     tenantId, targetIds, now.minus(TELEMETRY_LOOKBACK), now);
             storeAvailable = batch.storeAvailable();
-            samplesMap = toSamplesMap(batch.snapshotsByEntity());
+            snapshotsByEntity = batch.snapshotsByEntity();
+            samplesMap = toSamplesMap(tenantId, snapshotsByEntity);
         }
         if (!storeAvailable) {
             throw new DomainException("ALERT_STORE_UNAVAILABLE", "Telemetry store unavailable for policy evaluation");
@@ -440,6 +444,7 @@ public class AlertGenerationService {
             boolean maintSuppress = maintenance.suppressedEntities().contains(eid);
             boolean depSuppress = dependencySuppressedEntities.contains(eid);
 
+            ReferenceAssessment refAssessment = assessReferenceContext(eid, collector, snapshotsByEntity, samplesMap);
             long maxEvidenceAge = def.evaluationCadence() != null && def.evaluationCadence().maxStalenessSeconds() != null
                     ? Math.max(1L, def.evaluationCadence().maxStalenessSeconds())
                     : EvaluationContext.DEFAULT_MAX_EVIDENCE_AGE_SECONDS;
@@ -457,9 +462,9 @@ public class AlertGenerationService {
                     maintExpected,
                     maintSuppress,
                     maxEvidenceAge,
-                    true,
-                    "HIGH",
-                    false
+                    refAssessment.referenceTargetHealthy(),
+                    refAssessment.referenceConfidence(),
+                    refAssessment.sharedFailureDomainSuspect()
             );
 
             EvaluationDecision decision = ThresholdEvaluator.evaluatePolicy(
@@ -822,27 +827,145 @@ public class AlertGenerationService {
         throw new DomainException("VALIDATION_FAILED", "Unsupported alert policy scope kind: " + selector.scopeKind());
     }
 
-    private static Map<UUID, Map<String, MetricSample>> toSamplesMap(Map<UUID, EntityTelemetrySnapshot> snapshots) {
+    private record ReferenceAssessment(
+            boolean referenceTargetHealthy,
+            String referenceConfidence,
+            boolean sharedFailureDomainSuspect
+    ) {}
+
+    private static ReferenceAssessment assessReferenceContext(
+            UUID targetEntityId,
+            CollectorHealthAssessment collector,
+            Map<UUID, EntityTelemetrySnapshot> snapshotsByEntity,
+            Map<UUID, Map<String, MetricSample>> samplesMap
+    ) {
+        if (collector == null || collector.collectorId() == null) {
+            return new ReferenceAssessment(true, "UNKNOWN", false);
+        }
+        String sensorId = collector.collectorId();
+        int sameSensorPeers = 0;
+        int healthySameSensorPeers = 0;
+        int failedSameSensorPeers = 0;
+        if (snapshotsByEntity != null && !snapshotsByEntity.isEmpty()) {
+            for (Map.Entry<UUID, EntityTelemetrySnapshot> entry : snapshotsByEntity.entrySet()) {
+                if (targetEntityId.equals(entry.getKey())) {
+                    continue;
+                }
+                EntityTelemetrySnapshot peer = entry.getValue();
+                if (peer == null || !sensorId.equals(peer.latestSensorId())) {
+                    continue;
+                }
+                sameSensorPeers++;
+                Double snmp = peer.numericMetrics().get("snmp.reachability");
+                Double icmp = peer.numericMetrics().get("icmp.reachability");
+                boolean anyPositive = (snmp != null && snmp > 0.0 && peer.metricQualities().getOrDefault("snmp.reachability", peer.worstQuality()) == 1)
+                        || (icmp != null && icmp > 0.0 && peer.metricQualities().getOrDefault("icmp.reachability", peer.worstQuality()) == 1);
+                boolean anyZero = (snmp != null && snmp == 0.0) || (icmp != null && icmp == 0.0);
+                if (anyPositive) {
+                    healthySameSensorPeers++;
+                } else if (anyZero) {
+                    failedSameSensorPeers++;
+                }
+            }
+        } else if (samplesMap != null && !samplesMap.isEmpty()) {
+            for (Map.Entry<UUID, Map<String, MetricSample>> entry : samplesMap.entrySet()) {
+                if (targetEntityId.equals(entry.getKey())) {
+                    continue;
+                }
+                Map<String, MetricSample> peerSamples = entry.getValue();
+                if (peerSamples == null || peerSamples.isEmpty()) {
+                    continue;
+                }
+                boolean matchesSensor = peerSamples.values().stream()
+                        .anyMatch(s -> s != null && sensorId.equals(s.vantageId()));
+                if (!matchesSensor) {
+                    continue;
+                }
+                sameSensorPeers++;
+                boolean anyPositive = peerSamples.values().stream().anyMatch(s ->
+                        s != null && s.quality() == 1 && s.numericValue() != null && s.numericValue() > 0.0
+                                && (s.metricId().startsWith("snmp.") || s.metricId().startsWith("icmp.")));
+                boolean anyZero = peerSamples.values().stream().anyMatch(s ->
+                        s != null && s.numericValue() != null && s.numericValue() == 0.0
+                                && (s.metricId().startsWith("snmp.") || s.metricId().startsWith("icmp.")));
+                if (anyPositive) {
+                    healthySameSensorPeers++;
+                } else if (anyZero) {
+                    failedSameSensorPeers++;
+                }
+            }
+        }
+        if (sameSensorPeers == 0) {
+            return new ReferenceAssessment(true, "UNKNOWN", false);
+        }
+        if (healthySameSensorPeers == 0 && failedSameSensorPeers > 0) {
+            return new ReferenceAssessment(false, "LOW", true);
+        }
+        return new ReferenceAssessment(true, healthySameSensorPeers > 0 ? "HIGH" : "UNKNOWN", false);
+    }
+
+    private static Map<UUID, Map<String, MetricSample>> toSamplesMap(
+            UUID tenantId,
+            Map<UUID, EntityTelemetrySnapshot> snapshots
+    ) {
         Map<UUID, Map<String, MetricSample>> map = new HashMap<>();
         for (Map.Entry<UUID, EntityTelemetrySnapshot> entry : snapshots.entrySet()) {
             EntityTelemetrySnapshot snap = entry.getValue();
             Map<String, MetricSample> entitySamples = new HashMap<>();
             for (Map.Entry<String, Double> m : snap.numericMetrics().entrySet()) {
-                int q = snap.metricQualities().getOrDefault(m.getKey(), snap.worstQuality());
-                String counterVal = snap.counterMetrics().get(m.getKey());
-                entitySamples.put(m.getKey(), new MetricSample(
-                        m.getKey(), m.getValue(), counterVal, q, snap.latestTimestamp(), null));
+                String metricId = m.getKey();
+                int q = snap.metricQualities().getOrDefault(metricId, snap.worstQuality());
+                String counterVal = snap.counterMetrics().get(metricId);
+                String sourceId = inferMetricSourceId(metricId, snap);
+                String vantageId = inferMetricVantage(metricId, snap);
+                entitySamples.put(metricId, new MetricSample(
+                        metricId, m.getValue(), counterVal, q, snap.latestTimestamp(), null,
+                        sourceId, vantageId, null, tenantId, snap.entityId(), "ACTIVE"));
             }
             for (Map.Entry<String, String> c : snap.counterMetrics().entrySet()) {
-                if (!entitySamples.containsKey(c.getKey())) {
-                    int q = snap.metricQualities().getOrDefault(c.getKey(), snap.worstQuality());
-                    entitySamples.put(c.getKey(), new MetricSample(
-                            c.getKey(), null, c.getValue(), q, snap.latestTimestamp(), null));
+                String metricId = c.getKey();
+                if (!entitySamples.containsKey(metricId)) {
+                    int q = snap.metricQualities().getOrDefault(metricId, snap.worstQuality());
+                    String sourceId = inferMetricSourceId(metricId, snap);
+                    String vantageId = inferMetricVantage(metricId, snap);
+                    entitySamples.put(metricId, new MetricSample(
+                            metricId, null, c.getValue(), q, snap.latestTimestamp(), null,
+                            sourceId, vantageId, null, tenantId, snap.entityId(), "ACTIVE"));
                 }
             }
             map.put(entry.getKey(), entitySamples);
         }
         return map;
+    }
+
+    private static String inferMetricVantage(String metricId, EntityTelemetrySnapshot snap) {
+        int at = metricId == null ? -1 : metricId.indexOf('@');
+        if (at >= 0 && at + 1 < metricId.length()) {
+            return metricId.substring(at + 1);
+        }
+        return snap.latestSensorId();
+    }
+
+    private static String inferMetricSourceId(String metricId, EntityTelemetrySnapshot snap) {
+        String vantage = inferMetricVantage(metricId, snap);
+        String proto = null;
+        if (metricId != null) {
+            String lower = metricId.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("icmp.") || lower.contains("icmp")) {
+                proto = "ICMP";
+            } else if (lower.startsWith("snmp.") || lower.contains("snmp")) {
+                proto = "SNMP";
+            } else if (lower.startsWith("tcp.") || lower.contains("tcp")) {
+                proto = "TCP";
+            }
+        }
+        if (proto == null && snap.sourceProtocol() != null && !snap.sourceProtocol().isBlank()) {
+            proto = snap.sourceProtocol();
+        }
+        if (proto == null && vantage == null) {
+            return null;
+        }
+        return (proto != null ? proto : "SOURCE") + "@" + (vantage != null ? vantage : "unknown");
     }
 
     private static String canonicalAlertKey(UUID policyId, UUID entityId) {
