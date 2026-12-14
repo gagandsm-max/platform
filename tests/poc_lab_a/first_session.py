@@ -6,6 +6,7 @@ sys.pycache_prefix = "/dev/null/poc-lab-no-bytecode"
 import argparse
 import hashlib
 import json
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "poc_lab"))
@@ -19,6 +20,13 @@ from source_layout import SourceBinding, build_manifest, manifest_bytes
 LIVE_ENABLED = False
 
 
+def validate_cases(case_ids):
+    if case_ids:
+        from wave1_host import CASES
+        if not isinstance(case_ids,(tuple,list)) or len(set(case_ids))!=len(case_ids) or set(case_ids)-CASES:
+            raise Blocked("unknown or duplicate collector ID; no session entered")
+
+
 def assert_transport(session, private_root):
     code, actual = assert_in_container(session, "transport-ready", {}, transport_ca=Path(private_root) / "certs/ca.crt")
     if code:
@@ -26,7 +34,7 @@ def assert_transport(session, private_root):
     return actual
 
 
-def prepared_session(binding, run, config, private_root, approval_comment):
+def prepared_session(binding, run, config, private_root, approval_comment, case_ids=()):
     """Only a reviewed enabled successor may call this with real sources/runtime.
 
     Test fixtures may call it with a fake context manager. This function writes no
@@ -34,16 +42,22 @@ def prepared_session(binding, run, config, private_root, approval_comment):
     """
     if not LIVE_ENABLED:
         raise Blocked("live first-session composition is disabled")
+    validate_cases(case_ids)
     binding.verify()
     with admitted_session(project="poc-lab", run=run, config=config, private_root=private_root,
                           candidate=binding.manifest["candidate_commit"], approval_comment=approval_comment,
                           source_binding=binding) as session:
         binding.verify()
         ready = wait_for(session, "initial-ready", 300)
+        session.first_ready_monotonic = time.monotonic()
         binding.verify()
         transport = assert_transport(session, private_root)
+        observations = []
+        if case_ids:
+            from wave1_host import collect_wave
+            observations = collect_wave(session, private_root, case_ids)
         binding.verify()
-        result = {"readiness": ready, "transport": transport, "parent_case_outcome": "NOT_RUN",
+        result = {"readiness": ready, "transport": transport, "case_observations": observations, "parent_case_outcome": "NOT_RUN",
                   "scope": "session preconditions only; no parent receipt", "source_manifest_sha256": binding.expected_sha256}
     binding.verify()  # Context cleanup/residual verification finished before return.
     return result
@@ -63,12 +77,14 @@ def main(argv=None):
     parser.add_argument("--config", type=Path)
     parser.add_argument("--private-root", type=Path)
     parser.add_argument("--approval-comment", type=int)
+    parser.add_argument("--cases", nargs="*", default=())
     args = parser.parse_args(argv)
     # Refuse before source/config/credential reads, Git/gh/Docker or admission.
     if args.live and not LIVE_ENABLED:
         print("BLOCKED: live first-session launcher is disabled; independent review and Stage B GO do not flip this constant", file=sys.stderr)
         return 2
     try:
+        validate_cases(args.cases)
         if args.write_manifest:
             if args.live or not args.candidate or not args.harness_commit:
                 raise Blocked("manifest preparation needs explicit product and harness SHAs")
@@ -86,11 +102,11 @@ def main(argv=None):
             raise Blocked("executing launcher is not from the pinned harness clone")
         if not args.live:
             print(json.dumps({"mode": "PLAN_ONLY", "candidate_commit": value["candidate_commit"], "harness_commit": value["harness_commit"],
-                              "manifest_sha256": binding.expected_sha256, "live_enabled": False, "product_outcome": "NOT_RUN"}))
+                              "manifest_sha256": binding.expected_sha256, "selected_collectors": args.cases, "live_enabled": False, "product_outcome": "NOT_RUN"}))
             return 0
         if not all((args.run, args.config, args.private_root, args.approval_comment)):
             raise Blocked("full run/config/private-root/approval binding required")
-        print(json.dumps(prepared_session(binding, args.run, args.config, args.private_root, args.approval_comment)))
+        print(json.dumps(prepared_session(binding, args.run, args.config, args.private_root, args.approval_comment, args.cases)))
         return 0
     except (Blocked, Refused, OSError, ValueError, KeyError, TypeError):
         print("BLOCKED: first-session source/admission/callback failed; private details suppressed", file=sys.stderr)

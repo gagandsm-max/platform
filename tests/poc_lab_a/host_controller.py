@@ -15,7 +15,7 @@ from clients import Blocked, require_session
 from guard import OWNER, RUN, require_run
 
 IMAGE = "node@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5"
-MODES = {"ready", "initial-ready", "unhealthy", "default-passwords", "transport-ready"}
+MODES = {"ready", "initial-ready", "unhealthy", "default-passwords", "transport-ready", "wave1-config", "wave1-ports", "wave1-tls", "wave1-deploy"}
 REPO = Path(__file__).resolve().parents[2]
 SUPPORTED = {"POC-DEP-02", "POC-SEC-05"}
 
@@ -77,7 +77,9 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
     result = None
     try:
         command = argv(REPO, name, run)
-        if mode == "transport-ready":
+        if mode in {"wave1-config", "wave1-ports", "wave1-deploy"}:
+            command[-1] = "wave1_assertions.py"
+        if mode in {"transport-ready", "wave1-tls"}:
             # This path is only for the first-session composition with an exact
             # bound source and an already admitted, live canonical guard lease.
             if binding is None or transport_ca is None:
@@ -101,6 +103,14 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
             command[command.index("--network") + 1] = network
             command[command.index(IMAGE):command.index(IMAGE)] = ["--volume", str(ca) + ":/poc/ca.crt:ro"]
             command[-1] = "container_capture.py"
+            if mode == "wave1-tls":
+                for identity_name,target in (("sensor-net.crt","sensor.crt"),("sensor-net.key","sensor.key")):
+                    identity = session.private_root / "certs" / identity_name
+                    private_file(identity)
+                    if identity.resolve() != identity:
+                        raise Blocked("client identity escaped canonical private root")
+                    command[command.index(IMAGE):command.index(IMAGE)] = ["--volume", str(identity) + ":/poc/" + target + ":ro"]
+                command[-1] = "wave1_capture.py"
         elif transport_ca is not None:
             raise Blocked("CA mount is exclusive to the contained transport mode")
         result = subprocess.run(command, input=data, capture_output=True, timeout=timeout_seconds)
@@ -118,7 +128,10 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
             raise ValueError()
         # No arbitrary output, raw private values or child stderr reaches receipts.
         actual = parsed.get("actual", {})
-        allowed = {"ready", "ui_tls_ready", "unhealthy_observed", "unhealthy_predicate_exit", "default_password_marker_occurrences"}
+        allowed = {"ready", "ui_tls_ready", "unhealthy_observed", "unhealthy_predicate_exit", "default_password_marker_occurrences",
+                   "bootstrap_enabled", "bootstrap_present", "bootstrap_mechanism_observed", "environment_sources", "lab_env_examined",
+                   "loopback_bindings", "port80_listener_count", "ui_tls_positive", "core_tls_positive", "old_tls_peer_alerts", "plaintext_refused_endpoints",
+                   "elapsed_ms", "cache_warm_confirmed", "warm_300s_bound_met"}
         if not isinstance(actual, dict) or set(actual) - allowed or any(type(v) not in (bool, int) for v in actual.values()):
             raise ValueError()
         if result.returncode == 0:
@@ -133,6 +146,25 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
             if mode == "unhealthy" and (set(actual) != {"unhealthy_observed", "unhealthy_predicate_exit"}
                     or actual["unhealthy_observed"] is not True
                     or type(actual["unhealthy_predicate_exit"]) is not int or actual["unhealthy_predicate_exit"] == 0):
+                raise ValueError()
+            if mode == "wave1-config" and (set(actual) != {"default_password_marker_occurrences","bootstrap_enabled","bootstrap_present","bootstrap_mechanism_observed","environment_sources","lab_env_examined"}
+                    or type(actual["default_password_marker_occurrences"]) is not int or actual["default_password_marker_occurrences"] != 0
+                    or type(actual["environment_sources"]) is not int or actual["environment_sources"] != 4
+                    or actual["lab_env_examined"] is not True
+                    or any(type(actual[k]) is not bool for k in ("bootstrap_enabled","bootstrap_present","bootstrap_mechanism_observed"))):
+                raise ValueError()
+            if mode == "wave1-ports" and (set(actual) != {"loopback_bindings","port80_listener_count"}
+                    or type(actual["loopback_bindings"]) is not int or actual["loopback_bindings"]<2
+                    or type(actual["port80_listener_count"]) is not int or actual["port80_listener_count"]!=0):
+                raise ValueError()
+            if mode == "wave1-tls" and (set(actual)!={"ui_tls_positive","core_tls_positive","old_tls_peer_alerts","plaintext_refused_endpoints"}
+                    or actual["ui_tls_positive"] is not True or actual["core_tls_positive"] is not True
+                    or type(actual["old_tls_peer_alerts"]) is not int or actual["old_tls_peer_alerts"]!=4
+                    or type(actual["plaintext_refused_endpoints"]) is not int or actual["plaintext_refused_endpoints"]!=2):
+                raise ValueError()
+            if mode == "wave1-deploy" and (set(actual)!={"elapsed_ms","cache_warm_confirmed","warm_300s_bound_met"}
+                    or type(actual["elapsed_ms"]) is not int or actual["elapsed_ms"]<0
+                    or any(type(actual[k]) is not bool for k in ("cache_warm_confirmed","warm_300s_bound_met"))):
                 raise ValueError()
     except (ValueError, TypeError, AttributeError):
         raise Blocked("assertion protocol failed; private output suppressed") from None

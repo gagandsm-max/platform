@@ -17,6 +17,8 @@ import subprocess
 import ipaddress
 import re
 import os
+import time
+import datetime
 
 from guard import (CanonicalLock, OWNER, PROJECT, RUN, Refused, require_project,
                    require_run, validate_config, validate_inventory)
@@ -95,6 +97,25 @@ class Docker:
                     consumers.append({"id": c["id"], "labels": c["labels"]})
             resource["consumers"] = consumers
         return resources
+
+    def image_cache(self, config):
+        if not self.approved or self.lease is None or self.lease.fd is None:
+            raise Refused("image metadata collection requires the admitted lease")
+        seen, result = {}, {}
+        for name, definition in config["services"].items():
+            ref = definition.get("image")
+            if not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@+-]{1,255}", ref):
+                result[name] = {"confirmed": False}
+                continue
+            if ref not in seen:
+                read = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", ref],
+                                      capture_output=True, timeout=5)
+                identifier = read.stdout.decode().strip()
+                seen[ref] = ({"confirmed": True, "image_id": identifier}
+                             if read.returncode == 0 and re.fullmatch(r"sha256:[0-9a-f]{64}", identifier)
+                             else {"confirmed": False})
+            result[name] = dict(seen[ref])
+        return result
 
     def mutate(self, config, args):
         if not self.approved or self.lease is None or self.lease.fd is None:
@@ -278,6 +299,8 @@ class Session:
         print(json.dumps({"guarded_action": args}))
         if action == "up":
             self.startup_attempted = True
+            self.startup_started_monotonic = time.monotonic()
+            self.startup_started_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.backend.mutate(self.config, args)
 
 
@@ -353,6 +376,9 @@ def admitted_session(*, project, run, config, private_root, candidate, approval_
                     raise Refused("lab port conflict: " + str(port)) from exc
         before = foreign_digest(resources, args.run, config)
         try:
+            if source_binding is not None:
+                session.startup_image_cache = backend.image_cache(config)
+                session.startup_initial_owned_count = len(initial)
             session.act("up")
             yield session
         finally:
