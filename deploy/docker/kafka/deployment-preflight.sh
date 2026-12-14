@@ -6,11 +6,25 @@ fail() { printf 'KAFKA_DEPLOYMENT_%s: %s\n' "$1" "$2" >&2; exit 1; }
 ACTION=${1:-check}; shift || true
 DC=(docker compose "$@")
 case $ACTION in check|provision|up|restart|down) ;; *) fail ARGUMENT 'Use check/provision/up/restart/down followed by Compose global options';; esac
+# runtime_owner only accounts for resources labelled with the admitted project; supervised
+# direct helpers/volumes carry it from creation. Unsupervised invocations are unchanged.
+OWNER_LABELS=()
+if [[ -n ${PLATFORM_RUNTIME_CONTEXT+set} ]]; then
+    RUNTIME_PROJECT=$(python3 -c '
+import json, os, re, sys
+context = json.loads(os.environ["PLATFORM_RUNTIME_CONTEXT"])
+project = context.get("project") if isinstance(context, dict) else None
+if not isinstance(project, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project) or project != os.environ.get("COMPOSE_PROJECT_NAME"):
+    sys.exit(1)
+print(project)
+' 2>/dev/null) || fail RUNTIME_CONTEXT 'Inherited runtime context is invalid or does not match COMPOSE_PROJECT_NAME'
+    OWNER_LABELS=(--label "com.docker.compose.project=$RUNTIME_PROJECT")
+fi
 [[ $(docker compose version --short) == 5.5.0 ]] || fail COMPOSE_VERSION 'Validated Compose version is 5.5.0; do not upgrade/downgrade the host automatically'
 # Use the already governed Node tooling image, never install a host parser.
 # Rendering and this networkless parser do not create/use Kafka resources.
 CONFIG=$("${DC[@]}" config --format json) || fail CONFIG 'Cannot render requested configuration'
-FIELDS=$(printf '%s' "$CONFIG" | docker run --rm -i --network none --cpus 0.25 --memory 128m node:20-alpine node -e '
+FIELDS=$(printf '%s' "$CONFIG" | docker run --rm "${OWNER_LABELS[@]}" -i --network none --cpus 0.25 --memory 128m node:20-alpine node -e '
   const fs=require("fs"), c=JSON.parse(fs.readFileSync(0,"utf8")), k=c.services.kafka;
   function requireThat(ok,msg){if(!ok)throw Error(msg)}
   requireThat(k && JSON.stringify(k.entrypoint)===JSON.stringify(["/bin/bash","/platform-kafka/guarded-start.sh"]),"Select compose.kafka-guarded.yaml explicitly; legacy deployment requires verified cold migration");
@@ -33,6 +47,7 @@ FIELDS=$(printf '%s' "$CONFIG" | docker run --rm -i --network none --cpus 0.25 -
 mapfile -t VALUES <<< "$FIELDS"
 PROJECT=${VALUES[0]}; CONTAINER=${VALUES[1]}; VOLUME=${VALUES[2]}
 STORAGE=${VALUES[3]}; CLUSTER=${VALUES[4]}; NODE=${VALUES[5]}
+[[ -z ${RUNTIME_PROJECT:-} || $PROJECT == "$RUNTIME_PROJECT" ]] || fail RUNTIME_CONTEXT 'Rendered project differs from the inherited runtime project'
 ENV_ARGS=()
 for value in "${VALUES[@]:6}"; do ENV_ARGS+=(-e "$value"); done
 inspect_volume() {
@@ -79,7 +94,7 @@ check_storage() {
     # Read-only mount; the inspection mode neither consumes permission nor formats.
     docker run --rm --network none --cpus 1 --memory 512m --user 1000:1000 \
         --tmpfs /etc/kafka/secrets --tmpfs /mnt/shared/config \
-        --label "issue223.owner=$PROJECT" "${ENV_ARGS[@]}" \
+        --label "issue223.owner=$PROJECT" "${OWNER_LABELS[@]}" "${ENV_ARGS[@]}" \
         --mount "type=volume,src=$VOLUME,dst=/var/lib/kafka/data,readonly" \
         --mount "type=bind,src=$REPO/deploy/docker/kafka,dst=/platform-kafka,readonly" \
         --entrypoint /bin/bash apache/kafka:3.8.0 /platform-kafka/guarded-start.sh --inspect \
@@ -92,12 +107,12 @@ if [[ $ACTION == provision ]]; then
     if grep -Fxq "$VOLUME" <<< "$VOLUME_NAMES"; then fail COLLISION 'Fresh volume name already exists; never adopt or reformat it'; fi
     # No automatic retry/removal: interrupted creation is intentionally retained.
     docker volume create --label "issue223.owner=$PROJECT" --label "platform.kafka.project=$PROJECT" \
-        --label "platform.kafka.storage-id=$STORAGE" --label platform.kafka.resource=platform_kafka_data "$VOLUME" >/dev/null
+        --label "platform.kafka.storage-id=$STORAGE" --label platform.kafka.resource=platform_kafka_data "${OWNER_LABELS[@]}" "$VOLUME" >/dev/null
     inspect_volume
     check_containers
     docker run --rm --network none --cpus 0.25 --memory 128m --user 0 \
         --tmpfs /etc/kafka/secrets --tmpfs /mnt/shared/config \
-        --label "issue223.owner=$PROJECT" --mount "type=volume,src=$VOLUME,dst=/var/lib/kafka/data" \
+        --label "issue223.owner=$PROJECT" "${OWNER_LABELS[@]}" --mount "type=volume,src=$VOLUME,dst=/var/lib/kafka/data" \
         --entrypoint /bin/bash apache/kafka:3.8.0 -c \
         'test -z "$(find /var/lib/kafka/data -mindepth 1 -maxdepth 1 -print -quit)" && chown 1000:1000 /var/lib/kafka/data' \
         || fail NONEMPTY 'New volume is no longer empty; retain for review'
