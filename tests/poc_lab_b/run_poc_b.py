@@ -40,6 +40,7 @@ from poc_receipt import (  # noqa: E402
     utc_now_iso,
     write_provisional_case_result,
 )
+import host_controller_b  # noqa: E402
 
 MAVEN_PINNED_IMAGE = "maven:3.9.9-eclipse-temurin-21-alpine@sha256:5a8b906c4faa11d33f6c74758f67db8eac25441e14b0729f6d50ff78992be58a"
 VALID_SEMANTIC_STATES = {
@@ -561,12 +562,15 @@ def main() -> int:
         print(json.dumps({"finalized": closed}, indent=2))
         return 0
 
-    if _live_flags_present(args):
-        print(
-            "BLOCKED: live execution is disabled pending reviewed host-controller/container-assertion boundary "
-            "(Lead7696110961 / B449-01) and complete STAGE B GO admission",
-            file=sys.stderr,
-        )
+    if _live_flags_present(args) or host_controller_b.LIVE_WIRING_ENABLED:
+        if not host_controller_b.LIVE_WIRING_ENABLED:
+            print(
+                "BLOCKED: live execution is disabled pending reviewed host-controller/container-assertion boundary "
+                "(Lead7696110961 / B449-01 / Phase 1 wiring review) and complete STAGE B GO admission",
+                file=sys.stderr,
+            )
+            return 2
+        print("BLOCKED: Stage B admission required before invoking live wiring", file=sys.stderr)
         return 2
 
     selected = []

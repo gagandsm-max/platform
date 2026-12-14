@@ -72,6 +72,8 @@ function readPrivateCookieFile(cookieFilePath) {
 const args = parseArgs(process.argv);
 const testId = args['test-id'] || '';
 const uiUrl = (args['ui-url'] || '').replace(/\/+$/, '');
+const bridgeUiHost = args['bridge-ui-host'] || '';
+const bridgeIdpHost = args['bridge-idp-host'] || '';
 const outDir = args['out-dir'] || process.cwd();
 const tenantId = args['tenant-id'] || '';
 const cookieFile = args['cookie-file'] || '';
@@ -99,8 +101,22 @@ if (!testId) {
   process.exit(2);
 }
 if (args['self-check'] === 'true') {
-  console.log(JSON.stringify({ status: 'OK', routes: ROUTE_BY_TEST, supported: Object.keys(ROUTE_BY_TEST) }));
+  console.log(JSON.stringify({
+    status: 'OK',
+    liveBrowserEnabled: LIVE_BROWSER_ENABLED,
+    bridgeFlags: ['--bridge-ui-host', '--bridge-idp-host'],
+    routes: ROUTE_BY_TEST,
+    supported: Object.keys(ROUTE_BY_TEST),
+  }));
   process.exit(0);
+}
+if (bridgeUiHost && bridgeUiHost !== 'ui') {
+  console.error('BLOCKED: --bridge-ui-host must be fixed "ui" service on poc-lab bridge');
+  process.exit(3);
+}
+if (bridgeIdpHost && bridgeIdpHost !== 'keycloak-proxy') {
+  console.error('BLOCKED: --bridge-idp-host must be fixed "keycloak-proxy" service on poc-lab bridge');
+  process.exit(3);
 }
 if (args['cookie']) {
   console.error('BLOCKED: --cookie CLI argv forbidden; use private --cookie-file');
@@ -151,19 +167,23 @@ function findChrome() {
 const chromeBin = findChrome();
 const cdpPort = 9500 + Math.floor(Math.random() * 400);
 const userDir = `/tmp/poc-ui-cdp-${process.pid}`;
+const chromeFlags = [
+  '--headless=new',
+  '--disable-gpu',
+  '--no-sandbox',
+  '--no-first-run',
+  '--no-default-browser-check',
+  `--remote-debugging-port=${cdpPort}`,
+  `--user-data-dir=${userDir}`,
+  '--window-size=1440,1000',
+];
+if (bridgeUiHost === 'ui') {
+  chromeFlags.push('--host-resolver-rules=MAP localhost ui,MAP 127.0.0.1 ui');
+}
+chromeFlags.push('about:blank');
 const chrome = spawn(
   chromeBin,
-  [
-    '--headless=new',
-    '--disable-gpu',
-    '--no-sandbox',
-    '--no-first-run',
-    '--no-default-browser-check',
-    `--remote-debugging-port=${cdpPort}`,
-    `--user-data-dir=${userDir}`,
-    '--window-size=1440,1000',
-    'about:blank',
-  ],
+  chromeFlags,
   { stdio: 'ignore' },
 );
 
