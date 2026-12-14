@@ -37,3 +37,4 @@ V036__qualified_workload_models.sql|Immutable qualified workload models and meas
 V037__licence_lifecycle_receipts.sql|Customer licence lifecycle audit and reconciliation receipts
 V038__bulk_onboarding_requests.sql|Durable internal per-item onboarding coordination
 V039__async_onboarding_operations.sql|Governed durable asynchronous bulk decision execution and cancellation
+V040__alert_policy_recovery_observed_at.sql|Dedicated persisted recovery observation watermark on alert_policy_eval_state

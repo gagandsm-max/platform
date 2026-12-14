@@ -228,6 +228,7 @@ public class AlertPolicyRepository {
                    SET consecutive_true_count = 0, consecutive_clear_count = 0,
                        condition_started_at = NULL, last_unknown_at = :activatedAt,
                        last_eval_result = 'UNKNOWN', last_observed_at = NULL,
+                       recovery_last_observed_at = NULL,
                        last_counter_value = NULL, last_numeric_value = NULL,
                        flap_transitions = 0, flap_window_started_at = NULL, flapping = FALSE,
                        updated_at = :activatedAt
@@ -303,7 +304,8 @@ public class AlertPolicyRepository {
                         (Double) rs.getObject("last_numeric_value"),
                         rs.getInt("flap_transitions"),
                         JdbcTime.instant(rs.getTimestamp("flap_window_started_at")),
-                        rs.getBoolean("flapping")
+                        rs.getBoolean("flapping"),
+                        JdbcTime.instant(rs.getTimestamp("recovery_last_observed_at"))
                 )).stream().findFirst().orElseGet(EvalStateSnapshot::initial);
     }
 
@@ -313,12 +315,12 @@ public class AlertPolicyRepository {
                     tenant_id, policy_id, entity_id, consecutive_true_count, consecutive_clear_count,
                     condition_started_at, last_unknown_at, last_eval_result, last_observed_at,
                     last_counter_value, last_numeric_value, flap_transitions, flap_window_started_at,
-                    flapping, updated_at
+                    flapping, recovery_last_observed_at, updated_at
                 ) VALUES (
                     :tenantId, :policyId, :entityId, :trueCount, :clearCount,
                     :startedAt, :lastUnknownAt, :lastEvalResult, :lastObservedAt,
                     :lastCounterValue, :lastNumericValue, :flapTransitions, :flapWindowStartedAt,
-                    :flapping, :updatedAt
+                    :flapping, :recoveryLastObservedAt, :updatedAt
                 )
                 ON CONFLICT (tenant_id, policy_id, entity_id) DO UPDATE SET
                     consecutive_true_count = EXCLUDED.consecutive_true_count,
@@ -332,6 +334,7 @@ public class AlertPolicyRepository {
                     flap_transitions = EXCLUDED.flap_transitions,
                     flap_window_started_at = EXCLUDED.flap_window_started_at,
                     flapping = EXCLUDED.flapping,
+                    recovery_last_observed_at = EXCLUDED.recovery_last_observed_at,
                     updated_at = EXCLUDED.updated_at
                 """,
                 new MapSqlParameterSource()
@@ -349,6 +352,7 @@ public class AlertPolicyRepository {
                         .addValue("flapTransitions", s.flapTransitions())
                         .addValue("flapWindowStartedAt", JdbcTime.ts(s.flapWindowStartedAt()))
                         .addValue("flapping", s.flapping())
+                        .addValue("recoveryLastObservedAt", JdbcTime.ts(s.recoveryLastObservedAt()))
                         .addValue("updatedAt", JdbcTime.ts(updatedAt)));
     }
 
@@ -468,7 +472,8 @@ public class AlertPolicyRepository {
                             (Double) rs.getObject("last_numeric_value"),
                             rs.getInt("flap_transitions"),
                             JdbcTime.instant(rs.getTimestamp("flap_window_started_at")),
-                            rs.getBoolean("flapping")
+                            rs.getBoolean("flapping"),
+                            JdbcTime.instant(rs.getTimestamp("recovery_last_observed_at"))
                     );
                     byEntity.computeIfAbsent(entityId, k -> new ArrayList<>()).add(snap);
                     evaluatedPoliciesByEntity.computeIfAbsent(entityId, k -> new HashSet<>()).add(policyId);

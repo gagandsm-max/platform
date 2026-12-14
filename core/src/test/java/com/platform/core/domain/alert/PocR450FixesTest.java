@@ -516,8 +516,10 @@ class PocR450FixesTest {
         )), null, null, "eval");
         assertEquals(0, staggered.alertsResolved());
         assertEquals(1, stateRef.get().consecutiveClearCount());
-        assertEquals(t1, stateRef.get().lastObservedAt(),
-                "Unconsumed partial cycle must not advance watermark past stale corroborator");
+        assertEquals(t1, stateRef.get().recoveryLastObservedAt(),
+                "Unconsumed partial cycle must not advance recovery-owned watermark past stale corroborator");
+        assertEquals(t3Snmp, stateRef.get().lastObservedAt(),
+                "Root firing watermark remains coherent while recovery-owned watermark stays at t1");
 
         // Completing cycle 2 with fresh icmp @ T0+90 while keeping snmp @ T0+75 -> clears & resolves
         Instant t4Icmp = T0.plusSeconds(90);
@@ -575,5 +577,225 @@ class PocR450FixesTest {
         assertFalse(dec.recoveryQualified(),
                 "Unsupported DURATION recovery must never borrow fire conditionStartedAt to immediately qualify recovery");
         assertEquals(0, dec.nextState().consecutiveClearCount());
+    }
+
+    @Test
+    void r450_02aR3_separateFireAndRecoveryClocksDoNotDoubleCountOnReplay() throws Exception {
+        ThresholdExprV1 rootSnmp = ThresholdExprV1.staticExpr(
+                "snmp-down", "snmp.reachability",
+                ComparisonV1.simple("EQ", 0.0, "state"),
+                ComparisonV1.simple("EQ", 1.0, "state"));
+        ThresholdExprV1 recIcmp = ThresholdExprV1.consecutive(
+                "icmp-clear-2",
+                ThresholdExprV1.staticExpr("icmp-up", "icmp.reachability",
+                        ComparisonV1.simple("EQ", 1.0, "state"), null),
+                2, "SKIP");
+        AlertPolicyDefinitionV1 def = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("TENANT", null, "snmp.reachability", null, false),
+                "DEVICE_DOWN",
+                rootSnmp,
+                recIcmp,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
+                new EvaluationCadenceV1("FIXED_INTERVAL", 30, 90),
+                "contract-v1",
+                Map.of());
+        AlertPolicyValidator.validateOrThrow(TENANT, def);
+
+        UUID policyId = UUID.randomUUID();
+        TenantService tenants = mock(TenantService.class);
+        EntityService entities = mock(EntityService.class);
+        AlertPolicyRepository policyRepo = mock(AlertPolicyRepository.class);
+        AlertCurrentRepository alertRepo = mock(AlertCurrentRepository.class);
+        AlertLifecycleEventRepository eventRepo = mock(AlertLifecycleEventRepository.class);
+        EvidenceRefRepository evidenceRepo = mock(EvidenceRefRepository.class);
+        TelemetryHealthEvidencePort telemetryPort = mock(TelemetryHealthEvidencePort.class);
+        CollectorHealthPort collectorPort = mock(CollectorHealthPort.class);
+        MembershipRepository memberships = mock(MembershipRepository.class);
+        doNothing().when(tenants).requireExists(TENANT);
+
+        AlertPolicy active = new AlertPolicy(
+                policyId, TENANT, "snmp-fire-icmp-rec", "DEVICE_DOWN",
+                Map.of("scopeKind", "TENANT"), "ACTIVE", 1, 1L, T0, T0, "lab-op");
+        AlertPolicyVersion version = new AlertPolicyVersion(
+                policyId, TENANT, 1, def, "contract-v1",
+                new byte[]{1, 2, 3}, "ACTIVE", "bt-1", "sh-1", T0, "lab-op", T0);
+        Entity entity = new Entity(ENTITY, TENANT, "network_device", "sw-sep-clock", null, null,
+                LifecycleState.ACTIVE, null, null, null, null, null, T0, T0, "sys", T0, T0);
+        String key = "policy:" + policyId + "|entity:" + ENTITY;
+        AtomicReference<AlertCurrent> openRef = new AtomicReference<>(new AlertCurrent(
+                UUID.randomUUID(), TENANT, key, ENTITY, policyId, 1,
+                "DEGRADED", "CRITICAL", "HIGH", "ACKNOWLEDGED", null, "lab-op", T0, List.of(),
+                2, T0.minusSeconds(60), T0, "evidence:2", null, 1L, T0.minusSeconds(60), T0));
+        AtomicReference<EvalStateSnapshot> stateRef = new AtomicReference<>(new EvalStateSnapshot(
+                2, 0, T0.minusSeconds(30), null, TriState.TRUE, T0, null, 0.0, 1, T0.minusSeconds(30), false));
+
+        when(policyRepo.findPolicy(TENANT, policyId)).thenReturn(Optional.of(active));
+        when(policyRepo.findVersion(TENANT, policyId, 1)).thenReturn(Optional.of(version));
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(entity), 1, 500, 1, false));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any()))
+                .thenAnswer(inv -> Map.of(ENTITY, healthy(inv.getArgument(2))));
+        when(policyRepo.loadEvalState(TENANT, policyId, ENTITY)).thenAnswer(inv -> stateRef.get());
+        doAnswer(inv -> {
+            stateRef.set(inv.getArgument(3));
+            return null;
+        }).when(policyRepo).saveEvalState(eq(TENANT), eq(policyId), eq(ENTITY), any(), any());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, key))
+                .thenAnswer(inv -> Optional.ofNullable(openRef.get())
+                        .filter(a -> !"RESOLVED".equals(a.lifecycleState())));
+        when(alertRepo.updateAlertWithExpectedVersion(any(), anyLong())).thenAnswer(inv -> {
+            openRef.set(inv.getArgument(0));
+            return 1;
+        });
+        when(eventRepo.nextSeqForAlert(eq(TENANT), any())).thenReturn(2L);
+
+        AlertGenerationService gen = new AlertGenerationService(
+                tenants, entities, policyRepo, alertRepo, eventRepo, evidenceRepo,
+                telemetryPort, collectorPort, memberships, Clock.fixed(T0, ZoneOffset.UTC));
+
+        // Cycle 1: snmp @ T0+30, icmp @ T0+31 (normal 1s skew across independent inputs), evaluated at T0+31
+        Instant snmpT1 = T0.plusSeconds(30);
+        Instant icmpT1 = T0.plusSeconds(31);
+        var cycle1 = gen.evaluatePolicy(TENANT, policyId, icmpT1, Map.of(ENTITY, Map.of(
+                "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, snmpT1, "state"),
+                "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, icmpT1, "state")
+        )), null, null, "eval");
+        assertEquals(0, cycle1.alertsResolved());
+        assertEquals(1, stateRef.get().consecutiveClearCount());
+
+        // Cycle 2 at T0+61 replays identical snmp @ T0+30 and icmp @ T0+31 -> MUST NOT count a second time!
+        Instant evalT2 = T0.plusSeconds(61);
+        var replay = gen.evaluatePolicy(TENANT, policyId, evalT2, Map.of(ENTITY, Map.of(
+                "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, snmpT1, "state"),
+                "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, icmpT1, "state")
+        )), null, null, "eval");
+        assertEquals(0, replay.alertsResolved(),
+                "Replayed ICMP@T0+31 must not count twice even when fire input is SNMP@T0+30");
+        assertEquals("ACKNOWLEDGED", openRef.get().lifecycleState());
+        assertEquals(1, stateRef.get().consecutiveClearCount());
+
+        // Cycle 3 at T0+91 with genuine fresh icmp @ T0+91 -> clears & resolves
+        Instant snmpT3 = T0.plusSeconds(90);
+        Instant icmpT3 = T0.plusSeconds(91);
+        var cycle2 = gen.evaluatePolicy(TENANT, policyId, icmpT3, Map.of(ENTITY, Map.of(
+                "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, snmpT3, "state"),
+                "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, icmpT3, "state")
+        )), null, null, "eval");
+        assertEquals(1, cycle2.alertsResolved());
+        assertEquals("RESOLVED", openRef.get().lifecycleState());
+    }
+
+    @Test
+    void r450_02bR3_validatorAndRuntimeShareExactSupportedRecoveryPredicate() {
+        ThresholdExprV1 root = ThresholdExprV1.staticExpr(
+                "snmp-down", "snmp.reachability",
+                ComparisonV1.simple("EQ", 0.0, "state"),
+                ComparisonV1.simple("EQ", 1.0, "state"));
+        ThresholdExprV1 nestedConsecutiveInComposite = ThresholdExprV1.composite(
+                "rec-nested-and",
+                "AND",
+                List.of(
+                        ThresholdExprV1.consecutive(
+                                "rec-inner-consec",
+                                ThresholdExprV1.staticExpr("a", "snmp.reachability",
+                                        ComparisonV1.simple("EQ", 1.0, "state"), null),
+                                2, "SKIP"),
+                        ThresholdExprV1.staticExpr("b", "icmp.reachability",
+                                ComparisonV1.simple("EQ", 1.0, "state"), null)));
+        assertFalse(ThresholdEvaluator.isSupportedRecoveryCondition(nestedConsecutiveInComposite),
+                "Runtime predicate rejects CONSECUTIVE nested inside COMPOSITE");
+
+        AlertPolicyDefinitionV1 def = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("TENANT", null, "snmp.reachability", null, false),
+                "DEVICE_DOWN",
+                root,
+                nestedConsecutiveInComposite,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
+                new EvaluationCadenceV1("FIXED_INTERVAL", 30, 90),
+                "contract-v1",
+                Map.of());
+        DomainException rejected = assertThrows(DomainException.class,
+                () -> AlertPolicyValidator.validateOrThrow(TENANT, def),
+                "Validator must reject AND(CONSECUTIVE(...), ...) identically to ThresholdEvaluator");
+        assertEquals("VALIDATION_FAILED", rejected.getCode());
+    }
+
+    @Test
+    void r450_02cR3_withheldRecoveryPreservesRateCounterValueAndObservedTimestamp() {
+        ThresholdExprV1 rateRoot = ThresholdExprV1.rate(
+                "octets-rate", "ifInOctets",
+                ComparisonV1.simple("GT", 100.0, "B/s"), 10);
+        ThresholdExprV1 icmpRec = ThresholdExprV1.consecutive(
+                "icmp-clear-2",
+                ThresholdExprV1.staticExpr("icmp-up", "icmp.reachability",
+                        ComparisonV1.simple("EQ", 1.0, "state"), null),
+                2, "SKIP");
+        AlertPolicyDefinitionV1 def = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("TENANT", null, "ifInOctets", null, false),
+                "INTERFACE_SATURATION",
+                rateRoot,
+                icmpRec,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
+                new EvaluationCadenceV1("FIXED_INTERVAL", 30, 90),
+                "contract-v1",
+                Map.of());
+        AlertPolicyValidator.validateOrThrow(TENANT, def);
+
+        // Baseline T0-60 -> spike T0-30 (open DOWN) -> calm T0 + first fresh icmp@T0 (clearCount=1)
+        Instant tMinus60 = T0.minusSeconds(60);
+        Instant tMinus30 = T0.minusSeconds(30);
+        EvalStateSnapshot s0 = EvalStateSnapshot.initial();
+        s0 = ThresholdEvaluator.evaluatePolicy(rateRoot, icmpRec, def.severityMapping(), def.evidenceClass(),
+                new EvaluationContext(TENANT, ENTITY, tMinus60,
+                        Map.of("ifInOctets", new MetricSample("ifInOctets", null, "0", 1, tMinus60, "B")),
+                        healthy(tMinus60), null, s0)).nextState();
+        EvaluationDecision spike = ThresholdEvaluator.evaluatePolicy(rateRoot, icmpRec, def.severityMapping(), def.evidenceClass(),
+                new EvaluationContext(TENANT, ENTITY, tMinus30,
+                        Map.of("ifInOctets", new MetricSample("ifInOctets", null, "10000", 1, tMinus30, "B")),
+                        healthy(tMinus30), null, s0));
+        assertEquals(TriState.TRUE, spike.outcome());
+        AlertCurrent openAlert = new AlertCurrent(
+                UUID.randomUUID(), TENANT, "k", ENTITY, UUID.randomUUID(), 1,
+                "DEGRADED", "CRITICAL", "HIGH", "OPEN", null, null, null, List.of(),
+                1, tMinus30, tMinus30, "ev:1", null, 1L, tMinus30, tMinus30);
+
+        EvaluationDecision good1 = ThresholdEvaluator.evaluatePolicy(rateRoot, icmpRec, def.severityMapping(), def.evidenceClass(),
+                new EvaluationContext(TENANT, ENTITY, T0,
+                        Map.of(
+                                "ifInOctets", new MetricSample("ifInOctets", null, "10000", 1, T0, "B"),
+                                "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, T0, "state")),
+                        healthy(T0), openAlert, spike.nextState()));
+        assertFalse(good1.recoveryQualified());
+        assertEquals(1, good1.nextState().consecutiveClearCount());
+        assertEquals("10000", good1.nextState().lastCounterValue());
+        assertEquals(T0, good1.nextState().lastObservedAt());
+
+        // Replay stale icmp@T0 alongside NEW ifInOctets=10030 @ T0+30 (1 B/s <= 100)
+        Instant t1 = T0.plusSeconds(30);
+        EvaluationDecision withheld = ThresholdEvaluator.evaluatePolicy(rateRoot, icmpRec, def.severityMapping(), def.evidenceClass(),
+                new EvaluationContext(TENANT, ENTITY, t1,
+                        Map.of(
+                                "ifInOctets", new MetricSample("ifInOctets", null, "10030", 1, t1, "B"),
+                                "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, T0, "state")),
+                        healthy(t1), openAlert, good1.nextState()));
+        assertFalse(withheld.recoveryQualified(), "Replayed ICMP@T0 must not advance recovery");
+        assertEquals(1, withheld.nextState().consecutiveClearCount());
+        assertEquals("10030", withheld.nextState().lastCounterValue(),
+                "New counter sample must be retained coherently");
+        assertEquals(t1, withheld.nextState().lastObservedAt(),
+                "Withheld recovery must NOT overwrite RATE lastObservedAt=T0+30 with T0");
+
+        // Subsequent RATE cycle @ T0+60 with +3000B must compute 3000/30s = 100.0 B/s (not 3000/60s = 50.0)
+        Instant t2 = T0.plusSeconds(60);
+        EvaluationDecision nextRate = ThresholdEvaluator.evaluatePolicy(rateRoot, icmpRec, def.severityMapping(), def.evidenceClass(),
+                new EvaluationContext(TENANT, ENTITY, t2,
+                        Map.of(
+                                "ifInOctets", new MetricSample("ifInOctets", null, "13030", 1, t2, "B"),
+                                "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, t2, "state")),
+                        healthy(t2), openAlert, withheld.nextState()));
+        assertEquals(100.0, nextRate.measuredValue(), 1e-6);
+        assertTrue(nextRate.recoveryQualified());
     }
 }
