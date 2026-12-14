@@ -306,6 +306,10 @@ public class AlertPolicyService {
     }
 
     private byte[] hashDefinition(AlertPolicyDefinitionV1 definition) {
+        return hashDefinition(mapper, definition);
+    }
+
+    static byte[] hashDefinition(ObjectMapper mapper, AlertPolicyDefinitionV1 definition) {
         try {
             byte[] json = mapper.writeValueAsString(definition).getBytes(StandardCharsets.UTF_8);
             return MessageDigest.getInstance("SHA-256").digest(json);

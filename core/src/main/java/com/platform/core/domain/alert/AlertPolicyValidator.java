@@ -69,6 +69,11 @@ public final class AlertPolicyValidator {
         }
         if (def.recoveryCondition() != null) {
             validateExpr(def.recoveryCondition(), "recovery_condition", 0, nodeCount, exprIds, errors);
+            ThresholdEvaluator.RecoveryConditionError recError =
+                    ThresholdEvaluator.findUnsupportedRecoveryConditionError(def.recoveryCondition(), "recovery_condition");
+            if (recError != null) {
+                errors.putIfAbsent(recError.path(), recError.message());
+            }
         }
 
         if (!errors.isEmpty()) {

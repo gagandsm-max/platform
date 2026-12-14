@@ -63,4 +63,10 @@ public record EvaluationContext(
                 maintenanceExpectedState, maintenanceSuppressAlerting,
                 DEFAULT_MAX_EVIDENCE_AGE_SECONDS, true, "HIGH", false);
     }
+
+    public EvaluationContext withEvalState(EvalStateSnapshot nextEvalState) {
+        return new EvaluationContext(tenantId, entityId, evaluatedAt, samples, collectorHealth,
+                priorAlertState, nextEvalState, baselineHistories, dependencyConditionActive,
+                dependencyEvidenceQualified, maintenanceExpectedState, maintenanceSuppressAlerting);
+    }
 }

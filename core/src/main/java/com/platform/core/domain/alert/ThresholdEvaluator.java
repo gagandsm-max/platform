@@ -45,6 +45,16 @@ public final class ThresholdEvaluator {
             String evidenceClass,
             EvaluationContext ctx
     ) {
+        return evaluatePolicy(root, null, severityMapping, evidenceClass, ctx);
+    }
+
+    public static EvaluationDecision evaluatePolicy(
+            ThresholdExprV1 root,
+            ThresholdExprV1 recoveryCondition,
+            SeverityMappingV1 severityMapping,
+            String evidenceClass,
+            EvaluationContext ctx
+    ) {
         // 1. Maintenance expected state overrides noisy alerting without dropping truth.
         if (ctx.maintenanceExpectedState()) {
             return new EvaluationDecision(
@@ -69,6 +79,13 @@ public final class ThresholdEvaluator {
             EvalStateSnapshot blockedState = isDeviceDownClass(evidenceClass)
                     ? resetBothStreaks(ctx.evalState())
                     : ctx.evalState();
+            if (recoveryCondition != null
+                    && (!isSupportedRecoveryCondition(recoveryCondition)
+                    || ("CONSECUTIVE".equals(recoveryCondition.kind())
+                    && "RESET".equals(recoveryCondition.unknownBehavior())))
+                    && blockedState.consecutiveClearCount() > 0) {
+                blockedState = blockedState.withConsecutiveClearCount(0);
+            }
             return new EvaluationDecision(
                     TriState.UNKNOWN,
                     "MONITORING_DEGRADED",
@@ -97,6 +114,65 @@ public final class ThresholdEvaluator {
             flags.add("SUPPRESSED_MAINTENANCE");
         }
 
+        // 4b. Evaluate explicit recovery_condition (e.g. P-05 consecutive good cycles) without borrowing fire state.
+        boolean recoveryQualified = raw.outcome() == TriState.FALSE;
+        if (recoveryCondition != null) {
+            if (!isSupportedRecoveryCondition(recoveryCondition)) {
+                recoveryQualified = false;
+                updated = updated.withConsecutiveClearCount(0);
+            } else if (raw.outcome() == TriState.TRUE) {
+                recoveryQualified = false;
+                updated = updated.withConsecutiveClearCount(0);
+            } else {
+                ThresholdExprV1 coreExpr = "CONSECUTIVE".equals(recoveryCondition.kind())
+                        ? recoveryCondition.child()
+                        : recoveryCondition;
+                Instant recoveryWatermark = ctx.evalState().recoveryLastObservedAt();
+                EvalStateSnapshot recoveryState = new EvalStateSnapshot(
+                        ctx.evalState().consecutiveClearCount(),
+                        0,
+                        null,
+                        null,
+                        TriState.UNKNOWN,
+                        recoveryWatermark,
+                        null,
+                        null,
+                        0,
+                        null,
+                        false,
+                        recoveryWatermark
+                );
+                EvaluationContext recoveryCtx = ctx.withEvalState(recoveryState);
+                EvaluationDecision recCore = evaluateNode(coreExpr, recoveryCtx);
+                if (recCore.outcome() == TriState.TRUE) {
+                    Instant consumedAt = freshProofTimestamp(coreExpr, TriState.TRUE, recoveryCtx, recoveryWatermark);
+                    if (consumedAt != null) {
+                        int nextClearCount = ctx.evalState().consecutiveClearCount() + 1;
+                        int required = "CONSECUTIVE".equals(recoveryCondition.kind())
+                                ? recoveryCondition.requiredTrueCount()
+                                : 1;
+                        recoveryQualified = nextClearCount >= required;
+                        updated = updated
+                                .withConsecutiveClearCount(nextClearCount)
+                                .withRecoveryLastObserved(consumedAt);
+                    } else {
+                        recoveryQualified = false;
+                        updated = updated.withConsecutiveClearCount(ctx.evalState().consecutiveClearCount());
+                    }
+                } else if (recCore.outcome() == TriState.FALSE) {
+                    recoveryQualified = false;
+                    updated = updated.withConsecutiveClearCount(0);
+                } else {
+                    recoveryQualified = false;
+                    int nextClearCount = "CONSECUTIVE".equals(recoveryCondition.kind())
+                            && "SKIP".equals(recoveryCondition.unknownBehavior())
+                            ? ctx.evalState().consecutiveClearCount()
+                            : 0;
+                    updated = updated.withConsecutiveClearCount(nextClearCount);
+                }
+            }
+        }
+
         // 5. Translate outcome + evidence class into canonical SemanticState + Confidence (distinct from Severity!).
         String semanticState;
         String confidence;
@@ -115,12 +191,12 @@ public final class ThresholdEvaluator {
             }
             return new EvaluationDecision(
                     raw.outcome(), semanticState, severityMapping.onTrue(), confidence,
-                    raw.measuredValue(), raw.reason(), updated, List.copyOf(flags), raw.outcome() == TriState.FALSE);
+                    raw.measuredValue(), raw.reason(), updated, List.copyOf(flags), recoveryQualified);
         }
 
         boolean isDeviceDownPolicy = isDeviceDownClass(evidenceClass);
         if (isDeviceDownPolicy) {
-            return qualifyDeviceDown(root, severityMapping, ctx, collector, raw, updated, flags);
+            return qualifyDeviceDown(root, recoveryCondition, recoveryQualified, severityMapping, ctx, collector, raw, updated, flags);
         }
 
         if (raw.outcome() == TriState.TRUE) {
@@ -143,12 +219,14 @@ public final class ThresholdEvaluator {
                 raw.reason(),
                 updated,
                 List.copyOf(flags),
-                raw.outcome() == TriState.FALSE
+                recoveryQualified
         );
     }
 
     private static EvaluationDecision qualifyDeviceDown(
             ThresholdExprV1 root,
+            ThresholdExprV1 recoveryCondition,
+            boolean recoveryConditionQualified,
             SeverityMappingV1 severityMapping,
             EvaluationContext ctx,
             CollectorHealthAssessment collector,
@@ -160,6 +238,45 @@ public final class ThresholdEvaluator {
             boolean priorOpenUnresolved = ctx.priorAlertState() != null
                     && !"RESOLVED".equalsIgnoreCase(ctx.priorAlertState().lifecycleState())
                     && !"CLOSED".equalsIgnoreCase(ctx.priorAlertState().lifecycleState());
+            if (recoveryCondition != null) {
+                int required = "CONSECUTIVE".equals(recoveryCondition.kind())
+                        ? recoveryCondition.requiredTrueCount()
+                        : 1;
+                if (priorOpenUnresolved && !recoveryConditionQualified) {
+                    String preservedSemantic = ctx.priorAlertState().semanticState() != null
+                            ? ctx.priorAlertState().semanticState()
+                            : "DOWN";
+                    Map<String, Object> detail = Map.of(
+                            "recoveryConsecutiveGoodCycles", updated.consecutiveClearCount(),
+                            "requiredRecoveryCycles", required,
+                            "priorSemanticState", preservedSemantic
+                    );
+                    return new EvaluationDecision(
+                            TriState.FALSE,
+                            preservedSemantic,
+                            severityMapping.onTrue(),
+                            "HIGH",
+                            raw.measuredValue(),
+                            "Recovery accumulating (" + updated.consecutiveClearCount() + "/"
+                                    + required + " consecutive fresh good observations)",
+                            updated,
+                            List.copyOf(flags),
+                            false,
+                            detail
+                    );
+                }
+                return new EvaluationDecision(
+                        TriState.FALSE,
+                        "UP",
+                        severityMapping.onTrue(),
+                        "HIGH",
+                        raw.measuredValue(),
+                        raw.reason(),
+                        updated,
+                        List.copyOf(flags),
+                        true
+                );
+            }
             EvalStateSnapshot recoveryState = updated;
             if (priorOpenUnresolved && !hasFreshHealthyRecoveryLeaf(root, ctx)) {
                 int unchangedClearCount = ctx.evalState().consecutiveClearCount();
@@ -167,7 +284,8 @@ public final class ThresholdEvaluator {
                         0, unchangedClearCount,
                         null, updated.lastUnknownAt(), updated.lastEvalResult(), updated.lastObservedAt(),
                         updated.lastCounterValue(), updated.lastNumericValue(),
-                        updated.flapTransitions(), updated.flapWindowStartedAt(), updated.flapping());
+                        updated.flapTransitions(), updated.flapWindowStartedAt(), updated.flapping(),
+                        updated.recoveryLastObservedAt());
             }
             if (priorOpenUnresolved && recoveryState.consecutiveClearCount() < MIN_DOWN_RECOVERY_CYCLES) {
                 String preservedSemantic = ctx.priorAlertState().semanticState() != null
@@ -395,7 +513,8 @@ public final class ThresholdEvaluator {
                     prev.conditionStartedAt() != null ? prev.conditionStartedAt() : newObs,
                     null, next.lastEvalResult(), next.lastObservedAt(),
                     next.lastCounterValue(), next.lastNumericValue(),
-                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping());
+                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping(),
+                    next.recoveryLastObservedAt());
         }
         if (raw.outcome() == TriState.FALSE) {
             int clearCount = isNewWindow ? prev.consecutiveClearCount() + 1 : Math.max(1, prev.consecutiveClearCount());
@@ -403,7 +522,8 @@ public final class ThresholdEvaluator {
                     0, clearCount,
                     null, null, next.lastEvalResult(), next.lastObservedAt(),
                     next.lastCounterValue(), next.lastNumericValue(),
-                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping());
+                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping(),
+                    next.recoveryLastObservedAt());
         }
         return next;
     }
@@ -427,7 +547,8 @@ public final class ThresholdEvaluator {
                 state.lastNumericValue(),
                 state.flapTransitions(),
                 state.flapWindowStartedAt(),
-                state.flapping()
+                state.flapping(),
+                state.recoveryLastObservedAt()
         );
     }
 
@@ -746,7 +867,7 @@ public final class ThresholdEvaluator {
         return new EvalStateSnapshot(state.consecutiveTrueCount(), state.consecutiveClearCount(),
                 state.conditionStartedAt(), state.lastUnknownAt(), state.lastEvalResult(), observedAt,
                 state.lastCounterValue(), value, state.flapTransitions(), state.flapWindowStartedAt(),
-                state.flapping());
+                state.flapping(), state.recoveryLastObservedAt());
     }
 
     private static EvaluationDecision evalDuration(ThresholdExprV1 expr, EvaluationContext ctx) {
@@ -763,7 +884,8 @@ public final class ThresholdEvaluator {
             EvalStateSnapshot next = new EvalStateSnapshot(
                     state.consecutiveTrueCount() + 1, 0, startedAt, null, TriState.TRUE,
                     observedAt, state.lastCounterValue(), childDecision.measuredValue(),
-                    state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
+                    state.flapTransitions(), state.flapWindowStartedAt(), state.flapping(),
+                    state.recoveryLastObservedAt());
             if (elapsed >= requiredSeconds) {
                 return new EvaluationDecision(TriState.TRUE, childDecision.semanticState(), null, "HIGH",
                         childDecision.measuredValue(),
@@ -784,7 +906,8 @@ public final class ThresholdEvaluator {
                     EvalStateSnapshot next = new EvalStateSnapshot(
                             state.consecutiveTrueCount(), 0, state.conditionStartedAt(), unknownSince,
                             TriState.UNKNOWN, state.lastObservedAt(), state.lastCounterValue(), state.lastNumericValue(),
-                            state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
+                            state.flapTransitions(), state.flapWindowStartedAt(), state.flapping(),
+                            state.recoveryLastObservedAt());
                     return new EvaluationDecision(TriState.UNKNOWN, childDecision.semanticState(), null, "LOW",
                             null, "Duration PAUSED during bounded UNKNOWN grace", next, List.of(), false);
                 }
@@ -792,14 +915,16 @@ public final class ThresholdEvaluator {
             EvalStateSnapshot reset = new EvalStateSnapshot(
                     0, 0, null, now, TriState.UNKNOWN, state.lastObservedAt(),
                     state.lastCounterValue(), state.lastNumericValue(),
-                    state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
+                    state.flapTransitions(), state.flapWindowStartedAt(), state.flapping(),
+                    state.recoveryLastObservedAt());
             return new EvaluationDecision(TriState.UNKNOWN, childDecision.semanticState(), null, "LOW",
                     null, "Duration reset on UNKNOWN/expired grace", reset, List.of(), false);
         }
         EvalStateSnapshot cleared = new EvalStateSnapshot(
                 0, state.consecutiveClearCount() + 1, null, null, TriState.FALSE, observedAt,
                 state.lastCounterValue(), childDecision.measuredValue(),
-                state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
+                state.flapTransitions(), state.flapWindowStartedAt(), state.flapping(),
+                state.recoveryLastObservedAt());
         return new EvaluationDecision(TriState.FALSE, "UP", null, "HIGH",
                 childDecision.measuredValue(), "Duration reset by healthy sample", cleared, List.of(), true);
     }
@@ -821,7 +946,8 @@ public final class ThresholdEvaluator {
             EvalStateSnapshot next = new EvalStateSnapshot(
                     count, 0, state.conditionStartedAt() != null ? state.conditionStartedAt() : now, null,
                     TriState.TRUE, observedAt, state.lastCounterValue(), child.measuredValue(),
-                    state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
+                    state.flapTransitions(), state.flapWindowStartedAt(), state.flapping(),
+                    state.recoveryLastObservedAt());
             if (count >= required) {
                 return new EvaluationDecision(TriState.TRUE, child.semanticState(), null, "HIGH",
                         child.measuredValue(), "Consecutive streak " + count + "/" + required + " met",
@@ -836,7 +962,8 @@ public final class ThresholdEvaluator {
             EvalStateSnapshot next = new EvalStateSnapshot(
                     preservedCount, 0, "SKIP".equals(expr.unknownBehavior()) ? state.conditionStartedAt() : null,
                     now, TriState.UNKNOWN, state.lastObservedAt(), state.lastCounterValue(), state.lastNumericValue(),
-                    state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
+                    state.flapTransitions(), state.flapWindowStartedAt(), state.flapping(),
+                    state.recoveryLastObservedAt());
             return new EvaluationDecision(TriState.UNKNOWN, child.semanticState(), null, "LOW",
                     null, "Consecutive UNKNOWN (" + expr.unknownBehavior() + ")", next, List.of(), false);
         }
@@ -846,7 +973,8 @@ public final class ThresholdEvaluator {
         EvalStateSnapshot cleared = new EvalStateSnapshot(
                 0, clearCount, null, null, TriState.FALSE, observedAt,
                 state.lastCounterValue(), child.measuredValue(),
-                state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
+                state.flapTransitions(), state.flapWindowStartedAt(), state.flapping(),
+                state.recoveryLastObservedAt());
         return new EvaluationDecision(TriState.FALSE, "UP", null, "HIGH",
                 child.measuredValue(), "Consecutive streak reset by healthy sample", cleared, List.of(), true);
     }
@@ -1134,7 +1262,8 @@ public final class ThresholdEvaluator {
                     prev.lastNumericValue(),
                     prev.flapTransitions(),
                     prev.flapWindowStartedAt(),
-                    prev.flapping()
+                    prev.flapping(),
+                    prev.recoveryLastObservedAt()
             );
         }
         Instant windowStart = prev.flapWindowStartedAt() == null
@@ -1156,7 +1285,8 @@ public final class ThresholdEvaluator {
                 prev.lastNumericValue(),
                 transitions,
                 windowStart,
-                flapping
+                flapping,
+                prev.recoveryLastObservedAt()
         );
     }
 
@@ -1201,5 +1331,116 @@ public final class ThresholdEvaluator {
             map.put("quality", quality);
             return map;
         }
+    }
+
+    /** Shared error descriptor for validator/runtime recovery-condition alignment. */
+    public record RecoveryConditionError(String path, String message) {
+    }
+
+    /**
+     * Single source-of-truth predicate shared by {@link AlertPolicyValidator} and runtime
+     * {@link #evaluatePolicy}: admits stateless expressions ({@code STATIC} / {@code COMPOSITE})
+     * or a single top-level {@code CONSECUTIVE} wrapping a stateless expression.
+     */
+    public static boolean isSupportedRecoveryCondition(ThresholdExprV1 expr) {
+        return findUnsupportedRecoveryConditionError(expr, "recovery_condition") == null;
+    }
+
+    public static RecoveryConditionError findUnsupportedRecoveryConditionError(ThresholdExprV1 expr, String path) {
+        if (expr == null || expr.kind() == null) {
+            return new RecoveryConditionError(path + ".kind", "recovery_condition kind is required");
+        }
+        if ("CONSECUTIVE".equals(expr.kind())) {
+            return findUnsupportedStatelessRecoveryError(expr.child(), path + ".child");
+        }
+        return findUnsupportedStatelessRecoveryError(expr, path);
+    }
+
+    private static RecoveryConditionError findUnsupportedStatelessRecoveryError(ThresholdExprV1 expr, String path) {
+        if (expr == null || expr.kind() == null) {
+            return new RecoveryConditionError(path + ".kind", "recovery_condition child kind is required");
+        }
+        return switch (expr.kind()) {
+            case "STATIC" -> null;
+            case "COMPOSITE" -> {
+                if (expr.children() == null || expr.children().isEmpty()) {
+                    yield new RecoveryConditionError(path + ".children",
+                            "COMPOSITE recovery_condition requires non-empty children");
+                }
+                if ("NOT".equals(expr.operator())) {
+                    if (expr.children().size() != 1) {
+                        yield new RecoveryConditionError(path + ".children",
+                                "NOT recovery_condition requires exactly 1 child");
+                    }
+                    yield findUnsupportedStatelessRecoveryError(expr.children().get(0), path + ".children[0]");
+                }
+                if (!"AND".equals(expr.operator()) && !"OR".equals(expr.operator())) {
+                    yield new RecoveryConditionError(path + ".operator",
+                            "Unsupported COMPOSITE operator in recovery_condition: " + expr.operator());
+                }
+                for (int i = 0; i < expr.children().size(); i++) {
+                    RecoveryConditionError err = findUnsupportedStatelessRecoveryError(
+                            expr.children().get(i), path + ".children[" + i + "]");
+                    if (err != null) {
+                        yield err;
+                    }
+                }
+                yield null;
+            }
+            case "CONSECUTIVE" -> new RecoveryConditionError(path + ".kind",
+                    "CONSECUTIVE is only supported at top level in V1 recovery_condition");
+            default -> new RecoveryConditionError(path + ".kind",
+                    "Unsupported V1 recovery_condition kind " + expr.kind()
+                            + " (dedicated recovery temporal state is out of V1 scope)");
+        };
+    }
+
+    private static Instant freshProofTimestamp(
+            ThresholdExprV1 expr,
+            TriState expectedOutcome,
+            EvaluationContext ctx,
+            Instant watermark
+    ) {
+        if (expr == null || expr.kind() == null) {
+            return null;
+        }
+        return switch (expr.kind()) {
+            case "STATIC" -> {
+                EvaluationDecision leaf = evalStatic(expr, ctx);
+                if (leaf.outcome() != expectedOutcome) {
+                    yield null;
+                }
+                MetricSample sample = ctx.samples() == null ? null : ctx.samples().get(expr.inputRef());
+                yield (sample != null
+                        && sample.observedAt() != null
+                        && (watermark == null || sample.observedAt().isAfter(watermark)))
+                        ? sample.observedAt()
+                        : null;
+            }
+            case "COMPOSITE" -> {
+                if (expr.children() == null || expr.children().isEmpty()) {
+                    yield null;
+                }
+                String op = expr.operator();
+                if ("NOT".equals(op)) {
+                    TriState flipped = expectedOutcome == TriState.TRUE ? TriState.FALSE : TriState.TRUE;
+                    yield freshProofTimestamp(expr.children().get(0), flipped, ctx, watermark);
+                }
+                boolean requireAll = ("AND".equals(op) && expectedOutcome == TriState.TRUE)
+                        || ("OR".equals(op) && expectedOutcome == TriState.FALSE);
+                Instant latest = null;
+                for (ThresholdExprV1 child : expr.children()) {
+                    Instant childTs = freshProofTimestamp(child, expectedOutcome, ctx, watermark);
+                    if (requireAll && childTs == null) {
+                        yield null;
+                    }
+                    if (childTs != null && (latest == null || childTs.isAfter(latest))) {
+                        latest = childTs;
+                    }
+                }
+                yield latest;
+            }
+            default -> null;
+        };
     }
 }

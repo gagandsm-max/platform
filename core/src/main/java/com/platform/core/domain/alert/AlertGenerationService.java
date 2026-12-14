@@ -469,7 +469,7 @@ public class AlertGenerationService {
             );
 
             EvaluationDecision decision = ThresholdEvaluator.evaluatePolicy(
-                    def.rootCondition(), def.severityMapping(), def.evidenceClass(), ctx);
+                    def.rootCondition(), def.recoveryCondition(), def.severityMapping(), def.evidenceClass(), ctx);
             if (mutedEntities.contains(eid) && !decision.overlayFlags().contains("MUTED")) {
                 List<String> withMuted = new ArrayList<>(decision.overlayFlags());
                 withMuted.add("MUTED");
