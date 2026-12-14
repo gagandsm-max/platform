@@ -139,6 +139,9 @@ def main():
     parser.add_argument('--private-root',type=Path)
     parser.add_argument('--approval-comment',type=int)
     args=parser.parse_args()
+    if args.live:
+        print('BLOCKED: Lead7696110961 requires host guard / container assertions separation; this prepared live entry remains disabled pending that integration',file=sys.stderr)
+        return 2
     try:
         cases=contract(args.workbook)
         if args.test_id!='all':

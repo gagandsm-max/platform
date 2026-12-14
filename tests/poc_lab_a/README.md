@@ -1,5 +1,10 @@
 # Builder A case automation — Stage A preparation, NOT_CERTIFIED
 
+Lead ruling7696110961 separates the host standard-library controller from
+container-only assertions. `--live` is therefore explicitly disabled in this
+draft until that split is integrated and independently reviewed. A Stage B GO
+alone does not enable the currently prepared same-process live adapters.
+
 Run in a pinned disposable toolchain; do not run project Python on the host.
 `run_a.py` verifies the exact Founder-admitted workbook bytes and selects all37
 assigned IDs or one `--test-id`. `--plan` emits NOT_RUN definitions, no result.
