@@ -484,6 +484,9 @@ public class AlertGenerationService {
         final boolean streakPredatesActivation = stabilityCount > 1 && version.activatedAt() != null
                 && policies.latestEvalUpdatedAtForPolicy(tenantId, policyId)
                         .map(t -> t.isBefore(version.activatedAt())).orElse(false);
+        // POC WP-F1-12 (LEAD-AUTHORED, NOT_CERTIFIED): an interval no evaluation observed cannot be continuous
+        // qualified TRUE time for a DURATION (see ThresholdEvaluator.bridgeObservationGap).
+        final long maxObservationGapSeconds = observationGapSeconds(def.evaluationCadence());
 
         for (Entity entity : targets) {
             UUID eid = entity.entityId();
@@ -504,7 +507,8 @@ public class AlertGenerationService {
                     samplesMap.getOrDefault(eid, Map.of()),
                     collector,
                     existingOpen.orElse(null),
-                    evalState,
+                    ThresholdEvaluator.bridgeObservationGap(
+                            def.rootCondition(), evalState, now, maxObservationGapSeconds),
                     Map.of(),
                     depSuppress,
                     false,
@@ -1082,6 +1086,19 @@ public class AlertGenerationService {
     }
 
     private static final int DEFAULT_MAX_STALENESS_SECONDS = 300;
+
+    /**
+     * The longest gap between two consecutive consumed observations that still counts as one continuous evidence
+     * stream: the policy's staleness bound (default 300 s, the bound applyFreshness uses) plus its evaluation
+     * interval (0 when absent, e.g. ON_EVIDENCE). A longer gap means evidence lapsed.
+     */
+    private static long observationGapSeconds(EvaluationCadenceV1 cadence) {
+        long maxStale = cadence == null || cadence.maxStalenessSeconds() == null || cadence.maxStalenessSeconds() <= 0
+                ? DEFAULT_MAX_STALENESS_SECONDS : cadence.maxStalenessSeconds();
+        long interval = cadence == null || cadence.intervalSeconds() == null || cadence.intervalSeconds() < 0
+                ? 0L : cadence.intervalSeconds();
+        return maxStale + interval;
+    }
 
     private static Map<UUID, Map<String, MetricSample>> toSamplesMap(Map<UUID, EntityTelemetrySnapshot> snapshots) {
         Map<UUID, Map<String, MetricSample>> map = new HashMap<>();

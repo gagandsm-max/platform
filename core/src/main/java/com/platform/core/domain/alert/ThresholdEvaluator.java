@@ -65,7 +65,7 @@ public final class ThresholdEvaluator {
                     "LOW",
                     null,
                     "Collector health is " + collector.status() + " (" + collector.reason() + "); blocking target assertion",
-                    ctx.evalState(),
+                    interruptDurationClock(root, ctx.evalState(), ctx.evaluatedAt()),
                     List.of("COLLECTOR_" + collector.status()),
                     false
             );
@@ -226,10 +226,16 @@ public final class ThresholdEvaluator {
             // observe the grace expiring (a hold can end on the first resumed sample).
             if (state.conditionStartedAt() != null && state.lastUnknownAt() != null
                     && state.lastEvalResult() == TriState.UNKNOWN) {
-                long heldSeconds = Math.max(0L, Duration.between(state.lastUnknownAt(), now).getSeconds());
+                // POC WP-F1-11 (Codex S-02, source-confirmed; LEAD-AUTHORED, NOT_CERTIFIED): the UNKNOWN interval and
+                // the grace are compared at full Instant precision. Truncating the interval to whole seconds credited
+                // up to one second of UNKNOWN time to the clock (early fire) and let a 60.9 s interval pass a 60 s grace.
+                Duration held = Duration.between(state.lastUnknownAt(), now);
+                if (held.isNegative()) {
+                    held = Duration.ZERO;
+                }
                 long graceSeconds = expr.unknownGraceSeconds() == null ? 0L : expr.unknownGraceSeconds();
-                if ("PAUSE".equals(expr.unknownBehavior()) && heldSeconds <= graceSeconds) {
-                    startedAt = startedAt.plusSeconds(heldSeconds);
+                if ("PAUSE".equals(expr.unknownBehavior()) && held.compareTo(Duration.ofSeconds(graceSeconds)) <= 0) {
+                    startedAt = startedAt.plus(held);
                     if (startedAt.isAfter(now)) {
                         startedAt = now; // a stale or odd marker can never put the start in the future
                     }
@@ -238,12 +244,13 @@ public final class ThresholdEvaluator {
                     priorTrueCount = 0;
                 }
             }
-            long elapsed = Duration.between(startedAt, now).getSeconds();
+            Duration elapsedExact = Duration.between(startedAt, now);
+            long elapsed = elapsedExact.getSeconds();
             EvalStateSnapshot next = new EvalStateSnapshot(
                     priorTrueCount + 1, 0, startedAt, null, TriState.TRUE,
                     observedAt, state.lastCounterValue(), childDecision.measuredValue(),
                     state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
-            if (elapsed >= requiredSeconds) {
+            if (elapsedExact.compareTo(Duration.ofSeconds(requiredSeconds)) >= 0) {
                 return new EvaluationDecision(TriState.TRUE, childDecision.semanticState(), null, "HIGH",
                         childDecision.measuredValue(),
                         "Duration breached for " + elapsed + "s >= " + requiredSeconds + "s",
@@ -257,9 +264,9 @@ public final class ThresholdEvaluator {
         if (childDecision.outcome() == TriState.UNKNOWN) {
             if ("PAUSE".equals(expr.unknownBehavior()) && state.conditionStartedAt() != null) {
                 Instant unknownSince = state.lastUnknownAt() != null ? state.lastUnknownAt() : now;
-                long unknownElapsed = Duration.between(unknownSince, now).getSeconds();
+                Duration unknownElapsed = Duration.between(unknownSince, now);
                 long grace = expr.unknownGraceSeconds() == null ? 0L : expr.unknownGraceSeconds();
-                if (unknownElapsed <= grace) {
+                if (unknownElapsed.compareTo(Duration.ofSeconds(grace)) <= 0) {
                     EvalStateSnapshot next = new EvalStateSnapshot(
                             state.consecutiveTrueCount(), 0, state.conditionStartedAt(), unknownSince,
                             TriState.UNKNOWN, state.lastObservedAt(), state.lastCounterValue(), state.lastNumericValue(),
@@ -612,22 +619,93 @@ public final class ThresholdEvaluator {
         }
     }
 
-    /** True when {@code node} or any descendant (via child or children) has the given kind. */
-    private static boolean containsKind(ThresholdExprV1 node, String kind) {
+    /** The first node of the given kind in {@code node}'s subtree (via child or children), or null. */
+    private static ThresholdExprV1 findKind(ThresholdExprV1 node, String kind) {
         if (node == null) {
-            return false;
+            return null;
         }
         if (kind.equals(node.kind())) {
-            return true;
+            return node;
         }
         if (node.children() != null) {
             for (ThresholdExprV1 c : node.children()) {
-                if (containsKind(c, kind)) {
-                    return true;
+                ThresholdExprV1 found = findKind(c, kind);
+                if (found != null) {
+                    return found;
                 }
             }
         }
-        return containsKind(node.child(), kind);
+        return findKind(node.child(), kind);
+    }
+
+    /** True when {@code node} or any descendant (via child or children) has the given kind. */
+    private static boolean containsKind(ThresholdExprV1 node, String kind) {
+        return findKind(node, kind) != null;
+    }
+
+    /**
+     * POC WP-F1-10 (Codex S-01, source-confirmed 14 Dec 2026; LEAD-AUTHORED, NOT_CERTIFIED; Platform_22 s5 and s6.1.3):
+     * a collector OFFLINE or DEGRADED evaluation is UNKNOWN (MONITORING_DEGRADED) and returns before any temporal node
+     * runs, so it used to hand back the incoming state unchanged. A DURATION clock running at that moment recorded no
+     * UNKNOWN onset, and the first healthy evaluation after the outage measured now - conditionStartedAt, counting the
+     * whole outage as continuous qualified TRUE time (an early fire, with no replay, old observation or BUSINESS_TIME
+     * node involved). UNKNOWN time must not advance the clock. This records the interruption exactly as an UNKNOWN child
+     * would: PAUSE keeps the clock and notes the onset (an onset already recorded is kept), so the F1-08 resume branch
+     * applies the configured grace; RESET clears the clock now. State without a running clock, or a tree without a
+     * DURATION node, is returned unchanged, so every existing shape is unaffected.
+     */
+    private static EvalStateSnapshot interruptDurationClock(ThresholdExprV1 root, EvalStateSnapshot state, Instant now) {
+        if (state == null || state.conditionStartedAt() == null) {
+            return state;
+        }
+        ThresholdExprV1 duration = findKind(root, "DURATION");
+        if (duration == null) {
+            return state;
+        }
+        if ("PAUSE".equals(duration.unknownBehavior())) {
+            Instant since = state.lastEvalResult() == TriState.UNKNOWN && state.lastUnknownAt() != null
+                    ? state.lastUnknownAt() : now;
+            return new EvalStateSnapshot(state.consecutiveTrueCount(), state.consecutiveClearCount(),
+                    state.conditionStartedAt(), since, TriState.UNKNOWN, state.lastObservedAt(),
+                    state.lastCounterValue(), state.lastNumericValue(), state.flapTransitions(),
+                    state.flapWindowStartedAt(), state.flapping());
+        }
+        return new EvalStateSnapshot(0, state.consecutiveClearCount(), null, now, TriState.UNKNOWN,
+                state.lastObservedAt(), state.lastCounterValue(), state.lastNumericValue(),
+                state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
+    }
+
+    /**
+     * POC WP-F1-12 (ChatGPT handoff (6), Duet P42 item 3 and Codex S-01 caveat, 14 Dec 2026; LEAD-AUTHORED,
+     * NOT_CERTIFIED; Platform_22 s6.1.3): a DURATION is continuous qualified TRUE time, but an evaluator that did not run
+     * (Core or scheduler interruption, a closed BUSINESS_TIME window nobody evaluated) leaves no evidence for the
+     * interval, and the first evaluation afterwards measured now - conditionStartedAt, crediting the unobserved interval
+     * in full. Evidence older than the policy's staleness bound is not operational evidence, so when the last consumed
+     * observation is older than {@code maxGapSeconds} (the caller passes max_staleness_seconds plus the evaluation
+     * interval) while a DURATION clock is running, the interval since that observation is recorded as an UNKNOWN onset
+     * at that observation. The existing F1-08 branches then apply the configured behavior: PAUSE within the grace shifts
+     * the start forward by the interval, otherwise (RESET, or beyond the grace) the clock restarts. An UNKNOWN onset that
+     * is already recorded, no running clock, no DURATION node or an observation inside the bound returns the state
+     * unchanged. Only the evaluation context is bridged; the persisted state is replaced by the evaluation's own result.
+     */
+    public static EvalStateSnapshot bridgeObservationGap(ThresholdExprV1 root, EvalStateSnapshot state, Instant now,
+                                                         long maxGapSeconds) {
+        if (state == null || now == null || state.conditionStartedAt() == null || state.lastObservedAt() == null) {
+            return state;
+        }
+        if (state.lastEvalResult() == TriState.UNKNOWN && state.lastUnknownAt() != null) {
+            return state;
+        }
+        if (!containsKind(root, "DURATION")) {
+            return state;
+        }
+        if (Duration.between(state.lastObservedAt(), now).compareTo(Duration.ofSeconds(maxGapSeconds)) <= 0) {
+            return state;
+        }
+        return new EvalStateSnapshot(state.consecutiveTrueCount(), state.consecutiveClearCount(),
+                state.conditionStartedAt(), state.lastObservedAt(), TriState.UNKNOWN, state.lastObservedAt(),
+                state.lastCounterValue(), state.lastNumericValue(), state.flapTransitions(),
+                state.flapWindowStartedAt(), state.flapping());
     }
 
     private static TriState kleeneAnd(List<EvaluationDecision> children) {
