@@ -12,7 +12,12 @@ privilege or protected host mounts; this does not admit the integrated lab. No S
 
 ## Stage A commands
 
-Run from this directory with the host's existing Python 3.10+ standard library:
+Run Stage A assertions/preparation inside a pinned disposable toolchain container.
+Do not mount the Docker socket, canonical lock directory or protected checkout.
+Commands below name the tools inside that container (Compose configuration rendering
+requires the CLI/plugin binaries only, without daemon access). At Stage B GO only,
+the controller/guard uses the host OS Python standard library as ruled by the Lead;
+product assertions must remain in toolchain containers.
 
 ```sh
 python3 receipt.py --evidence-root /absolute/private/evidence
@@ -51,6 +56,16 @@ distinct Sensor identities with existing OpenSSL and the official JDK keytool.
 Store passwords come from the private file, never command-line values. Existing
 PKI is never overwritten or rotated. Canonical CA/private keys remain host-owned
 mode 0600 and are not mounted into services.
+
+The generator also creates an independent 32-byte AES credential-store key, mode
+0600, for this private run. Its only service projection is Core's read-only
+`/certs/credential-store.key`, configured by `PLATFORM_CREDENTIALS_KEY_FILE`.
+The guarded reader helper gives that copy Core's existing UID/GID and mode 0600.
+`pki.py --check-only` checks length, private modes, regular/non-linked files and
+byte equality of the canonical key and Core copy without printing either. Existing
+keys are never overwritten. Preserve this key for the lifetime of the lab's
+encrypted credential data; replacing it makes previously stored credentials
+unreadable. This is not a licensing or TLS signing key and grants no admission.
 
 Generated configuration contains credentials. Never commit it, attach it to a PR,
 put it in evidence, or print it. Review a redacted projection instead. Credentials

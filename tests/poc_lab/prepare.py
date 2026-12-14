@@ -116,6 +116,10 @@ def add_simulators(config, run, root, repo, subnet):
 
 def add_pki_projection(config, run, root, repo):
     prefix = PROJECT + "-" + run + "-"
+    config["services"]["core"].setdefault("environment", {})["PLATFORM_CREDENTIALS_KEY_FILE"] = "/certs/credential-store.key"
+    config["services"]["core"]["volumes"].append({
+        "type": "bind", "source": str(root / "certs/readers/core/credential-store.key"),
+        "target": "/certs/credential-store.key", "read_only": True})
     config["services"]["pki-permissions"] = {
         "image": "python@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1", "container_name": prefix + "pki-permissions",
         "labels": {OWNER: PROJECT, RUN: run}, "profiles": ["dev"], "user": "0:0", "read_only": True,

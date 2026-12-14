@@ -1,14 +1,34 @@
 #!/usr/bin/env python3
-"""Generate this run's private synthetic PKI using host OpenSSL/JDK tools only."""
+"""Generate private lab PKI/key material using containerized OpenSSL/JDK tools."""
 import argparse
 import json
 import os
 from pathlib import Path
 import shutil
+import secrets
 import subprocess
 
 from guard import require_run
 from prepare import private_write
+
+
+def generate_credential_key(certs):
+    """Ordinary Core AES key, independent of TLS and commercial signing keys."""
+    fd = os.open(certs / "credential-store.key", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(secrets.token_bytes(32))
+
+
+def check_credential_key(certs):
+    canonical = certs / "credential-store.key"
+    projected = certs / "readers/core/credential-store.key"
+    for path in (canonical, projected):
+        if (path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1
+                or path.stat().st_mode & 0o077 or not path.stat().st_mode & 0o400
+                or path.stat().st_size != 32):
+            raise ValueError("invalid private credential-store key")
+    if not secrets.compare_digest(canonical.read_bytes(), projected.read_bytes()):
+        raise ValueError("credential-store projection mismatch")
 
 
 def check(root, run, keytool):
@@ -21,6 +41,7 @@ def check(root, run, keytool):
     env.update(OPENSSL_CONF="/dev/null", POC_STORE=values["PLATFORM_DEV_KEYSTORE_PASS"],
                POC_TRUST=values["PLATFORM_DEV_TRUSTSTORE_PASS"])
     certs = root / "certs"
+    check_credential_key(certs)
     def call(*args):
         result = subprocess.run(args, cwd=certs, env=env, capture_output=True)
         if result.returncode:
@@ -65,6 +86,7 @@ def generate(root, run, keytool):
             raise RuntimeError("PKI command failed: " + args[0] + "; private files preserved")
     old_umask = os.umask(0o077)
     try:
+        generate_credential_key(certs)
         call("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "30",
              "-subj", "/CN=POC-" + run + "-CA", "-keyout", "ca.key", "-out", "ca.crt",
              "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
@@ -105,7 +127,7 @@ def generate(root, run, keytool):
                       "-Djavax.net.ssl.trustStoreType=PKCS12\n"
                       "-Djavax.net.ssl.trustStorePassword=" + values["PLATFORM_DEV_TRUSTSTORE_PASS"] + "\n")
         projections = {
-            "core": {name: name for name in ("ca.crt", "java.opts", "core-keystore.p12", "core-truststore.p12", "sensor-net.crt", "sensor-infra.crt", "sensor-net-02.crt")},
+            "core": {name: name for name in ("ca.crt", "java.opts", "core-keystore.p12", "core-truststore.p12", "sensor-net.crt", "sensor-infra.crt", "sensor-net-02.crt", "credential-store.key")},
             "ui": {name: name for name in ("ca.crt", "platform-dev.crt", "platform-dev.key")},
             "sensor-net": {name: name for name in ("ca.crt", "sensor-net.crt", "sensor-net.key")},
             "sensor-infra": {name: name for name in ("ca.crt", "sensor-infra.crt", "sensor-infra.key")},
