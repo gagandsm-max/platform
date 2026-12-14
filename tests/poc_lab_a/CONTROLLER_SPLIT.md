@@ -35,3 +35,10 @@ be invoked on the host. Thirty-five of37 case adapters remain unavailable.
 actual helper container, integration, unhealthy fault, identity login or
 cleanup under a real lock has run. Unit controls use fake Sessions/subprocesses.
 No INTEG_TEST/VERIFY/acceptance claim is made.
+
+`tests/poc_lab/stdlib_only.py --host-runner` statically audits the complete host
+runner and guard import graph without executing it. This extends reviewed #458
+(`9cb332a053aa2a0d2cbe6624f47098717c77819c`) to the two explicit local source
+directories; missing/ambiguous modules, path escapes, symlinks, dynamic import or
+execution and non-standard-library imports refuse. The original six controls
+remain, with two added controls for the real host graph and cross-root ambiguity.
