@@ -516,7 +516,8 @@ public final class ThresholdEvaluator {
                     prev.conditionStartedAt() != null ? prev.conditionStartedAt() : newObs,
                     null, next.lastEvalResult(), next.lastObservedAt(),
                     next.lastCounterValue(), next.lastNumericValue(),
-                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping());
+                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping(),
+                    next.recoveryLastObservedAt());
         }
         if (raw.outcome() == TriState.FALSE) {
             int clearCount = isNewWindow ? prev.consecutiveClearCount() + 1 : Math.max(1, prev.consecutiveClearCount());
@@ -524,7 +525,8 @@ public final class ThresholdEvaluator {
                     0, clearCount,
                     null, null, next.lastEvalResult(), next.lastObservedAt(),
                     next.lastCounterValue(), next.lastNumericValue(),
-                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping());
+                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping(),
+                    next.recoveryLastObservedAt());
         }
         return next;
     }
@@ -548,7 +550,8 @@ public final class ThresholdEvaluator {
                 state.lastNumericValue(),
                 state.flapTransitions(),
                 state.flapWindowStartedAt(),
-                state.flapping()
+                state.flapping(),
+                state.recoveryLastObservedAt()
         );
     }
 
