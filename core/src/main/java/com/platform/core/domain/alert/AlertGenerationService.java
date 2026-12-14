@@ -440,6 +440,9 @@ public class AlertGenerationService {
             boolean maintSuppress = maintenance.suppressedEntities().contains(eid);
             boolean depSuppress = dependencySuppressedEntities.contains(eid);
 
+            long maxEvidenceAge = def.evaluationCadence() != null && def.evaluationCadence().maxStalenessSeconds() != null
+                    ? Math.max(1L, def.evaluationCadence().maxStalenessSeconds())
+                    : EvaluationContext.DEFAULT_MAX_EVIDENCE_AGE_SECONDS;
             EvaluationContext ctx = new EvaluationContext(
                     tenantId,
                     eid,
@@ -452,7 +455,11 @@ public class AlertGenerationService {
                     depSuppress,
                     false,
                     maintExpected,
-                    maintSuppress
+                    maintSuppress,
+                    maxEvidenceAge,
+                    true,
+                    "HIGH",
+                    false
             );
 
             EvaluationDecision decision = ThresholdEvaluator.evaluatePolicy(
@@ -463,7 +470,8 @@ public class AlertGenerationService {
                 decision = new EvaluationDecision(
                         decision.outcome(), decision.semanticState(), decision.severity(),
                         decision.confidence(), decision.measuredValue(), decision.reason(),
-                        decision.nextState(), List.copyOf(withMuted), decision.recoveryQualified());
+                        decision.nextState(), List.copyOf(withMuted), decision.recoveryQualified(),
+                        decision.qualificationDetail());
             }
 
             policies.saveEvalState(tenantId, policyId, eid, decision.nextState(), now);
@@ -497,8 +505,13 @@ public class AlertGenerationService {
             String actorId
     ) {
         UUID entityId = entity.entityId();
+        boolean openDownInvalidated = existingOpen != null
+                && "DOWN".equalsIgnoreCase(existingOpen.semanticState())
+                && !"DOWN".equalsIgnoreCase(decision.semanticState())
+                && !decision.recoveryQualified();
         boolean isFiring = decision.outcome() == TriState.TRUE
-                || "MONITORING_DEGRADED".equals(decision.semanticState());
+                || "MONITORING_DEGRADED".equals(decision.semanticState())
+                || openDownInvalidated;
 
         if (isFiring) {
             String targetLifecycle = existingOpen != null
@@ -713,6 +726,14 @@ public class AlertGenerationService {
                 : ("LOW".equals(decision.confidence()) ? "DEGRADED" : "UNKNOWN");
         String sourceRef = policy.policyId() + "/" + entityId + "/" + now.toEpochMilli();
         byte[] hash = sha256(sourceRef + "|" + decision.semanticState() + "|" + decision.measuredValue());
+        Map<String, Object> summary = new java.util.LinkedHashMap<>();
+        summary.put("semanticState", decision.semanticState());
+        summary.put("outcome", decision.outcome().name());
+        summary.put("confidence", decision.confidence());
+        summary.put("reason", decision.reason() == null ? "" : decision.reason());
+        if (decision.qualificationDetail() != null && !decision.qualificationDetail().isEmpty()) {
+            summary.putAll(decision.qualificationDetail());
+        }
         EvidenceRefRecord ref = new EvidenceRefRecord(
                 evidenceId,
                 tenantId,
@@ -725,12 +746,7 @@ public class AlertGenerationService {
                 quality,
                 hash,
                 "STANDARD",
-                Map.of(
-                        "semanticState", decision.semanticState(),
-                        "outcome", decision.outcome().name(),
-                        "confidence", decision.confidence(),
-                        "reason", decision.reason() == null ? "" : decision.reason()
-                ),
+                Map.copyOf(summary),
                 now
         );
         evidenceRepo.insert(ref);

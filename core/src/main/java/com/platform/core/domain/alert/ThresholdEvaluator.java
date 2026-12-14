@@ -10,16 +10,21 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
- * Deterministic threshold & rule evaluator enforcing Platform_22 §4–6:
+ * Deterministic threshold & rule evaluator enforcing Platform_22 §4–6 and POC-01 §4:
  * <ul>
- *   <li>Collector health evaluated before operational failure (OFFLINE/DEGRADED → MONITORING_DEGRADED, never DOWN).</li>
+ *   <li>Collector health evaluated before operational failure (OFFLINE/DEGRADED → MONITORING_DEGRADED, never DOWN; UNKNOWN withholds DOWN).</li>
  *   <li>Tri-state Kleene evaluation (TRUE / FALSE / UNKNOWN — no silent coercion of UNKNOWN to DOWN/OK).</li>
+ *   <li>DEVICE_DOWN requires >=3 distinct failed windows, >=2 distinct fresh GOOD-quality qualified sources, healthy collector, non-suspect failure domain/reference, and no credible contradiction.</li>
+ *   <li>Label text (CORROBORATED) and expression structure (COMPOSITE / GROUP / NOT) never fabricate corroboration.</li>
  *   <li>Exact unsigned BigInteger Counter64 delta and wrap handling before float rate division.</li>
- *   <li>Hysteresis clear, duration pause grace, consecutive streaks, maintenance/dependency overlays, and flapping.</li>
  * </ul>
  */
 public final class ThresholdEvaluator {
@@ -27,6 +32,9 @@ public final class ThresholdEvaluator {
     private static final BigInteger UINT64_MODULUS = BigInteger.ONE.shiftLeft(64);
     private static final long FLAP_WINDOW_SECONDS = 1800L;
     private static final int FLAP_TRANSITION_THRESHOLD = 4;
+    private static final int MIN_DOWN_CONSECUTIVE_CYCLES = 3;
+    private static final int MIN_DOWN_DISTINCT_SOURCES = 2;
+    private static final int MIN_DOWN_RECOVERY_CYCLES = 2;
 
     private ThresholdEvaluator() {
     }
@@ -74,8 +82,10 @@ public final class ThresholdEvaluator {
         // 3. Evaluate root threshold tree.
         EvaluationDecision raw = evaluateNode(root, ctx);
 
-        // 4. Flapping detection across state flip window, preserving duration/consecutive/rate nextState.
-        EvalStateSnapshot updated = updateFlapState(raw.nextState(), raw.outcome(), ctx.evaluatedAt());
+        // 4. Maintain distinct-observation-window streak even when root is not wrapped in CONSECUTIVE,
+        // and update flapping state across transitions.
+        EvalStateSnapshot withStreak = ensureWindowStreaks(root, ctx.evalState(), raw);
+        EvalStateSnapshot updated = updateFlapState(withStreak, raw.outcome(), ctx.evaluatedAt());
         List<String> flags = new ArrayList<>(raw.overlayFlags());
         if (updated.flapping() && !flags.contains("FLAPPING")) {
             flags.add("FLAPPING");
@@ -105,10 +115,13 @@ public final class ThresholdEvaluator {
                     raw.measuredValue(), raw.reason(), updated, List.copyOf(flags), raw.outcome() == TriState.FALSE);
         }
 
+        boolean isDeviceDownPolicy = isDeviceDownClass(evidenceClass);
+        if (isDeviceDownPolicy) {
+            return qualifyDeviceDown(root, severityMapping, ctx, collector, raw, updated, flags);
+        }
+
         if (raw.outcome() == TriState.TRUE) {
-            boolean corroboratedMultiSource = "COMPOSITE".equals(kind)
-                    || (evidenceClass != null && evidenceClass.toUpperCase(Locale.ROOT).contains("CORROBORATED"));
-            semanticState = semanticFromEvidenceClass(evidenceClass, severityMapping.onTrue(), corroboratedMultiSource);
+            semanticState = semanticFromNonDownEvidenceClass(evidenceClass);
             confidence = raw.overlayFlags().contains("SUPPRESSED_DEPENDENCY") ? "MEDIUM" : "HIGH";
         } else if (raw.outcome() == TriState.FALSE) {
             semanticState = "UP";
@@ -129,6 +142,404 @@ public final class ThresholdEvaluator {
                 List.copyOf(flags),
                 raw.outcome() == TriState.FALSE
         );
+    }
+
+    private static EvaluationDecision qualifyDeviceDown(
+            ThresholdExprV1 root,
+            SeverityMappingV1 severityMapping,
+            EvaluationContext ctx,
+            CollectorHealthAssessment collector,
+            EvaluationDecision raw,
+            EvalStateSnapshot updated,
+            List<String> flags
+    ) {
+        if (raw.outcome() == TriState.FALSE) {
+            boolean priorDown = ctx.priorAlertState() != null
+                    && "DOWN".equalsIgnoreCase(ctx.priorAlertState().semanticState());
+            if (priorDown && updated.consecutiveClearCount() < MIN_DOWN_RECOVERY_CYCLES) {
+                Map<String, Object> detail = Map.of(
+                        "recoveryConsecutiveGoodCycles", updated.consecutiveClearCount(),
+                        "requiredRecoveryCycles", MIN_DOWN_RECOVERY_CYCLES
+                );
+                return new EvaluationDecision(
+                        TriState.FALSE,
+                        "DOWN",
+                        severityMapping.onTrue(),
+                        "HIGH",
+                        raw.measuredValue(),
+                        "Recovery accumulating (" + updated.consecutiveClearCount() + "/"
+                                + MIN_DOWN_RECOVERY_CYCLES + " consecutive fresh good observations)",
+                        updated,
+                        List.copyOf(flags),
+                        false,
+                        detail
+                );
+            }
+            return new EvaluationDecision(
+                    TriState.FALSE,
+                    "UP",
+                    severityMapping.onTrue(),
+                    "HIGH",
+                    raw.measuredValue(),
+                    raw.reason(),
+                    updated,
+                    List.copyOf(flags),
+                    true
+            );
+        }
+
+        if (raw.outcome() == TriState.UNKNOWN) {
+            String state = raw.semanticState() != null ? raw.semanticState() : "UNKNOWN";
+            if ("DOWN".equalsIgnoreCase(state)) {
+                state = "UNKNOWN";
+            }
+            return new EvaluationDecision(
+                    TriState.UNKNOWN,
+                    state,
+                    severityMapping.onTrue(),
+                    "LOW",
+                    raw.measuredValue(),
+                    raw.reason(),
+                    updated,
+                    List.copyOf(flags),
+                    false
+            );
+        }
+
+        // raw.outcome() == TriState.TRUE for DEVICE_DOWN policy: enforce ALL qualification gates.
+        List<QualifiedSource> failingSources = new ArrayList<>();
+        Set<String> distinctSourceKeys = new LinkedHashSet<>();
+        Set<String> failureDomains = new LinkedHashSet<>();
+        Set<String> nonFailingReachabilitySignals = new LinkedHashSet<>();
+        collectEvidenceFromTree(root, ctx, collector, false,
+                failingSources, distinctSourceKeys, failureDomains, nonFailingReachabilitySignals);
+
+        Map<String, Object> detail = new LinkedHashMap<>();
+        detail.put("distinctQualifiedSourceCount", distinctSourceKeys.size());
+        detail.put("qualifiedSources", failingSources.stream().map(QualifiedSource::toMap).toList());
+        detail.put("failureDomains", List.copyOf(failureDomains));
+        detail.put("referenceConfidence", ctx.referenceConfidence() == null ? "UNKNOWN" : ctx.referenceConfidence());
+        detail.put("consecutiveFailedCycles", updated.consecutiveTrueCount());
+
+        // Non-CRITICAL DEVICE_DOWN never yields DOWN.
+        if (!"CRITICAL".equalsIgnoreCase(severityMapping.onTrue())) {
+            return new EvaluationDecision(
+                    TriState.TRUE, "DEGRADED", severityMapping.onTrue(), "MEDIUM",
+                    raw.measuredValue(), "Non-CRITICAL severity cannot assert DOWN",
+                    updated, List.copyOf(flags), false, detail);
+        }
+
+        // Collector health MUST be positively HEALTHY (UNKNOWN / null withholds DOWN).
+        if (collector == null || !CollectorHealthAssessment.HEALTHY.equals(collector.status())) {
+            String collectorStatus = collector == null ? CollectorHealthAssessment.UNKNOWN : collector.status();
+            List<String> nextFlags = new ArrayList<>(flags);
+            String collectorFlag = "COLLECTOR_" + collectorStatus;
+            if (!nextFlags.contains(collectorFlag)) {
+                nextFlags.add(collectorFlag);
+            }
+            detail.put("withheldReason", "COLLECTOR_NOT_HEALTHY");
+            return new EvaluationDecision(
+                    TriState.UNKNOWN,
+                    "UNKNOWN",
+                    "WARNING",
+                    "LOW",
+                    null,
+                    "Collector health is " + collectorStatus + "; withholding DOWN",
+                    updated,
+                    List.copyOf(nextFlags),
+                    false,
+                    detail
+            );
+        }
+
+        // Shared failure domain or suspect/unstable reference target withholds DOWN (AVL-13H).
+        if (ctx.sharedFailureDomainSuspect() || !ctx.referenceTargetHealthy()) {
+            List<String> nextFlags = new ArrayList<>(flags);
+            if (!nextFlags.contains("SHARED_FAILURE_DOMAIN_UNCERTAIN")) {
+                nextFlags.add("SHARED_FAILURE_DOMAIN_UNCERTAIN");
+            }
+            detail.put("withheldReason", "SHARED_FAILURE_DOMAIN_OR_REFERENCE_UNCERTAIN");
+            return new EvaluationDecision(
+                    TriState.UNKNOWN,
+                    "MONITORING_DEGRADED",
+                    "WARNING",
+                    "LOW",
+                    raw.measuredValue(),
+                    "Shared failure domain or reference target uncertain (referenceConfidence="
+                            + detail.get("referenceConfidence") + "); withholding DOWN",
+                    updated,
+                    List.copyOf(nextFlags),
+                    false,
+                    detail
+            );
+        }
+
+        // Credible contradiction: any fresh GOOD-quality positive reachability observation withholds DOWN (AVL-13D).
+        List<String> contradictors = findContradictoryReachabilitySignals(
+                ctx, failingSources, nonFailingReachabilitySignals);
+        if (!contradictors.isEmpty()) {
+            List<String> nextFlags = new ArrayList<>(flags);
+            if (!nextFlags.contains("CONTRADICTION_DETECTED")) {
+                nextFlags.add("CONTRADICTION_DETECTED");
+            }
+            detail.put("contradictors", contradictors);
+            detail.put("withheldReason", "CONTRADICTORY_REACHABILITY");
+            return new EvaluationDecision(
+                    TriState.TRUE,
+                    "DEGRADED",
+                    severityMapping.onTrue(),
+                    "LOW",
+                    raw.measuredValue(),
+                    "Contradictory fresh GOOD reachability from " + contradictors + "; withholding DOWN",
+                    updated,
+                    List.copyOf(nextFlags),
+                    false,
+                    detail
+            );
+        }
+
+        // At least 2 distinct qualified failing sources required (label text / expression structure never suffice).
+        if (distinctSourceKeys.size() < MIN_DOWN_DISTINCT_SOURCES) {
+            detail.put("withheldReason", "INSUFFICIENT_DISTINCT_SOURCES");
+            return new EvaluationDecision(
+                    TriState.TRUE,
+                    "DEGRADED",
+                    severityMapping.onTrue(),
+                    "MEDIUM",
+                    raw.measuredValue(),
+                    "Insufficient distinct qualified sources (" + distinctSourceKeys.size() + "/"
+                            + MIN_DOWN_DISTINCT_SOURCES + "); single-source or duplicate evidence cannot declare DOWN",
+                    updated,
+                    List.copyOf(flags),
+                    false,
+                    detail
+            );
+        }
+
+        // At least P-04 (3) consecutive distinct failed observation windows required.
+        if (updated.consecutiveTrueCount() < MIN_DOWN_CONSECUTIVE_CYCLES) {
+            detail.put("withheldReason", "AWAITING_CONSECUTIVE_CYCLES");
+            return new EvaluationDecision(
+                    TriState.TRUE,
+                    "DEGRADED",
+                    severityMapping.onTrue(),
+                    "MEDIUM",
+                    raw.measuredValue(),
+                    "Awaiting minimum consecutive failed cycles (" + updated.consecutiveTrueCount() + "/"
+                            + MIN_DOWN_CONSECUTIVE_CYCLES + ") before DOWN",
+                    updated,
+                    List.copyOf(flags),
+                    false,
+                    detail
+            );
+        }
+
+        String confidence = raw.overlayFlags().contains("SUPPRESSED_DEPENDENCY") ? "MEDIUM" : "HIGH";
+        return new EvaluationDecision(
+                TriState.TRUE,
+                "DOWN",
+                severityMapping.onTrue(),
+                confidence,
+                raw.measuredValue(),
+                "Qualified DOWN from " + distinctSourceKeys.size() + " distinct sources across "
+                        + updated.consecutiveTrueCount() + " consecutive cycles: " + distinctSourceKeys,
+                updated,
+                List.copyOf(flags),
+                false,
+                detail
+        );
+    }
+
+    private static EvalStateSnapshot ensureWindowStreaks(
+            ThresholdExprV1 root,
+            EvalStateSnapshot prev,
+            EvaluationDecision raw
+    ) {
+        String kind = root == null ? "" : root.kind();
+        if ("CONSECUTIVE".equals(kind) || "DURATION".equals(kind)) {
+            return raw.nextState();
+        }
+        EvalStateSnapshot next = raw.nextState();
+        Instant prevObs = prev.lastObservedAt();
+        Instant newObs = next.lastObservedAt();
+        boolean isNewWindow = newObs != null && (prevObs == null || newObs.isAfter(prevObs));
+        if (raw.outcome() == TriState.TRUE) {
+            int trueCount = isNewWindow ? prev.consecutiveTrueCount() + 1 : Math.max(1, prev.consecutiveTrueCount());
+            return new EvalStateSnapshot(
+                    trueCount, 0,
+                    prev.conditionStartedAt() != null ? prev.conditionStartedAt() : newObs,
+                    null, next.lastEvalResult(), next.lastObservedAt(),
+                    next.lastCounterValue(), next.lastNumericValue(),
+                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping());
+        }
+        if (raw.outcome() == TriState.FALSE) {
+            int clearCount = isNewWindow ? prev.consecutiveClearCount() + 1 : Math.max(1, prev.consecutiveClearCount());
+            return new EvalStateSnapshot(
+                    0, clearCount,
+                    null, null, next.lastEvalResult(), next.lastObservedAt(),
+                    next.lastCounterValue(), next.lastNumericValue(),
+                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping());
+        }
+        return next;
+    }
+
+    private static void collectEvidenceFromTree(
+            ThresholdExprV1 expr,
+            EvaluationContext ctx,
+            CollectorHealthAssessment collector,
+            boolean insideNot,
+            List<QualifiedSource> failingSources,
+            Set<String> distinctSourceKeys,
+            Set<String> failureDomains,
+            Set<String> nonFailingSignals
+    ) {
+        if (expr == null || expr.kind() == null) {
+            return;
+        }
+        switch (expr.kind()) {
+            case "STATIC", "RATE", "BASELINE" -> {
+                MetricSample sample = ctx.samples() == null ? null : ctx.samples().get(expr.inputRef());
+                if (!isSampleQualified(sample, ctx)) {
+                    return;
+                }
+                EvaluationDecision leafDecision = evaluateNode(expr, ctx);
+                if (!insideNot && leafDecision.outcome() == TriState.TRUE) {
+                    String sourceKey = canonicalSourceKey(sample, collector);
+                    String protocol = inferProtocol(sample);
+                    String vantage = normalizedVantage(sample, collector);
+                    String domain = sample.failureDomain() != null && !sample.failureDomain().isBlank()
+                            ? sample.failureDomain()
+                            : "sensor:" + vantage + "|protocol:" + protocol;
+                    distinctSourceKeys.add(sourceKey);
+                    failureDomains.add(domain);
+                    failingSources.add(new QualifiedSource(
+                            sourceKey, sample.metricId(), protocol, vantage, domain, sample.observedAt(), sample.quality()));
+                } else if (!insideNot && leafDecision.outcome() == TriState.FALSE) {
+                    nonFailingSignals.add(sample.metricId());
+                }
+            }
+            case "CONSECUTIVE", "DURATION", "DEPENDENCY", "GROUP", "BUSINESS_TIME" ->
+                    collectEvidenceFromTree(expr.child(), ctx, collector, insideNot,
+                            failingSources, distinctSourceKeys, failureDomains, nonFailingSignals);
+            case "COMPOSITE" -> {
+                boolean nextInsideNot = insideNot || "NOT".equals(expr.operator());
+                if (expr.children() != null) {
+                    for (ThresholdExprV1 child : expr.children()) {
+                        collectEvidenceFromTree(child, ctx, collector, nextInsideNot,
+                                failingSources, distinctSourceKeys, failureDomains, nonFailingSignals);
+                    }
+                }
+            }
+            default -> {
+            }
+        }
+    }
+
+    private static List<String> findContradictoryReachabilitySignals(
+            EvaluationContext ctx,
+            List<QualifiedSource> failingSources,
+            Set<String> nonFailingPolicySignals
+    ) {
+        Set<String> failingMetrics = new LinkedHashSet<>();
+        for (QualifiedSource s : failingSources) {
+            failingMetrics.add(s.metricId());
+        }
+        List<String> contradictors = new ArrayList<>();
+        for (String okSignal : nonFailingPolicySignals) {
+            contradictors.add(okSignal);
+        }
+        if (ctx.samples() == null) {
+            return contradictors;
+        }
+        for (MetricSample sample : ctx.samples().values()) {
+            if (sample == null || failingMetrics.contains(sample.metricId()) || nonFailingPolicySignals.contains(sample.metricId())) {
+                continue;
+            }
+            if (!isSampleQualified(sample, ctx)) {
+                continue;
+            }
+            String lower = sample.metricId() == null ? "" : sample.metricId().toLowerCase(Locale.ROOT);
+            boolean isReachabilityMetric = lower.contains("reachab") || lower.contains("alive")
+                    || lower.contains("ping") || lower.contains("icmp")
+                    || lower.contains("snmp") || lower.contains("tcp")
+                    || lower.endsWith(".up") || lower.equals("up");
+            if (!isReachabilityMetric || sample.numericValue() == null) {
+                continue;
+            }
+            double val = sample.numericValue();
+            boolean positiveReachability = lower.contains("loss") ? val < 100.0 : val > 0.0;
+            if (positiveReachability) {
+                contradictors.add(sample.metricId());
+            }
+        }
+        return contradictors;
+    }
+
+    private static boolean isSampleQualified(MetricSample sample, EvaluationContext ctx) {
+        if (sample == null || sample.quality() != 1 || sample.observedAt() == null) {
+            return false;
+        }
+        if (sample.tenantId() != null && ctx.tenantId() != null && !sample.tenantId().equals(ctx.tenantId())) {
+            return false;
+        }
+        if (sample.entityId() != null && ctx.entityId() != null && !sample.entityId().equals(ctx.entityId())) {
+            return false;
+        }
+        if (sample.assignmentState() != null && !"ACTIVE".equalsIgnoreCase(sample.assignmentState())) {
+            return false;
+        }
+        if (ctx.evaluatedAt() != null) {
+            if (sample.observedAt().isAfter(ctx.evaluatedAt())) {
+                return false;
+            }
+            long maxAge = ctx.maxEvidenceAgeSeconds() > 0
+                    ? ctx.maxEvidenceAgeSeconds()
+                    : EvaluationContext.DEFAULT_MAX_EVIDENCE_AGE_SECONDS;
+            if (Duration.between(sample.observedAt(), ctx.evaluatedAt()).getSeconds() > maxAge) {
+                return false;
+            }
+        }
+        if (ctx.evalState() != null && ctx.evalState().lastObservedAt() != null
+                && sample.observedAt().isBefore(ctx.evalState().lastObservedAt())) {
+            return false;
+        }
+        return true;
+    }
+
+    private static String canonicalSourceKey(MetricSample sample, CollectorHealthAssessment collector) {
+        String vantage = normalizedVantage(sample, collector);
+        if (sample.sourceId() != null && !sample.sourceId().isBlank()) {
+            return sample.sourceId().trim().toUpperCase(Locale.ROOT) + "|" + vantage;
+        }
+        return inferProtocol(sample) + "|" + vantage;
+    }
+
+    private static String normalizedVantage(MetricSample sample, CollectorHealthAssessment collector) {
+        if (sample.vantageId() != null && !sample.vantageId().isBlank()) {
+            return sample.vantageId().trim().toLowerCase(Locale.ROOT);
+        }
+        if (collector != null && collector.collectorId() != null && !collector.collectorId().isBlank()) {
+            return collector.collectorId().trim().toLowerCase(Locale.ROOT);
+        }
+        return "default-vantage";
+    }
+
+    private static String inferProtocol(MetricSample sample) {
+        String metric = sample.metricId() == null ? "" : sample.metricId().trim().toLowerCase(Locale.ROOT);
+        if (metric.startsWith("icmp.") || metric.contains("icmp")) {
+            return "ICMP";
+        }
+        if (metric.startsWith("snmp.") || metric.contains("snmp")) {
+            return "SNMP";
+        }
+        if (metric.startsWith("tcp.") || metric.contains("tcp")) {
+            return "TCP";
+        }
+        return metric.isEmpty() ? "UNKNOWN" : metric.toUpperCase(Locale.ROOT);
+    }
+
+    private static boolean isDeviceDownClass(String evidenceClass) {
+        return evidenceClass != null && evidenceClass.toUpperCase(Locale.ROOT).contains("DEVICE_DOWN");
     }
 
     public static EvaluationDecision evaluateNode(ThresholdExprV1 expr, EvaluationContext ctx) {
@@ -160,8 +571,30 @@ public final class ThresholdEvaluator {
             return new EvaluationDecision(TriState.UNKNOWN, "MONITORING_DEGRADED", null, "LOW", null,
                     "Degraded telemetry quality (2) for " + expr.inputRef(), ctx.evalState(), List.of(), false);
         }
+        if (sample.quality() != 1) {
+            return unknown("Non-GOOD telemetry quality (" + sample.quality() + ") for " + expr.inputRef(), ctx.evalState());
+        }
+        if (sample.tenantId() != null && ctx.tenantId() != null && !sample.tenantId().equals(ctx.tenantId())) {
+            return unknown("Cross-tenant sample rejected for " + expr.inputRef(), ctx.evalState());
+        }
+        if (sample.entityId() != null && ctx.entityId() != null && !sample.entityId().equals(ctx.entityId())) {
+            return unknown("Cross-entity sample rejected for " + expr.inputRef(), ctx.evalState());
+        }
+        if (sample.assignmentState() != null && !"ACTIVE".equalsIgnoreCase(sample.assignmentState())) {
+            return unknown("Inactive assignment (" + sample.assignmentState() + ") for " + expr.inputRef(), ctx.evalState());
+        }
         if (sample.observedAt() == null) {
             return unknown("Missing observation timestamp for " + expr.inputRef(), ctx.evalState());
+        }
+        if (ctx.evaluatedAt() != null && ctx.maxEvidenceAgeSeconds() > 0) {
+            if (sample.observedAt().isAfter(ctx.evaluatedAt())) {
+                return unknown("Future-dated observation for " + expr.inputRef(), ctx.evalState());
+            }
+            long ageSeconds = Duration.between(sample.observedAt(), ctx.evaluatedAt()).getSeconds();
+            if (ageSeconds > ctx.maxEvidenceAgeSeconds()) {
+                return unknown("Stale observation (" + ageSeconds + "s > " + ctx.maxEvidenceAgeSeconds()
+                        + "s) for " + expr.inputRef(), ctx.evalState());
+            }
         }
         if (ctx.evalState().lastObservedAt() != null
                 && sample.observedAt().isBefore(ctx.evalState().lastObservedAt())) {
@@ -265,9 +698,14 @@ public final class ThresholdEvaluator {
         Instant now = ctx.evaluatedAt();
         Instant observedAt = child.nextState().lastObservedAt();
         int required = expr.requiredTrueCount();
+        boolean isNewObservation = observedAt == null
+                ? state.lastObservedAt() == null
+                : (state.lastObservedAt() == null || observedAt.isAfter(state.lastObservedAt()));
 
         if (child.outcome() == TriState.TRUE) {
-            int count = state.consecutiveTrueCount() + 1;
+            int count = isNewObservation
+                    ? state.consecutiveTrueCount() + 1
+                    : Math.max(1, state.consecutiveTrueCount());
             EvalStateSnapshot next = new EvalStateSnapshot(
                     count, 0, state.conditionStartedAt() != null ? state.conditionStartedAt() : now, null,
                     TriState.TRUE, observedAt, state.lastCounterValue(), child.measuredValue(),
@@ -290,8 +728,11 @@ public final class ThresholdEvaluator {
             return new EvaluationDecision(TriState.UNKNOWN, child.semanticState(), null, "LOW",
                     null, "Consecutive UNKNOWN (" + expr.unknownBehavior() + ")", next, List.of(), false);
         }
+        int clearCount = isNewObservation
+                ? state.consecutiveClearCount() + 1
+                : Math.max(1, state.consecutiveClearCount());
         EvalStateSnapshot cleared = new EvalStateSnapshot(
-                0, state.consecutiveClearCount() + 1, null, null, TriState.FALSE, observedAt,
+                0, clearCount, null, null, TriState.FALSE, observedAt,
                 state.lastCounterValue(), child.measuredValue(),
                 state.flapTransitions(), state.flapWindowStartedAt(), state.flapping());
         return new EvaluationDecision(TriState.FALSE, "UP", null, "HIGH",
@@ -607,14 +1048,11 @@ public final class ThresholdEvaluator {
         );
     }
 
-    private static String semanticFromEvidenceClass(String evidenceClass, String severity, boolean corroboratedMultiSource) {
+    private static String semanticFromNonDownEvidenceClass(String evidenceClass) {
         if (evidenceClass == null) {
             return "DEGRADED";
         }
         String upper = evidenceClass.toUpperCase(Locale.ROOT);
-        if (upper.contains("DEVICE_DOWN") && "CRITICAL".equalsIgnoreCase(severity)) {
-            return corroboratedMultiSource ? "DOWN" : "DEGRADED";
-        }
         if (upper.contains("REDUNDANCY")) {
             return "REDUNDANCY_LOST";
         }
@@ -629,5 +1067,27 @@ public final class ThresholdEvaluator {
 
     private static EvaluationDecision unknown(String reason, EvalStateSnapshot state) {
         return new EvaluationDecision(TriState.UNKNOWN, "UNKNOWN", null, "LOW", null, reason, state, List.of(), false);
+    }
+
+    private record QualifiedSource(
+            String sourceKey,
+            String metricId,
+            String protocol,
+            String vantageId,
+            String failureDomain,
+            Instant observedAt,
+            int quality
+    ) {
+        Map<String, Object> toMap() {
+            Map<String, Object> map = new LinkedHashMap<>();
+            map.put("sourceKey", sourceKey);
+            map.put("metricId", metricId);
+            map.put("protocol", protocol);
+            map.put("vantageId", vantageId);
+            map.put("failureDomain", failureDomain);
+            map.put("observedAt", observedAt == null ? null : observedAt.toString());
+            map.put("quality", quality);
+            return map;
+        }
     }
 }

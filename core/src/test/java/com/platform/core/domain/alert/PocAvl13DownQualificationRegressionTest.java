@@ -426,5 +426,181 @@ class PocAvl13DownQualificationRegressionTest {
                         CollectorHealthAssessment.unknown("STALE_OR_MISSING"),
                         null, EvalStateSnapshot.initial()));
         assertNotEquals("DOWN", dUnknownCollector.semanticState(), "Collector UNKNOWN must withhold DOWN");
+
+        // Run through AlertGenerationService as well (control in AVL-13G)
+        TenantService tenants = Mockito.mock(TenantService.class);
+        EntityService entities = Mockito.mock(EntityService.class);
+        AlertPolicyRepository policies = Mockito.mock(AlertPolicyRepository.class);
+        AlertCurrentRepository alertRepo = Mockito.mock(AlertCurrentRepository.class);
+        AlertLifecycleEventRepository eventRepo = Mockito.mock(AlertLifecycleEventRepository.class);
+        EvidenceRefRepository evidenceRepo = Mockito.mock(EvidenceRefRepository.class);
+        TelemetryHealthEvidencePort telemetryPort = Mockito.mock(TelemetryHealthEvidencePort.class);
+        CollectorHealthPort collectorPort = Mockito.mock(CollectorHealthPort.class);
+        MembershipRepository memberships = Mockito.mock(MembershipRepository.class);
+        doNothing().when(tenants).requireExists(TENANT);
+        AlertGenerationService svc = new AlertGenerationService(
+                tenants, entities, policies, alertRepo, eventRepo, evidenceRepo,
+                telemetryPort, collectorPort, memberships, Clock.fixed(T0, ZoneOffset.UTC));
+        Entity e1 = new Entity(ENTITY, TENANT, "switch", "branch-sw-02", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, T0, T0, "sys", T0, T0);
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1), 1, 500, 1, false));
+        when(policies.loadEvalState(TENANT, POLICY, ENTITY)).thenReturn(EvalStateSnapshot.initial());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, "policy:" + POLICY + "|entity:" + ENTITY))
+                .thenReturn(Optional.empty());
+        when(alertRepo.insertIfNoOpenConflict(any())).thenReturn(true);
+        when(eventRepo.nextSeqForAlert(eq(TENANT), any())).thenReturn(1L);
+
+        ThresholdExprV1 missingRoot = ThresholdExprV1.missing("miss-1", "snmp.reachability", 30, 90);
+        for (ThresholdExprV1 expr : List.of(notComposite, outerAnd, missingRoot)) {
+            AlertPolicyDefinitionV1 def = new AlertPolicyDefinitionV1(
+                    "1.0", new SubjectSelectorV1("TENANT", null, "snmp.reachability", null, false),
+                    "DEVICE_DOWN", expr, null, CRITICAL_CLEAR,
+                    new EvaluationCadenceV1("FIXED_INTERVAL", 30, 90), "contract-avail-v1", Map.of());
+            AlertPolicy active = new AlertPolicy(POLICY, TENANT, "g-" + expr.exprId(), "DEVICE_DOWN",
+                    Map.of(), "ACTIVE", 1, 1L, T0, T0, "sys");
+            AlertPolicyVersion ver = new AlertPolicyVersion(POLICY, TENANT, 1, def, "contract-avail-v1",
+                    new byte[]{1}, "ACTIVE", "bt", "sh", T0, "sys", T0);
+            when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(active));
+            when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(ver));
+            when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(ENTITY, healthy(T0)));
+            var res = svc.evaluatePolicy(TENANT, POLICY, T0,
+                    Map.of(ENTITY, Map.of("snmp.reachability", sample("snmp.reachability", 0.0, 1, T0))),
+                    null, null, "sys");
+            for (AlertCurrent a : res.alerts()) {
+                assertNotEquals("DOWN", a.semanticState(), "AlertGenerationService must never create DOWN for " + expr.kind());
+            }
+        }
+    }
+
+    @Test
+    void avl13e_crossScopeRevokedAssignmentPartialQualityAndOutOfOrderRejected() {
+        ThresholdExprV1 snmpFail = ThresholdExprV1.staticExpr(
+                "snmp-fail", "snmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        ThresholdExprV1 icmpFail = ThresholdExprV1.staticExpr(
+                "icmp-fail", "icmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        ThresholdExprV1 bothFail = ThresholdExprV1.composite("both-fail", "AND", List.of(snmpFail, icmpFail));
+        ThresholdExprV1 consec3 = ThresholdExprV1.consecutive("consec-3", bothFail, 3, "RESET");
+
+        UUID otherTenant = UUID.fromString("018f0e0a-0000-7000-8000-0000000000b2");
+        UUID otherEntity = UUID.fromString("018f0e0a-0000-7000-8000-0000000000e2");
+
+        List<MetricSample> badCorroborators = List.of(
+                sample("icmp.reachability", 0.0, 3, T0.plusSeconds(30)),
+                new MetricSample("icmp.reachability", 0.0, null, 1, T0.plusSeconds(30), "state",
+                        "ICMP", "sensor-net-01", "sensor:sensor-net-01", otherTenant, ENTITY, "ACTIVE"),
+                new MetricSample("icmp.reachability", 0.0, null, 1, T0.plusSeconds(30), "state",
+                        "ICMP", "sensor-net-01", "sensor:sensor-net-01", TENANT, otherEntity, "ACTIVE"),
+                new MetricSample("icmp.reachability", 0.0, null, 1, T0.plusSeconds(30), "state",
+                        "ICMP", "sensor-net-01", "sensor:sensor-net-01", TENANT, ENTITY, "REVOKED"),
+                sample("icmp.reachability", 0.0, 1, T0.minusSeconds(120))
+        );
+
+        for (MetricSample badIcmp : badCorroborators) {
+            EvalStateSnapshot state = EvalStateSnapshot.initial().withLastObserved(T0);
+            for (int cycle = 1; cycle <= 4; cycle++) {
+                Instant ts = T0.plusSeconds(30L * cycle);
+                MetricSample alignedIcmp = badIcmp.observedAt().isBefore(T0)
+                        ? badIcmp
+                        : new MetricSample("icmp.reachability", 0.0, null, badIcmp.quality(), ts, "state",
+                        badIcmp.sourceId(), badIcmp.vantageId(), badIcmp.failureDomain(),
+                        badIcmp.tenantId(), badIcmp.entityId(), badIcmp.assignmentState());
+                EvaluationDecision d = ThresholdEvaluator.evaluatePolicy(
+                        consec3, CRITICAL_CLEAR, "DEVICE_DOWN",
+                        new EvaluationContext(TENANT, ENTITY, ts,
+                                Map.of(
+                                        "snmp.reachability", sample("snmp.reachability", 0.0, 1, ts),
+                                        "icmp.reachability", alignedIcmp),
+                                healthy(ts), null, state));
+                state = d.nextState();
+                assertNotEquals("DOWN", d.semanticState(),
+                        "Invalid scope/quality/revoked/out-of-order corroborator must never yield DOWN");
+            }
+        }
+    }
+
+    @Test
+    void avl13f_and_13h_downRaisedOnceQualifiedRecoveryAndFailureDomainWithholding() {
+        ThresholdExprV1 snmpFail = ThresholdExprV1.staticExpr(
+                "snmp-fail", "snmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        ThresholdExprV1 icmpFail = ThresholdExprV1.staticExpr(
+                "icmp-fail", "icmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        ThresholdExprV1 bothFail = ThresholdExprV1.composite("both-fail", "AND", List.of(snmpFail, icmpFail));
+        ThresholdExprV1 consec3 = ThresholdExprV1.consecutive("consec-3", bothFail, 3, "RESET");
+
+        // P-04 (3 distinct cycles) -> DOWN once, with failure domains + referenceConfidence recorded
+        EvalStateSnapshot state = EvalStateSnapshot.initial();
+        EvaluationDecision d3 = null;
+        for (int cycle = 1; cycle <= 3; cycle++) {
+            Instant ts = T0.plusSeconds(30L * cycle);
+            d3 = ThresholdEvaluator.evaluatePolicy(
+                    consec3, CRITICAL_CLEAR, "DEVICE_DOWN",
+                    new EvaluationContext(TENANT, ENTITY, ts,
+                            Map.of(
+                                    "snmp.reachability", sample("snmp.reachability", 0.0, 1, ts),
+                                    "icmp.reachability", sample("icmp.reachability", 0.0, 1, ts)),
+                            healthy(ts), null, state));
+            state = d3.nextState();
+        }
+        assertEquals("DOWN", d3.semanticState());
+        assertEquals(2, d3.qualificationDetail().get("distinctQualifiedSourceCount"));
+        assertEquals("HIGH", d3.qualificationDetail().get("referenceConfidence"));
+        assertFalse(((List<?>) d3.qualificationDetail().get("failureDomains")).isEmpty());
+
+        // P-05 recovery: 1st good cycle keeps DOWN (recoveryQualified=false); re-eval same ts keeps DOWN; 2nd good cycle recovers to UP
+        AlertCurrent openDown = new AlertCurrent(
+                UUID.randomUUID(), TENANT, "k", ENTITY, POLICY, 1,
+                "DOWN", "CRITICAL", "HIGH", "NEW", null, null, null, List.of(),
+                1, T0.plusSeconds(90), T0.plusSeconds(90), "ev:1", null, 1L, T0, T0);
+        Instant g1 = T0.plusSeconds(120);
+        EvaluationDecision rec1 = ThresholdEvaluator.evaluatePolicy(
+                consec3, CRITICAL_CLEAR, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, g1,
+                        Map.of(
+                                "snmp.reachability", sample("snmp.reachability", 1.0, 1, g1),
+                                "icmp.reachability", sample("icmp.reachability", 1.0, 1, g1)),
+                        healthy(g1), openDown, state));
+        assertFalse(rec1.recoveryQualified(), "1 good cycle must not recover from DOWN (P-05 = 2)");
+        assertEquals("DOWN", rec1.semanticState());
+
+        EvaluationDecision recRepeat = ThresholdEvaluator.evaluatePolicy(
+                consec3, CRITICAL_CLEAR, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, g1.plusSeconds(10),
+                        Map.of(
+                                "snmp.reachability", sample("snmp.reachability", 1.0, 1, g1),
+                                "icmp.reachability", sample("icmp.reachability", 1.0, 1, g1)),
+                        healthy(g1.plusSeconds(10)), openDown, rec1.nextState()));
+        assertFalse(recRepeat.recoveryQualified(), "Re-evaluating same good window must not recover from DOWN");
+
+        Instant g2 = T0.plusSeconds(150);
+        EvaluationDecision rec2 = ThresholdEvaluator.evaluatePolicy(
+                consec3, CRITICAL_CLEAR, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, g2,
+                        Map.of(
+                                "snmp.reachability", sample("snmp.reachability", 1.0, 1, g2),
+                                "icmp.reachability", sample("icmp.reachability", 1.0, 1, g2)),
+                        healthy(g2), openDown, recRepeat.nextState()));
+        assertTrue(rec2.recoveryQualified(), "2 distinct fresh good cycles must qualify recovery");
+        assertEquals("UP", rec2.semanticState());
+
+        // AVL-13H: shared failure domain suspect / reference target unstable withholds DOWN
+        EvalStateSnapshot suspectState = EvalStateSnapshot.initial();
+        EvaluationDecision suspectDecision = null;
+        for (int cycle = 1; cycle <= 3; cycle++) {
+            Instant ts = T0.plusSeconds(30L * cycle);
+            suspectDecision = ThresholdEvaluator.evaluatePolicy(
+                    consec3, CRITICAL_CLEAR, "DEVICE_DOWN",
+                    new EvaluationContext(TENANT, ENTITY, ts,
+                            Map.of(
+                                    "snmp.reachability", sample("snmp.reachability", 0.0, 1, ts),
+                                    "icmp.reachability", sample("icmp.reachability", 0.0, 1, ts)),
+                            healthy(ts), null, suspectState,
+                            Map.of(), false, false, false, false,
+                            90L, false, "LOW", true));
+            suspectState = suspectDecision.nextState();
+        }
+        assertNotEquals("DOWN", suspectDecision.semanticState(),
+                "Shared failure domain / unstable reference must withhold DOWN");
+        assertEquals("LOW", suspectDecision.qualificationDetail().get("referenceConfidence"));
+        assertTrue(suspectDecision.overlayFlags().contains("SHARED_FAILURE_DOMAIN_UNCERTAIN"));
     }
 }
