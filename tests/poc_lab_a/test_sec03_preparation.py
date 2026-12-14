@@ -132,3 +132,57 @@ class Sec03Tests(unittest.TestCase):
 
 
 if __name__ == "__main__": unittest.main()
+
+
+class DenyCaptureTests(unittest.TestCase):
+    def fixture(self):
+        from sec03_preparation import assess_denial_capture
+        corr = "poc-sec03-fixture-deny"
+        row = {"ts": "2026-12-14T14:00:01.000Z", "component": "platform-core",
+               "correlation_id": corr, "message": "security_audit event_id=" + ALERT +
+               " correlation_id=" + corr + " tenant_id=" + TENANT +
+               " category=AUTHORIZATION action=authorization.deny outcome=DENIED reason=PERMISSION_DENIED metadata={}"}
+        state = {"entities": [{"entityId": ENTITY}], "alerts": [], "sensors": []}
+        args = dict(status=404, tenant=TENANT, correlation_id=corr,
+                    started_utc="2026-12-14T14:00:00Z", ended_utc="2026-12-14T14:00:02Z",
+                    response_correlation_id=corr, before=state, after=copy.deepcopy(state),
+                    server_logs=json.dumps(row))
+        return assess_denial_capture, args, row
+
+    def test_concealment_is_supplementary_never_strict_or_parent_pass(self):
+        assess, args, _ = self.fixture()
+        actual = assess(**args)
+        self.assertTrue(actual["supplementary_concealment404"])
+        self.assertFalse(actual["strict_http403"])
+        self.assertEqual("BLOCKED", actual["parent_case_outcome"])
+        self.assertRegex(actual["protected_state_sha256"], "^[0-9a-f]{64}$")
+        self.assertNotIn("PASS", actual.values())
+        args["status"] = 403
+        strict = assess(**args)
+        self.assertTrue(strict["strict_http403"])
+        self.assertFalse(strict["supplementary_concealment404"])
+        self.assertEqual("BLOCKED", strict["parent_case_outcome"])
+
+    def test_wrong_or_missing_server_permission_deny_never_qualifies(self):
+        assess, args, row = self.fixture()
+        variants = ["", "not JSON", json.dumps({**row, "component": "ui"}),
+                    json.dumps({**row, "ts": "2026-12-14T13:00:00Z"}),
+                    json.dumps({**row, "message": row["message"].replace("PERMISSION_DENIED", "CSRF_DENIED")}),
+                    json.dumps({**row, "message": row["message"].replace(TENANT, ACTOR)}),
+                    json.dumps(row) + "\n" + json.dumps(row)]
+        for raw in variants:
+            with self.subTest(raw=raw):
+                with self.assertRaises(Blocked): assess(**{**args, "server_logs": raw})
+        for key, value in (("response_correlation_id", "foreign"), ("status", 200),
+                           ("status", 401), ("status", True), ("after", {}),
+                           ("before", {}), ("ended_utc", "2026-12-14T13:00:00Z")):
+            with self.subTest(key=key):
+                with self.assertRaises(Blocked): assess(**{**args, key: value})
+
+    def test_changed_protected_state_and_absent_positive_fixture_refuse(self):
+        assess, args, _ = self.fixture()
+        changed = copy.deepcopy(args["before"])
+        changed["alerts"] = [{"alertId": ALERT}]
+        with self.assertRaises(Blocked): assess(**{**args, "after": changed})
+        empty = {"entities": [], "alerts": [], "sensors": []}
+        with self.assertRaises(Blocked): assess(**{**args, "before": empty, "after": empty})

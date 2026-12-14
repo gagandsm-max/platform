@@ -81,3 +81,22 @@ no network executor, generic shell, credential, container or runtime operation.
 All partial booleans are intermediate observations, never product acceptance or
 independent VERIFY. Whole SEC03 remains BLOCKED. No OSS/product/schema/licensing
 or Mother Reference change.
+
+##19:55 ruling — supplementary concealment capture
+
+Lead7700695081 section3 preserves exact403. `assess_denial_capture` separately
+labels403 versus supplementary404, parses current Core JSON logs, requires the
+same returned request correlation, tenant, bounded request timestamps and exactly
+one `authorization.deny / DENIED / PERMISSION_DENIED` server audit. CSRF, generic
+404, old/unrelated/duplicate audit and changed state refuse. It recomputes SHA256
+from canonical ordered entities/alerts/sensors safe-state projections before and
+after; empty/all-empty captures refuse. Retain actual raw queries privately.
+
+This follows SecurityAuditEmitter.java:103 and logback-spring.xml's message/ts/
+component plus CorrelationIdFilter's actual returned X-Correlation-ID. Current
+log output omits actor subject: same-request correlation cannot independently
+prove session role. The future admitted capture layer must retain actual two-role
+session/route provenance and administrator positives; no invented actor field or
+synthetic audit source is accepted as live proof. Both variants return parent
+BLOCKED. Delete stays BLOCKED; retire remains proposal-only. Existing
+`assess_denied_status` still demands403 and never earns RBAC credit on its own.

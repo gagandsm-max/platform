@@ -143,4 +143,74 @@ def preparation_status():
     return {"prepared_operations": ["create", "edit", "acknowledge"],
             "live_adapter": False, "parent_case_outcome": "BLOCKED", "literal_delete": "BLOCKED",
             "retire_variant": "PROPOSAL_ONLY", "ui_controls": "NOT_RUN",
-            "rbac_permission_denial": "UNVERIFIED"}
+            "rbac_permission_denial": "UNVERIFIED",
+            "strict_denial_oracle": "HTTP403_ONLY",
+            "concealment_variant": "SUPPLEMENTARY404_WITH_CORRELATED_SERVER_DENY_AND_UNCHANGED_STATE_HASH"}
+
+
+def assess_denial_capture(*, status, tenant, correlation_id, response_correlation_id,
+                         started_utc, ended_utc, before, after, server_logs):
+    """Parse existing Core audit JSON; component evidence only, no case receipt.
+
+    The current log omits actorSubjectId. Correlation joins the actual isolated
+    request/session capture; it cannot independently establish that session's role.
+    Capture origin, positive admin action and UI still need the live executor.
+    """
+    from datetime import datetime
+    import hashlib
+    import json
+
+    def instant(value):
+        try:
+            if not isinstance(value, str) or not value.endswith("Z"):
+                raise ValueError()
+            return datetime.fromisoformat(value[:-1] + "+00:00")
+        except (ValueError, TypeError):
+            raise Blocked("UTC capture timestamp required") from None
+
+    identity(tenant)
+    if (type(status) is not int or status not in (403, 404)
+            or not isinstance(correlation_id, str)
+            or not re.fullmatch(r"poc-sec03-[a-z0-9-]{1,70}", correlation_id)
+            or response_correlation_id != correlation_id):
+        raise Blocked("exact403 or supplementary404 with returned request correlation required")
+    start, end = instant(started_utc), instant(ended_utc)
+    if end < start or (end - start).total_seconds() > 120:
+        raise Blocked("bounded ordered request capture required")
+    for state in (before, after):
+        if (not isinstance(state, dict) or set(state) != {"entities", "alerts", "sensors"}
+                or any(not isinstance(rows, list) or len(rows) > 10000 for rows in state.values())
+                or not state["entities"] or any(not isinstance(row, dict) for rows in state.values() for row in rows)):
+            raise Blocked("protected table snapshots including the existing entity fixture required")
+    try:
+        encoded = [json.dumps(state, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+                   for state in (before, after)]
+    except (ValueError, TypeError):
+        raise Blocked("canonical serialisable protected state required") from None
+    hashes = [hashlib.sha256(raw).hexdigest() for raw in encoded]
+    if hashes[0] != hashes[1]:
+        raise Blocked("protected state changed during denied attempt")
+    if not isinstance(server_logs, str) or not server_logs or len(server_logs.encode()) > 512 * 1024:
+        raise Blocked("bounded actual Core JSON audit capture required")
+    pattern = re.compile(r"security_audit event_id=([0-9a-f-]{36}) correlation_id=" + re.escape(correlation_id)
+                         + r" tenant_id=" + re.escape(tenant)
+                         + r" category=AUTHORIZATION action=authorization\.deny outcome=DENIED reason=PERMISSION_DENIED metadata=\{\}")
+    matches = []
+    for line in server_logs.splitlines():
+        try:
+            row = json.loads(line)
+        except (ValueError, TypeError):
+            raise Blocked("malformed server JSON log capture") from None
+        if not isinstance(row, dict):
+            raise Blocked("server JSON log object required")
+        if row.get("correlation_id") != correlation_id:
+            continue
+        match = pattern.fullmatch(row.get("message", "")) if isinstance(row.get("message"), str) else None
+        if row.get("component") == "platform-core" and match and start <= instant(row.get("ts")) <= end:
+            matches.append(identity(match[1]))
+    if len(matches) != 1:
+        raise Blocked("exactly one same-request server permission-deny audit required")
+    return {"strict_http403": status == 403, "supplementary_concealment404": status == 404,
+            "server_permission_deny_correlated": True, "protected_state_sha256": hashes[0],
+            "actor_role_provenance": "REQUIRES_ACTUAL_SESSION_CAPTURE",
+            "literal_delete": "BLOCKED", "parent_case_outcome": "BLOCKED"}
