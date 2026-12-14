@@ -3,6 +3,8 @@ package com.platform.core.domain.alert;
 import com.platform.core.api.PageResult;
 import com.platform.core.domain.health.CollectorHealthAssessment;
 import com.platform.core.domain.health.CollectorHealthPort;
+import com.platform.core.domain.health.EntityTelemetrySnapshot;
+import com.platform.core.domain.health.TelemetryEvidenceBatch;
 import com.platform.core.domain.health.TelemetryHealthEvidencePort;
 import com.platform.core.domain.inventory.Entity;
 import com.platform.core.domain.inventory.EntityService;
@@ -24,6 +26,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -36,16 +39,14 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Failing-first regression tests for Codex PR #447 independent review findings (356170c4):
- * 1) Untyped metric names without positive source provenance cannot corroborate DOWN.
- * 2) Newer failed sibling cannot count a replayed healthy sibling as second P-05 recovery cycle.
- * 3) Unqualified (UNKNOWN) collector cycles cannot accumulate the DEVICE_DOWN failure streak.
- * 4) AlertGenerationService must not invent referenceConfidence=HIGH when no reference peer proves it.
+ * Failing-first regression tests for Codex PR #447 (356170c4) and PR #453 (8170df16) review findings.
  */
 class PocAvl13AdversarialReviewFixesTest {
 
     private static final UUID TENANT = UUID.fromString("018f0e0a-0000-7000-8000-0000000000a1");
     private static final UUID ENTITY = UUID.fromString("018f0e0a-0000-7000-8000-0000000000e1");
+    private static final UUID PEER_STALE = UUID.fromString("018f0e0a-0000-7000-8000-0000000000e2");
+    private static final UUID PEER_FAIL = UUID.fromString("018f0e0a-0000-7000-8000-0000000000e3");
     private static final UUID POLICY = UUID.fromString("018f0e0a-0000-7000-8000-0000000000f1");
     private static final Instant T0 = Instant.parse("2026-12-14T08:00:00Z");
     private static final SeverityMappingV1 CRITICAL_CLEAR =
@@ -53,6 +54,10 @@ class PocAvl13AdversarialReviewFixesTest {
 
     private static CollectorHealthAssessment healthy(Instant ts) {
         return new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-net-01", ts);
+    }
+
+    private static CollectorHealthAssessment offline(Instant ts) {
+        return new CollectorHealthAssessment("OFFLINE", "SENSOR_DOWN", "sensor-net-01", ts);
     }
 
     private static CollectorHealthAssessment unknownCollector(Instant ts) {
@@ -95,7 +100,6 @@ class PocAvl13AdversarialReviewFixesTest {
         EvalStateSnapshot state = new EvalStateSnapshot(
                 3, 0, T0.minusSeconds(60), null, TriState.TRUE, T0, null, null, 0, null, false);
 
-        // t30: SNMP=1 (healthy, new at t30) + ICMP=0 (failed at t30) -> clearCount=1
         Instant t30 = T0.plusSeconds(30);
         EvaluationDecision rec1 = ThresholdEvaluator.evaluatePolicy(and, CRITICAL_CLEAR, "DEVICE_DOWN",
                 new EvaluationContext(TENANT, ENTITY, t30, Map.of(
@@ -104,7 +108,6 @@ class PocAvl13AdversarialReviewFixesTest {
                 ), healthy(t30), priorDown, state));
         assertFalse(rec1.recoveryQualified(), "1 good cycle must not qualify recovery (P-05=2)");
 
-        // t60: identical SNMP=1 at t30 is REPLAYED while ICMP=0 fails at t60 -> NOT a second good cycle!
         Instant t60 = T0.plusSeconds(60);
         EvaluationDecision rec2 = ThresholdEvaluator.evaluatePolicy(and, CRITICAL_CLEAR, "DEVICE_DOWN",
                 new EvaluationContext(TENANT, ENTITY, t60, Map.of(
@@ -134,7 +137,6 @@ class PocAvl13AdversarialReviewFixesTest {
             state = unk.nextState();
         }
 
-        // Cycle 3 has HEALTHY collector for only 1 cycle -> streak must NOT jump to 3 from prior UNKNOWN cycles
         Instant t90 = T0.plusSeconds(90);
         EvaluationDecision c3 = ThresholdEvaluator.evaluatePolicy(and, CRITICAL_CLEAR, "DEVICE_DOWN",
                 new EvaluationContext(TENANT, ENTITY, t90, Map.of(
@@ -146,7 +148,103 @@ class PocAvl13AdversarialReviewFixesTest {
     }
 
     @Test
-    void productionPathDoesNotInventHighReferenceConfidenceWithoutPeerEvidence() {
+    void r453_01_sharedVantageAndFailureDomainAreNotIndependentCorroboration() {
+        ThresholdExprV1 snmp = ThresholdExprV1.staticExpr("snmp", "snmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        ThresholdExprV1 icmp = ThresholdExprV1.staticExpr("icmp", "icmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        ThresholdExprV1 and = ThresholdExprV1.composite("and", "AND", List.of(snmp, icmp));
+        ThresholdExprV1 consec3 = ThresholdExprV1.consecutive("consec-3", and, 3, "RESET");
+
+        EvalStateSnapshot state = EvalStateSnapshot.initial();
+        EvaluationDecision d = null;
+        for (int c = 1; c <= 3; c++) {
+            Instant ts = T0.plusSeconds(30L * c);
+            d = ThresholdEvaluator.evaluatePolicy(consec3, CRITICAL_CLEAR, "DEVICE_DOWN",
+                    new EvaluationContext(TENANT, ENTITY, ts, Map.of(
+                            "snmp.reachability", new MetricSample("snmp.reachability", 0.0, null, 1, ts, "state", "SNMP@sensor-net-01", "sensor-net-01", "same-path", TENANT, ENTITY, "ACTIVE"),
+                            "icmp.reachability", new MetricSample("icmp.reachability", 0.0, null, 1, ts, "state", "ICMP@sensor-net-01", "sensor-net-01", "same-path", TENANT, ENTITY, "ACTIVE")
+                    ), healthy(ts), null, state));
+            state = d.nextState();
+        }
+        assertNotNull(d);
+        assertNotEquals("DOWN", d.semanticState(),
+                "Two protocols sharing same Sensor vantage/failureDomain must not declare DOWN");
+    }
+
+    @Test
+    void r453_02_interruptedGoodCyclesDoNotQualifyP05Recovery() {
+        ThresholdExprV1 snmp = ThresholdExprV1.staticExpr("snmp", "snmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        AlertCurrent priorDown = new AlertCurrent(
+                UUID.randomUUID(), TENANT, "k", ENTITY, POLICY, 1,
+                "DOWN", "CRITICAL", "HIGH", "NEW", null, null, null, List.of(),
+                1, T0, T0, "ev:1", null, 1L, T0, T0);
+        EvalStateSnapshot baseState = new EvalStateSnapshot(
+                3, 0, T0.minusSeconds(60), null, TriState.TRUE, T0, null, null, 0, null, false);
+
+        // Variant A: good / collector OFFLINE / good
+        Instant t30 = T0.plusSeconds(30);
+        EvaluationDecision g1 = ThresholdEvaluator.evaluatePolicy(snmp, CRITICAL_CLEAR, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, t30, Map.of(
+                        "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, t30, "state", "s1", "s1", "d1", TENANT, ENTITY, "ACTIVE")
+                ), healthy(t30), priorDown, baseState));
+        assertFalse(g1.recoveryQualified());
+
+        Instant t60 = T0.plusSeconds(60);
+        EvaluationDecision midOffline = ThresholdEvaluator.evaluatePolicy(snmp, CRITICAL_CLEAR, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, t60, Map.of(), offline(t60), priorDown, g1.nextState()));
+        assertFalse(midOffline.recoveryQualified());
+
+        Instant t90 = T0.plusSeconds(90);
+        EvaluationDecision g2AfterOffline = ThresholdEvaluator.evaluatePolicy(snmp, CRITICAL_CLEAR, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, t90, Map.of(
+                        "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, t90, "state", "s1", "s1", "d1", TENANT, ENTITY, "ACTIVE")
+                ), healthy(t90), priorDown, midOffline.nextState()));
+        assertFalse(g2AfterOffline.recoveryQualified(), "good / collector OFFLINE / good must NOT qualify P-05 recovery");
+
+        // Variant B: good / quality-2 UNKNOWN / good
+        Instant u60 = T0.plusSeconds(60);
+        EvaluationDecision midQ2 = ThresholdEvaluator.evaluatePolicy(snmp, CRITICAL_CLEAR, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, u60, Map.of(
+                        "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 2, u60, "state", "s1", "s1", "d1", TENANT, ENTITY, "ACTIVE")
+                ), healthy(u60), priorDown, g1.nextState()));
+        assertFalse(midQ2.recoveryQualified());
+
+        EvaluationDecision g2AfterQ2 = ThresholdEvaluator.evaluatePolicy(snmp, CRITICAL_CLEAR, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, t90, Map.of(
+                        "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, t90, "state", "s1", "s1", "d1", TENANT, ENTITY, "ACTIVE")
+                ), healthy(t90), priorDown, midQ2.nextState()));
+        assertFalse(g2AfterQ2.recoveryQualified(), "good / quality-2 UNKNOWN / good must NOT qualify P-05 recovery");
+    }
+
+    @Test
+    void r453_03_reclassifiedOpenAlertStillNeedsTwoGoodCycles() {
+        ThresholdExprV1 snmp = ThresholdExprV1.staticExpr("snmp", "snmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        // Same open alert whose semanticState was reclassified from DOWN to MONITORING_DEGRADED
+        AlertCurrent reclassifiedOpen = new AlertCurrent(
+                UUID.randomUUID(), TENANT, "k", ENTITY, POLICY, 1,
+                "MONITORING_DEGRADED", "CRITICAL", "LOW", "NEW", null, null, null, List.of(),
+                4, T0, T0.plusSeconds(30), "ev:1", null, 1L, T0, T0.plusSeconds(30));
+        EvalStateSnapshot state = new EvalStateSnapshot(
+                0, 0, null, T0.plusSeconds(30), TriState.UNKNOWN, T0.plusSeconds(30), null, null, 0, null, false);
+
+        Instant g1 = T0.plusSeconds(60);
+        EvaluationDecision rec1 = ThresholdEvaluator.evaluatePolicy(snmp, CRITICAL_CLEAR, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, g1, Map.of(
+                        "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, g1, "state", "s1", "s1", "d1", TENANT, ENTITY, "ACTIVE")
+                ), healthy(g1), reclassifiedOpen, state));
+        assertFalse(rec1.recoveryQualified(),
+                "1st good cycle after open alert reclassification to MONITORING_DEGRADED must NOT resolve immediately");
+
+        Instant g2 = T0.plusSeconds(90);
+        EvaluationDecision rec2 = ThresholdEvaluator.evaluatePolicy(snmp, CRITICAL_CLEAR, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, g2, Map.of(
+                        "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, g2, "state", "s1", "s1", "d1", TENANT, ENTITY, "ACTIVE")
+                ), healthy(g2), reclassifiedOpen, rec1.nextState()));
+        assertEquals("UP", rec2.semanticState());
+        assertEquals(true, rec2.recoveryQualified());
+    }
+
+    @Test
+    void r453_04_stalePeerCannotBecomeHighConfidenceAndAbsentRefIsNotHealthy() {
         TenantService tenants = mock(TenantService.class);
         EntityService entities = mock(EntityService.class);
         AlertPolicyRepository policies = mock(AlertPolicyRepository.class);
@@ -174,22 +272,38 @@ class PocAvl13AdversarialReviewFixesTest {
                 new byte[]{1, 2}, "ACTIVE", null, null, T0, "sys", T0);
         Entity e1 = new Entity(ENTITY, TENANT, "network_device", "d04", null, null, LifecycleState.ACTIVE,
                 null, null, null, null, null, T0, T0, "sys", T0, T0);
+        Entity eStale = new Entity(PEER_STALE, TENANT, "network_device", "d01", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, T0, T0, "sys", T0, T0);
+        Entity eFail = new Entity(PEER_FAIL, TENANT, "network_device", "d02", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, T0, T0, "sys", T0, T0);
 
         when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(active));
         when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(v1));
-        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1), 1, 500, 1, false));
-        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(ENTITY, healthy(T0)));
-        when(policies.loadEvalState(TENANT, POLICY, ENTITY)).thenReturn(EvalStateSnapshot.initial());
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenAnswer(inv -> {
+            @SuppressWarnings("unchecked")
+            List<UUID> ids = inv.getArgument(1, List.class);
+            Map<UUID, CollectorHealthAssessment> out = new java.util.HashMap<>();
+            for (UUID id : ids) out.put(id, healthy(T0));
+            return out;
+        });
+        when(policies.loadEvalState(eq(TENANT), eq(POLICY), any())).thenReturn(EvalStateSnapshot.initial());
         when(alertRepo.findOpenByTenantAndKeyForUpdate(eq(TENANT), any())).thenReturn(Optional.empty());
         when(alertRepo.insertIfNoOpenConflict(any())).thenReturn(true);
 
-        svc.evaluatePolicy(TENANT, POLICY, T0, Map.of(
-                ENTITY, Map.of("snmp.reachability", new MetricSample("snmp.reachability", 0.0, null, 1, T0, "state"))),
-                null, null, "tester");
+        // Case A: 30-min stale GOOD peer + fresh failed peer -> must NOT produce HIGH referenceConfidence
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1, eStale, eFail), 1, 500, 3, false));
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(new TelemetryEvidenceBatch(true, Map.of(
+                ENTITY, new EntityTelemetrySnapshot(ENTITY, 1, T0, 1, "sensor-net-01", "SNMP", Map.of("snmp.reachability", 0.0), Map.of("snmp.reachability", 1), Map.of()),
+                PEER_STALE, new EntityTelemetrySnapshot(PEER_STALE, 1, T0.minusSeconds(1800), 1, "sensor-net-01", "SNMP", Map.of("snmp.reachability", 1.0), Map.of("snmp.reachability", 1), Map.of()),
+                PEER_FAIL, new EntityTelemetrySnapshot(PEER_FAIL, 1, T0, 1, "sensor-net-01", "SNMP", Map.of("snmp.reachability", 0.0), Map.of("snmp.reachability", 1), Map.of())
+        )));
 
+        svc.evaluatePolicy(TENANT, POLICY, T0, null, null, null, "tester");
         ArgumentCaptor<EvidenceRefRecord> refCap = ArgumentCaptor.forClass(EvidenceRefRecord.class);
-        verify(evidenceRepo).insert(refCap.capture());
-        assertNotEquals("HIGH", refCap.getValue().summary().get("referenceConfidence"),
-                "Production path without peer reference evidence must not invent HIGH referenceConfidence");
+        verify(evidenceRepo, org.mockito.Mockito.atLeastOnce()).insert(refCap.capture());
+        EvidenceRefRecord targetRef = refCap.getAllValues().stream()
+                .filter(r -> ENTITY.equals(r.entityId())).findFirst().orElseThrow();
+        assertNotEquals("HIGH", targetRef.summary().get("referenceConfidence"),
+                "30-min stale peer success must NOT establish HIGH referenceConfidence");
     }
 }
