@@ -79,11 +79,16 @@ class PocEnr01LastContactWebTest {
     }
 
     String heartbeat() throws Exception {
-        return mvc.perform(post("/api/v1/sensor/heartbeat")
+        String response=mvc.perform(post("/api/v1/sensor/heartbeat")
                 .requestAttr("jakarta.servlet.request.X509Certificate",new X509Certificate[]{cert})
                 .contentType("application/json").content("{\"sensor_id\":\"ignored-body-claim\"}"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.authenticated").value(true))
                 .andExpect(jsonPath("$.sensor_identity").value(SENSOR)).andReturn().getResponse().getContentAsString();
+        // Fixture wait for best-effort asynchronous display storage, not a TLS/Redis proof.
+        long deadline=System.nanoTime()+java.util.concurrent.TimeUnit.SECONDS.toNanos(1);
+        while(values.isEmpty()&&System.nanoTime()<deadline)Thread.sleep(5);
+        assertFalse(values.isEmpty(),"authenticated contact did not reach the cache stub");
+        return response;
     }
 
     @Test void authenticatedHeartbeatProducesAnActualFreshLastContactInInventory() throws Exception {
@@ -106,6 +111,23 @@ class PocEnr01LastContactWebTest {
         var appender=new ListAppender<ch.qos.logback.classic.spi.ILoggingEvent>();appender.start();logger.addAppender(appender);
         try { heartbeat();assertTrue(appender.list.stream().anyMatch(e->e.getFormattedMessage().contains("certificateSubject=CN=synthetic-enr01"))); }
         finally {logger.detachAppender(appender);appender.stop();}
+    }
+
+    @Test void absentCertificateOrRejectedAuthorityNeverRefreshesContact() throws Exception {
+        mvc.perform(post("/api/v1/sensor/heartbeat")).andExpect(status().isUnauthorized());
+        when(authority.resolve(cert)).thenThrow(new com.platform.core.ingestion.IngestionException(
+                org.springframework.http.HttpStatus.FORBIDDEN,"ERR_FIXTURE_UNENROLLED","synthetic rejection"));
+        mvc.perform(post("/api/v1/sensor/heartbeat")
+                .requestAttr("jakarta.servlet.request.X509Certificate",new X509Certificate[]{cert}))
+                .andExpect(status().isForbidden());
+        assertTrue(values.isEmpty());
+    }
+
+    @Test void repeatedInventoryReadsCannotRefreshTheHeartbeat() throws Exception {
+        heartbeat();var before=Map.copyOf(values);
+        assertEquals(1,before.size());
+        for(int i=0;i<3;i++)mvc.perform(get("/api/v1/tenants/"+TENANT+"/sensors/"+SENSOR)).andExpect(status().isOk());
+        assertEquals(before,values);
     }
 
     @SpringBootConfiguration

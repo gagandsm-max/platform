@@ -38,6 +38,9 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/v1")
 public class SensorIngestionController {
+    private com.platform.core.sensorcontrol.SensorLivenessService liveness;
+    @Autowired(required=false)
+    public void setLiveness(com.platform.core.sensorcontrol.SensorLivenessService liveness){this.liveness=liveness;}
 
     private static final Logger log = LoggerFactory.getLogger(SensorIngestionController.class);
     private static final Set<String> RESULT_KEYS = Set.of(
@@ -132,15 +135,21 @@ public class SensorIngestionController {
             return ingestionError(e);
         }
 
-        log.info("Authenticated sensor heartbeat: sensorId={}, tenantId={}, remote={}",
-                scope.sensorId(), scope.tenantId(), request.getRemoteAddr());
+        Instant receivedAt=Instant.now();
+        if(liveness!=null)liveness.enqueueAuthenticatedContact(scope.tenantId(),scope.sensorId(),receivedAt);
+        var subject=clientCert.getSubjectX500Principal();
+        String subjectName=subject==null?"[unavailable]":subject.getName(javax.security.auth.x500.X500Principal.RFC2253);
+        subjectName=subjectName.replaceAll("[\\r\\n\\t]","?");
+        if(subjectName.length()>512)subjectName=subjectName.substring(0,512)+"[truncated]";
+        log.info("Authenticated sensor heartbeat: eventCode=SENSOR_HEARTBEAT_AUTHENTICATED, sensorId={}, tenantId={}, certificateSubject={}, remote={}",
+                scope.sensorId(), scope.tenantId(), subjectName, request.getRemoteAddr());
 
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("status", "ACCEPTED");
         resp.put("authenticated", true);
         resp.put("sensor_identity", scope.sensorId());
         resp.put("tenant_id", scope.tenantId().toString());
-        resp.put("received_at", Instant.now().toString());
+        resp.put("received_at", receivedAt.toString());
         return ResponseEntity.ok(resp);
     }
 
