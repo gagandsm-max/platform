@@ -27,6 +27,7 @@ Target: a Founder-accepted, demonstrable pure-NMS POC on 31 Dec 2026. This folde
 5. **Independence.** The author never verifies own work; a different tool and model family, a clean checkout in a new directory and a new compose project are required. On one host that is the achievable meaning of independent, and the limitations register says so.
 6. **Workbook.** Single writer for `Result_Log`: the Lead. Builders produce receipts and one row per result; nobody edits the workbook concurrently. Verdict words: VERIFIED_AS_OBSERVED, DEFECT_FOUND, NOT_RUN, BLOCKED; reviews APPROVE or CHANGES_REQUESTED at an exact head SHA.
 7. **No merges** of product code without green CI and an independent verdict. This docs folder is merged only as a docs-only PR after green CI and an independent review for secrets and scope.
+8. **Toolchains stay in containers (AGENTS.md, non-negotiable engineering rules).** Builders do not install Java, Maven, Node, Go or Python on the laptop; builds and tests run in pinned throwaway containers (`docker run --rm`, no published ports, no privileged mode, no named volumes, no protected mounts, command in the receipt) or in the repository's Docker Compose environment. The Lead reads a pinned container run as satisfying the rule's intent (no host dependencies, reproducible toolchain); the lab itself runs under Docker Compose. Results produced earlier on 14 Dec with a host-installed toolchain stay DEV_TEST evidence with a recorded deviation and are not VERIFY evidence. The limitations register lists this.
 
 ## Dates
 
