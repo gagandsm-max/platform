@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Fail-closed, non-mutating Stage A admission checks for the POC lab.
 
-There is deliberately no Docker mutation entry point in this revision. Runtime
-admission and the lock must span an entire Stage B session, not just `up`.
+This module has no Docker mutation entry point. runtime.py provides admission
+and a lock spanning an entire Stage B session, not just `up`.
 """
 import argparse
 import fcntl
@@ -77,7 +77,7 @@ def validate_config(project, run, config, private_root, repo_root):
     services = config.get("services")
     if not services:
         raise Refused("no services")
-    names, ports = set(), set()
+    names, ports, spools = set(), set(), set()
     for kind in ("volumes", "networks"):
         for resource in config.get(kind, {}).values():
             if resource.get("external") or resource.get("driver_opts"):
@@ -98,10 +98,22 @@ def validate_config(project, run, config, private_root, repo_root):
         if (service.get("privileged") or service.get("network_mode")
                 or service.get("pid") or service.get("ipc") or service.get("devices")
                 or service.get("volumes_from") or service.get("external_links")
-                or service.get("cap_add")):
+                or service.get("cap_add") or service.get("userns_mode")
+                or service.get("uts") or service.get("cgroup") or service.get("cgroup_parent")):
             raise Refused("host namespace, device or privilege escape")
+        if any("unconfined" in str(option).lower() for option in service.get("security_opt", [])):
+            raise Refused("unconfined security profile")
         if "build" in service and not service.get("image", "").startswith(prefix):
             raise Refused("build would overwrite a shared image tag")
+        if "build" in service:
+            build = service["build"]
+            if not isinstance(build, dict) or not Path(build.get("context", "")).resolve().is_relative_to(repo_root):
+                raise Refused("build context must be within the isolated checkout")
+            if build.get("additional_contexts") or build.get("dockerfile_inline") or build.get("privileged"):
+                raise Refused("unreviewed build context/privilege override")
+            dockerfile = Path(build.get("context", "")) / build.get("dockerfile", "Dockerfile")
+            if not dockerfile.resolve().is_relative_to(repo_root):
+                raise Refused("Dockerfile escapes isolated checkout")
         for port in service.get("ports", []):
             if not isinstance(port, dict) or port.get("host_ip") != "127.0.0.1":
                 raise Refused("published port must bind IPv4 loopback")
@@ -118,8 +130,15 @@ def validate_config(project, run, config, private_root, repo_root):
             if mount.get("type") == "volume":
                 if mount.get("source") not in config.get("volumes", {}):
                     raise Refused("undeclared volume")
+                if mount.get("target") == "/var/lib/platform/sensor/spool":
+                    if mount["source"] in spools:
+                        raise Refused("Sensor spool must be exclusive per service")
+                    spools.add(mount["source"])
             elif mount.get("type") == "bind":
-                path = Path(mount.get("source", "")).resolve()
+                source = mount.get("source")
+                if not isinstance(source, str) or not source or not Path(source).is_absolute():
+                    raise Refused("bind source must be nonempty and absolute")
+                path = Path(source).resolve()
                 if not (path.is_relative_to(private_root) or
                         (mount.get("read_only") is True and path.is_relative_to(repo_root))):
                     raise Refused("bind mount escapes read-only source/private runtime directory")

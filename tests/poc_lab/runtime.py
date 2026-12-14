@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+"""Guarded Stage B session. --dry-run is read-only and needs no Stage B GO.
+
+Real sessions require the exact Lead approval comment, a pinned candidate,
+validated standalone configuration and the existing host-global flock. The lock
+remains held from inventory through startup, interactive faults and cleanup.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import socket
+import subprocess
+import ipaddress
+import re
+import os
+
+from guard import (CanonicalLock, OWNER, PROJECT, RUN, Refused, require_project,
+                   require_run, validate_config, validate_inventory)
+
+REPOSITORY = "gagandsm-max/platform"
+PROTECTED_PROJECT = "amrudai-dev-20261201-lr02"
+FAULTS = {"stop", "start", "restart", "pause", "unpause"}
+
+
+def read_command(argv):
+    result = subprocess.run(argv, capture_output=True, text=True)
+    if result.returncode:
+        raise Refused("read-only discovery failed: " + argv[0])
+    return result.stdout
+
+
+class Docker:
+    lease = None
+    approved = False
+    def inventory(self):
+        resources = []
+        # Select metadata only; never read container environment or command lines.
+        templates = {
+            "container": '{"id":{{json .Id}},"name":{{json .Name}},"labels":{{json .Config.Labels}},"mounts":{{json .Mounts}},"networks":{{json .NetworkSettings.Networks}},"running":{{json .State.Running}}}',
+            "volume": '{"id":{{json .Name}},"name":{{json .Name}},"labels":{{json .Labels}}}',
+            "network": '{"id":{{json .Id}},"name":{{json .Name}},"labels":{{json .Labels}},"ipam":{{json .IPAM.Config}}}',
+        }
+        for kind, listing in (("container", ["docker", "ps", "-aq"]),
+                              ("volume", ["docker", "volume", "ls", "-q"]),
+                              ("network", ["docker", "network", "ls", "-q"])):
+            ids = read_command(listing).split()
+            for offset in range(0, len(ids), 50):
+                raw = read_command(["docker", kind, "inspect", "--format", templates[kind],
+                                    *ids[offset:offset + 50]])
+                for line in raw.splitlines():
+                    item = json.loads(line)
+                    item["kind"] = kind
+                    item["name"] = item["name"].lstrip("/")
+                    item["labels"] = item.get("labels") or {}
+                    resources.append(item)
+        containers = [r for r in resources if r["kind"] == "container"]
+        for resource in resources:
+            if resource["kind"] == "container":
+                continue
+            consumers = []
+            for c in containers:
+                attached = (resource["kind"] == "volume" and any(
+                    m.get("Type") == "volume" and m.get("Name") == resource["name"]
+                    for m in c.get("mounts", []))) or (
+                    resource["kind"] == "network" and resource["name"] in (c.get("networks") or {}))
+                if attached:
+                    consumers.append({"id": c["id"], "labels": c["labels"]})
+            resource["consumers"] = consumers
+        return resources
+
+    def mutate(self, config, args):
+        if not self.approved or self.lease is None or self.lease.fd is None:
+            raise Refused("Docker mutation needs an approved live session lease")
+        held, current = os.fstat(self.lease.fd), self.lease.path.stat(follow_symlinks=False)
+        if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+            raise Refused("canonical lock inode changed during session")
+        # Use the validated in-memory bytes, never re-read an editable config.
+        result = subprocess.run(["docker", "compose", "-p", PROJECT, "--profile", "dev",
+                                 "-f", "-", *args], input=json.dumps(config).encode(),
+                                capture_output=True)
+        if result.returncode:
+            # Raw CLI errors can contain environment/secret values.
+            raise Refused("guarded Compose action failed; exit=" + str(result.returncode))
+
+
+def affected(resources, run, config):
+    prefix = PROJECT + "-" + run + "-"
+    expected = {s["container_name"] for s in config["services"].values()}
+    for kind in ("volumes", "networks"):
+        expected.update(v["name"] for v in config.get(kind, {}).values())
+    selected = [r for r in resources if r["labels"].get("com.docker.compose.project") == PROJECT
+                or r["name"] in expected or r["name"].startswith(prefix)]
+    if selected:
+        validate_inventory(PROJECT, run, selected)
+    return selected
+
+
+def foreign_digest(resources, run, config):
+    selected = {r["id"] for r in affected(resources, run, config)}
+    # Ignore uptime/state and ephemeral endpoint metadata. Retain actual foreign
+    # identities, labels, mounted volumes and network membership for comparison.
+    rows = []
+    for r in resources:
+        if r["id"] in selected:
+            continue
+        rows.append({"kind": r["kind"], "id": r["id"], "name": r["name"],
+                     "labels": r["labels"],
+                     "mounts": sorted(r.get("mounts", []), key=lambda m: json.dumps(m, sort_keys=True)),
+                     "networks": sorted((r.get("networks") or {}).keys())})
+    return hashlib.sha256(json.dumps(sorted(rows, key=lambda r: (r["kind"], r["id"])),
+                                     sort_keys=True).encode()).hexdigest()
+
+
+def authority(comment, candidate, host):
+    if comment.get("user", {}).get("login") != "gagandsm-max":
+        raise Refused("approval is not from the Lead account")
+    body = comment.get("body", "")
+    lines = body.splitlines()
+    if not lines or not re.match(r"^STAGE B GO\b", lines[0].strip()):
+        raise Refused("comment is not an explicit Stage B GO")
+    quoted = "\n".join(line.lstrip()[1:] for line in lines if line.lstrip().startswith(">"))
+    if candidate not in quoted or not re.search(r"(?<![\w.-])" + re.escape(host) + r"(?![\w.-])", quoted) or "Founder" not in body:
+        raise Refused("approval does not pin Founder, host and candidate")
+    if not any(line.lstrip().startswith(">") for line in lines):
+        raise Refused("Founder decision must be quoted")
+    if "poc-lab" not in quoted or "fault" not in quoted.lower():
+        raise Refused("approval does not include the requested lab/fault scope")
+    return body
+
+
+def planned(config):
+    result = [{"kind": "container", "name": service["container_name"]}
+              for service in config["services"].values()]
+    result += [{"kind": kind[:-1], "name": resource["name"]}
+               for kind in ("volumes", "networks") for resource in config.get(kind, {}).values()]
+    result += [{"kind": "image-build", "name": name} for name in sorted({
+        service["image"] for service in config["services"].values() if "build" in service})]
+    return result
+
+
+def check_subnets(config, resources, routes):
+    desired = [ipaddress.ip_network(item["subnet"]) for network in config.get("networks", {}).values()
+               for item in network.get("ipam", {}).get("config", []) if "subnet" in item]
+    existing = [ipaddress.ip_network(item["Subnet"]) for resource in resources if resource["kind"] == "network"
+                for item in resource.get("ipam") or [] if item.get("Subnet")]
+    existing += [ipaddress.ip_network(route["dst"], strict=False) for route in routes
+                 if route.get("dst") and route["dst"] != "default"]
+    for new in desired:
+        if any(old.version == new.version and new.overlaps(old) for old in existing):
+            raise Refused("simulator subnet overlaps an existing Docker network or host route")
+
+
+class Session:
+    def __init__(self, backend, config, run):
+        self.backend, self.config, self.run = backend, config, run
+
+    def inspect(self):
+        resources = self.backend.inventory()
+        owned = affected(resources, self.run, self.config)
+        for r in owned:
+            print(json.dumps({"affected_kind": r["kind"], "affected_name": r["name"],
+                              "affected_id": r["id"]}, sort_keys=True))
+        return resources, owned
+
+    def act(self, action, service=None):
+        _, current = self.inspect()  # Live re-attestation before EACH mutation.
+        if action == "up":
+            if current:
+                raise Refused("startup requires an empty run; no implicit adoption/recreation")
+            args = ["up", "-d", "--build"]
+            for resource in planned(self.config):
+                print(json.dumps({"planned_resource": resource}, sort_keys=True))
+        elif action == "down":
+            if not current:
+                return
+            args = ["down", "--volumes", "--remove-orphans"]
+        elif action in FAULTS and service in self.config["services"]:
+            target = self.config["services"][service]["container_name"]
+            if not any(r["kind"] == "container" and r["name"] == target for r in current):
+                raise Refused("fault target does not exist in owned inventory")
+            args = [action, service]
+        else:
+            raise Refused("unsupported action/service")
+        print(json.dumps({"guarded_action": args}))
+        self.backend.mutate(self.config, args)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", required=True)
+    parser.add_argument("--run", required=True)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--private-root", type=Path, required=True)
+    parser.add_argument("--candidate", required=True)
+    parser.add_argument("--approval-comment", type=int)
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    try:
+        require_project(args.project)  # Wrong project refuses before ANY discovery.
+        require_run(args.run)
+        repo = Path(__file__).resolve().parents[2]
+        config = json.loads(args.config.read_text())
+        summary = validate_config(PROJECT, args.run, config, args.private_root, repo)
+        if len(args.candidate) != 40 or any(c not in "0123456789abcdef" for c in args.candidate):
+            raise Refused("candidate must be a full 40-hex SHA")
+        # No changed product/build source can be silently attributed to baseline.
+        changed = read_command(["git", "-C", str(repo), "diff", "--name-only", args.candidate, "--",
+                                "core", "ui", "sensor", "analytics", "deploy", "compose.yaml"])
+        if changed.strip():
+            raise Refused("runtime product/build source differs from candidate")
+        backend = Docker()
+        session = Session(backend, config, args.run)
+        if args.dry_run:
+            resources, _ = session.inspect()
+            print(json.dumps({"mode": "DRY_RUN", **summary,
+                              "would_touch": planned(config),
+                              "foreign_inventory_sha256": foreign_digest(resources, args.run, config)}))
+            return 0
+        if not args.approval_comment:
+            raise Refused("Stage B GO comment required")
+        comment = json.loads(read_command(["gh", "api", f"repos/{REPOSITORY}/issues/comments/{args.approval_comment}"]))
+        # Bind the comment to #391, not a GO-looking comment on another issue.
+        if not comment.get("issue_url", "").endswith("/issues/391"):
+            raise Refused("approval comment must be on issue 391")
+        body = authority(comment, args.candidate, socket.gethostname())
+        with CanonicalLock() as lease:
+            backend.lease, backend.approved = lease, True
+            resources, _ = session.inspect()
+            routes = json.loads(read_command(["ip", "-json", "route", "show", "table", "all"]))
+            check_subnets(config, resources, routes)
+            dev_running = any(r["kind"] == "container" and r.get("running") and
+                              r["labels"].get("com.docker.compose.project") == PROTECTED_PROJECT for r in resources)
+            if dev_running and "COEXISTENCE EXPLICITLY AUTHORISED" not in body:
+                raise Refused("Founder must stop dev stack, or explicitly authorise coexistence")
+            for service in config["services"].values():
+                for mount in service.get("volumes", []):
+                    if mount.get("type") == "bind" and not Path(mount["source"]).exists():
+                        raise Refused("required bind source missing; prepare this run's certificates/fixtures first")
+            for port in summary["published_ports"]:
+                with socket.socket() as probe:
+                    try:
+                        probe.bind(("127.0.0.1", port))
+                    except OSError as exc:
+                        raise Refused("lab port conflict: " + str(port)) from exc
+            before = foreign_digest(resources, args.run, config)
+            try:
+                session.act("up")
+                print("Session holds canonical lock. Commands: stop/start/restart/pause/unpause SERVICE; exit.")
+                while True:
+                    try:
+                        words = input("poc-lab> ").split()
+                    except EOFError:
+                        break
+                    if words == ["exit"]:
+                        break
+                    if len(words) != 2 or words[0] not in FAULTS:
+                        print("REFUSED: action must be allowlisted with one service")
+                        continue
+                    session.act(*words)
+            finally:
+                session.act("down")
+                after, remaining = session.inspect()
+                if remaining or before != foreign_digest(after, args.run, config):
+                    raise Refused("cleanup residual or foreign inventory changed; preserve evidence and escalate")
+        return 0
+    except (Refused, ValueError, OSError) as exc:
+        print("REFUSED: " + str(exc))
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -4,12 +4,15 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from guard import (CanonicalLock, OWNER, RUN, Refused, validate_config,
                    validate_inventory)
 from oracle import DEVICES, counter, interface_speed, oper_status, records
 from readiness import REQUIRED, check
+from runtime import Docker, Session, affected, authority, foreign_digest, check_subnets
+from prepare import add_simulators, transform
 
 
 class GuardTest(unittest.TestCase):
@@ -66,6 +69,11 @@ class GuardTest(unittest.TestCase):
             lambda c: c["services"]["core"].update(container_name="platform-core"),
             lambda c: c["services"]["core"].update(image="platform-core:dev"),
             lambda c: c["services"]["core"].update(privileged=True),
+            lambda c: c["services"]["core"].update(userns_mode="host"),
+            lambda c: c["services"]["core"].update(uts="host"),
+            lambda c: c["services"]["core"].update(cgroup="host"),
+            lambda c: c["services"]["core"].update(cgroup_parent="foreign"),
+            lambda c: c["services"]["core"].update(security_opt=["seccomp:unconfined"]),
             lambda c: c["services"]["core"].update(network_mode="host"),
             lambda c: c["services"]["core"]["ports"][0].update(published="28443"),
             lambda c: c["services"]["core"]["ports"][0].update(host_ip="0.0.0.0"),
@@ -75,6 +83,10 @@ class GuardTest(unittest.TestCase):
                 "type": "bind", "source": "/etc", "target": "/host", "read_only": True}]),
             lambda c: c["services"]["core"].update(volumes=[{
                 "type": "volume", "source": "foreign", "target": "/data"}]),
+            lambda c: c["services"]["core"].update(volumes=[{
+                "type": "bind", "source": "", "target": "/data", "read_only": True}]),
+            lambda c: c["services"]["core"].update(volumes=[{
+                "type": "bind", "source": "relative", "target": "/data", "read_only": True}]),
         ]
         for mutate in mutations:
             with self.subTest(mutation=mutate):
@@ -182,6 +194,145 @@ class ReadinessTest(unittest.TestCase):
                 check(json.dumps(rows), 0)
         with self.assertRaises(ValueError):
             check(json.dumps(self.rows[:-1]), 0)
+
+
+class RuntimeGuardTest(unittest.TestCase):
+    setUp = GuardTest.setUp
+    def backend(self, rows):
+        class Fake:
+            calls = []
+            def inventory(self):
+                return copy.deepcopy(rows)
+            def mutate(self, config, args):
+                self.calls.append(args)
+        return Fake()
+
+    def test_unlabelled_actual_target_never_mutates(self):
+        row = copy.deepcopy(self.resource)
+        row.update(name="poc-lab-fixture-core", kind="container", labels={})
+        backend = self.backend([row])
+        for action, service in (("down", None), ("up", None), ("stop", "core")):
+            with self.subTest(action=action), self.assertRaises(Refused):
+                Session(backend, self.config, self.run).act(action, service)
+        self.assertEqual([], backend.calls)
+
+    def test_foreign_consumer_prevents_destructive_cleanup(self):
+        row = copy.deepcopy(self.resource)
+        row["consumers"] = [{"id": "foreign", "labels": {}}]
+        backend = self.backend([row])
+        with self.assertRaises(Refused):
+            Session(backend, self.config, self.run).act("down")
+        self.assertEqual([], backend.calls)
+
+    def test_labelled_cleanup_positive_control(self):
+        backend = self.backend([self.resource])
+        Session(backend, self.config, self.run).act("down")
+        self.assertEqual([["down", "--volumes", "--remove-orphans"]], backend.calls)
+
+    def test_fault_allowlist_and_owned_target(self):
+        row = copy.deepcopy(self.resource)
+        row.update(kind="container", name="poc-lab-fixture-core")
+        backend = self.backend([row])
+        session = Session(backend, self.config, self.run)
+        for action, service in (("kill", "core"), ("stop", "foreign"), ("exec", "core")):
+            with self.assertRaises(Refused):
+                session.act(action, service)
+        self.assertEqual([], backend.calls)
+        session.act("stop", "core")
+        self.assertEqual([["stop", "core"]], backend.calls)
+
+    def test_other_run_same_compose_project_refused(self):
+        row = copy.deepcopy(self.resource)
+        row["labels"][RUN] = "another-run"
+        with self.assertRaises(Refused):
+            affected([row], self.run, self.config)
+
+    def test_foreign_inventory_change_detected(self):
+        row = copy.deepcopy(self.resource)
+        row.update(id="foreign-volume", name="foreign-volume", labels={})
+        before = foreign_digest([row], self.run, self.config)
+        row["labels"]["changed"] = "yes"
+        self.assertNotEqual(before, foreign_digest([row], self.run, self.config))
+
+    def test_mount_order_is_not_resource_change_but_mount_content_is(self):
+        row = {"kind": "container", "id": "foreign", "name": "foreign", "labels": {},
+               "mounts": [{"Source": "a", "Destination": "/a"}, {"Source": "b", "Destination": "/b"}]}
+        before = foreign_digest([row], self.run, self.config)
+        row["mounts"].reverse()
+        self.assertEqual(before, foreign_digest([row], self.run, self.config))
+        row["mounts"][0]["Source"] = "changed"
+        self.assertNotEqual(before, foreign_digest([row], self.run, self.config))
+
+    def test_go_requires_explicit_pinned_scope_and_quote(self):
+        sha = "a" * 40
+        comment = {"user": {"login": "gagandsm-max"},
+                   "body": f"STAGE B GO\nFounder decision:\n> host fixture-host, candidate {sha}; poc-lab startup and faults"}
+        self.assertIn(sha, authority(comment, sha, "fixture-host"))
+        for bad_sha, bad_host in (("b" * 40, "fixture-host"), (sha, "other-host")):
+            with self.assertRaises(Refused):
+                authority(comment, bad_sha, bad_host)
+        comment["body"] = "No Stage B GO. " + comment["body"]
+        with self.assertRaises(Refused):
+            authority(comment, sha, "fixture-host")
+
+    def test_subnet_overlap_refuses_and_disjoint_positive_control(self):
+        self.config["networks"]["internal"]["ipam"] = {"config": [{"subnet": "172.30.145.0/24"}]}
+        check_subnets(self.config, [], [{"dst": "default"}, {"dst": "10.0.0.0/24"}])
+        with self.assertRaises(Refused):
+            check_subnets(self.config, [], [{"dst": "172.30.0.0/16"}])
+        with self.assertRaises(Refused):
+            check_subnets(self.config, [{"kind": "network", "ipam": [{"Subnet": "172.30.145.0/24"}]}], [])
+
+    def test_ten_simulators_isolated_and_private_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = copy.deepcopy(self.config)
+            config["networks"]["platform_net"] = config["networks"].pop("internal")
+            config["services"]["core"]["networks"] = {"platform_net": {}}
+            root = Path(directory)
+            add_simulators(config, self.run, root, Path("/source"), "172.30.145.0/24")
+            self.assertEqual(11, len(config["services"]))
+            self.assertEqual(10, len(json.loads((root / "devices.json").read_text())))
+            communities = set()
+            for index in range(1, 11):
+                path = root / f"D{index:02}" / "credentials.json"
+                self.assertEqual(0o600, path.stat().st_mode & 0o777)
+                communities.add(json.loads(path.read_text())["community"])
+            self.assertEqual(10, len(communities))
+            self.assertEqual("1", config["services"]["d06"]["sysctls"]["net.ipv4.icmp_echo_ignore_all"])
+            self.assertNotIn("ports", config["services"]["d01"])
+
+    def test_secondary_sensor_has_separate_spool_and_certificate_projection(self):
+        config = copy.deepcopy(self.config)
+        config["volumes"] = {"shared": {"name": "old-shared"}}
+        for name in ("sensor-net", "sensor-net-02"):
+            config["services"][name] = copy.deepcopy(config["services"]["core"])
+            config["services"][name]["ports"] = []
+            config["services"][name]["volumes"] = [
+                {"type": "volume", "source": "shared", "target": "/var/lib/platform/sensor/spool"},
+                {"type": "bind", "source": "/source/deploy/docker/certs/readers/sensor-net/sensor-net.key",
+                 "target": "/certs/sensor-net.key", "read_only": True}]
+        values = {"PLATFORM_DEV_KEYSTORE_PASS": "fixture", "PLATFORM_DEV_TRUSTSTORE_PASS": "fixture"}
+        with tempfile.TemporaryDirectory() as directory:
+            transform(config, self.run, Path(directory), Path("/source"), values)
+        one, two = config["services"]["sensor-net"], config["services"]["sensor-net-02"]
+        self.assertNotEqual(one["volumes"][0]["source"], two["volumes"][0]["source"])
+        self.assertIn("/readers/sensor-net-02/", two["volumes"][1]["source"])
+
+    def test_shared_spool_refused(self):
+        config = copy.deepcopy(self.config)
+        config["volumes"] = {"shared": {"name": "poc-lab-fixture-shared", "labels": self.labels}}
+        config["services"]["core"]["volumes"] = [
+            {"type": "volume", "source": "shared", "target": "/var/lib/platform/sensor/spool"}]
+        config["services"]["second"] = copy.deepcopy(config["services"]["core"])
+        config["services"]["second"].update(container_name="poc-lab-fixture-second", ports=[])
+        with self.assertRaises(Refused):
+            validate_config("poc-lab", self.run, config, "/private-runtime", "/source")
+
+    def test_real_backend_cannot_mutate_without_admitted_lease(self):
+        with patch("runtime.subprocess.run") as run:
+            with self.assertRaises(Refused):
+                Docker().mutate(self.config, ["up", "-d"])
+            run.assert_not_called()
 
 
 if __name__ == "__main__":
