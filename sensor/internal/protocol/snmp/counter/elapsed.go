@@ -55,5 +55,8 @@ func elapsedQuality(previous, current time.Time) (elapsed time.Duration, quality
 	if !ok {
 		return 0, QualityTimeIntervalOutOfRange, "elapsed observation interval is not representable for rate derivation; exact delta retained without rate", false
 	}
+	if elapsed < time.Second {
+		return elapsed, QualityInvalidTime, "elapsed observation interval is below the one-second rate minimum; exact delta retained without rate", false
+	}
 	return elapsed, QualityValid, "", true
 }
