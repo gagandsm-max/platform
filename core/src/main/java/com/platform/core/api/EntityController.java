@@ -81,9 +81,23 @@ public class EntityController {
     public PageResult<EntityResponse> list(
             @PathVariable UUID tenantId,
             @RequestParam(defaultValue = "1") int page,
-            @RequestParam(required = false) Integer limit
+            @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String lifecycleState,
+            @RequestParam(required = false) UUID siteId
     ) {
-        PageResult<Entity> result = entities.list(tenantId, page, PageResult.normalizeLimit(limit));
+        LifecycleState lifecycle = null;
+        if (lifecycleState != null && !lifecycleState.isBlank()) {
+            lifecycle = LifecycleState.from(lifecycleState);
+        }
+        PageResult<Entity> result = entities.list(
+                tenantId,
+                page,
+                PageResult.normalizeLimit(limit),
+                q,
+                lifecycle,
+                siteId
+        );
         return new PageResult<>(
                 result.items().stream().map(EntityController::toResponse).toList(),
                 result.page(),
