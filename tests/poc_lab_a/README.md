@@ -60,3 +60,15 @@ root writable. Existing worktrees additionally need their own common Git metadat
 read-only, never `/home/gagan/nms`. Actual controller mounts/network for Stage B
 remain pending Lead/Founder admission. Use a fresh disposable browser profile for
 the lab; do not reuse the Founder's dev browser/session cookies on localhost.
+
+## SEC03 Stage A partial preparation
+
+`sec03_preparation.py` contains only fixed create/edit/ack request descriptions
+and persisted-capture checks; see SEC03_PREPARATION.md. No live executor is wired.
+Literal delete remains BLOCKED, retirement is a proposal only, and even an exact
+HTTP403 does not establish RBAC denial without server evidence. C385's deliberate
+404 concealment is escalated; it is never counted as the frozen403. PLAN_ONLY now
+shows no executable live adapters, distinguishing legacy definitions from partial
+preparation. Existing same-process client/check definitions remain inactive under
+the closed live CLI; later host-controller/container integration requires its own
+review and Stage B GO. These descriptions add no workbook PASS.
