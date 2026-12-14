@@ -444,10 +444,11 @@ public class AlertGenerationService {
             boolean maintSuppress = maintenance.suppressedEntities().contains(eid);
             boolean depSuppress = dependencySuppressedEntities.contains(eid);
 
-            ReferenceAssessment refAssessment = assessReferenceContext(eid, collector, snapshotsByEntity, samplesMap);
             long maxEvidenceAge = def.evaluationCadence() != null && def.evaluationCadence().maxStalenessSeconds() != null
                     ? Math.max(1L, def.evaluationCadence().maxStalenessSeconds())
                     : EvaluationContext.DEFAULT_MAX_EVIDENCE_AGE_SECONDS;
+            ReferenceAssessment refAssessment = assessReferenceContext(
+                    eid, collector, snapshotsByEntity, samplesMap, now, maxEvidenceAge);
             EvaluationContext ctx = new EvaluationContext(
                     tenantId,
                     eid,
@@ -833,17 +834,27 @@ public class AlertGenerationService {
             boolean sharedFailureDomainSuspect
     ) {}
 
+    private static boolean isFreshTimestamp(Instant ts, Instant evaluatedAt, long maxEvidenceAgeSeconds) {
+        if (ts == null || evaluatedAt == null || ts.isAfter(evaluatedAt)) {
+            return false;
+        }
+        long ageSec = java.time.Duration.between(ts, evaluatedAt).getSeconds();
+        return ageSec >= 0 && ageSec <= Math.max(1L, maxEvidenceAgeSeconds);
+    }
+
     private static ReferenceAssessment assessReferenceContext(
             UUID targetEntityId,
             CollectorHealthAssessment collector,
             Map<UUID, EntityTelemetrySnapshot> snapshotsByEntity,
-            Map<UUID, Map<String, MetricSample>> samplesMap
+            Map<UUID, Map<String, MetricSample>> samplesMap,
+            Instant evaluatedAt,
+            long maxEvidenceAgeSeconds
     ) {
         if (collector == null || collector.collectorId() == null) {
-            return new ReferenceAssessment(true, "UNKNOWN", false);
+            return new ReferenceAssessment(false, "UNKNOWN", false);
         }
         String sensorId = collector.collectorId();
-        int sameSensorPeers = 0;
+        int freshSameSensorPeers = 0;
         int healthySameSensorPeers = 0;
         int failedSameSensorPeers = 0;
         if (snapshotsByEntity != null && !snapshotsByEntity.isEmpty()) {
@@ -852,10 +863,11 @@ public class AlertGenerationService {
                     continue;
                 }
                 EntityTelemetrySnapshot peer = entry.getValue();
-                if (peer == null || !sensorId.equals(peer.latestSensorId())) {
+                if (peer == null || !sensorId.equals(peer.latestSensorId())
+                        || !isFreshTimestamp(peer.latestTimestamp(), evaluatedAt, maxEvidenceAgeSeconds)) {
                     continue;
                 }
-                sameSensorPeers++;
+                freshSameSensorPeers++;
                 Double snmp = peer.numericMetrics().get("snmp.reachability");
                 Double icmp = peer.numericMetrics().get("icmp.reachability");
                 boolean anyPositive = (snmp != null && snmp > 0.0 && peer.metricQualities().getOrDefault("snmp.reachability", peer.worstQuality()) == 1)
@@ -876,17 +888,20 @@ public class AlertGenerationService {
                 if (peerSamples == null || peerSamples.isEmpty()) {
                     continue;
                 }
-                boolean matchesSensor = peerSamples.values().stream()
-                        .anyMatch(s -> s != null && sensorId.equals(s.vantageId()));
-                if (!matchesSensor) {
+                boolean matchesFreshSensor = peerSamples.values().stream()
+                        .anyMatch(s -> s != null && sensorId.equals(s.vantageId())
+                                && isFreshTimestamp(s.observedAt(), evaluatedAt, maxEvidenceAgeSeconds));
+                if (!matchesFreshSensor) {
                     continue;
                 }
-                sameSensorPeers++;
+                freshSameSensorPeers++;
                 boolean anyPositive = peerSamples.values().stream().anyMatch(s ->
                         s != null && s.quality() == 1 && s.numericValue() != null && s.numericValue() > 0.0
+                                && isFreshTimestamp(s.observedAt(), evaluatedAt, maxEvidenceAgeSeconds)
                                 && (s.metricId().startsWith("snmp.") || s.metricId().startsWith("icmp.")));
                 boolean anyZero = peerSamples.values().stream().anyMatch(s ->
                         s != null && s.numericValue() != null && s.numericValue() == 0.0
+                                && isFreshTimestamp(s.observedAt(), evaluatedAt, maxEvidenceAgeSeconds)
                                 && (s.metricId().startsWith("snmp.") || s.metricId().startsWith("icmp.")));
                 if (anyPositive) {
                     healthySameSensorPeers++;
@@ -895,13 +910,16 @@ public class AlertGenerationService {
                 }
             }
         }
-        if (sameSensorPeers == 0) {
-            return new ReferenceAssessment(true, "UNKNOWN", false);
+        if (freshSameSensorPeers == 0) {
+            return new ReferenceAssessment(false, "UNKNOWN", false);
         }
         if (healthySameSensorPeers == 0 && failedSameSensorPeers > 0) {
             return new ReferenceAssessment(false, "LOW", true);
         }
-        return new ReferenceAssessment(true, healthySameSensorPeers > 0 ? "HIGH" : "UNKNOWN", false);
+        if (healthySameSensorPeers > 0) {
+            return new ReferenceAssessment(true, "HIGH", false);
+        }
+        return new ReferenceAssessment(false, "UNKNOWN", false);
     }
 
     private static Map<UUID, Map<String, MetricSample>> toSamplesMap(

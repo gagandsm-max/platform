@@ -359,8 +359,8 @@ class PocAvl13DownQualificationRegressionTest {
                     consec3, CRITICAL_CLEAR, "DEVICE_DOWN",
                     new EvaluationContext(TENANT, ENTITY, ts,
                             Map.of(
-                                    "snmp.reachability", sample("snmp.reachability", 0.0, 1, ts),
-                                    "icmp.reachability", sample("icmp.reachability", 0.0, 1, ts)),
+                                    "snmp.reachability", new MetricSample("snmp.reachability", 0.0, null, 1, ts, "state", "SNMP@sensor-net-01", "sensor-net-01", "domain-v1", TENANT, ENTITY, "ACTIVE"),
+                                    "icmp.reachability", new MetricSample("icmp.reachability", 0.0, null, 1, ts, "state", "ICMP@sensor-net-02", "sensor-net-02", "domain-v2", TENANT, ENTITY, "ACTIVE")),
                             healthy(ts), null, validState));
             validState = d.nextState();
             assertNotEquals("DOWN", d.semanticState(), "2 cycles must not yet reach DOWN");
@@ -370,8 +370,8 @@ class PocAvl13DownQualificationRegressionTest {
                 consec3, CRITICAL_CLEAR, "DEVICE_DOWN",
                 new EvaluationContext(TENANT, ENTITY, ts3,
                         Map.of(
-                                "snmp.reachability", sample("snmp.reachability", 0.0, 1, ts3),
-                                "icmp.reachability", sample("icmp.reachability", 0.0, 1, ts3)),
+                                "snmp.reachability", new MetricSample("snmp.reachability", 0.0, null, 1, ts3, "state", "SNMP@sensor-net-01", "sensor-net-01", "domain-v1", TENANT, ENTITY, "ACTIVE"),
+                                "icmp.reachability", new MetricSample("icmp.reachability", 0.0, null, 1, ts3, "state", "ICMP@sensor-net-02", "sensor-net-02", "domain-v2", TENANT, ENTITY, "ACTIVE")),
                         healthy(ts3), null, validState));
         assertEquals("DOWN", d3.semanticState(),
                 "3 distinct qualified independent cycles with healthy collector must reach DOWN");
@@ -536,8 +536,8 @@ class PocAvl13DownQualificationRegressionTest {
                     consec3, CRITICAL_CLEAR, "DEVICE_DOWN",
                     new EvaluationContext(TENANT, ENTITY, ts,
                             Map.of(
-                                    "snmp.reachability", sample("snmp.reachability", 0.0, 1, ts),
-                                    "icmp.reachability", sample("icmp.reachability", 0.0, 1, ts)),
+                                    "snmp.reachability", new MetricSample("snmp.reachability", 0.0, null, 1, ts, "state", "SNMP@sensor-net-01", "sensor-net-01", "domain-v1", TENANT, ENTITY, "ACTIVE"),
+                                    "icmp.reachability", new MetricSample("icmp.reachability", 0.0, null, 1, ts, "state", "ICMP@sensor-net-02", "sensor-net-02", "domain-v2", TENANT, ENTITY, "ACTIVE")),
                             healthy(ts), null, state));
             state = d3.nextState();
         }

@@ -67,7 +67,7 @@ public final class ThresholdEvaluator {
                 && (CollectorHealthAssessment.OFFLINE.equals(collector.status())
                 || CollectorHealthAssessment.DEGRADED.equals(collector.status()))) {
             EvalStateSnapshot blockedState = isDeviceDownClass(evidenceClass)
-                    ? resetTrueStreak(ctx.evalState())
+                    ? resetBothStreaks(ctx.evalState())
                     : ctx.evalState();
             return new EvaluationDecision(
                     TriState.UNKNOWN,
@@ -77,7 +77,7 @@ public final class ThresholdEvaluator {
                     null,
                     "Collector health is " + collector.status() + " (" + collector.reason() + "); blocking target assertion",
                     blockedState,
-                    List.of("COLLECTOR_" + collector.status()),
+                    List.copyOf(flagsSafe(collector.status())),
                     false
             );
         }
@@ -157,25 +157,30 @@ public final class ThresholdEvaluator {
             List<String> flags
     ) {
         if (raw.outcome() == TriState.FALSE) {
-            boolean priorDown = ctx.priorAlertState() != null
-                    && "DOWN".equalsIgnoreCase(ctx.priorAlertState().semanticState());
+            boolean priorOpenUnresolved = ctx.priorAlertState() != null
+                    && !"RESOLVED".equalsIgnoreCase(ctx.priorAlertState().lifecycleState())
+                    && !"CLOSED".equalsIgnoreCase(ctx.priorAlertState().lifecycleState());
             EvalStateSnapshot recoveryState = updated;
-            if (priorDown && !hasFreshHealthyRecoveryLeaf(root, ctx)) {
+            if (priorOpenUnresolved && !hasFreshHealthyRecoveryLeaf(root, ctx)) {
                 int unchangedClearCount = ctx.evalState().consecutiveClearCount();
                 recoveryState = new EvalStateSnapshot(
                         0, unchangedClearCount,
-                        null, null, updated.lastEvalResult(), updated.lastObservedAt(),
+                        null, updated.lastUnknownAt(), updated.lastEvalResult(), updated.lastObservedAt(),
                         updated.lastCounterValue(), updated.lastNumericValue(),
                         updated.flapTransitions(), updated.flapWindowStartedAt(), updated.flapping());
             }
-            if (priorDown && recoveryState.consecutiveClearCount() < MIN_DOWN_RECOVERY_CYCLES) {
+            if (priorOpenUnresolved && recoveryState.consecutiveClearCount() < MIN_DOWN_RECOVERY_CYCLES) {
+                String preservedSemantic = ctx.priorAlertState().semanticState() != null
+                        ? ctx.priorAlertState().semanticState()
+                        : "DOWN";
                 Map<String, Object> detail = Map.of(
                         "recoveryConsecutiveGoodCycles", recoveryState.consecutiveClearCount(),
-                        "requiredRecoveryCycles", MIN_DOWN_RECOVERY_CYCLES
+                        "requiredRecoveryCycles", MIN_DOWN_RECOVERY_CYCLES,
+                        "priorSemanticState", preservedSemantic
                 );
                 return new EvaluationDecision(
                         TriState.FALSE,
-                        "DOWN",
+                        preservedSemantic,
                         severityMapping.onTrue(),
                         "HIGH",
                         raw.measuredValue(),
@@ -212,7 +217,7 @@ public final class ThresholdEvaluator {
                     "LOW",
                     raw.measuredValue(),
                     raw.reason(),
-                    resetTrueStreak(updated),
+                    resetBothStreaks(updated),
                     List.copyOf(flags),
                     false
             );
@@ -222,12 +227,15 @@ public final class ThresholdEvaluator {
         List<QualifiedSource> failingSources = new ArrayList<>();
         Set<String> distinctSourceKeys = new LinkedHashSet<>();
         Set<String> failureDomains = new LinkedHashSet<>();
+        Set<String> distinctVantages = new LinkedHashSet<>();
         Set<String> nonFailingReachabilitySignals = new LinkedHashSet<>();
         collectEvidenceFromTree(root, ctx, collector, false,
-                failingSources, distinctSourceKeys, failureDomains, nonFailingReachabilitySignals);
+                failingSources, distinctSourceKeys, failureDomains, distinctVantages, nonFailingReachabilitySignals);
 
         Map<String, Object> detail = new LinkedHashMap<>();
         detail.put("distinctQualifiedSourceCount", distinctSourceKeys.size());
+        detail.put("distinctFailureDomainCount", failureDomains.size());
+        detail.put("distinctVantageCount", distinctVantages.size());
         detail.put("qualifiedSources", failingSources.stream().map(QualifiedSource::toMap).toList());
         detail.put("failureDomains", List.copyOf(failureDomains));
         detail.put("referenceConfidence", ctx.referenceConfidence() == null ? "UNKNOWN" : ctx.referenceConfidence());
@@ -241,7 +249,7 @@ public final class ThresholdEvaluator {
                     updated, List.copyOf(flags), false, detail);
         }
 
-        // Collector health MUST be positively HEALTHY (UNKNOWN / null withholds DOWN and resets qualified DOWN streak).
+        // Collector health MUST be positively HEALTHY (UNKNOWN / null withholds DOWN and resets qualified streaks).
         if (collector == null || !CollectorHealthAssessment.HEALTHY.equals(collector.status())) {
             String collectorStatus = collector == null ? CollectorHealthAssessment.UNKNOWN : collector.status();
             List<String> nextFlags = new ArrayList<>(flags);
@@ -258,14 +266,14 @@ public final class ThresholdEvaluator {
                     "LOW",
                     null,
                     "Collector health is " + collectorStatus + "; withholding DOWN",
-                    resetTrueStreak(updated),
+                    resetBothStreaks(updated),
                     List.copyOf(nextFlags),
                     false,
                     detail
             );
         }
 
-        // Shared failure domain or suspect/unstable reference target withholds DOWN (AVL-13H).
+        // Shared failure domain or suspect/unstable/unverified reference target withholds DOWN (AVL-13H).
         if (ctx.sharedFailureDomainSuspect() || !ctx.referenceTargetHealthy()) {
             List<String> nextFlags = new ArrayList<>(flags);
             if (!nextFlags.contains("SHARED_FAILURE_DOMAIN_UNCERTAIN")) {
@@ -281,7 +289,7 @@ public final class ThresholdEvaluator {
                     raw.measuredValue(),
                     "Shared failure domain or reference target uncertain (referenceConfidence="
                             + detail.get("referenceConfidence") + "); withholding DOWN",
-                    resetTrueStreak(updated),
+                    resetBothStreaks(updated),
                     List.copyOf(nextFlags),
                     false,
                     detail
@@ -312,17 +320,20 @@ public final class ThresholdEvaluator {
             );
         }
 
-        // At least 2 distinct qualified failing sources required (label text / expression structure / untyped metrics never suffice).
-        if (distinctSourceKeys.size() < MIN_DOWN_DISTINCT_SOURCES) {
-            detail.put("withheldReason", "INSUFFICIENT_DISTINCT_SOURCES");
+        // At least 2 distinct qualified failing sources across >=2 distinct failure domains & vantages (POC-01 §4).
+        if (distinctSourceKeys.size() < MIN_DOWN_DISTINCT_SOURCES
+                || failureDomains.size() < MIN_DOWN_DISTINCT_SOURCES
+                || distinctVantages.size() < MIN_DOWN_DISTINCT_SOURCES) {
+            detail.put("withheldReason", "INSUFFICIENT_INDEPENDENT_SOURCES");
             return new EvaluationDecision(
                     TriState.TRUE,
                     "DEGRADED",
                     severityMapping.onTrue(),
                     "MEDIUM",
                     raw.measuredValue(),
-                    "Insufficient distinct qualified sources (" + distinctSourceKeys.size() + "/"
-                            + MIN_DOWN_DISTINCT_SOURCES + "); single-source or untyped evidence cannot declare DOWN",
+                    "Insufficient independent qualified sources/domains/vantages (" + distinctSourceKeys.size()
+                            + " sources, " + failureDomains.size() + " domains, " + distinctVantages.size()
+                            + " vantages; need >= " + MIN_DOWN_DISTINCT_SOURCES + ")",
                     updated,
                     List.copyOf(flags),
                     false,
@@ -397,13 +408,17 @@ public final class ThresholdEvaluator {
         return next;
     }
 
-    private static EvalStateSnapshot resetTrueStreak(EvalStateSnapshot state) {
-        if (state == null || state.consecutiveTrueCount() == 0) {
+    private static List<String> flagsSafe(String collectorStatus) {
+        return List.of("COLLECTOR_" + collectorStatus);
+    }
+
+    private static EvalStateSnapshot resetBothStreaks(EvalStateSnapshot state) {
+        if (state == null || (state.consecutiveTrueCount() == 0 && state.consecutiveClearCount() == 0)) {
             return state;
         }
         return new EvalStateSnapshot(
                 0,
-                state.consecutiveClearCount(),
+                0,
                 null,
                 state.lastUnknownAt(),
                 state.lastEvalResult(),
@@ -473,6 +488,7 @@ public final class ThresholdEvaluator {
             List<QualifiedSource> failingSources,
             Set<String> distinctSourceKeys,
             Set<String> failureDomains,
+            Set<String> distinctVantages,
             Set<String> nonFailingSignals
     ) {
         if (expr == null || expr.kind() == null) {
@@ -496,10 +512,11 @@ public final class ThresholdEvaluator {
                     }
                     String vantage = normalizedVantage(sample, collector);
                     String domain = sample.failureDomain() != null && !sample.failureDomain().isBlank()
-                            ? sample.failureDomain()
-                            : "sensor:" + vantage + "|protocol:" + protocol;
+                            ? sample.failureDomain().trim()
+                            : "sensor:" + vantage;
                     distinctSourceKeys.add(sourceKey);
                     failureDomains.add(domain);
+                    distinctVantages.add(vantage);
                     failingSources.add(new QualifiedSource(
                             sourceKey, sample.metricId(), protocol, vantage, domain, sample.observedAt(), sample.quality()));
                 } else if (!insideNot && leafDecision.outcome() == TriState.FALSE) {
@@ -508,13 +525,13 @@ public final class ThresholdEvaluator {
             }
             case "CONSECUTIVE", "DURATION", "DEPENDENCY", "GROUP", "BUSINESS_TIME" ->
                     collectEvidenceFromTree(expr.child(), ctx, collector, insideNot,
-                            failingSources, distinctSourceKeys, failureDomains, nonFailingSignals);
+                            failingSources, distinctSourceKeys, failureDomains, distinctVantages, nonFailingSignals);
             case "COMPOSITE" -> {
                 boolean nextInsideNot = insideNot || "NOT".equals(expr.operator());
                 if (expr.children() != null) {
                     for (ThresholdExprV1 child : expr.children()) {
                         collectEvidenceFromTree(child, ctx, collector, nextInsideNot,
-                                failingSources, distinctSourceKeys, failureDomains, nonFailingSignals);
+                                failingSources, distinctSourceKeys, failureDomains, distinctVantages, nonFailingSignals);
                     }
                 }
             }
