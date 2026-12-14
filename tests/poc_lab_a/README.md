@@ -60,3 +60,22 @@ root writable. Existing worktrees additionally need their own common Git metadat
 read-only, never `/home/gagan/nms`. Actual controller mounts/network for Stage B
 remain pending Lead/Founder admission. Use a fresh disposable browser profile for
 the lab; do not reuse the Founder's dev browser/session cookies on localhost.
+
+## Ingress-only mTLS preparation
+
+`ingress_transport.py` prepares one bounded POST to the real Sensor route
+`/api/v1/telemetry`, fixed lab TCP core:8443 and verified SNI core (as the actual
+Sensor uses). CA, certificate and private key must be private singly linked files;
+no URL/verb/proxy/redirect/bearer/hostname override exists. TLS1.2+ remains required.
+Only peer UNKNOWN_CA and CERTIFICATE_EXPIRED alerts are classified as certificate
+rejection observations; local trust/key/cipher/network/HTTP setup failures are
+BLOCKED, never negative-control successes. Replies are bounded private bytes, not
+printed/logged; no persistence or record-count claim follows from HTTP/TLS alone.
+
+This has no CLI and is not wired to --live. Its future container needs the exact
+positively labelled network under the host guard and read-only lab cert mounts.
+No socket/lock mount is allowed. Source/API/DB/role/certificate validity capture,
+unknown-CA/expired certificate generation, valid same-route accepted-and-persisted
+positive, unchanged protected-state queries, Core rejection logs and parent
+receipts remain actual Stage B requirements. Pinned offline fake-socket tests do
+not establish any server TLS policy. No licensing/admission bypass is introduced.
