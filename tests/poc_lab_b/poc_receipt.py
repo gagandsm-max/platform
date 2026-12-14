@@ -15,6 +15,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -97,11 +98,57 @@ def canonical_runtime_lock(lock_path: str = CANONICAL_LOCK_PATH):
         os.close(fd)
 
 
-def run_poc_lab_guard(guard_script: str, args: List[str], timeout_sec: int = 180) -> subprocess.CompletedProcess:
+def run_poc_lab_guard(
+    guard_script: str,
+    args: List[str],
+    timeout_sec: int = 180,
+    session: Any = None,
+) -> subprocess.CompletedProcess:
     """
-    Execute a lab fault/restart mutation strictly through Codex's poc-lab guard script
-    while holding the canonical flock. Never runs docker down -v or container mutations directly.
+    Execute a lab fault/restart mutation strictly through Codex's admitted_session
+    (`.act(...)`) or external guard script. Never reacquires the canonical flock here
+    (outer batch enters `runtime.admitted_session` once around the batch) and never
+    runs `docker down -v` or raw container mutations directly.
     """
+    if session is not None:
+        if not args:
+            raise RuntimeError("BLOCKED: empty fault action")
+        op = args[0]
+        events: List[str] = []
+        if op == "outage" and len(args) == 3:
+            svc, duration = args[1], int(args[2])
+            session.act("stop", svc)
+            events.append(f"session.act('stop', {svc!r})")
+            time.sleep(max(0, duration))
+            session.act("start", svc)
+            events.append(f"session.act('start', {svc!r}) after {duration}s")
+        elif op == "restart" and len(args) == 2:
+            svc = args[1]
+            session.act("restart", svc)
+            events.append(f"session.act('restart', {svc!r})")
+        elif op == "kill-restart" and len(args) == 2:
+            svc = args[1]
+            session.act("stop", svc)
+            session.act("start", svc)
+            events.append(f"session.act('stop'+'start', {svc!r})")
+        elif op == "restart-stack" and len(args) == 1:
+            services = session.config.get("services", {})
+            order = ("postgres", "clickhouse", "kafka", "valkey", "core", "ui", "sensor-net", "sensor-infra", "sensor-net-02")
+            targets = [s for s in order if s in services]
+            for svc in targets:
+                session.act("restart", svc)
+                events.append(f"session.act('restart', {svc!r})")
+        elif op in ("stop", "start", "restart", "pause", "unpause") and len(args) == 2:
+            session.act(op, args[1])
+            events.append(f"session.act({op!r}, {args[1]!r})")
+        else:
+            raise RuntimeError(f"BLOCKED: unsupported guarded session fault action {args!r}")
+        return subprocess.CompletedProcess(
+            args=["admitted_session.act", *args],
+            returncode=0,
+            stdout="\n".join(events) + "\n",
+        )
+
     if not guard_script or not os.path.isfile(guard_script):
         raise RuntimeError(
             f"BLOCKED: poc-lab guard script missing ({guard_script}); refusing direct container mutation"
@@ -112,9 +159,8 @@ def run_poc_lab_guard(guard_script: str, args: List[str], timeout_sec: int = 180
         runner = ["bash", guard_script]
     else:
         runner = [guard_script] if os.access(guard_script, os.X_OK) else ["bash", guard_script]
-    with canonical_runtime_lock():
-        cmd = runner + args
-        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout_sec)
+    cmd = runner + args
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout_sec)
 
 
 class PocLabClients:

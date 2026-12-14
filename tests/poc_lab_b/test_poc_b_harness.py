@@ -89,6 +89,27 @@ class PocBHarnessTest(unittest.TestCase):
             run_poc_lab_guard("/nonexistent/guard.sh", ["restart", "core"])
         self.assertIn("BLOCKED", str(ctx.exception))
 
+    def test_guard_session_dispatches_act_without_reacquiring_lock(self):
+        class FakeSession:
+            def __init__(self):
+                self.config = {"services": {"core": {}, "ui": {}, "sensor-net": {}, "postgres": {}}}
+                self.calls = []
+            def act(self, action, service=None):
+                self.calls.append((action, service))
+
+        sess = FakeSession()
+        from unittest.mock import patch
+        with patch("poc_receipt.canonical_runtime_lock") as lock_fn, patch("poc_receipt.time.sleep"):
+            res1 = run_poc_lab_guard("", ["outage", "core", "120"], session=sess)
+            res2 = run_poc_lab_guard("", ["restart-stack"], session=sess)
+            lock_fn.assert_not_called()
+        self.assertEqual(0, res1.returncode)
+        self.assertEqual(0, res2.returncode)
+        self.assertEqual(
+            [("stop", "core"), ("start", "core"), ("restart", "postgres"), ("restart", "core"), ("restart", "ui"), ("restart", "sensor-net")],
+            sess.calls,
+        )
+
     def test_availability_and_alert_oracles_enforce_contract_negatives(self):
         summary = {"status": 200, "body": {}}
         items = [{"name": f"dev-{i}", "semanticState": "UP"} for i in range(8)] + [
