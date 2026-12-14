@@ -306,4 +306,257 @@ class PocAvl13AdversarialReviewFixesTest {
         assertNotEquals("HIGH", targetRef.summary().get("referenceConfidence"),
                 "30-min stale peer success must NOT establish HIGH referenceConfidence");
     }
+
+    @Test
+    void r453_04b_crossSensorPeerPositiveCannotQualifySameSensorReferencePath() {
+        TenantService tenants = mock(TenantService.class);
+        EntityService entities = mock(EntityService.class);
+        AlertPolicyRepository policies = mock(AlertPolicyRepository.class);
+        AlertCurrentRepository alertRepo = mock(AlertCurrentRepository.class);
+        AlertLifecycleEventRepository eventRepo = mock(AlertLifecycleEventRepository.class);
+        EvidenceRefRepository evidenceRepo = mock(EvidenceRefRepository.class);
+        TelemetryHealthEvidencePort telemetryPort = mock(TelemetryHealthEvidencePort.class);
+        CollectorHealthPort collectorPort = mock(CollectorHealthPort.class);
+        MembershipRepository memberships = mock(MembershipRepository.class);
+
+        doNothing().when(tenants).requireExists(TENANT);
+        AlertGenerationService svc = new AlertGenerationService(
+                tenants, entities, policies, alertRepo, eventRepo, evidenceRepo,
+                telemetryPort, collectorPort, memberships, Clock.fixed(T0, ZoneOffset.UTC));
+
+        ThresholdExprV1 expr = ThresholdExprV1.staticExpr("snmp", "snmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        AlertPolicyDefinitionV1 def = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("TENANT", null, "snmp.reachability", null, false),
+                "DEVICE_DOWN", expr, null, CRITICAL_CLEAR,
+                new EvaluationCadenceV1("FIXED_INTERVAL", 30, 120),
+                "contract-avail-v1", Map.of());
+        AlertPolicy active = new AlertPolicy(POLICY, TENANT, "avail", "desc", Map.of(), "ACTIVE", 1, 1L, T0, T0, "sys");
+        AlertPolicyVersion v1 = new AlertPolicyVersion(POLICY, TENANT, 1, def, "contract-avail-v1",
+                new byte[]{1, 2}, "ACTIVE", null, null, T0, "sys", T0);
+        Entity e1 = new Entity(ENTITY, TENANT, "network_device", "d04", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, T0, T0, "sys", T0, T0);
+        Entity ePeer = new Entity(PEER_FAIL, TENANT, "network_device", "d01", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, T0, T0, "sys", T0, T0);
+
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(active));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(v1));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                ENTITY, healthy(T0),
+                PEER_FAIL, healthy(T0)));
+        when(policies.loadEvalState(eq(TENANT), eq(POLICY), any())).thenReturn(EvalStateSnapshot.initial());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(eq(TENANT), any())).thenReturn(Optional.empty());
+        when(alertRepo.insertIfNoOpenConflict(any())).thenReturn(true);
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1, ePeer), 1, 500, 2, false));
+
+        // Target uses sensor-net-01. Peer has fresh GOOD snmp=0 from sensor-net-01 AND fresh GOOD icmp=1 from sensor-net-02.
+        // Another Sensor's positive must NOT establish healthy reference for sensor-net-01.
+        Map<UUID, Map<String, MetricSample>> crossSensorSupplied = Map.of(
+                ENTITY, Map.of("snmp.reachability",
+                        new MetricSample("snmp.reachability", 0.0, null, 1, T0, "state", "SNMP@sensor-net-01", "sensor-net-01", "d1", TENANT, ENTITY, "ACTIVE")),
+                PEER_FAIL, Map.of(
+                        "snmp.reachability",
+                        new MetricSample("snmp.reachability", 0.0, null, 1, T0, "state", "SNMP@sensor-net-01", "sensor-net-01", "d1", TENANT, PEER_FAIL, "ACTIVE"),
+                        "icmp.reachability",
+                        new MetricSample("icmp.reachability", 1.0, null, 1, T0, "state", "ICMP@sensor-net-02", "sensor-net-02", "d2", TENANT, PEER_FAIL, "ACTIVE"))
+        );
+
+        svc.evaluatePolicy(TENANT, POLICY, T0, crossSensorSupplied, null, null, "tester");
+        ArgumentCaptor<EvidenceRefRecord> refCap = ArgumentCaptor.forClass(EvidenceRefRecord.class);
+        verify(evidenceRepo, org.mockito.Mockito.atLeastOnce()).insert(refCap.capture());
+        EvidenceRefRecord targetRef = refCap.getAllValues().stream()
+                .filter(r -> ENTITY.equals(r.entityId())).findFirst().orElseThrow();
+        assertNotEquals("HIGH", targetRef.summary().get("referenceConfidence"),
+                "Cross-Sensor peer positive (sensor-net-02) must NOT establish HIGH referenceConfidence for sensor-net-01");
+        assertEquals("LOW", targetRef.summary().get("referenceConfidence"),
+                "Same-Sensor peer failed and other Sensor's positive must not establish healthy reference");
+        assertEquals("MONITORING_DEGRADED", targetRef.summary().get("semanticState"));
+    }
+
+    @Test
+    void r453_04b_sameSensorPeerPositiveQualifiesHighReferencePath() {
+        TenantService tenants = mock(TenantService.class);
+        EntityService entities = mock(EntityService.class);
+        AlertPolicyRepository policies = mock(AlertPolicyRepository.class);
+        AlertCurrentRepository alertRepo = mock(AlertCurrentRepository.class);
+        AlertLifecycleEventRepository eventRepo = mock(AlertLifecycleEventRepository.class);
+        EvidenceRefRepository evidenceRepo = mock(EvidenceRefRepository.class);
+        TelemetryHealthEvidencePort telemetryPort = mock(TelemetryHealthEvidencePort.class);
+        CollectorHealthPort collectorPort = mock(CollectorHealthPort.class);
+        MembershipRepository memberships = mock(MembershipRepository.class);
+
+        doNothing().when(tenants).requireExists(TENANT);
+        AlertGenerationService svc = new AlertGenerationService(
+                tenants, entities, policies, alertRepo, eventRepo, evidenceRepo,
+                telemetryPort, collectorPort, memberships, Clock.fixed(T0, ZoneOffset.UTC));
+
+        ThresholdExprV1 expr = ThresholdExprV1.staticExpr("snmp", "snmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        AlertPolicyDefinitionV1 def = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("TENANT", null, "snmp.reachability", null, false),
+                "DEVICE_DOWN", expr, null, CRITICAL_CLEAR,
+                new EvaluationCadenceV1("FIXED_INTERVAL", 30, 120),
+                "contract-avail-v1", Map.of());
+        AlertPolicy active = new AlertPolicy(POLICY, TENANT, "avail", "desc", Map.of(), "ACTIVE", 1, 1L, T0, T0, "sys");
+        AlertPolicyVersion v1 = new AlertPolicyVersion(POLICY, TENANT, 1, def, "contract-avail-v1",
+                new byte[]{1, 2}, "ACTIVE", null, null, T0, "sys", T0);
+        Entity e1 = new Entity(ENTITY, TENANT, "network_device", "d04", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, T0, T0, "sys", T0, T0);
+        Entity ePeer = new Entity(PEER_FAIL, TENANT, "network_device", "d01", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, T0, T0, "sys", T0, T0);
+
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(active));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(v1));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                ENTITY, healthy(T0),
+                PEER_FAIL, healthy(T0)));
+        when(policies.loadEvalState(eq(TENANT), eq(POLICY), any())).thenReturn(EvalStateSnapshot.initial());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(eq(TENANT), any())).thenReturn(Optional.empty());
+        when(alertRepo.insertIfNoOpenConflict(any())).thenReturn(true);
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1, ePeer), 1, 500, 2, false));
+
+        Map<UUID, Map<String, MetricSample>> sameSensorSupplied = Map.of(
+                ENTITY, Map.of("snmp.reachability",
+                        new MetricSample("snmp.reachability", 0.0, null, 1, T0, "state", "SNMP@sensor-net-01", "sensor-net-01", "d1", TENANT, ENTITY, "ACTIVE")),
+                PEER_FAIL, Map.of(
+                        "snmp.reachability",
+                        new MetricSample("snmp.reachability", 0.0, null, 1, T0, "state", "SNMP@sensor-net-01", "sensor-net-01", "d1", TENANT, PEER_FAIL, "ACTIVE"),
+                        "icmp.reachability",
+                        new MetricSample("icmp.reachability", 1.0, null, 1, T0, "state", "ICMP@sensor-net-01", "sensor-net-01", "d1", TENANT, PEER_FAIL, "ACTIVE"))
+        );
+
+        svc.evaluatePolicy(TENANT, POLICY, T0, sameSensorSupplied, null, null, "tester");
+        ArgumentCaptor<EvidenceRefRecord> refCap = ArgumentCaptor.forClass(EvidenceRefRecord.class);
+        verify(evidenceRepo, org.mockito.Mockito.atLeastOnce()).insert(refCap.capture());
+        EvidenceRefRecord targetRef = refCap.getAllValues().stream()
+                .filter(r -> ENTITY.equals(r.entityId())).findFirst().orElseThrow();
+        assertEquals("HIGH", targetRef.summary().get("referenceConfidence"));
+    }
+
+    @Test
+    void r453_04c_aggregateSnapshotWithoutPerMetricProvenanceMustFailClosedAcrossMixedMetrics() {
+        TenantService tenants = mock(TenantService.class);
+        EntityService entities = mock(EntityService.class);
+        AlertPolicyRepository policies = mock(AlertPolicyRepository.class);
+        AlertCurrentRepository alertRepo = mock(AlertCurrentRepository.class);
+        AlertLifecycleEventRepository eventRepo = mock(AlertLifecycleEventRepository.class);
+        EvidenceRefRepository evidenceRepo = mock(EvidenceRefRepository.class);
+        TelemetryHealthEvidencePort telemetryPort = mock(TelemetryHealthEvidencePort.class);
+        CollectorHealthPort collectorPort = mock(CollectorHealthPort.class);
+        MembershipRepository memberships = mock(MembershipRepository.class);
+
+        doNothing().when(tenants).requireExists(TENANT);
+        AlertGenerationService svc = new AlertGenerationService(
+                tenants, entities, policies, alertRepo, eventRepo, evidenceRepo,
+                telemetryPort, collectorPort, memberships, Clock.fixed(T0, ZoneOffset.UTC));
+
+        ThresholdExprV1 expr = ThresholdExprV1.staticExpr("snmp", "snmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        AlertPolicyDefinitionV1 def = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("TENANT", null, "snmp.reachability", null, false),
+                "DEVICE_DOWN", expr, null, CRITICAL_CLEAR,
+                new EvaluationCadenceV1("FIXED_INTERVAL", 30, 120),
+                "contract-avail-v1", Map.of());
+        AlertPolicy active = new AlertPolicy(POLICY, TENANT, "avail", "desc", Map.of(), "ACTIVE", 1, 1L, T0, T0, "sys");
+        AlertPolicyVersion v1 = new AlertPolicyVersion(POLICY, TENANT, 1, def, "contract-avail-v1",
+                new byte[]{1, 2}, "ACTIVE", null, null, T0, "sys", T0);
+        Entity e1 = new Entity(ENTITY, TENANT, "network_device", "d04", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, T0, T0, "sys", T0, T0);
+        Entity eMixed = new Entity(PEER_STALE, TENANT, "network_device", "d01", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, T0, T0, "sys", T0, T0);
+
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(active));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(v1));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                ENTITY, healthy(T0),
+                PEER_STALE, healthy(T0)));
+        when(policies.loadEvalState(eq(TENANT), eq(POLICY), any())).thenReturn(EvalStateSnapshot.initial());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(eq(TENANT), any())).thenReturn(Optional.empty());
+        when(alertRepo.insertIfNoOpenConflict(any())).thenReturn(true);
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1, eMixed), 1, 500, 2, false));
+
+        // Legacy multi-metric aggregate snapshot without per-metric timestamp/sensor provenance:
+        // fresh cpu.utilization could otherwise mask an older/cross-sensor reachability metric.
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(new TelemetryEvidenceBatch(true, Map.of(
+                ENTITY, new EntityTelemetrySnapshot(ENTITY, 1, T0, 1, "sensor-net-01", "SNMP", Map.of("snmp.reachability", 0.0), Map.of("snmp.reachability", 1), Map.of()),
+                PEER_STALE, new EntityTelemetrySnapshot(PEER_STALE, 2, T0, 1, "sensor-net-01", "SNMP",
+                        Map.of("cpu.utilization", 12.0, "snmp.reachability", 1.0),
+                        Map.of("cpu.utilization", 1, "snmp.reachability", 1),
+                        Map.of())
+        )));
+
+        svc.evaluatePolicy(TENANT, POLICY, T0, null, null, null, "tester");
+        ArgumentCaptor<EvidenceRefRecord> refCap = ArgumentCaptor.forClass(EvidenceRefRecord.class);
+        verify(evidenceRepo, org.mockito.Mockito.atLeastOnce()).insert(refCap.capture());
+        EvidenceRefRecord targetRef = refCap.getAllValues().stream()
+                .filter(r -> ENTITY.equals(r.entityId())).findFirst().orElseThrow();
+        assertNotEquals("HIGH", targetRef.summary().get("referenceConfidence"),
+                "Aggregate multi-metric snapshot without per-metric timestamp/sensor provenance must fail closed");
+    }
+
+    @Test
+    void r453_04c_perMetricSnapshotProvenancePreventsFreshUnrelatedMetricMaskingStaleOrCrossSensorReachability() {
+        TenantService tenants = mock(TenantService.class);
+        EntityService entities = mock(EntityService.class);
+        AlertPolicyRepository policies = mock(AlertPolicyRepository.class);
+        AlertCurrentRepository alertRepo = mock(AlertCurrentRepository.class);
+        AlertLifecycleEventRepository eventRepo = mock(AlertLifecycleEventRepository.class);
+        EvidenceRefRepository evidenceRepo = mock(EvidenceRefRepository.class);
+        TelemetryHealthEvidencePort telemetryPort = mock(TelemetryHealthEvidencePort.class);
+        CollectorHealthPort collectorPort = mock(CollectorHealthPort.class);
+        MembershipRepository memberships = mock(MembershipRepository.class);
+
+        doNothing().when(tenants).requireExists(TENANT);
+        AlertGenerationService svc = new AlertGenerationService(
+                tenants, entities, policies, alertRepo, eventRepo, evidenceRepo,
+                telemetryPort, collectorPort, memberships, Clock.fixed(T0, ZoneOffset.UTC));
+
+        ThresholdExprV1 expr = ThresholdExprV1.staticExpr("snmp", "snmp.reachability", ComparisonV1.simple("EQ", 0.0, "state"), null);
+        AlertPolicyDefinitionV1 def = new AlertPolicyDefinitionV1(
+                "1.0",
+                new SubjectSelectorV1("TENANT", null, "snmp.reachability", null, false),
+                "DEVICE_DOWN", expr, null, CRITICAL_CLEAR,
+                new EvaluationCadenceV1("FIXED_INTERVAL", 30, 120),
+                "contract-avail-v1", Map.of());
+        AlertPolicy active = new AlertPolicy(POLICY, TENANT, "avail", "desc", Map.of(), "ACTIVE", 1, 1L, T0, T0, "sys");
+        AlertPolicyVersion v1 = new AlertPolicyVersion(POLICY, TENANT, 1, def, "contract-avail-v1",
+                new byte[]{1, 2}, "ACTIVE", null, null, T0, "sys", T0);
+        Entity e1 = new Entity(ENTITY, TENANT, "network_device", "d04", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, T0, T0, "sys", T0, T0);
+        Entity eMixed = new Entity(PEER_STALE, TENANT, "network_device", "d01", null, null, LifecycleState.ACTIVE,
+                null, null, null, null, null, T0, T0, "sys", T0, T0);
+
+        when(policies.findPolicy(TENANT, POLICY)).thenReturn(Optional.of(active));
+        when(policies.findVersion(TENANT, POLICY, 1)).thenReturn(Optional.of(v1));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any())).thenReturn(Map.of(
+                ENTITY, healthy(T0),
+                PEER_STALE, healthy(T0)));
+        when(policies.loadEvalState(eq(TENANT), eq(POLICY), any())).thenReturn(EvalStateSnapshot.initial());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(eq(TENANT), any())).thenReturn(Optional.empty());
+        when(alertRepo.insertIfNoOpenConflict(any())).thenReturn(true);
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(e1, eMixed), 1, 500, 2, false));
+
+        // Peer snapshot has fresh cpu.utilization on sensor-net-01 (aggregate latestTimestamp=T0),
+        // stale snmp.reachability=1.0 on sensor-net-01 (T0-30m), and fresh icmp.reachability=1.0 on sensor-net-02.
+        // Neither may qualify HIGH referenceConfidence for sensor-net-01.
+        when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any())).thenReturn(new TelemetryEvidenceBatch(true, Map.of(
+                ENTITY, new EntityTelemetrySnapshot(ENTITY, 1, T0, 1, "sensor-net-01", "SNMP",
+                        Map.of("snmp.reachability", 0.0), Map.of("snmp.reachability", 1), Map.of(),
+                        Map.of("snmp.reachability", T0), Map.of("snmp.reachability", "sensor-net-01")),
+                PEER_STALE, new EntityTelemetrySnapshot(PEER_STALE, 3, T0, 1, "sensor-net-01", "SNMP",
+                        Map.of("cpu.utilization", 15.0, "snmp.reachability", 1.0, "icmp.reachability", 1.0),
+                        Map.of("cpu.utilization", 1, "snmp.reachability", 1, "icmp.reachability", 1),
+                        Map.of(),
+                        Map.of("cpu.utilization", T0, "snmp.reachability", T0.minusSeconds(1800), "icmp.reachability", T0),
+                        Map.of("cpu.utilization", "sensor-net-01", "snmp.reachability", "sensor-net-01", "icmp.reachability", "sensor-net-02"))
+        )));
+
+        svc.evaluatePolicy(TENANT, POLICY, T0, null, null, null, "tester");
+        ArgumentCaptor<EvidenceRefRecord> refCap = ArgumentCaptor.forClass(EvidenceRefRecord.class);
+        verify(evidenceRepo, org.mockito.Mockito.atLeastOnce()).insert(refCap.capture());
+        EvidenceRefRecord targetRef = refCap.getAllValues().stream()
+                .filter(r -> ENTITY.equals(r.entityId())).findFirst().orElseThrow();
+        assertNotEquals("HIGH", targetRef.summary().get("referenceConfidence"),
+                "Per-metric snapshot timestamps and sensors must prevent fresh CPU/other-Sensor metrics from qualifying HIGH reference");
+    }
 }

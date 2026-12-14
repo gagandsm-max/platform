@@ -233,6 +233,12 @@ public class ClickHouseTelemetryHealthReader implements TelemetryHealthEvidenceP
                 acc.worstQuality = combineQuality(acc.worstQuality, quality);
                 acc.metrics.put(metricId, value);
                 acc.qualities.put(metricId, quality);
+                if (latestTs != null) {
+                    acc.metricTimestamps.put(metricId, latestTs);
+                }
+                if (!sensorId.isBlank()) {
+                    acc.metricSensors.put(metricId, sensorId);
+                }
                 if (counterRaw != null && !counterRaw.isBlank()) {
                     acc.counters.put(metricId, counterRaw.trim());
                 }
@@ -250,7 +256,9 @@ public class ClickHouseTelemetryHealthReader implements TelemetryHealthEvidenceP
                     acc.sourceProtocol,
                     acc.metrics,
                     acc.qualities,
-                    acc.counters
+                    acc.counters,
+                    acc.metricTimestamps,
+                    acc.metricSensors
             ));
         }
         return snapshots;
@@ -358,6 +366,8 @@ public class ClickHouseTelemetryHealthReader implements TelemetryHealthEvidenceP
         final Map<String, Double> metrics = new HashMap<>();
         final Map<String, Integer> qualities = new HashMap<>();
         final Map<String, String> counters = new HashMap<>();
+        final Map<String, Instant> metricTimestamps = new HashMap<>();
+        final Map<String, String> metricSensors = new HashMap<>();
 
         Accumulator(UUID ignored) {
         }

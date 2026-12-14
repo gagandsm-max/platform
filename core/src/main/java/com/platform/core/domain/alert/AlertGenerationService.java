@@ -863,16 +863,50 @@ public class AlertGenerationService {
                     continue;
                 }
                 EntityTelemetrySnapshot peer = entry.getValue();
-                if (peer == null || !sensorId.equals(peer.latestSensorId())
-                        || !isFreshTimestamp(peer.latestTimestamp(), evaluatedAt, maxEvidenceAgeSeconds)) {
+                if (peer == null || peer.numericMetrics().isEmpty()) {
+                    continue;
+                }
+                boolean hasPerMetricTs = !peer.metricTimestamps().isEmpty();
+                boolean hasPerMetricSensor = !peer.metricSensors().isEmpty();
+                // Legacy aggregate snapshots without per-metric timestamp/sensor maps cannot
+                // isolate reachability freshness/Sensor provenance from unrelated metrics.
+                boolean mixedLegacyAggregate = (!hasPerMetricTs || !hasPerMetricSensor)
+                        && (peer.numericMetrics().size() > 1
+                        || peer.numericMetrics().keySet().stream().anyMatch(m -> !isReachabilityMetricId(m)));
+                if (mixedLegacyAggregate) {
+                    continue;
+                }
+                boolean peerHasFreshSameSensorReachability = false;
+                boolean anyPositive = false;
+                boolean anyZero = false;
+                for (Map.Entry<String, Double> metricEntry : peer.numericMetrics().entrySet()) {
+                    String metricId = metricEntry.getKey();
+                    Double val = metricEntry.getValue();
+                    if (!isReachabilityMetricId(metricId) || val == null) {
+                        continue;
+                    }
+                    Instant metricTs = hasPerMetricTs
+                            ? peer.metricTimestamps().get(metricId)
+                            : peer.latestTimestamp();
+                    String metricSensor = hasPerMetricSensor
+                            ? peer.metricSensors().get(metricId)
+                            : peer.latestSensorId();
+                    if (!sensorId.equals(metricSensor)
+                            || !isFreshTimestamp(metricTs, evaluatedAt, maxEvidenceAgeSeconds)) {
+                        continue;
+                    }
+                    peerHasFreshSameSensorReachability = true;
+                    int quality = peer.metricQualities().getOrDefault(metricId, peer.worstQuality());
+                    if (quality == 1 && val > 0.0) {
+                        anyPositive = true;
+                    } else if (val == 0.0) {
+                        anyZero = true;
+                    }
+                }
+                if (!peerHasFreshSameSensorReachability) {
                     continue;
                 }
                 freshSameSensorPeers++;
-                Double snmp = peer.numericMetrics().get("snmp.reachability");
-                Double icmp = peer.numericMetrics().get("icmp.reachability");
-                boolean anyPositive = (snmp != null && snmp > 0.0 && peer.metricQualities().getOrDefault("snmp.reachability", peer.worstQuality()) == 1)
-                        || (icmp != null && icmp > 0.0 && peer.metricQualities().getOrDefault("icmp.reachability", peer.worstQuality()) == 1);
-                boolean anyZero = (snmp != null && snmp == 0.0) || (icmp != null && icmp == 0.0);
                 if (anyPositive) {
                     healthySameSensorPeers++;
                 } else if (anyZero) {
@@ -888,21 +922,28 @@ public class AlertGenerationService {
                 if (peerSamples == null || peerSamples.isEmpty()) {
                     continue;
                 }
-                boolean matchesFreshSensor = peerSamples.values().stream()
-                        .anyMatch(s -> s != null && sensorId.equals(s.vantageId())
-                                && isFreshTimestamp(s.observedAt(), evaluatedAt, maxEvidenceAgeSeconds));
-                if (!matchesFreshSensor) {
+                boolean peerHasFreshSameSensorReachability = false;
+                boolean anyPositive = false;
+                boolean anyZero = false;
+                for (MetricSample s : peerSamples.values()) {
+                    if (s == null || !isReachabilityMetricId(s.metricId())) {
+                        continue;
+                    }
+                    if (!sensorId.equals(s.vantageId())
+                            || !isFreshTimestamp(s.observedAt(), evaluatedAt, maxEvidenceAgeSeconds)) {
+                        continue;
+                    }
+                    peerHasFreshSameSensorReachability = true;
+                    if (s.quality() == 1 && s.numericValue() != null && s.numericValue() > 0.0) {
+                        anyPositive = true;
+                    } else if (s.numericValue() != null && s.numericValue() == 0.0) {
+                        anyZero = true;
+                    }
+                }
+                if (!peerHasFreshSameSensorReachability) {
                     continue;
                 }
                 freshSameSensorPeers++;
-                boolean anyPositive = peerSamples.values().stream().anyMatch(s ->
-                        s != null && s.quality() == 1 && s.numericValue() != null && s.numericValue() > 0.0
-                                && isFreshTimestamp(s.observedAt(), evaluatedAt, maxEvidenceAgeSeconds)
-                                && (s.metricId().startsWith("snmp.") || s.metricId().startsWith("icmp.")));
-                boolean anyZero = peerSamples.values().stream().anyMatch(s ->
-                        s != null && s.numericValue() != null && s.numericValue() == 0.0
-                                && isFreshTimestamp(s.observedAt(), evaluatedAt, maxEvidenceAgeSeconds)
-                                && (s.metricId().startsWith("snmp.") || s.metricId().startsWith("icmp.")));
                 if (anyPositive) {
                     healthySameSensorPeers++;
                 } else if (anyZero) {
@@ -936,8 +977,9 @@ public class AlertGenerationService {
                 String counterVal = snap.counterMetrics().get(metricId);
                 String sourceId = inferMetricSourceId(metricId, snap);
                 String vantageId = inferMetricVantage(metricId, snap);
+                Instant sampleTs = snap.metricTimestamps().getOrDefault(metricId, snap.latestTimestamp());
                 entitySamples.put(metricId, new MetricSample(
-                        metricId, m.getValue(), counterVal, q, snap.latestTimestamp(), null,
+                        metricId, m.getValue(), counterVal, q, sampleTs, null,
                         sourceId, vantageId, null, tenantId, snap.entityId(), "ACTIVE"));
             }
             for (Map.Entry<String, String> c : snap.counterMetrics().entrySet()) {
@@ -946,8 +988,9 @@ public class AlertGenerationService {
                     int q = snap.metricQualities().getOrDefault(metricId, snap.worstQuality());
                     String sourceId = inferMetricSourceId(metricId, snap);
                     String vantageId = inferMetricVantage(metricId, snap);
+                    Instant sampleTs = snap.metricTimestamps().getOrDefault(metricId, snap.latestTimestamp());
                     entitySamples.put(metricId, new MetricSample(
-                            metricId, null, c.getValue(), q, snap.latestTimestamp(), null,
+                            metricId, null, c.getValue(), q, sampleTs, null,
                             sourceId, vantageId, null, tenantId, snap.entityId(), "ACTIVE"));
                 }
             }
@@ -956,10 +999,23 @@ public class AlertGenerationService {
         return map;
     }
 
+    private static boolean isReachabilityMetricId(String metricId) {
+        if (metricId == null || metricId.isBlank()) {
+            return false;
+        }
+        int at = metricId.indexOf('@');
+        String base = at >= 0 ? metricId.substring(0, at) : metricId;
+        return "snmp.reachability".equals(base) || "icmp.reachability".equals(base);
+    }
+
     private static String inferMetricVantage(String metricId, EntityTelemetrySnapshot snap) {
         int at = metricId == null ? -1 : metricId.indexOf('@');
         if (at >= 0 && at + 1 < metricId.length()) {
             return metricId.substring(at + 1);
+        }
+        String perMetricSensor = metricId == null ? null : snap.metricSensors().get(metricId);
+        if (perMetricSensor != null && !perMetricSensor.isBlank()) {
+            return perMetricSensor;
         }
         return snap.latestSensorId();
     }
