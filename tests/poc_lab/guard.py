@@ -64,7 +64,7 @@ def validate_inventory(project, run, resources):
     return len(seen)
 
 
-def validate_config(project, run, config, private_root, repo_root):
+def validate_config(project, run, config, private_root, repo_root, harness_root=None):
     """Validate fully rendered Compose JSON, never a source YAML fragment."""
     require_project(project)
     require_run(run)
@@ -72,8 +72,11 @@ def validate_config(project, run, config, private_root, repo_root):
         raise Refused("rendered project mismatch")
     prefix = PROJECT + "-" + run + "-"
     private_root, repo_root = Path(private_root).resolve(), Path(repo_root).resolve()
+    harness_root = Path(harness_root).resolve() if harness_root is not None else None
     if private_root == repo_root or private_root.is_relative_to(repo_root):
         raise Refused("private runtime directory must be outside checkout")
+    if harness_root is not None and (private_root == harness_root or private_root.is_relative_to(harness_root)):
+        raise Refused("private runtime directory must be outside harness checkout")
     services = config.get("services")
     if not services:
         raise Refused("no services")
@@ -107,12 +110,16 @@ def validate_config(project, run, config, private_root, repo_root):
             raise Refused("build would overwrite a shared image tag")
         if "build" in service:
             build = service["build"]
-            if not isinstance(build, dict) or not Path(build.get("context", "")).resolve().is_relative_to(repo_root):
+            context = Path(build.get("context", "")).resolve() if isinstance(build, dict) else None
+            harness_simulator = (harness_root is not None and context == harness_root / "tests/poc_lab"
+                                 and build.get("dockerfile") == "simulator/Dockerfile")
+            if not isinstance(build, dict) or not (context.is_relative_to(repo_root) or harness_simulator):
                 raise Refused("build context must be within the isolated checkout")
             if build.get("additional_contexts") or build.get("dockerfile_inline") or build.get("privileged"):
                 raise Refused("unreviewed build context/privilege override")
             dockerfile = Path(build.get("context", "")) / build.get("dockerfile", "Dockerfile")
-            if not dockerfile.resolve().is_relative_to(repo_root):
+            if not (dockerfile.resolve().is_relative_to(repo_root) or
+                    (harness_simulator and dockerfile.resolve() == harness_root / "tests/poc_lab/simulator/Dockerfile")):
                 raise Refused("Dockerfile escapes isolated checkout")
         for port in service.get("ports", []):
             if not isinstance(port, dict) or port.get("host_ip") != "127.0.0.1":
@@ -140,7 +147,8 @@ def validate_config(project, run, config, private_root, repo_root):
                     raise Refused("bind source must be nonempty and absolute")
                 path = Path(source).resolve()
                 if not (path.is_relative_to(private_root) or
-                        (mount.get("read_only") is True and path.is_relative_to(repo_root))):
+                        (mount.get("read_only") is True and (path.is_relative_to(repo_root) or
+                         (harness_root is not None and path == harness_root / "tests/poc_lab/projection_permissions.py")))):
                     raise Refused("bind mount escapes read-only source/private runtime directory")
                 if path.name == "docker.sock":
                     raise Refused("Docker socket mount")

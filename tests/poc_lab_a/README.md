@@ -12,16 +12,17 @@ Default execution writes BLOCKED receipts without entering a live session. Sourc
 hashes, full captured output and stdout-then-stderr digests accompany receipts.
 Only DEV_TEST and INTEG_TEST are accepted; this author-run harness grants no VERIFY.
 
-Live adapters currently wired: DEP-02 (the actual bootstrap helper and guard
+Inactive legacy definitions (never executable through the closed live CLI): DEP-02 (the actual bootstrap helper and guard
 readiness against healthy, failed/empty, actually unhealthy and restored states),
 SEC-01 (strict CA validation, TLS1.2+ positive, old-TLS server alerts, plaintext and
 port80 checks), SEC-05 (effective configuration has zero development-password
 markers). Remaining34 adapters explicitly BLOCKED, not scripted product successes.
 DEP-02 needs the separate #456 readiness fix in the frozen candidate.
 
-`--live` starts the integrated stack by entering `runtime.admitted_session` once,
-requiring the full candidate/run/config/private-root/Lead GO binding. This is Stage
-B and has NOT_RUN. All Docker health faults run through the existing guard. The
+The inactive legacy batch definition would enter `runtime.admitted_session` once,
+requiring the full candidate/run/config/private-root/Lead GO binding. The CLI
+refuses before it can reach that definition. Any later integrated execution is Stage
+B and has NOT_RUN. All Docker health faults must run through the existing guard. The
 new typed `force-unhealthy`/`restore-health` actions only recreate the owned Valkey
 container with a fixed failing health probe, then restore its original probe;
 there is no arbitrary command/target input. Context exit performs guarded cleanup.
@@ -32,8 +33,10 @@ real IdP form and Core server-session gateway, private cookies, normal CSRF, str
 CA/hostname validation and only explicit lab HTTPS origins. No password grant,
 token extraction, UI-transport mock or authentication bypass. Stage A checks cover
 parser/origin/private-file boundaries only; real login/API/UI remains NOT_RUN.
-The container controller's lock/socket/network mounts remain a Lead/Founder Stage
-B execution prerequisite. Never start the stack to resolve that boundary yourself.
+The approved split keeps the lock and Docker socket on the host; they must never
+be mounted in a toolchain/assertion container. Reviewed contained transport wiring
+and Lead/Founder Stage B admission remain prerequisites. Never start the stack to
+resolve that boundary yourself.
 
 ## Receipt closure
 
@@ -79,3 +82,31 @@ unknown-CA/expired certificate generation, valid same-route accepted-and-persist
 positive, unchanged protected-state queries, Core rejection logs and parent
 receipts remain actual Stage B requirements. Pinned offline fake-socket tests do
 not establish any server TLS policy. No licensing/admission bypass is introduced.
+## SEC03 Stage A partial preparation
+
+`sec03_preparation.py` contains only fixed create/edit/ack request descriptions
+and persisted-capture checks; see SEC03_PREPARATION.md. No live executor is wired.
+Literal delete remains BLOCKED, retirement is a proposal only, and even an exact
+HTTP403 does not establish RBAC denial without server evidence. C385's deliberate
+404 concealment is escalated; it is never counted as the frozen403. PLAN_ONLY now
+shows no executable live adapters, distinguishing legacy definitions from partial
+preparation. Existing same-process client/check definitions remain inactive under
+the closed live CLI; later host-controller/container integration requires its own
+review and Stage B GO. These descriptions add no workbook PASS.
+
+## No-admission adapter preparation update
+
+See NO_ADMISSION.md for the15 requested N/ingress-only cases plus5 shared OSS/GRD
+entries, pure capture assertions, actual wire-field projections and remaining
+collectors. `--plan` exposes this partial preparation; all live entries stay false.
+SEC03 supplementary404 evidence is separate from strict403 and cannot produce
+parent credit. No case registry or receipt gate was weakened.
+
+## First-session composition
+
+See FIRST_SESSION.md. The separate first_session.py binds disjoint clean product
+and harness clones through a complete, approved source hash manifest. It composes
+the448 admitted session,460 host metadata/controller,461 contained strict transport
+and457 preparation without enabling their live flags. New initial-ready is only
+a session precondition, not DEP02 bootstrap or any parent-case PASS. No runtime
+was started by this composition; all actual GO/host/candidate/scope checks remain.
