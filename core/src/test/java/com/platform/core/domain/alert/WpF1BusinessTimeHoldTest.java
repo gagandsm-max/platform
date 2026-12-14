@@ -944,13 +944,11 @@ class WpF1BusinessTimeHoldTest {
         assertEquals(state, held.nextState());
     }
 
-    @Test
-    void CHARACTERIZATION_outerBusinessTimeWithResetConsecutivePreservesCountWhileHeld() {
-        // D-F1-07: §6.1.4 RESET applies to UNKNOWN/unqualified child evaluations.
-        // §6.1.10 does not explicitly define whether an inapplicable outer wrapper is such
-        // an evaluation or no child evaluation. Pin observed RESET behavior for adjudication,
-        // not a normative acceptance oracle. SKIP counterpart already exists in #438.
-        var root = wrapApplicable("window", ThresholdExprV1.consecutive("consecutive", staticX("x"), 3, "RESET"));
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"RESET", "SKIP"})
+    void outerBusinessTimeConsecutiveHonorsConfiguredUnknownBehavior(String behavior) {
+        // D-F1-07 Lead adjudication, Platform_22 §§6.1.4,6.1.10; Platform_17 ConsecutiveThresholdV1.
+        var root = wrapApplicable("window", ThresholdExprV1.consecutive("consecutive", staticX("x"), 3, behavior));
         var first = breachCycle(root, WINDOW_CLOSE.minusSeconds(120), EvalStateSnapshot.initial());
         var second = breachCycle(root, WINDOW_CLOSE.minusSeconds(60), first.nextState());
         assertTrue(second.pending());
@@ -958,10 +956,191 @@ class WpF1BusinessTimeHoldTest {
         var held = breachCycle(root, WINDOW_CLOSE, second.nextState());
         assertEquals(TriState.UNKNOWN, held.outcome());
         assertFalse(held.recoveryQualified());
-        assertEquals(second.nextState(), held.nextState());
+        boolean reset = "RESET".equals(behavior);
+        assertEquals(reset ? 0 : 2, held.nextState().consecutiveTrueCount(),
+                "outer hold must honor configured RESET/SKIP");
         var reopened = breachCycle(root, WINDOW_REOPEN, held.nextState());
-        assertEquals(TriState.TRUE, reopened.outcome(), "characterizes preservation, not policy adjudication");
-        assertEquals(3, reopened.nextState().consecutiveTrueCount());
+        assertEquals(reset ? TriState.FALSE : TriState.TRUE, reopened.outcome());
+        assertEquals(reset ? 1 : 3, reopened.nextState().consecutiveTrueCount());
+        if (reset) {
+            assertTrue(reopened.pending());
+            var next = breachCycle(root, WINDOW_REOPEN.plusSeconds(60), reopened.nextState());
+            assertTrue(next.pending());
+            assertEquals(2, next.nextState().consecutiveTrueCount());
+            var third = breachCycle(root, WINDOW_REOPEN.plusSeconds(120), next.nextState());
+            assertEquals(TriState.TRUE, third.outcome());
+            assertEquals(3, third.nextState().consecutiveTrueCount());
+        }
+    }
+
+    private static ThresholdExprV1 durationForGap(String behavior, int grace, int seconds) {
+        return ThresholdExprV1.duration("duration", staticX("x"), seconds, behavior, grace);
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void collectorOutageCannotAdvanceRunningDuration(Path path) {
+        // Platform_22 §§5,6.1.3: collector UNKNOWN interrupts qualified TRUE time.
+        for (String status : List.of("OFFLINE", "DEGRADED")) {
+            for (int grace : new int[]{0, 60, 600, 51_000}) {
+                String behavior = grace == 0 ? "RESET" : "PAUSE";
+                for (int outage : new int[]{60, 120, 600}) {
+                    Fixture f = new Fixture(2, durationForGap(behavior, grace, 300));
+                    f.evaluate(START, GOOD, X_BREACHING, path).expectOpenWithCount(0);
+                    f.evaluate(START.plusSeconds(60), GOOD, X_BREACHING, path).expectOpenWithCount(0);
+                    f.collectorStatus = status;
+                    Instant onset = START.plusSeconds(120);
+                    var unavailable = f.evaluate(onset, GOOD, X_BREACHING, path);
+                    assertEquals(0, unavailable.resolved());
+                    assertEquals(TriState.UNKNOWN, unavailable.state().lastEvalResult());
+                    if (grace == 0) org.junit.jupiter.api.Assertions.assertNull(unavailable.state().conditionStartedAt());
+                    else assertEquals(onset, unavailable.state().lastUnknownAt());
+                    f.collectorStatus = "HEALTHY";
+                    Instant resume = onset.plusSeconds(outage);
+                    var resumed = f.evaluate(resume, GOOD, X_BREACHING, path);
+                    resumed.expectOpenWithCount(0);
+                    boolean keep = grace > 0 && outage <= grace;
+                    assertEquals(keep ? START.plusSeconds(outage) : resume, resumed.state().conditionStartedAt());
+                    assertEquals(keep ? 3 : 1, resumed.state().consecutiveTrueCount());
+                    // No target firing at resume: collector diagnostic may update the existing alert.
+                    assertEquals(0, resumed.created());
+                    int remaining = keep ? 180 : 300;
+                    var fired = f.evaluate(resume.plusSeconds(remaining), GOOD, X_BREACHING, path);
+                    assertEquals(TriState.TRUE, fired.state().lastEvalResult());
+                    assertEquals("DEGRADED", fired.alert().semanticState());
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void collectorOutageWithNoDurationClockCannotInventClearProof(Path path) {
+        for (String status : List.of("OFFLINE", "DEGRADED")) {
+            Fixture f = new Fixture(2, durationForGap("PAUSE", 600, 300));
+            var before = f.evaluate(START, GOOD, X_HEALTHY, path);
+            before.expectOpenWithCount(1);
+            f.collectorStatus = status;
+            var blocked = f.evaluate(START.plusSeconds(60), GOOD, X_HEALTHY, path);
+            blocked.expectOpenWithCount(0);
+            assertEquals(before.state().lastUnknownAt(), blocked.state().lastUnknownAt());
+            assertEquals(before.state().lastObservedAt(), blocked.state().lastObservedAt());
+            org.junit.jupiter.api.Assertions.assertNull(blocked.state().conditionStartedAt());
+            f.collectorStatus = "HEALTHY";
+            f.evaluate(START.plusSeconds(120), GOOD, X_HEALTHY, path).expectOpenWithCount(1);
+            f.evaluate(START.plusSeconds(180), GOOD, X_HEALTHY, path).expectResolved();
+        }
+    }
+
+    @Test
+    void fractionalUnknownGraceAndDurationBoundariesAreExact() {
+        var root = durationForGap("PAUSE", 60, 300);
+        var first = durationTick(root, START, X_BREACHING, EvalStateSnapshot.initial());
+        var pause = durationTick(root, START.plusSeconds(120), null, first.nextState());
+        assertEquals(TriState.UNKNOWN, pause.outcome());
+        var exact = durationTick(root, START.plusSeconds(180), X_BREACHING, pause.nextState());
+        assertTrue(exact.pending());
+        assertEquals(START.plusSeconds(60), exact.nextState().conditionStartedAt());
+        for (int millis : new int[]{1, 900}) {
+            Instant at = START.plusSeconds(180).plusMillis(millis);
+            var expired = durationTick(root, at, X_BREACHING, pause.nextState());
+            assertTrue(expired.pending());
+            assertEquals(at, expired.nextState().conditionStartedAt());
+            assertEquals(1, expired.nextState().consecutiveTrueCount());
+        }
+        var before = durationTick(root, START.plusSeconds(360).minusMillis(1), X_BREACHING, exact.nextState());
+        assertTrue(before.pending());
+        assertEquals(TriState.TRUE, durationTick(root, START.plusSeconds(360), X_BREACHING,
+                before.nextState()).outcome());
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void longObservationGapUsesDeclaredDurationPauseOrReset(Path path) {
+        for (int grace : new int[]{0, 60, 51_000}) {
+            Fixture f = new Fixture(2, durationForGap(grace == 0 ? "RESET" : "PAUSE", grace, 300), false);
+            assertEquals(0, f.evaluate(START, GOOD, X_BREACHING, path).created());
+            assertEquals(0, f.evaluate(START.plusSeconds(60), GOOD, X_BREACHING, path).created());
+            Instant resumedAt = START.plusSeconds(660);
+            var resumed = f.evaluate(resumedAt, GOOD, X_BREACHING, path);
+            assertEquals(0, resumed.created());
+            boolean keep = grace == 51_000;
+            assertEquals(keep ? START.plusSeconds(600) : resumedAt, resumed.state().conditionStartedAt());
+            int remaining = keep ? 240 : 300;
+            for (int elapsed = 60; elapsed < remaining; elapsed += 60)
+                assertEquals(0, f.evaluate(resumedAt.plusSeconds(elapsed), GOOD, X_BREACHING, path).created());
+            assertEquals(1, f.evaluate(resumedAt.plusSeconds(remaining), GOOD, X_BREACHING, path).created());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void shorterUnobservedInterruptionCannotSatisfyDuration(Path path) {
+        // No evaluations for five cadence intervals: fresh endpoints do not prove uninterrupted TRUE.
+        Fixture f = new Fixture(2, durationForGap("RESET", 0, 300), false);
+        assertEquals(0, f.evaluate(START, GOOD, X_BREACHING, path).created());
+        assertEquals(0, f.evaluate(START.plusSeconds(60), GOOD, X_BREACHING, path).created());
+        var resumed = f.evaluate(START.plusSeconds(360), GOOD, X_BREACHING, path);
+        assertEquals(0, resumed.created(), "unobserved cadence intervals cannot establish continuous TRUE");
+    }
+
+    private static List<ThresholdExprV1> steadyDurationRoots() {
+        var cpuBreach = ThresholdExprV1.staticExpr("cpu", METRIC,
+                ComparisonV1.simple("LT", 30.0, "%"), ComparisonV1.simple("GE", 40.0, "%"));
+        return List.of(durationForGap("RESET", 0, 900),
+                ThresholdExprV1.duration("duration", and("and", cpuBreach, staticX("x")), 900, "RESET", 0));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void steadyQualifiedDurationFiresAtThresholdWithLaggedAndSlowSamples(Path path) {
+        for (var root : steadyDurationRoots()) {
+            for (int lag : new int[]{0, 200, 290, -1}) {
+                Fixture f = new Fixture(2, root, false);
+                for (int elapsed = 0; elapsed <= 900; elapsed += 60) {
+                    Instant now = START.plusSeconds(elapsed);
+                    Instant observed = lag < 0 ? START.plusSeconds((elapsed / 300) * 300L) : now.minusSeconds(lag);
+                    var tick = f.evaluateObservedAt(now, observed, GOOD, X_BREACHING, path);
+                    assertEquals(elapsed == 900 ? 1 : 0, tick.created(), root.kind() + ", lag " + lag);
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void validNearStaleSamplesWithCadenceJitterMustNotStarveDuration(Path path) {
+        for (var root : steadyDurationRoots()) {
+            Fixture f = new Fixture(2, root, false);
+            // Every sample is fresh (age 290 <= 300), but previous sample is age 370
+            // at an 80s tick. Scheduled path admits >=60s intervals. Alternate 60/80.
+            int elapsed = 0;
+            int created = 0;
+            for (int n = 0; elapsed < 1040; n++) {
+                Instant now = START.plusSeconds(elapsed);
+                var tick = f.evaluateObservedAt(now, now.minusSeconds(290), GOOD, X_BREACHING, path);
+                created += tick.created();
+                if (elapsed < 900) assertEquals(0, created);
+                if (elapsed >= 900) break;
+                elapsed += n % 2 == 0 ? 80 : 60;
+            }
+            assertEquals(1, created, "qualified steady-state duration cannot be starved by cadence jitter");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void expectedStateDoesNotCreditSuppressedTechnicalEvaluation(Path path) {
+        Fixture f = new Fixture(2, durationForGap("RESET", 0, 300), false);
+        assertEquals(0, f.evaluate(START, GOOD, X_BREACHING, path).created());
+        assertEquals(0, f.evaluate(START.plusSeconds(60), GOOD, X_BREACHING, path).created());
+        f.maintenanceEffect = "EXPECTED_STATE";
+        f.evaluate(START.plusSeconds(120), GOOD, X_BREACHING, path);
+        f.evaluate(START.plusSeconds(180), GOOD, X_BREACHING, path);
+        f.evaluate(START.plusSeconds(240), GOOD, X_BREACHING, path);
+        f.maintenanceEffect = null;
+        var resume = f.evaluate(START.plusSeconds(300), GOOD, X_BREACHING, path);
+        assertEquals(0, resume.created(), "expected-state interval was not evaluated as qualified TRUE");
     }
 
     private record Tick(int resolved, int created, EvalStateSnapshot state, AlertCurrent alert,
@@ -1015,6 +1194,8 @@ class WpF1BusinessTimeHoldTest {
                 START.minusSeconds(600), START.minusSeconds(120), "fixture-before", null, 1L, START, START);
 
         private int created;
+        private String collectorStatus = "HEALTHY";
+        private String maintenanceEffect;
 
         Fixture(Integer count, ThresholdExprV1 root) {
             this(count, root, true);
@@ -1022,6 +1203,10 @@ class WpF1BusinessTimeHoldTest {
 
         /** {@code openAlert=false} starts with a RESOLVED alert, so the policy has no open alert to preserve or resolve. */
         Fixture(Integer count, ThresholdExprV1 root, boolean openAlert) {
+            this(count, root, openAlert, 300);
+        }
+
+        Fixture(Integer count, ThresholdExprV1 root, boolean openAlert, int maxStale) {
             if (!openAlert) {
                 alert = new AlertCurrent(ALERT, TENANT, KEY, ENTITY, POLICY, 1,
                         "UP", "CRITICAL", "HIGH", "RESOLVED", null, null, null, List.of(), 1,
@@ -1030,7 +1215,7 @@ class WpF1BusinessTimeHoldTest {
             var definition = new AlertPolicyDefinitionV1("1.0",
                     new SubjectSelectorV1("TENANT", null, METRIC, null, false), "CPU", root, null,
                     new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
-                    new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300, count), "f1-test", Map.of());
+                    new EvaluationCadenceV1("FIXED_INTERVAL", 60, maxStale, count), "f1-test", Map.of());
             AlertPolicyValidator.validateOrThrow(TENANT, definition);
             var policy = new AlertPolicy(POLICY, TENANT, "f1", "CPU", Map.of(), "ACTIVE", 1, 3L,
                     START, START, "fixture");
@@ -1085,7 +1270,11 @@ class WpF1BusinessTimeHoldTest {
                     telemetry, collectors, memberships, maintenance, null, null, null,
                     Clock.fixed(now, ZoneOffset.UTC));
             when(collectors.assessEntities(eq(TENANT), any(), eq(now))).thenReturn(Map.of(ENTITY,
-                    new CollectorHealthAssessment("HEALTHY", "AGENT_ACTIVE", "fixture-agent", now)));
+                    new CollectorHealthAssessment(collectorStatus, "AGENT_ACTIVE", "fixture-agent", now)));
+            when(maintenance.listByTenant(TENANT, null)).thenReturn(maintenanceEffect == null ? List.of()
+                    : List.of(new MaintenanceWindow(new UUID(1, 7), TENANT, Map.of("entityId", ENTITY.toString()),
+                            "UTC", null, now.minusSeconds(1), now.plusSeconds(30), maintenanceEffect, "ACTIVE",
+                            "fixture", null, null, 1L, now, now, "fixture")));
             Map<UUID, EntityTelemetrySnapshot> snapshots = Map.of(ENTITY,
                     new EntityTelemetrySnapshot(ENTITY, 1, observedAt, missingQuality, "fixture-agent", "AGENT",
                             Map.of(METRIC, 20.0, XREF, xValue),
