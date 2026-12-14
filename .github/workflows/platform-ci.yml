@@ -230,6 +230,9 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: python3 tests/engineering_orchestrator/run_tests.py
 
+      - name: Check bootstrap readiness against isolated status fixtures
+        run: python3 tests/test-compose-readiness.py
+
       - name: Run Kafka observation and wrapper lifecycle regression
         working-directory: tests/agent-runtime-e2e
         run: python3 -m unittest -v test_kafka_observation_guards test_committed_range test_wrapper_lifecycle
