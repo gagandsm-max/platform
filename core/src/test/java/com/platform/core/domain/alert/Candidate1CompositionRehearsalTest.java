@@ -29,6 +29,8 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -39,16 +41,28 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * Composition rehearsal controls (#452 + #454 + #453 + #450 R3).
- * Verifies old healthy ICMP telemetry paired with newer unrelated entity metrics retains
- * per-metric timestamps through ClickHouseTelemetryHealthReader -> AlertGenerationService.toSamplesMap
- * and never masquerades as fresh availability/recovery proof.
+ * Composition rehearsal controls (#452 + #454 + #453 + #450 R4).
+ * Verifies:
+ * 1) ClickHouseTelemetryHealthReader per-metric timestamps on typed ICMP projections;
+ * 2) qualifyDeviceDown explicit recoveryCondition path (including R450-UPGRADE-01 fail-closed NULL watermark);
+ * 3) qualifyDeviceDown null recoveryCondition path through hasFreshHealthyRecoveryLeaf.
  */
 class Candidate1CompositionRehearsalTest {
 
     private static final UUID TENANT = UUID.fromString("018f0e0a-0000-7000-8000-000000000001");
     private static final UUID ENTITY = UUID.fromString("018f0e0a-0000-7000-8000-000000000009");
     private static final Instant T0 = Instant.parse("2026-12-14T10:00:00Z");
+
+    private static CollectorHealthAssessment healthy(Instant at) {
+        return new CollectorHealthAssessment(CollectorHealthAssessment.HEALTHY, "sensor-net-01", "Sensor healthy", at);
+    }
+
+    private static AlertCurrent openDownAlert(UUID policyId, Instant at) {
+        return new AlertCurrent(
+                UUID.randomUUID(), TENANT, "policy:" + policyId + "|entity:" + ENTITY, ENTITY, policyId, 1,
+                "DOWN", "CRITICAL", "HIGH", "OPEN", null, null, null, List.of(),
+                3, at.minusSeconds(60), at, "ev:3", null, 1L, at, at);
+    }
 
     @Test
     void oldHealthyIcmpPlusNewerUnrelatedTelemetryRetainsStaleIcmpTimestampAndDoesNotRecover() throws Exception {
@@ -101,7 +115,6 @@ class Candidate1CompositionRehearsalTest {
         assertEquals("sensor-net-01", snap.metricSensors().get("icmp.reachability"));
         assertEquals(T0, snap.metricTimestamps().get("cpu.utilization"));
 
-        // Feed parsed ClickHouse snapshot directly through AlertGenerationService with default availability policy
         TenantService tenants = mock(TenantService.class);
         EntityService entities = mock(EntityService.class);
         AlertPolicyRepository policyRepo = mock(AlertPolicyRepository.class);
@@ -125,11 +138,7 @@ class Candidate1CompositionRehearsalTest {
                 LifecycleState.ACTIVE, null, null, null, null, null, T0, T0, "sys", T0, T0);
         String key = "policy:" + policyId + "|entity:" + ENTITY;
         Instant failureAt = T0.minusSeconds(60);
-        AtomicReference<AlertCurrent> openRef = new AtomicReference<>(new AlertCurrent(
-                UUID.randomUUID(), TENANT, key, ENTITY, policyId, 1,
-                "DOWN", "CRITICAL", "HIGH", "OPEN", null, null, null, List.of(),
-                3, failureAt.minusSeconds(60), failureAt, "ev:3", null, 1L, failureAt, failureAt));
-        // Previously observed failure/recovery up to T0-60s
+        AtomicReference<AlertCurrent> openRef = new AtomicReference<>(openDownAlert(policyId, failureAt));
         AtomicReference<EvalStateSnapshot> stateRef = new AtomicReference<>(new EvalStateSnapshot(
                 3, 0, failureAt.minusSeconds(60), null, TriState.TRUE, failureAt,
                 null, 0.0, 1, failureAt.minusSeconds(60), false, failureAt));
@@ -140,8 +149,7 @@ class Candidate1CompositionRehearsalTest {
         when(telemetryPort.readLatestForEntities(eq(TENANT), any(), any(), any()))
                 .thenReturn(new TelemetryEvidenceBatch(true, parsed));
         when(collectorPort.assessEntities(eq(TENANT), any(), any()))
-                .thenReturn(Map.of(ENTITY, new CollectorHealthAssessment(
-                        CollectorHealthAssessment.HEALTHY, "sensor-net-01", "Sensor healthy", T0)));
+                .thenReturn(Map.of(ENTITY, healthy(T0)));
         when(policyRepo.loadEvalState(TENANT, policyId, ENTITY)).thenAnswer(inv -> stateRef.get());
         doAnswer(inv -> {
             stateRef.set(inv.getArgument(3));
@@ -162,5 +170,86 @@ class Candidate1CompositionRehearsalTest {
                 "Old healthy ICMP@T0-600s paired with newer cpu.utilization@T0 must NEVER resolve open DOWN");
         assertEquals(0, stateRef.get().consecutiveClearCount());
         assertEquals("OPEN", openRef.get().lifecycleState());
+    }
+
+    @Test
+    void qualifyDeviceDownExplicitRecoveryConditionPathEnforcesFreshWatermarkAndNullWatermarkFailClosed() {
+        AlertPolicyDefinitionV1 def = DefaultAvailabilityPolicyService.defaultDefinition();
+        UUID policyId = UUID.randomUUID();
+        AlertCurrent open = openDownAlert(policyId, T0);
+        Instant t1 = T0.plusSeconds(30);
+        Instant t2 = T0.plusSeconds(60);
+
+        // 1) Legacy/upgraded row with consecutiveClearCount=1 and NULL recoveryLastObservedAt must fail closed as 0 -> becomes 1 (not 2)
+        EvalStateSnapshot legacyNullState = new EvalStateSnapshot(
+                0, 1, null, null, TriState.FALSE, t1, null, 1.0, 1, T0.minusSeconds(60), false, null);
+        EvaluationDecision legacyReplay = ThresholdEvaluator.evaluatePolicy(
+                def.rootCondition(), def.recoveryCondition(), def.severityMapping(), def.evidenceClass(),
+                new EvaluationContext(TENANT, ENTITY, t2, Map.of(
+                        "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, t1, "state"),
+                        "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, t1, "state")
+                ), healthy(t2), open, legacyNullState));
+        assertFalse(legacyReplay.recoveryQualified(), "Explicit recoveryCondition must not resolve early on legacy count=1 + NULL watermark");
+        assertEquals("DOWN", legacyReplay.semanticState());
+        assertEquals(1, legacyReplay.nextState().consecutiveClearCount());
+        assertEquals(t1, legacyReplay.nextState().recoveryLastObservedAt());
+
+        // 2) Replaying identical t1 again does not increment (remains 1, still held at DOWN)
+        EvaluationDecision sameProofReplay = ThresholdEvaluator.evaluatePolicy(
+                def.rootCondition(), def.recoveryCondition(), def.severityMapping(), def.evidenceClass(),
+                new EvaluationContext(TENANT, ENTITY, t2.plusSeconds(15), Map.of(
+                        "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, t1, "state"),
+                        "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, t1, "state")
+                ), healthy(t2.plusSeconds(15)), open, legacyReplay.nextState()));
+        assertFalse(sameProofReplay.recoveryQualified());
+        assertEquals("DOWN", sameProofReplay.semanticState());
+        assertEquals(1, sameProofReplay.nextState().consecutiveClearCount());
+
+        // 3) Second fresh healthy observation at t2 > t1 qualifies recovery -> UP
+        EvaluationDecision secondFresh = ThresholdEvaluator.evaluatePolicy(
+                def.rootCondition(), def.recoveryCondition(), def.severityMapping(), def.evidenceClass(),
+                new EvaluationContext(TENANT, ENTITY, t2.plusSeconds(30), Map.of(
+                        "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, t2, "state"),
+                        "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, t2, "state")
+                ), healthy(t2.plusSeconds(30)), open, sameProofReplay.nextState()));
+        assertTrue(secondFresh.recoveryQualified());
+        assertEquals("UP", secondFresh.semanticState());
+        assertEquals(2, secondFresh.nextState().consecutiveClearCount());
+        assertEquals(t2, secondFresh.nextState().recoveryLastObservedAt());
+    }
+
+    @Test
+    void qualifyDeviceDownNullRecoveryConditionPathEnforcesHasFreshHealthyRecoveryLeaf() {
+        ThresholdExprV1 root = DefaultAvailabilityPolicyService.defaultDefinition().rootCondition();
+        SeverityMappingV1 sev = DefaultAvailabilityPolicyService.defaultDefinition().severityMapping();
+        UUID policyId = UUID.randomUUID();
+        AlertCurrent open = openDownAlert(policyId, T0);
+        Instant t1 = T0.plusSeconds(30);
+        Instant t2 = T0.plusSeconds(60);
+
+        // Prior clear cycle=1 observed at t1; replaying t1 (not strictly after prevObs=t1) fails hasFreshHealthyRecoveryLeaf
+        EvalStateSnapshot clearOneAtT1 = new EvalStateSnapshot(
+                0, 1, null, null, TriState.FALSE, t1, null, 1.0, 0, t1, false, null);
+        EvaluationDecision staleLeafDecision = ThresholdEvaluator.evaluatePolicy(
+                root, null, sev, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, t2, Map.of(
+                        "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, t1, "state"),
+                        "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, t1, "state")
+                ), healthy(t2), open, clearOneAtT1));
+        assertFalse(staleLeafDecision.recoveryQualified(),
+                "Null recoveryCondition must reject stale healthy leaf via hasFreshHealthyRecoveryLeaf");
+        assertEquals("DOWN", staleLeafDecision.semanticState());
+        assertEquals(1, staleLeafDecision.nextState().consecutiveClearCount());
+
+        // Fresh healthy observations at t2 > t1 satisfy hasFreshHealthyRecoveryLeaf and reach MIN_DOWN_RECOVERY_CYCLES=2
+        EvaluationDecision freshLeafDecision = ThresholdEvaluator.evaluatePolicy(
+                root, null, sev, "DEVICE_DOWN",
+                new EvaluationContext(TENANT, ENTITY, t2.plusSeconds(10), Map.of(
+                        "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, t2, "state"),
+                        "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, t2, "state")
+                ), healthy(t2.plusSeconds(10)), open, staleLeafDecision.nextState()));
+        assertTrue(freshLeafDecision.recoveryQualified());
+        assertEquals("UP", freshLeafDecision.semanticState());
+        assertEquals(2, freshLeafDecision.nextState().consecutiveClearCount());
     }
 }

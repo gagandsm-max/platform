@@ -67,6 +67,7 @@ public record EvaluationContext(
     public EvaluationContext withEvalState(EvalStateSnapshot nextEvalState) {
         return new EvaluationContext(tenantId, entityId, evaluatedAt, samples, collectorHealth,
                 priorAlertState, nextEvalState, baselineHistories, dependencyConditionActive,
-                dependencyEvidenceQualified, maintenanceExpectedState, maintenanceSuppressAlerting);
+                dependencyEvidenceQualified, maintenanceExpectedState, maintenanceSuppressAlerting,
+                maxEvidenceAgeSeconds, referenceTargetHealthy, referenceConfidence, sharedFailureDomainSuspect);
     }
 }

@@ -80,10 +80,11 @@ public final class ThresholdEvaluator {
                     ? resetBothStreaks(ctx.evalState())
                     : ctx.evalState();
             if (recoveryCondition != null
-                    && (!isSupportedRecoveryCondition(recoveryCondition)
+                    && blockedState.consecutiveClearCount() > 0
+                    && (blockedState.recoveryLastObservedAt() == null
+                    || !isSupportedRecoveryCondition(recoveryCondition)
                     || ("CONSECUTIVE".equals(recoveryCondition.kind())
-                    && "RESET".equals(recoveryCondition.unknownBehavior())))
-                    && blockedState.consecutiveClearCount() > 0) {
+                    && "RESET".equals(recoveryCondition.unknownBehavior())))) {
                 blockedState = blockedState.withConsecutiveClearCount(0);
             }
             return new EvaluationDecision(
@@ -128,8 +129,10 @@ public final class ThresholdEvaluator {
                         ? recoveryCondition.child()
                         : recoveryCondition;
                 Instant recoveryWatermark = ctx.evalState().recoveryLastObservedAt();
+                // Fail closed on upgraded/legacy rows with count > 0 and NULL recovery_last_observed_at (R450-UPGRADE-01).
+                int priorClearCount = recoveryWatermark == null ? 0 : ctx.evalState().consecutiveClearCount();
                 EvalStateSnapshot recoveryState = new EvalStateSnapshot(
-                        ctx.evalState().consecutiveClearCount(),
+                        priorClearCount,
                         0,
                         null,
                         null,
@@ -147,7 +150,7 @@ public final class ThresholdEvaluator {
                 if (recCore.outcome() == TriState.TRUE) {
                     Instant consumedAt = freshProofTimestamp(coreExpr, TriState.TRUE, recoveryCtx, recoveryWatermark);
                     if (consumedAt != null) {
-                        int nextClearCount = ctx.evalState().consecutiveClearCount() + 1;
+                        int nextClearCount = priorClearCount + 1;
                         int required = "CONSECUTIVE".equals(recoveryCondition.kind())
                                 ? recoveryCondition.requiredTrueCount()
                                 : 1;
@@ -157,7 +160,7 @@ public final class ThresholdEvaluator {
                                 .withRecoveryLastObserved(consumedAt);
                     } else {
                         recoveryQualified = false;
-                        updated = updated.withConsecutiveClearCount(ctx.evalState().consecutiveClearCount());
+                        updated = updated.withConsecutiveClearCount(priorClearCount);
                     }
                 } else if (recCore.outcome() == TriState.FALSE) {
                     recoveryQualified = false;
@@ -166,7 +169,7 @@ public final class ThresholdEvaluator {
                     recoveryQualified = false;
                     int nextClearCount = "CONSECUTIVE".equals(recoveryCondition.kind())
                             && "SKIP".equals(recoveryCondition.unknownBehavior())
-                            ? ctx.evalState().consecutiveClearCount()
+                            ? priorClearCount
                             : 0;
                     updated = updated.withConsecutiveClearCount(nextClearCount);
                 }
@@ -513,8 +516,7 @@ public final class ThresholdEvaluator {
                     prev.conditionStartedAt() != null ? prev.conditionStartedAt() : newObs,
                     null, next.lastEvalResult(), next.lastObservedAt(),
                     next.lastCounterValue(), next.lastNumericValue(),
-                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping(),
-                    next.recoveryLastObservedAt());
+                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping());
         }
         if (raw.outcome() == TriState.FALSE) {
             int clearCount = isNewWindow ? prev.consecutiveClearCount() + 1 : Math.max(1, prev.consecutiveClearCount());
@@ -522,8 +524,7 @@ public final class ThresholdEvaluator {
                     0, clearCount,
                     null, null, next.lastEvalResult(), next.lastObservedAt(),
                     next.lastCounterValue(), next.lastNumericValue(),
-                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping(),
-                    next.recoveryLastObservedAt());
+                    next.flapTransitions(), next.flapWindowStartedAt(), next.flapping());
         }
         return next;
     }
@@ -547,8 +548,7 @@ public final class ThresholdEvaluator {
                 state.lastNumericValue(),
                 state.flapTransitions(),
                 state.flapWindowStartedAt(),
-                state.flapping(),
-                state.recoveryLastObservedAt()
+                state.flapping()
         );
     }
 
