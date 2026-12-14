@@ -45,3 +45,12 @@ func TestPocSNM14TimeDeltaQualification(t *testing.T) {
 		})
 	}
 }
+
+func TestPocSNM14OneSecondBoundaryAllowsRate(t *testing.T) {
+	previous := sample(baseIdentity(Width64), 1000, time.Unix(1000, 0).UTC())
+	current := sample(previous.Identity, 2000, previous.ObservedAt.Add(time.Second))
+	result := Derive(previous, current, ContinuityContinuous)
+	if result.Quality != QualityValid || result.RatePerSecond == nil || *result.RatePerSecond != 1000 {
+		t.Fatalf("one-second boundary must admit rate 1000: %+v", result)
+	}
+}
