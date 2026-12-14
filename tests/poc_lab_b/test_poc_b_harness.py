@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import subprocess
@@ -5,18 +6,29 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from poc_receipt import (  # noqa: E402
+    PocLabClients,
     canonical_runtime_lock,
+    finalize_receipts,
     quiet_window_metrics,
+    require_admitted_session,
     run_poc_lab_guard,
-    write_evidence_bundle,
+    write_provisional_case_result,
 )
 from run_poc_b import (  # noqa: E402
+    MAVEN_PINNED_IMAGE,
     TESTS,
+    build_l1_maven_argv,
+    run_live_l2,
     verify_alert_lifecycle_case,
     verify_availability_grid_case,
+    verify_batch_ingestion_case,
+    verify_pg_config_survival,
+    verify_recovery_sequence_accounting,
 )
 
 
@@ -26,37 +38,169 @@ class PocBHarnessTest(unittest.TestCase):
         by_area = {a: sum(1 for v in TESTS.values() if v["area"] == a) for a in ("Availability", "Alerts", "UI", "Recovery")}
         self.assertEqual({"Availability": 27, "Alerts": 6, "UI": 8, "Recovery": 6}, by_area)
 
-    def test_write_evidence_bundle_emits_required_fields_and_checksums(self):
+    # B449-01: Live admission is mandatory; live CLI disabled pending host/container split
+    def test_b449_01_live_cli_and_run_live_l2_fail_closed_without_admitted_session(self):
+        repo = Path(__file__).resolve().parents[2]
+        # Omitting lab-config/approval while passing core-url/tenant-id MUST refuse with exit 2
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent / "run_poc_b.py"),
+             "--test-id", "POC-AVL-03", "--core-url", "https://localhost:28443", "--tenant-id", "00000000-0000-0000-0000-000000000001"],
+            cwd=str(repo), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False,
+        )
+        self.assertEqual(2, proc.returncode)
+        self.assertIn("BLOCKED", proc.stderr)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            run_live_l2("POC-AVL-03", None, "t1", "", "", "", "/tmp", guard_session=None)
+        self.assertIn("BLOCKED", str(ctx.exception))
+
+        unapproved = SimpleNamespace(backend=SimpleNamespace(approved=False, lease=None))
+        with self.assertRaises(RuntimeError) as ctx2:
+            require_admitted_session(unapproved)
+        self.assertIn("BLOCKED", str(ctx2.exception))
+
+    # B449-02: No PASS from empty, unnamed, or unrelated data; mixed-batch atomicity requires correlation
+    def test_b449_02_availability_and_batch_oracles_reject_empty_unnamed_and_unrelated_alerts(self):
+        summary = {"status": 200, "body": {}}
+        empty_grid = {"status": 200, "body": {"items": []}}
+        alerts_empty = {"status": 200, "body": {"items": []}}
+
+        # Empty grid must be BLOCKED, never PASS
+        for tid in ("POC-AVL-09", "POC-AVL-10", "POC-AVL-13H"):
+            self.assertEqual("BLOCKED", verify_availability_grid_case(tid, summary, empty_grid, alerts_empty)[0])
+
+        # Unnamed/state-absent rows must FAIL
+        unnamed = {"status": 200, "body": {"items": [{"id": str(i)} for i in range(10)]}}
+        self.assertEqual("FAIL", verify_availability_grid_case("POC-AVL-12", summary, unnamed, alerts_empty)[0])
+
+        # D04 DOWN + unrelated entity's DOWN alert must NOT pass AVL-03
+        d04_grid = {"status": 200, "body": {"items": [{"id": "d4", "name": "branch-sw-02", "semanticState": "DOWN"}]}}
+        unrelated_alert = {"status": 200, "body": {"items": [
+            {"entityId": "other", "entityName": "unrelated-dev", "semanticState": "DOWN", "lifecycleState": "NEW"}
+        ]}}
+        self.assertEqual("BLOCKED", verify_availability_grid_case("POC-AVL-03", summary, d04_grid, unrelated_alert)[0])
+        d04_alert = {"status": 200, "body": {"items": [
+            {"entityId": "d4", "entityName": "branch-sw-02", "semanticState": "DOWN", "lifecycleState": "NEW"}
+        ]}}
+        self.assertEqual("PASS", verify_availability_grid_case("POC-AVL-03", summary, d04_grid, d04_alert)[0])
+
+        # AVL-02C cannot pass with zero numeric rows or stale watermark
+        self.assertEqual("FAIL", verify_batch_ingestion_case(
+            "POC-AVL-02C", post_status=200, wm_before=10, wm_after=12,
+            submitted_sequences={11, 12}, persisted_icmp_sequences={11}, persisted_numeric_sequences=set(),
+        )[0])
+        self.assertEqual("PASS", verify_batch_ingestion_case(
+            "POC-AVL-02C", post_status=200, wm_before=10, wm_after=12,
+            submitted_sequences={11, 12}, persisted_icmp_sequences={11}, persisted_numeric_sequences={12},
+        )[0])
+
+        # AVL-02D requires positive mixed-batch control + zero partial persistence
+        self.assertEqual("BLOCKED", verify_batch_ingestion_case(
+            "POC-AVL-02D", post_status=400, wm_before=12, wm_after=12,
+            submitted_sequences={13, 14}, persisted_icmp_sequences=set(), persisted_numeric_sequences=set(),
+            positive_control_status=None,
+        )[0])
+        self.assertEqual("FAIL", verify_batch_ingestion_case(
+            "POC-AVL-02D", post_status=400, wm_before=12, wm_after=12,
+            submitted_sequences={13, 14}, persisted_icmp_sequences={13}, persisted_numeric_sequences=set(),
+            positive_control_status=200,
+        )[0])
+        self.assertEqual("PASS", verify_batch_ingestion_case(
+            "POC-AVL-02D", post_status=400, wm_before=12, wm_after=12,
+            submitted_sequences={13, 14}, persisted_icmp_sequences=set(), persisted_numeric_sequences=set(),
+            positive_control_status=200,
+        )[0])
+
+    # B449-03: Recovery oracle must reconcile generated, acknowledged, and stored sequences + config tables + SIGKILL guard
+    def test_b449_03_recovery_accounting_and_config_survival(self):
+        # Empty generated/acked cannot PASS
+        self.assertEqual("BLOCKED", verify_recovery_sequence_accounting(
+            "POC-REC-02", generated_sequences=set(), acked_sequences=set(), stored_sequences_list=[], drain_elapsed_sec=5.0,
+        )[0])
+        # Missing ACKed sequence must FAIL
+        gen = {("e1", "s1", 101), ("e1", "s1", 102)}
+        self.assertEqual("FAIL", verify_recovery_sequence_accounting(
+            "POC-REC-02", generated_sequences=gen, acked_sequences=gen,
+            stored_sequences_list=[("e1", "s1", 101)], drain_elapsed_sec=5.0,
+        )[0])
+        # Duplicate uncollapsed rows must FAIL
+        self.assertEqual("FAIL", verify_recovery_sequence_accounting(
+            "POC-REC-04", generated_sequences=gen, acked_sequences=gen,
+            stored_sequences_list=[("e1", "s1", 101), ("e1", "s1", 101), ("e1", "s1", 102)], drain_elapsed_sec=5.0,
+        )[0])
+        # Exact 100% reconciliation passes
+        self.assertEqual("PASS", verify_recovery_sequence_accounting(
+            "POC-REC-02", generated_sequences=gen, acked_sequences=gen,
+            stored_sequences_list=[("e1", "s1", 101), ("e1", "s1", 102)], drain_elapsed_sec=12.0,
+        )[0])
+
+        # REC-05 requires non-empty entity + config tables
+        before = {"entity": (10, "h1"), "alert_policy": (1, "h2"), "monitoring_profile": (2, "h3"), "sensor_recurring_assignment": (10, "h4")}
+        self.assertEqual("PASS", verify_pg_config_survival(before, dict(before))[0])
+        changed = {**before, "alert_policy": (0, "empty")}
+        self.assertEqual("FAIL", verify_pg_config_survival(before, changed)[0])
+        self.assertEqual("BLOCKED", verify_pg_config_survival({"entity": (10, "h1")}, {"entity": (10, "h1")})[0])
+
+    # B449-04: Provisional receipts only; finalization requires real launcher exit 0, custody, non-overwrite, no own VERIFY
+    def test_b449_04_provisional_and_finalized_receipt_custody_closure(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ev_dir = write_evidence_bundle(
-                evidence_root=tmp,
-                test_id="POC-AVL-01",
+            root = Path(tmp)
+            cases = root / "cases"
+            launcher = root / "launcher"
+            launcher.mkdir()
+            ev = write_provisional_case_result(
+                evidence_root=str(cases),
+                test_id="POC-AVL-11",
                 stage="DEV_TEST",
-                candidate_commit="85441a2029d3bd80bcd41c6f02151e1c74df629f",
-                candidate_tree="0" * 40,
-                command="echo ok",
-                cwd=tmp,
-                started_utc="2026-12-14T08:00:00Z",
-                ended_utc="2026-12-14T08:00:01Z",
-                exit_code=0,
-                product_outcome="PASS",
+                candidate_commit="a" * 40,
+                candidate_tree="b" * 40,
+                command_argv=["docker", "run", "--rm", MAVEN_PINNED_IMAGE],
+                cwd=str(root),
+                started_utc="2026-12-14T12:00:00Z",
+                ended_utc="2026-12-14T12:00:10Z",
+                case_return_code=0,
+                assertion_outcome="PASS",
                 expected_outcome="PASS",
-                output_text="ok\n",
+                stdout_bytes=b"ok\n",
+                stderr_bytes=b"",
+                guard_custody_completed=True,
             )
-            with open(os.path.join(ev_dir, "receipt.json"), encoding="utf-8") as f:
-                receipt = json.load(f)
-            required = {
-                "receipt_id", "test_or_job_id", "candidate_commit", "candidate_tree",
-                "command", "cwd", "started_utc", "ended_utc", "exit_code",
-                "product_outcome", "expected_outcome", "output_sha256",
-                "executor_family", "code_author_family", "independent",
+            ev_path = Path(ev)
+            self.assertFalse((ev_path / "receipt.json").exists())
+            self.assertEqual("NOT_FINALIZED", json.loads((ev_path / "case-result.json").read_text())["receipt_status"])
+
+            # Author-owned runner refuses VERIFY
+            with self.assertRaises(ValueError):
+                write_provisional_case_result(
+                    evidence_root=str(cases), test_id="POC-AVL-11", stage="VERIFY",
+                    candidate_commit="a" * 40, candidate_tree="b" * 40, command_argv=["x"],
+                    cwd=str(root), started_utc="2026-12-14T12:00:00Z", ended_utc="2026-12-14T12:00:01Z",
+                    case_return_code=0, assertion_outcome="PASS", expected_outcome="PASS",
+                    stdout_bytes=b"ok", stderr_bytes=b"",
+                )
+
+            # Launcher exit 17 withholds PASS -> BLOCKED
+            out_bytes = json.dumps({"results": [{"test_id": "POC-AVL-11", "evidence": ev}]}).encode()
+            cmd = ["python3", "run_poc_b.py", "--test-id", "POC-AVL-11"]
+            parent_receipt = {
+                "command": cmd, "exit_code": 17,
+                "output_sha256": hashlib.sha256(out_bytes).hexdigest(),
+                "source_unchanged": True, "candidate_commit": "a" * 40, "candidate_tree": "b" * 40,
+                "cwd": str(root), "started_utc": "2026-12-14T12:00:00Z", "ended_utc": "2026-12-14T12:00:11Z",
             }
-            self.assertTrue(required.issubset(receipt.keys()))
-            chk = subprocess.run(
-                ["sha256sum", "-c", "SHA256SUMS"],
-                cwd=ev_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
-            )
+            (launcher / "stdout.txt").write_bytes(out_bytes)
+            (launcher / "stderr.txt").write_bytes(b"")
+            (launcher / "command.json").write_text(json.dumps(cmd))
+            (launcher / "receipt.json").write_text(json.dumps(parent_receipt))
+
+            closed = finalize_receipts(str(launcher), str(cases))
+            self.assertEqual("BLOCKED", closed[0]["product_outcome"])
+            chk = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=ev, capture_output=True, text=True, check=False)
             self.assertEqual(0, chk.returncode, chk.stdout)
+
+            # Second finalization refuses overwrite
+            with self.assertRaises(ValueError):
+                finalize_receipts(str(launcher), str(cases))
 
     def test_canonical_lock_rejects_missing_symlink_and_contention_without_mutating(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -84,37 +228,75 @@ class PocBHarnessTest(unittest.TestCase):
             self.assertEqual(ino, real_lock.stat().st_ino)
             self.assertEqual(b"owner-marker\n", real_lock.read_bytes())
 
-    def test_guard_refuses_missing_guard_script(self):
+    def test_guard_session_requires_live_lease_and_refuses_fake_kill_restart(self):
         with self.assertRaises(RuntimeError) as ctx:
-            run_poc_lab_guard("/nonexistent/guard.sh", ["restart", "core"])
+            run_poc_lab_guard("", ["restart", "core"], session=None)
         self.assertIn("BLOCKED", str(ctx.exception))
 
-    def test_guard_session_dispatches_act_without_reacquiring_lock(self):
-        class FakeSession:
-            def __init__(self):
-                self.config = {"services": {"core": {}, "ui": {}, "sensor-net": {}, "postgres": {}}}
-                self.calls = []
-            def act(self, action, service=None):
-                self.calls.append((action, service))
+        with tempfile.TemporaryDirectory() as tmp:
+            lease_file = Path(tmp) / "lease.lock"
+            lease_file.write_bytes(b"live\n")
+            fd = os.open(lease_file, os.O_RDONLY)
+            try:
+                sess = SimpleNamespace(
+                    backend=SimpleNamespace(approved=True, lease=SimpleNamespace(fd=fd, path=lease_file)),
+                    config={"services": {"core": {}, "ui": {}, "sensor-net": {}, "postgres": {}}},
+                    calls=[],
+                )
+                sess.act = lambda action, service=None: sess.calls.append((action, service))
+                with patch("poc_receipt.time.sleep"):
+                    res1 = run_poc_lab_guard("", ["outage", "core", "120"], session=sess)
+                    res2 = run_poc_lab_guard("", ["restart-stack"], session=sess)
+                self.assertEqual(0, res1.returncode)
+                self.assertEqual(0, res2.returncode)
+                with self.assertRaises(RuntimeError) as kill_err:
+                    run_poc_lab_guard("", ["kill-restart", "sensor-net"], session=sess)
+                self.assertIn("SIGKILL", str(kill_err.exception))
+            finally:
+                os.close(fd)
 
-        sess = FakeSession()
-        from unittest.mock import patch
-        with patch("poc_receipt.canonical_runtime_lock") as lock_fn, patch("poc_receipt.time.sleep"):
-            res1 = run_poc_lab_guard("", ["outage", "core", "120"], session=sess)
-            res2 = run_poc_lab_guard("", ["restart-stack"], session=sess)
-            lock_fn.assert_not_called()
-        self.assertEqual(0, res1.returncode)
-        self.assertEqual(0, res2.returncode)
-        self.assertEqual(
-            [("stop", "core"), ("start", "core"), ("restart", "postgres"), ("restart", "core"), ("restart", "ui"), ("restart", "sensor-net")],
-            sess.calls,
-        )
+    # B449-05, B449-06 & B449-07: Strict TLS/CA, no query passwords, no CLI cookie or BFF bypass, pinned Maven argv
+    def test_b449_05_06_07_ui_guards_tls_and_pinned_maven_argv(self):
+        with self.assertRaises(RuntimeError):
+            PocLabClients("https://localhost:28443", "http://127.0.0.1:28123", "pg", "u", "db", "cu", "cp", ca_cert=None)
+        with self.assertRaises(RuntimeError):
+            PocLabClients("https://evil.example.com:28443", "", "pg", "u", "db", "cu", "cp", ca_cert="/etc/hosts")
+
+        receipt_src = (Path(__file__).resolve().parent / "poc_receipt.py").read_text(encoding="utf-8")
+        self.assertNotIn("CERT_NONE", receipt_src)
+        self.assertNotIn("check_hostname = False", receipt_src)
+        self.assertNotIn("/?user=", receipt_src)
+
+        ui_src = (Path(__file__).resolve().parent / "playwright_ui_poc.mjs").read_text(encoding="utf-8")
+        self.assertNotIn("--ignore-certificate-errors", ui_src)
+        self.assertNotIn(":acknowledge", ui_src)
+
+        ui_script = str(Path(__file__).resolve().parent / "playwright_ui_poc.mjs")
+        if os.path.exists("/usr/local/bin/node") or os.path.exists("/usr/bin/node"):
+            r_cookie = subprocess.run(
+                ["node", ui_script, "--test-id", "POC-UI-01", "--ui-url", "https://localhost:33000", "--cookie", "sid=1"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(2, r_cookie.returncode)
+            r_host = subprocess.run(
+                ["node", ui_script, "--test-id", "POC-UI-01", "--ui-url", "https://evil.invalid:33000"],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(3, r_host.returncode)
+
+        argv = build_l1_maven_argv("PocR450FixesTest")
+        self.assertIn("--network", argv)
+        self.assertEqual("none", argv[argv.index("--network") + 1])
+        self.assertIn(MAVEN_PINNED_IMAGE, argv)
+        self.assertTrue(any(a.endswith(":/m2-ro:ro") for a in argv))
 
     def test_availability_and_alert_oracles_enforce_contract_negatives(self):
         summary = {"status": 200, "body": {}}
-        items = [{"name": f"dev-{i}", "semanticState": "UP"} for i in range(8)] + [
-            {"name": "branch-rtr-03", "semanticState": "MONITORING_DEGRADED"},
-            {"name": "fw-01", "semanticState": "MONITORING_DEGRADED"},
+        items = [{"id": f"d-{i}", "name": f"dev-{i}", "semanticState": "UP"} for i in range(6)] + [
+            {"id": "d1", "name": "core-sw-01", "semanticState": "UP"},
+            {"id": "d4", "name": "branch-sw-02", "semanticState": "UNKNOWN"},
+            {"id": "d5", "name": "branch-rtr-03", "semanticState": "MONITORING_DEGRADED"},
+            {"id": "d6", "name": "fw-01", "semanticState": "MONITORING_DEGRADED"},
         ]
         grid_ok = {"status": 200, "body": {"items": items}}
         alerts_empty = {"status": 200, "body": {"items": []}}
@@ -123,9 +305,8 @@ class PocBHarnessTest(unittest.TestCase):
         self.assertEqual("PASS", verify_availability_grid_case("POC-AVL-05", summary, grid_ok, alerts_empty)[0])
         self.assertEqual("PASS", verify_availability_grid_case("POC-AVL-12", summary, grid_ok, alerts_empty)[0])
 
-        grid_bad_d05 = {"status": 200, "body": {"items": [{"name": "branch-rtr-03", "semanticState": "DOWN"}]}}
+        grid_bad_d05 = {"status": 200, "body": {"items": [{"id": "d5", "name": "branch-rtr-03", "semanticState": "DOWN"}]}}
         self.assertEqual("FAIL", verify_availability_grid_case("POC-AVL-04", summary, grid_bad_d05, alerts_empty)[0])
-        self.assertEqual("FAIL", verify_availability_grid_case("POC-AVL-10", summary, grid_bad_d05, alerts_empty)[0])
 
         alerts_dup = {"status": 200, "body": {"items": [
             {"entityName": "wan-rtr-01", "lifecycleState": "NEW", "occurrenceCount": 1},

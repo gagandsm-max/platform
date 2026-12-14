@@ -6,11 +6,11 @@ POC Builder B (Antigravity) automation runner for all 47 P0 tests:
 - UI (8): POC-UI-01..08
 - Recovery (6): POC-REC-01..06
 
-Stage A: supports --dry-run (validates all 47 definitions, parameters, and L1 hooks)
-and L1 unit verification (POC-AVL-13A..13G, POC-AVL-11) without touching any running stack.
-Stage B (only after STAGE B GO): executes live L2/L3 tests against poc-lab URLs and
-routes all container fault/restart actions exclusively through Codex's poc-lab guard
-script while holding /home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock.
+Stage A: supports --dry-run (validates all 47 definitions, parameters, and L1 hooks),
+L1 unit verification (POC-AVL-13A..13G, POC-AVL-11) in pinned socket-free Maven,
+and --finalize-launcher for post-exit receipt closure.
+Live execution (--live / live URLs) fails closed until the host-controller /
+container-assertion boundary, strict transport, and STAGE B GO are admitted.
 
 Label: POC / NOT_CERTIFIED.
 """
@@ -23,8 +23,7 @@ import os
 import subprocess
 import sys
 import time
-from contextlib import nullcontext
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
@@ -32,12 +31,20 @@ sys.path.insert(0, SCRIPT_DIR)
 
 from poc_receipt import (  # noqa: E402
     PocLabClients,
+    finalize_receipts,
     quiet_window_metrics,
+    require_admitted_session,
     run_poc_lab_guard,
     sha256_text,
     utc_now_iso,
-    write_evidence_bundle,
+    write_provisional_case_result,
 )
+
+MAVEN_PINNED_IMAGE = "maven:3.9.9-eclipse-temurin-21-alpine@sha256:5a8b906c4faa11d33f6c74758f67db8eac25441e14b0729f6d50ff78992be58a"
+VALID_SEMANTIC_STATES = {
+    "UP", "DOWN", "DEGRADED", "MONITORING_DEGRADED", "UNKNOWN",
+    "STALE", "NO_DATA", "EXPECTED_STATE", "REDUNDANCY_LOST", "SLA_DEGRADED",
+}
 
 # Pass_Params from AmrudAi NMS POC Test Cases v2.2.xlsx
 PASS_PARAMS = {
@@ -115,45 +122,41 @@ TESTS: Dict[str, Dict[str, Any]] = {
 }
 
 
-def git_head_and_tree() -> Tuple[str, str]:
+def git_head_and_tree() -> Tuple[str, str, bool]:
     sha = subprocess.check_output(["git", "-C", REPO_ROOT, "rev-parse", "HEAD"], text=True).strip()
     tree = subprocess.check_output(["git", "-C", REPO_ROOT, "rev-parse", "HEAD^{tree}"], text=True).strip()
-    return sha, tree
+    dirty = bool(subprocess.check_output(["git", "-C", REPO_ROOT, "status", "--porcelain"], text=True).strip())
+    return sha, tree, dirty
 
 
-def run_l1_maven(test_selector: str) -> Tuple[int, str, str]:
-    cmd = (
-        f"docker run --rm -v {REPO_ROOT}/core:/src:ro -v {os.path.expanduser('~')}/.m2:/root/.m2 "
-        f"maven:3.9.9-eclipse-temurin-21-alpine sh -c "
-        f"\"cp -r /src /build && cd /build && mvn -B test -DexcludedGroups=postgres -Dtest='{test_selector}'\""
-    )
-    proc = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
-    return proc.returncode, cmd, proc.stdout
-
-
-def run_ui_playwright(
-    test_id: str,
-    ui_url: str,
-    tenant_id: str,
-    ui_cookie: str,
-    out_dir: str,
-    extra_args: Optional[List[str]] = None,
-) -> Tuple[int, str, str]:
-    os.makedirs(out_dir, exist_ok=True)
-    cmd_list = [
-        "docker", "run", "--rm", "--network", "host",
-        "-v", f"{SCRIPT_DIR}/playwright_ui_poc.mjs:/runner/playwright_ui_poc.mjs:ro",
-        "-v", f"{out_dir}:/out",
-        "mcr.microsoft.com/playwright:v1.55.0-jammy",
-        "node", "/runner/playwright_ui_poc.mjs",
-        "--test-id", test_id, "--ui-url", ui_url, "--tenant-id", tenant_id, "--out-dir", "/out",
+def build_l1_maven_argv(test_selector: str) -> List[str]:
+    m2_dir = os.path.expanduser("~/.m2")
+    return [
+        "docker", "run", "--rm",
+        "--network", "none",
+        "--cpus", "2",
+        "--memory", "2g",
+        "-v", f"{REPO_ROOT}/core:/src:ro",
+        "-v", f"{m2_dir}:/m2-ro:ro",
+        MAVEN_PINNED_IMAGE,
+        "sh", "-c",
+        'cp -r /m2-ro /tmp/m2 && cp -r /src /tmp/build && cd /tmp/build && mvn -B -o -Dmaven.repo.local=/tmp/m2/repository test -DexcludedGroups=postgres -Dtest="$1"',
+        "maven-runner",
+        test_selector,
     ]
-    if ui_cookie:
-        cmd_list += ["--cookie", ui_cookie]
-    if extra_args:
-        cmd_list += extra_args
-    proc = subprocess.run(cmd_list, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=240)
-    return proc.returncode, " ".join(cmd_list), proc.stdout
+
+
+def run_l1_maven(test_selector: str) -> Tuple[int, List[str], bytes, bytes]:
+    argv = build_l1_maven_argv(test_selector)
+    proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300)
+    return proc.returncode, argv, proc.stdout, proc.stderr
+
+
+def run_ui_playwright(*_args: Any, **_kwargs: Any) -> Tuple[int, List[str], bytes, bytes]:
+    raise RuntimeError(
+        "BLOCKED: browser runner disabled until pinned Playwright digest, reviewed lab bridge network, "
+        "and file-based cookie transport replace mutable tag / --network host / argv cookie (B449-05..07)"
+    )
 
 
 def batch_checksum(records: List[Dict[str, Any]]) -> str:
@@ -163,47 +166,220 @@ def batch_checksum(records: List[Dict[str, Any]]) -> str:
     return h.hexdigest()
 
 
-def verify_availability_grid_case(test_id: str, summary: Dict[str, Any], grid: Dict[str, Any], alerts: Dict[str, Any]) -> Tuple[str, str]:
+def _alert_matches_device(alert: Dict[str, Any], device_name: str, entity_id: Optional[str] = None) -> bool:
+    if alert.get("entityName") == device_name:
+        return True
+    if entity_id and str(alert.get("entityId", "")) == str(entity_id):
+        return True
+    return False
+
+
+def verify_availability_grid_case(
+    test_id: str,
+    summary: Dict[str, Any],
+    grid: Dict[str, Any],
+    alerts: Dict[str, Any],
+) -> Tuple[str, str]:
     if summary.get("status") != 200 or grid.get("status") != 200 or alerts.get("status") != 200:
         return "FAIL", f"API non-200: summary={summary.get('status')} grid={grid.get('status')} alerts={alerts.get('status')}"
     items = (grid.get("body") or {}).get("items") or []
-    states = {i.get("name"): i.get("semanticState") for i in items}
+    if not items:
+        return "BLOCKED", f"{test_id}: empty health:grid items; cannot pass without positive identified baseline"
+
+    states: Dict[str, str] = {}
+    entity_ids: Dict[str, str] = {}
+    for item in items:
+        name = item.get("name")
+        state = item.get("semanticState")
+        if not isinstance(name, str) or not name.strip() or not isinstance(state, str) or state not in VALID_SEMANTIC_STATES:
+            return "FAIL", f"{test_id}: unnamed or invalid semanticState item in health:grid: {item!r}"
+        states[name] = state
+        if item.get("id") is not None:
+            entity_ids[name] = str(item.get("id"))
+
     alert_items = (alerts.get("body") or {}).get("items") or []
     down_alerts = [a for a in alert_items if a.get("semanticState") == "DOWN"]
+
     if test_id == "POC-AVL-03":
-        d04 = states.get("branch-sw-02")
-        if d04 == "DOWN" and down_alerts:
-            return "PASS", f"D04 DOWN corroborated; alertCount={len(down_alerts)} states={states}"
-        if not down_alerts:
-            return "BLOCKED", f"No non-shared corroboration source produced DOWN for D04; states={states}"
-        return "FAIL", f"D04 state={d04}, down_alerts={len(down_alerts)}"
+        d04_state = states.get("branch-sw-02")
+        d04_id = entity_ids.get("branch-sw-02")
+        if d04_state is None:
+            return "BLOCKED", f"D04 (branch-sw-02) missing from health:grid; states={states}"
+        d04_down_alerts = [a for a in down_alerts if _alert_matches_device(a, "branch-sw-02", d04_id)]
+        false_down = [a for a in down_alerts if _alert_matches_device(a, "branch-rtr-03", entity_ids.get("branch-rtr-03")) or _alert_matches_device(a, "fw-01", entity_ids.get("fw-01"))]
+        if false_down:
+            return "FAIL", f"Unexpected DOWN alert on non-DOWN device: {false_down}"
+        if d04_state == "DOWN" and d04_down_alerts:
+            return "PASS", f"D04 DOWN corroborated; d04_down_alerts={len(d04_down_alerts)} states={states}"
+        if not d04_down_alerts:
+            return "BLOCKED", f"No DOWN alert for D04 (branch-sw-02); states={states}"
+        return "FAIL", f"D04 state={d04_state}, d04_down_alerts={len(d04_down_alerts)}"
+
     if test_id == "POC-AVL-04":
         st = states.get("branch-rtr-03")
-        ok = st in ("MONITORING_DEGRADED", "DEGRADED", "UNKNOWN") and st != "DOWN" and not any(a.get("entityName") == "branch-rtr-03" and a.get("semanticState") == "DOWN" for a in alert_items)
-        return ("PASS" if ok else "FAIL"), f"D05 branch-rtr-03 state={st}"
+        if st is None:
+            return "BLOCKED", f"D05 (branch-rtr-03) missing from health:grid; states={states}"
+        d05_down_alerts = [a for a in down_alerts if _alert_matches_device(a, "branch-rtr-03", entity_ids.get("branch-rtr-03"))]
+        ok = st in ("MONITORING_DEGRADED", "DEGRADED") and not d05_down_alerts
+        return ("PASS" if ok else "FAIL"), f"D05 branch-rtr-03 state={st} down_alerts={len(d05_down_alerts)}"
+
     if test_id == "POC-AVL-05":
         st = states.get("fw-01")
-        ok = st in ("MONITORING_DEGRADED", "UP") and st not in ("DOWN", "UNKNOWN")
-        return ("PASS" if ok else "FAIL"), f"D06 fw-01 state={st}"
+        if st is None:
+            return "BLOCKED", f"D06 (fw-01) missing from health:grid; states={states}"
+        d06_down_alerts = [a for a in down_alerts if _alert_matches_device(a, "fw-01", entity_ids.get("fw-01"))]
+        ok = st in ("MONITORING_DEGRADED", "UP") and not d06_down_alerts
+        return ("PASS" if ok else "FAIL"), f"D06 fw-01 state={st} down_alerts={len(d06_down_alerts)}"
+
+    if test_id == "POC-AVL-06":
+        if len(items) < PASS_PARAMS["P-24"]:
+            return "BLOCKED", f"Expected {PASS_PARAMS['P-24']} baseline entities for single-missed-poll check, got {len(items)}"
+        ok = all(v != "DOWN" for v in states.values()) and len(down_alerts) == 0
+        return ("PASS" if ok else "FAIL"), f"Single missed poll state check: {states}"
+
+    if test_id == "POC-AVL-07":
+        d04_state = states.get("branch-sw-02")
+        if d04_state is None:
+            return "BLOCKED", f"D04 (branch-sw-02) missing from health:grid; states={states}"
+        d04_id = entity_ids.get("branch-sw-02")
+        d04_down_alerts = [a for a in down_alerts if _alert_matches_device(a, "branch-sw-02", d04_id)]
+        resolved_d04 = [a for a in d04_down_alerts if a.get("lifecycleState") == "RESOLVED"]
+        open_d04 = [a for a in d04_down_alerts if a.get("lifecycleState") != "RESOLVED"]
+        if not d04_down_alerts:
+            return "BLOCKED", "POC-AVL-07 requires prior qualified DOWN alert history on D04 to prove recovery"
+        ok = d04_state == "UP" and len(resolved_d04) >= 1 and len(open_d04) == 0
+        return ("PASS" if ok else "FAIL"), f"D04 post-recovery (P-05={PASS_PARAMS['P-05']}) state={d04_state} open={len(open_d04)} resolved={len(resolved_d04)}"
+
     if test_id in ("POC-AVL-09", "POC-AVL-10"):
+        target = "unknown-rtr" if test_id == "POC-AVL-10" else "branch-rtr-03"
+        target_state = states.get(target)
+        if target_state is None:
+            return "BLOCKED", f"{test_id}: expected target {target} absent from health:grid; states={states}"
+        if test_id == "POC-AVL-10" and target_state not in ("UNKNOWN", "MONITORING_DEGRADED"):
+            return "FAIL", f"POC-AVL-10 target {target} state={target_state}, expected UNKNOWN/MONITORING_DEGRADED"
         down_count = sum(1 for v in states.values() if v == "DOWN")
         ok = down_count == 0 and len(down_alerts) == 0
         return ("PASS" if ok else "FAIL"), f"DOWN without corroboration count={down_count}, down_alerts={len(down_alerts)}, states={states}"
-    if test_id == "POC-AVL-06":
-        ok = len(items) > 0 and all(v != "DOWN" for v in states.values())
-        return ("PASS" if ok else "FAIL"), f"Single missed poll state check: {states}"
-    if test_id == "POC-AVL-07":
-        d04 = states.get("branch-sw-02")
-        ok = d04 == "UP" and not any(a.get("entityName") == "branch-sw-02" and a.get("semanticState") == "DOWN" and a.get("lifecycleState") != "RESOLVED" for a in alert_items)
-        return ("PASS" if ok else "FAIL"), f"D04 post-recovery (P-05={PASS_PARAMS['P-05']}) state={d04}"
+
     if test_id == "POC-AVL-12":
-        ok = states.get("branch-rtr-03") != "DOWN" and states.get("fw-01") != "DOWN" and len(items) == PASS_PARAMS["P-24"]
+        if len(items) != PASS_PARAMS["P-24"]:
+            return "BLOCKED", f"POC-AVL-12 requires {PASS_PARAMS['P-24']} entities, got {len(items)}"
+        required_targets = ("core-sw-01", "branch-rtr-03", "fw-01")
+        missing = [t for t in required_targets if t not in states]
+        if missing:
+            return "BLOCKED", f"POC-AVL-12 missing expected scenario entities: {missing}"
+        distinct_outcomes = set(states.values())
+        if len(distinct_outcomes) < 3:
+            return "BLOCKED", f"POC-AVL-12 requires distinguishable availability outcomes, got {states}"
+        ok = (
+            states["core-sw-01"] == "UP"
+            and states["branch-rtr-03"] in ("MONITORING_DEGRADED", "DEGRADED")
+            and states["fw-01"] in ("MONITORING_DEGRADED", "UP")
+        )
         return ("PASS" if ok else "FAIL"), f"states={states}"
+
     if test_id == "POC-AVL-13H":
         d01, d04 = states.get("core-sw-01"), states.get("branch-sw-02")
-        ok = d01 != "DOWN" and d04 != "DOWN"
+        if d01 is None or d04 is None:
+            return "BLOCKED", f"POC-AVL-13H requires core-sw-01 and branch-sw-02 in health:grid; states={states}"
+        if "MONITORING_DEGRADED" not in states.values() and "UNKNOWN" not in states.values():
+            return "BLOCKED", f"POC-AVL-13H requires degraded/uncertain shared-domain scenario state; states={states}"
+        ok = d01 != "DOWN" and d04 != "DOWN" and len(down_alerts) == 0
         return ("PASS" if ok else "FAIL"), f"Shared failure domain uncertainty check D01={d01} D04={d04}"
-    return "PASS", f"Health grid items={len(items)} states={states}"
+
+    return "BLOCKED", f"Unhandled availability predicate {test_id}"
+
+
+def verify_batch_ingestion_case(
+    test_id: str,
+    *,
+    post_status: int,
+    wm_before: int,
+    wm_after: int,
+    submitted_sequences: Set[int],
+    persisted_icmp_sequences: Set[int],
+    persisted_numeric_sequences: Set[int],
+    positive_control_status: Optional[int] = None,
+) -> Tuple[str, str]:
+    """Strict batch ingestion oracle requiring exact sequence correlation & negative-control proof."""
+    if not submitted_sequences:
+        return "BLOCKED", f"{test_id}: no submitted batch sequences provided"
+    if test_id in ("POC-AVL-01", "POC-AVL-02A"):
+        if post_status != 200:
+            return "FAIL", f"{test_id}: expected HTTP 200, got {post_status}"
+        if wm_after < max(submitted_sequences) or wm_after <= wm_before:
+            return "FAIL", f"{test_id}: watermark did not advance for submitted sequences ({wm_before} -> {wm_after})"
+        if not submitted_sequences.issubset(persisted_icmp_sequences):
+            return "FAIL", f"{test_id}: submitted ICMP sequences missing in ClickHouse"
+        return "PASS", f"{test_id}: correlated {len(submitted_sequences)} ICMP sequences, wm {wm_before}->{wm_after}"
+    if test_id == "POC-AVL-02B":
+        if post_status != 200 or wm_after < max(submitted_sequences) or wm_after <= wm_before:
+            return "FAIL", f"{test_id}: status={post_status}, wm={wm_before}->{wm_after}"
+        if not submitted_sequences.issubset(persisted_numeric_sequences):
+            return "FAIL", f"{test_id}: submitted numeric sequences missing in ClickHouse"
+        return "PASS", f"{test_id}: correlated {len(submitted_sequences)} numeric sequences"
+    if test_id == "POC-AVL-02C":
+        if post_status != 200 or wm_after < max(submitted_sequences) or wm_after <= wm_before:
+            return "FAIL", f"POC-AVL-02C: status={post_status}, wm={wm_before}->{wm_after}"
+        if not persisted_icmp_sequences or not persisted_numeric_sequences:
+            return "FAIL", "POC-AVL-02C: mixed batch requires BOTH ICMP and numeric rows persisted"
+        if not submitted_sequences.issubset(persisted_icmp_sequences | persisted_numeric_sequences):
+            return "FAIL", "POC-AVL-02C: not all mixed-batch sequences persisted"
+        return "PASS", f"POC-AVL-02C: mixed batch correlated ICMP={len(persisted_icmp_sequences)} numeric={len(persisted_numeric_sequences)}"
+    if test_id == "POC-AVL-02D":
+        if positive_control_status != 200:
+            return "BLOCKED", f"POC-AVL-02D requires a valid mixed-batch positive control (got {positive_control_status})"
+        if post_status not in (400, 422):
+            return "FAIL", f"POC-AVL-02D: malformed mixed batch expected 400/422, got {post_status}"
+        if wm_after != wm_before:
+            return "FAIL", f"POC-AVL-02D: watermark moved on rejected batch ({wm_before} -> {wm_after})"
+        leaked = submitted_sequences & (persisted_icmp_sequences | persisted_numeric_sequences)
+        if leaked:
+            return "FAIL", f"POC-AVL-02D: non-atomic partial persistence for malformed mixed batch: {sorted(leaked)}"
+        return "PASS", "POC-AVL-02D: malformed mixed batch atomically rejected with zero partial inserts"
+    return "BLOCKED", f"{test_id}: batch correlation adapter incomplete"
+
+
+def verify_recovery_sequence_accounting(
+    test_id: str,
+    *,
+    generated_sequences: Set[Tuple[str, str, int]],
+    acked_sequences: Set[Tuple[str, str, int]],
+    stored_sequences_list: List[Tuple[str, str, int]],
+    drain_elapsed_sec: float,
+) -> Tuple[str, str]:
+    """Prove zero unaccounted loss (P-27=100%, P-28=0) across generated, ACKed, and stored sequences."""
+    if not generated_sequences or not acked_sequences:
+        return "BLOCKED", f"{test_id}: recovery accounting requires non-empty generated and ACKed sequences"
+    stored_set = set(stored_sequences_list)
+    if len(stored_sequences_list) != len(stored_set):
+        return "FAIL", f"{test_id}: duplicate uncollapsed rows in stored sequences ({len(stored_sequences_list)} != {len(stored_set)})"
+    lost_acked = acked_sequences - stored_set
+    if lost_acked:
+        return "FAIL", f"{test_id}: lost {len(lost_acked)} ACKed sequences (P-27/P-28 violation)"
+    lost_generated = generated_sequences - stored_set
+    if lost_generated:
+        return "FAIL", f"{test_id}: {len(lost_generated)} generated sequences unaccounted in stored data"
+    if drain_elapsed_sec > PASS_PARAMS["P-31"]:
+        return "FAIL", f"{test_id}: backlog drain {drain_elapsed_sec}s exceeded P-31 ({PASS_PARAMS['P-31']}s)"
+    return "PASS", f"{test_id}: 100% sequence accounting verified ({len(generated_sequences)} generated/ACKed/stored, drain={drain_elapsed_sec}s)"
+
+
+def verify_pg_config_survival(
+    before_digests: Dict[str, Tuple[int, str]],
+    after_digests: Dict[str, Tuple[int, str]],
+) -> Tuple[str, str]:
+    required_tables = ("entity", "alert_policy", "monitoring_profile", "sensor_recurring_assignment")
+    for tbl in required_tables:
+        if tbl not in before_digests or tbl not in after_digests:
+            return "BLOCKED", f"POC-REC-05: missing snapshot for table {tbl}"
+        cnt_before, hash_before = before_digests[tbl]
+        cnt_after, hash_after = after_digests[tbl]
+        if cnt_before <= 0:
+            return "BLOCKED", f"POC-REC-05: table {tbl} empty before restart (cannot prove persistence)"
+        if (cnt_before, hash_before) != (cnt_after, hash_after):
+            return "FAIL", f"POC-REC-05: {tbl} mutated across restart ({cnt_before}:{hash_before} -> {cnt_after}:{hash_after})"
+    return "PASS", "POC-REC-05: non-empty inventory and configuration tables preserved identically across PG restart"
 
 
 def verify_alert_lifecycle_case(test_id: str, alerts: Dict[str, Any], target_device: str = "wan-rtr-01") -> Tuple[str, str]:
@@ -212,9 +388,13 @@ def verify_alert_lifecycle_case(test_id: str, alerts: Dict[str, Any], target_dev
     items = (alerts.get("body") or {}).get("items") or []
     matching = [a for a in items if target_device in str(a.get("entityName", "") or a.get("alertKey", ""))]
     if test_id == "POC-ALR-01":
+        if not matching:
+            return "BLOCKED", f"No breach alert observed for {target_device}"
         ok = len(matching) == 1
         return ("PASS" if ok else "FAIL"), f"Expected 1 threshold breach alert for {target_device}, found {len(matching)}"
     if test_id == "POC-ALR-02":
+        if not items:
+            return "BLOCKED", "POC-ALR-02 requires positive baseline alerts/telemetry context; empty alerts cannot prove below-threshold non-fire"
         ok = len(matching) == 0
         return ("PASS" if ok else "FAIL"), f"Expected 0 alerts below 80%, found {len(matching)}"
     if test_id == "POC-ALR-03":
@@ -224,87 +404,15 @@ def verify_alert_lifecycle_case(test_id: str, alerts: Dict[str, Any], target_dev
         return ("PASS" if ok else "FAIL"), f"Dedup open_alerts={len(open_alerts)} max_occurrenceCount={occ}"
     if test_id == "POC-ALR-05":
         resolved = [a for a in matching if a.get("lifecycleState") in ("RESOLVED", "CLEARED") and a.get("resolvedAt")]
-        ok = len(resolved) >= 1
-        return ("PASS" if ok else "FAIL"), f"Cleared alerts for {target_device}: {len(resolved)}"
-    return "PASS", f"Alerts API count={len(items)}"
-
-
-def run_batch_contract_case(
-    test_id: str,
-    clients: PocLabClients,
-    tenant_id: str,
-    guard_script: str,
-    guard_session: Any = None,
-) -> Tuple[str, str, Dict[str, Any]]:
-    artifacts: Dict[str, Any] = {}
-    if test_id in ("POC-AVL-01", "POC-AVL-02A", "POC-AVL-02B", "POC-AVL-02C"):
-        icmp_rows = clients.clickhouse_query(
-            f"SELECT entity_id, sensor_id, record_type, quality, status, count() AS cnt "
-            f"FROM platform.icmp_observation WHERE tenant_id = toUUID('{tenant_id}') "
-            f"GROUP BY entity_id, sensor_id, record_type, quality, status"
-        )
-        num_rows = clients.clickhouse_query(
-            f"SELECT count() AS cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}')"
-        )
-        wm = clients.postgres_query(
-            f"SELECT sensor_id, acked_through_sequence FROM platform.sensor_telemetry_watermark WHERE tenant_id = '{tenant_id}';"
-        )
-        artifacts.update({"ch_icmp": icmp_rows, "ch_numeric": num_rows, "pg_watermark": wm})
-        if test_id == "POC-AVL-02B":
-            ok = int(num_rows[0]["cnt"]) > 0 and bool(wm.strip())
-        else:
-            ok = len(icmp_rows) > 0 and bool(wm.strip())
-        return ("PASS" if ok else "FAIL"), f"ICMP groups={len(icmp_rows)}, numeric={num_rows}, wm={wm.strip()}", artifacts
-
-    if test_id in ("POC-AVL-02D", "POC-AVL-02G", "POC-AVL-02H"):
-        if clients._mtls_ctx is None:
-            return "BLOCKED", f"{test_id} requires --mtls-cert and --mtls-key for direct signed Sensor batch contract calls", artifacts
-        sensor_id = os.environ.get("POC_SENSOR_ID", "sensor-net-01")
-        wm_before = clients.postgres_query(
-            f"SELECT coalesce(max(acked_through_sequence), 0) FROM platform.sensor_telemetry_watermark WHERE tenant_id = '{tenant_id}' AND sensor_id = '{sensor_id}';"
-        ).strip()
-        artifacts["wm_before"] = wm_before
-        bad_rec = [{"sequence": 9999001, "record_type": "METRIC_UNKNOWN_BAD", "tenant_id": tenant_id, "entity_id": "00000000-0000-0000-0000-000000000001"}]
-        bad_batch = {
-            "schema_version": 1, "sensor_id": sensor_id, "boot_epoch": "poc-batch-test",
-            "batch_id": f"{sensor_id}-bad-{int(time.time())}", "first_sequence": 9999001, "last_sequence": 9999001,
-            "checksum": batch_checksum(bad_rec), "records": bad_rec,
-        }
-        r_bad = clients.core_request("POST", "/api/v1/telemetry", body=bad_batch, use_mtls=True)
-        wm_after_bad = clients.postgres_query(
-            f"SELECT coalesce(max(acked_through_sequence), 0) FROM platform.sensor_telemetry_watermark WHERE tenant_id = '{tenant_id}' AND sensor_id = '{sensor_id}';"
-        ).strip()
-        artifacts.update({"bad_resp": r_bad, "wm_after_bad": wm_after_bad})
-        if test_id == "POC-AVL-02D":
-            ok = r_bad["status"] in (400, 422) and wm_before == wm_after_bad
-            return ("PASS" if ok else "FAIL"), f"Malformed batch status={r_bad['status']} wm_before={wm_before} wm_after={wm_after_bad}", artifacts
-        return "BLOCKED", f"{test_id} mTLS scenario probe executed status={r_bad['status']}; explicit fixture binding needed on live stack", artifacts
-
-    if test_id == "POC-AVL-02E":
-        wm_before = clients.postgres_query(
-            f"SELECT sensor_id, acked_through_sequence FROM platform.sensor_telemetry_watermark WHERE tenant_id = '{tenant_id}';"
-        )
-        proc = run_poc_lab_guard(guard_script, ["outage", "postgres", "20"], timeout_sec=240, session=guard_session)
-        time.sleep(5)
-        wm_after = clients.postgres_query(
-            f"SELECT sensor_id, acked_through_sequence FROM platform.sensor_telemetry_watermark WHERE tenant_id = '{tenant_id}';"
-        )
-        artifacts.update({"wm_before": wm_before, "wm_after": wm_after, "guard_out": proc.stdout})
-        ok = proc.returncode == 0 and bool(wm_after.strip())
-        return ("PASS" if ok else "FAIL"), proc.stdout, artifacts
-
-    if test_id == "POC-AVL-02F":
-        return (
-            "BLOCKED",
-            "POC-AVL-02F Case 2: Candidate C385 has no governed Sensor telemetry terminal-settlement path (V020 is Agent-ingress only; per POC-01 §5 never turn permanent rejection into ACK -> BLOCKED for Master decision).",
-            artifacts,
-        )
-    return "NOT_RUN", f"Unhandled batch contract {test_id}", artifacts
+        if not resolved:
+            return "BLOCKED", f"No cleared alert observed for {target_device}"
+        return "PASS", f"Cleared alerts for {target_device}: {len(resolved)}"
+    return "BLOCKED", f"Unhandled alert lifecycle case {test_id}"
 
 
 def run_live_l2(
     test_id: str,
-    clients: PocLabClients,
+    clients: Optional[PocLabClients],
     tenant_id: str,
     guard_script: str,
     ui_url: str,
@@ -312,30 +420,18 @@ def run_live_l2(
     ev_tmp_dir: str,
     guard_session: Any = None,
 ) -> Tuple[str, str, Dict[str, Any]]:
-    """Execute live L2/L3 checks against poc-lab (Stage B only)."""
+    """Execute live L2/L3 checks ONLY when a real admitted guard session is held."""
+    require_admitted_session(guard_session)
+    if clients is None:
+        return "BLOCKED", "Live execution requires initialized strict TLS PocLabClients", {}
+
     artifacts: Dict[str, Any] = {"quiet_window_start": quiet_window_metrics()}
 
     if test_id.startswith("POC-UI-"):
-        extra = []
-        if test_id == "POC-UI-08" and tenant_id:
-            before_cnt = clients.postgres_query(f"SELECT count(*) FROM platform.entity WHERE tenant_id = '{tenant_id}';").strip()
-            artifacts["pg_entity_before"] = before_cnt
-        rc, cmd, out = run_ui_playwright(test_id, ui_url, tenant_id, ui_cookie, ev_tmp_dir, extra_args=extra)
-        artifacts["playwright_cmd"] = cmd
-        if test_id == "POC-UI-03" and rc == 0:
-            ch_cnt = clients.clickhouse_query(
-                f"SELECT count() AS cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}') AND ts >= now() - INTERVAL 35 MINUTE"
-            )
-            artifacts["ch_recent_count"] = ch_cnt
-        if test_id == "POC-UI-08" and rc == 0 and tenant_id:
-            after_cnt = clients.postgres_query(f"SELECT count(*) FROM platform.entity WHERE tenant_id = '{tenant_id}';").strip()
-            artifacts["pg_entity_after"] = after_cnt
-            if after_cnt != artifacts["pg_entity_before"]:
-                return "FAIL", f"Invalid form inputs altered entity count: {artifacts['pg_entity_before']} -> {after_cnt}", artifacts
-        return ("PASS" if rc == 0 else "FAIL"), out, artifacts
+        return "BLOCKED", f"{test_id}: live browser container transport pending pinned Playwright digest & lab-bridge review", artifacts
 
     if test_id in ("POC-AVL-01", "POC-AVL-02A", "POC-AVL-02B", "POC-AVL-02C", "POC-AVL-02D", "POC-AVL-02E", "POC-AVL-02F", "POC-AVL-02G", "POC-AVL-02H"):
-        return run_batch_contract_case(test_id, clients, tenant_id, guard_script, guard_session=guard_session)
+        return "BLOCKED", f"{test_id}: signed Sensor batch submission & sequence correlation adapter pending container transport", artifacts
 
     if test_id in ("POC-AVL-03", "POC-AVL-04", "POC-AVL-05", "POC-AVL-06", "POC-AVL-07", "POC-AVL-09", "POC-AVL-10", "POC-AVL-12", "POC-AVL-13H"):
         summary = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/query/health:summary")
@@ -351,6 +447,8 @@ def run_live_l2(
         sensors = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/sensors")
         artifacts.update({"guard_out": proc.stdout, "health_grid": grid, "sensors": sensors})
         items = (grid.get("body") or {}).get("items") or []
+        if not items:
+            return "BLOCKED", "POC-AVL-08: empty health:grid cannot prove MONITORING_DEGRADED/UNKNOWN", artifacts
         down_cnt = sum(1 for i in items if i.get("semanticState") == "DOWN")
         ok = proc.returncode == 0 and grid["status"] == 200 and down_cnt == 0
         return ("PASS" if ok else "FAIL"), f"Sensor outage down_count={down_cnt}\n{proc.stdout}", artifacts
@@ -361,109 +459,67 @@ def run_live_l2(
         outcome, msg = verify_alert_lifecycle_case(test_id, alerts)
         return outcome, msg, artifacts
 
-    if test_id == "POC-ALR-04":
-        alerts = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts?limit=100")
-        open_items = [a for a in ((alerts.get("body") or {}).get("items") or []) if a.get("lifecycleState") == "NEW"]
-        if not open_items:
-            return "BLOCKED", "No NEW alert open to acknowledge for POC-ALR-04", artifacts
-        aid = open_items[0]["alertId"]
-        rc, cmd, out = run_ui_playwright(test_id, ui_url, tenant_id, ui_cookie, ev_tmp_dir, extra_args=["--acknowledge-alert-id", str(aid)])
-        after = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts/{aid}")
-        events = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts/{aid}/events")
-        artifacts.update({"playwright_cmd": cmd, "alert_after": after, "events": events})
-        ok = rc == 0 and after["status"] == 200 and (after.get("body") or {}).get("lifecycleState") == "ACKNOWLEDGED"
-        return ("PASS" if ok else "FAIL"), out, artifacts
-
-    if test_id == "POC-ALR-06":
-        before = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts?limit=100")
-        proc = run_poc_lab_guard(guard_script, ["restart", "core"], timeout_sec=240, session=guard_session)
-        time.sleep(5)
-        after = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts?limit=100")
-        b_ids = sorted(a.get("alertId") for a in ((before.get("body") or {}).get("items") or []) if a.get("lifecycleState") != "RESOLVED")
-        a_ids = sorted(a.get("alertId") for a in ((after.get("body") or {}).get("items") or []) if a.get("lifecycleState") != "RESOLVED")
-        artifacts.update({"before_ids": b_ids, "after_ids": a_ids, "guard_output": proc.stdout})
-        ok = proc.returncode == 0 and before["status"] == 200 and after["status"] == 200 and b_ids == a_ids and len(b_ids) > 0
-        return ("PASS" if ok else "FAIL"), f"active IDs before={b_ids} after={a_ids}\n{proc.stdout}", artifacts
+    if test_id in ("POC-ALR-04", "POC-ALR-06"):
+        return "BLOCKED", f"{test_id}: live UI/restart correlation pending reviewed host/container split", artifacts
 
     if test_id in ("POC-REC-01", "POC-REC-02", "POC-REC-03", "POC-REC-04", "POC-REC-05", "POC-REC-06"):
-        sample_sql = (
-            f"SELECT entity_id, metric_id, ts, value FROM platform.metric_numeric "
-            f"WHERE tenant_id = toUUID('{tenant_id}') ORDER BY ts ASC, entity_id ASC, metric_id ASC LIMIT 100"
-        )
-        before_ch = clients.clickhouse_query(sample_sql)
-        before_cnt = clients.clickhouse_query(f"SELECT count() AS numeric_cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}')")
-        before_dedup = clients.clickhouse_query(
-            f"SELECT uniqExact((entity_id, metric_id, ts, sensor_id, sequence_id)) AS uniq_cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}')"
-        )
-        before_pg = clients.postgres_query(
-            f"SELECT count(*), coalesce(string_agg(entity_id::text, ',' ORDER BY entity_id), '') FROM platform.entity WHERE tenant_id = '{tenant_id}';"
-        )
-        action_map = {
-            "POC-REC-01": ["restart-stack"],
-            "POC-REC-02": ["outage", "core", str(PASS_PARAMS["P-14"])],
-            "POC-REC-03": ["kill-restart", "sensor-net"],
-            "POC-REC-04": ["outage", "clickhouse", "60"],
-            "POC-REC-05": ["restart", "postgres"],
-            "POC-REC-06": ["outage", "kafka", "60"],
-        }
-        proc = run_poc_lab_guard(guard_script, action_map[test_id], timeout_sec=360, session=guard_session)
-        after_ch = clients.clickhouse_query(sample_sql)
-        after_cnt = clients.clickhouse_query(f"SELECT count() AS numeric_cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}')")
-        after_dedup = clients.clickhouse_query(
-            f"SELECT uniqExact((entity_id, metric_id, ts, sensor_id, sequence_id)) AS uniq_cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}')"
-        )
-        after_pg = clients.postgres_query(
-            f"SELECT count(*), coalesce(string_agg(entity_id::text, ',' ORDER BY entity_id), '') FROM platform.entity WHERE tenant_id = '{tenant_id}';"
-        )
-        h_before = sha256_text(json.dumps(before_ch, sort_keys=True))
-        h_after = sha256_text(json.dumps(after_ch, sort_keys=True))
-        artifacts.update({
-            "before_cnt": before_cnt, "after_cnt": after_cnt,
-            "before_uniq": before_dedup, "after_uniq": after_dedup,
-            "before_pg": before_pg, "after_pg": after_pg,
-            "ch_hash_before": h_before, "ch_hash_after": h_after,
-            "guard_rc": proc.returncode, "quiet_window_end": quiet_window_metrics(),
-        })
-        if test_id == "POC-REC-01":
-            ok = proc.returncode == 0 and len(before_ch) > 0 and h_before == h_after
-        elif test_id == "POC-REC-05":
-            ok = proc.returncode == 0 and before_pg.strip() == after_pg.strip()
-        else:
-            ok = proc.returncode == 0 and int(after_dedup[0]["uniq_cnt"]) >= int(before_dedup[0]["uniq_cnt"])
-        return ("PASS" if ok else "FAIL"), proc.stdout, artifacts
+        return "BLOCKED", f"{test_id}: live recovery sequence/config tracking fixtures pending Stage B lab integration", artifacts
 
-    return "NOT_RUN", f"Unhandled test {test_id}", artifacts
+    return "BLOCKED", f"Unhandled test {test_id}", artifacts
+
+
+def _live_flags_present(args: argparse.Namespace) -> bool:
+    return any([
+        args.live,
+        bool(args.core_url),
+        bool(args.ui_url),
+        bool(args.ch_url),
+        bool(args.tenant_id),
+        bool(args.guard_script),
+        bool(args.lab_config),
+        bool(args.private_root),
+        bool(args.run_id),
+        args.approval_comment is not None,
+    ])
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="POC Builder B test runner (47 P0 tests)")
     parser.add_argument("--test-id", help="Single test ID, e.g. POC-AVL-01")
     parser.add_argument("--area", choices=["Availability", "Alerts", "UI", "Recovery", "all"], default="all")
-    parser.add_argument("--stage", choices=["DEV_TEST", "INTEG_TEST", "VERIFY", "DEMO"], default="DEV_TEST")
+    parser.add_argument("--stage", choices=["DEV_TEST", "INTEG_TEST"], default="DEV_TEST")
     parser.add_argument("--dry-run", action="store_true", help="Stage A validation of all test definitions without executing live lab")
+    parser.add_argument("--live", action="store_true", help="Live execution (disabled in Stage A pending host/container split & STAGE B GO)")
+    parser.add_argument("--finalize-launcher", help="Path to closed outer launcher evidence dir to finalize provisional receipts")
+    parser.add_argument("--result-root", help="Admitted evidence root containing provisional case results")
     parser.add_argument("--evidence-root", default="/home/gagan/amrudai-evidence/poc/antigravity/evidence")
-    parser.add_argument("--core-url", default=os.environ.get("POC_CORE_URL", ""))
-    parser.add_argument("--ui-url", default=os.environ.get("POC_UI_URL", ""))
-    parser.add_argument("--ch-url", default=os.environ.get("POC_CH_URL", ""))
-    parser.add_argument("--tenant-id", default=os.environ.get("POC_TENANT_ID", ""))
-    parser.add_argument("--pg-container", default=os.environ.get("POC_PG_CONTAINER", "poc-lab-postgres"))
-    parser.add_argument("--pg-user", default=os.environ.get("POC_PG_USER", "platform"))
-    parser.add_argument("--pg-db", default=os.environ.get("POC_PG_DB", "platform"))
-    parser.add_argument("--ch-user", default=os.environ.get("POC_CH_USER", "platform_app"))
-    parser.add_argument("--ch-password", default=os.environ.get("POC_CH_PASSWORD", ""))
-    parser.add_argument("--token", default=os.environ.get("POC_AUTH_TOKEN", ""))
-    parser.add_argument("--ui-cookie", default=os.environ.get("POC_UI_COOKIE", ""))
-    parser.add_argument("--mtls-cert", default=os.environ.get("POC_MTLS_CERT", ""))
-    parser.add_argument("--mtls-key", default=os.environ.get("POC_MTLS_KEY", ""))
-    parser.add_argument("--ca-cert", default=os.environ.get("POC_CA_CERT", ""))
-    parser.add_argument("--guard-script", default=os.environ.get("POC_LAB_GUARD", ""))
-    parser.add_argument("--lab-config", default=os.environ.get("POC_LAB_CONFIG", ""),
-                        help="Path to rendered compose.poc-lab.json for Codex runtime.admitted_session")
-    parser.add_argument("--private-root", default=os.environ.get("POC_PRIVATE_ROOT", ""))
-    parser.add_argument("--run-id", default=os.environ.get("POC_LAB_RUN", ""))
-    parser.add_argument("--candidate", default=os.environ.get("POC_CANDIDATE", ""))
-    parser.add_argument("--approval-comment", type=int, default=int(os.environ["POC_APPROVAL_COMMENT"]) if os.environ.get("POC_APPROVAL_COMMENT") else None)
+    parser.add_argument("--core-url", default="")
+    parser.add_argument("--ui-url", default="")
+    parser.add_argument("--ch-url", default="")
+    parser.add_argument("--tenant-id", default="")
+    parser.add_argument("--guard-script", default="")
+    parser.add_argument("--lab-config", default="")
+    parser.add_argument("--private-root", default="")
+    parser.add_argument("--run-id", default="")
+    parser.add_argument("--candidate", default="")
+    parser.add_argument("--approval-comment", type=int, default=None)
     args = parser.parse_args()
+
+    if args.finalize_launcher:
+        if not args.result_root:
+            print("BLOCKED: --finalize-launcher requires --result-root", file=sys.stderr)
+            return 2
+        closed = finalize_receipts(args.finalize_launcher, args.result_root)
+        print(json.dumps({"finalized": closed}, indent=2))
+        return 0
+
+    if _live_flags_present(args):
+        print(
+            "BLOCKED: live execution is disabled pending reviewed host-controller/container-assertion boundary "
+            "(Lead7696110961 / B449-01) and complete STAGE B GO admission",
+            file=sys.stderr,
+        )
+        return 2
 
     selected = []
     if args.test_id:
@@ -489,99 +545,63 @@ def main() -> int:
         print(json.dumps(summary, indent=2))
         return 0
 
-    sha, tree = git_head_and_tree()
+    sha, tree, dirty = git_head_and_tree()
+    if args.candidate and args.candidate != sha:
+        print(f"BLOCKED: checkout HEAD {sha} does not match --candidate {args.candidate}", file=sys.stderr)
+        return 2
+
+    results: List[Dict[str, Any]] = []
     exit_overall = 0
 
-    needs_live_session = bool(args.core_url and args.tenant_id) and (
-        bool(args.lab_config) or args.approval_comment is not None
-    )
-    if needs_live_session:
-        poc_lab_dir = os.path.join(REPO_ROOT, "tests", "poc_lab")
-        if poc_lab_dir not in sys.path:
-            sys.path.insert(0, poc_lab_dir)
-        from runtime import admitted_session  # noqa: E402
-        if not (args.lab_config and args.private_root and args.run_id and args.approval_comment):
-            print("BLOCKED: admitted_session requires --lab-config, --private-root, --run-id, and --approval-comment", file=sys.stderr)
-            return 2
-        session_cm = admitted_session(
-            project="poc-lab",
-            run=args.run_id,
-            config=args.lab_config,
-            private_root=args.private_root,
-            candidate=args.candidate or sha,
-            approval_comment=args.approval_comment,
+    for tid in selected:
+        started = utc_now_iso()
+        if tid in ("POC-AVL-13A", "POC-AVL-13B", "POC-AVL-13C", "POC-AVL-13D", "POC-AVL-13E", "POC-AVL-13F", "POC-AVL-13G"):
+            rc, cmd_argv, out_b, err_b = run_l1_maven("PocAvl13DownQualificationRegressionTest")
+            outcome = "PASS" if rc == 0 else "FAIL"
+            reason = None if rc == 0 else f"L1 Maven exited {rc}"
+        elif tid == "POC-AVL-11":
+            rc, cmd_argv, out_b, err_b = run_l1_maven("PocClickHouseIcmpHealthReaderTest,PocIcmpHealthAndDefaultPolicyTest,PocR450FixesTest")
+            outcome = "PASS" if rc == 0 else "FAIL"
+            reason = None if rc == 0 else f"L1 Maven exited {rc}"
+        else:
+            outcome = "BLOCKED"
+            rc = 2
+            cmd_argv = [sys.executable, *sys.argv]
+            out_b = b""
+            err_b = b"STAGE_B_GATED: live L2/L3 execution disabled pending host/container split & STAGE B GO\n"
+            reason = "Stage B not admitted / live execution disabled"
+
+        ended = utc_now_iso()
+        ev_dir = write_provisional_case_result(
+            evidence_root=args.evidence_root,
+            test_id=tid,
+            stage=args.stage,
+            candidate_commit=sha,
+            candidate_tree=tree,
+            command_argv=cmd_argv,
+            cwd=REPO_ROOT,
+            started_utc=started,
+            ended_utc=ended,
+            case_return_code=rc,
+            assertion_outcome=outcome,
+            expected_outcome="PASS",
+            stdout_bytes=out_b,
+            stderr_bytes=err_b,
+            reason=reason,
+            guard_custody_completed=(tid in ("POC-AVL-11", "POC-AVL-13A", "POC-AVL-13B", "POC-AVL-13C", "POC-AVL-13D", "POC-AVL-13E", "POC-AVL-13F", "POC-AVL-13G")),
+            dirty_checkout=dirty,
         )
-    else:
-        session_cm = nullcontext(None)
+        results.append({"test_id": tid, "assertion_outcome": outcome, "evidence": ev_dir})
+        if outcome == "FAIL":
+            exit_overall = 1
+        elif outcome != "PASS" and exit_overall == 0:
+            exit_overall = 2
 
-    with session_cm as guard_session:
-        for tid in selected:
-            meta = TESTS[tid]
-            started = utc_now_iso()
-            if tid in ("POC-AVL-13A", "POC-AVL-13B", "POC-AVL-13C", "POC-AVL-13D", "POC-AVL-13E", "POC-AVL-13F", "POC-AVL-13G"):
-                rc, cmd, out = run_l1_maven("PocAvl13DownQualificationRegressionTest")
-                outcome = "PASS" if rc == 0 else "FAIL"
-                artifacts: Dict[str, Any] = {}
-            elif tid == "POC-AVL-11":
-                rc, cmd, out = run_l1_maven("PocClickHouseIcmpHealthReaderTest,PocIcmpHealthAndDefaultPolicyTest")
-                outcome = "PASS" if rc == 0 else "FAIL"
-                artifacts = {}
-            else:
-                if not args.core_url or not args.tenant_id:
-                    outcome = "NOT_RUN"
-                    rc = 3
-                    cmd = f"run_poc_b.py --test-id {tid} --stage {args.stage}"
-                    out = "STAGE_B_GATED: --core-url and --tenant-id required (awaiting STAGE B GO)\n"
-                    artifacts = {}
-                else:
-                    clients = PocLabClients(
-                        core_url=args.core_url,
-                        ch_url=args.ch_url,
-                        pg_container=args.pg_container,
-                        pg_user=args.pg_user,
-                        pg_db=args.pg_db,
-                        ch_user=args.ch_user,
-                        ch_password=args.ch_password,
-                        bearer_token=args.token or None,
-                        mtls_cert=args.mtls_cert or None,
-                        mtls_key=args.mtls_key or None,
-                        ca_cert=args.ca_cert or None,
-                    )
-                    tmp_out = os.path.join(args.evidence_root, "_tmp", tid)
-                    try:
-                        outcome, out, artifacts = run_live_l2(
-                            tid, clients, args.tenant_id, args.guard_script,
-                            args.ui_url, args.ui_cookie, tmp_out, guard_session=guard_session
-                        )
-                        rc = 0 if outcome == "PASS" else 1
-                    except Exception as exc:
-                        outcome = "BLOCKED" if "BLOCKED" in str(exc) or "RUNTIME_BUSY" in str(exc) else "FAIL"
-                        rc = 1
-                        out = f"{type(exc).__name__}: {exc}\n"
-                        artifacts = {}
-                    cmd = f"run_poc_b.py --test-id {tid} --stage {args.stage} --core-url {args.core_url}"
-
-            ended = utc_now_iso()
-            ev_dir = write_evidence_bundle(
-                evidence_root=args.evidence_root,
-                test_id=tid,
-                stage=args.stage,
-                candidate_commit=sha,
-                candidate_tree=tree,
-                command=cmd,
-                cwd=REPO_ROOT,
-                started_utc=started,
-                ended_utc=ended,
-                exit_code=rc,
-                product_outcome=outcome,
-                expected_outcome="PASS",
-                output_text=out,
-                artifacts=artifacts,
-            )
-            print(f"{tid} [{meta['level']}] -> {outcome} ({ev_dir})")
-            if outcome not in ("PASS", "NOT_RUN"):
-                exit_overall = 1
-
+    print(json.dumps({
+        "results": results,
+        "receipt_status": "NOT_FINALIZED",
+        "scope": "provisional assertions only; run --finalize-launcher after actual launcher exit",
+    }, indent=2))
     return exit_overall
 
 
