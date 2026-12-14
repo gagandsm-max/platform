@@ -84,31 +84,41 @@ class PocBHarnessTest(unittest.TestCase):
         ]}}
         self.assertEqual("PASS", verify_availability_grid_case("POC-AVL-03", summary, d04_grid, d04_alert)[0])
 
-        # AVL-02C cannot pass with zero numeric rows or stale watermark
-        self.assertEqual("FAIL", verify_batch_ingestion_case(
-            "POC-AVL-02C", post_status=200, wm_before=10, wm_after=12,
-            submitted_sequences={11, 12}, persisted_icmp_sequences={11}, persisted_numeric_sequences=set(),
-        )[0])
-        self.assertEqual("PASS", verify_batch_ingestion_case(
+        # AVL-02C requires per-family sequence sets from mixed payload + no stale watermark
+        self.assertEqual("BLOCKED", verify_batch_ingestion_case(
             "POC-AVL-02C", post_status=200, wm_before=10, wm_after=12,
             submitted_sequences={11, 12}, persisted_icmp_sequences={11}, persisted_numeric_sequences={12},
         )[0])
+        self.assertEqual("FAIL", verify_batch_ingestion_case(
+            "POC-AVL-02C", post_status=200, wm_before=10, wm_after=12,
+            submitted_sequences={11, 12}, submitted_icmp_sequences={11}, submitted_numeric_sequences={12},
+            persisted_icmp_sequences={11}, persisted_numeric_sequences=set(),
+        )[0])
+        self.assertEqual("PASS", verify_batch_ingestion_case(
+            "POC-AVL-02C", post_status=200, wm_before=10, wm_after=12,
+            submitted_sequences={11, 12}, submitted_icmp_sequences={11}, submitted_numeric_sequences={12},
+            persisted_icmp_sequences={11}, persisted_numeric_sequences={12},
+        )[0])
 
-        # AVL-02D requires positive mixed-batch control + zero partial persistence
+        # AVL-02D requires verified positive mixed-batch persistence + zero partial persistence
         self.assertEqual("BLOCKED", verify_batch_ingestion_case(
             "POC-AVL-02D", post_status=400, wm_before=12, wm_after=12,
             submitted_sequences={13, 14}, persisted_icmp_sequences=set(), persisted_numeric_sequences=set(),
-            positive_control_status=None,
+            positive_control_status=200,
         )[0])
         self.assertEqual("FAIL", verify_batch_ingestion_case(
             "POC-AVL-02D", post_status=400, wm_before=12, wm_after=12,
             submitted_sequences={13, 14}, persisted_icmp_sequences={13}, persisted_numeric_sequences=set(),
             positive_control_status=200,
+            positive_submitted_icmp={11}, positive_submitted_numeric={12},
+            positive_persisted_icmp={11}, positive_persisted_numeric={12},
         )[0])
         self.assertEqual("PASS", verify_batch_ingestion_case(
             "POC-AVL-02D", post_status=400, wm_before=12, wm_after=12,
             submitted_sequences={13, 14}, persisted_icmp_sequences=set(), persisted_numeric_sequences=set(),
             positive_control_status=200,
+            positive_submitted_icmp={11}, positive_submitted_numeric={12},
+            positive_persisted_icmp={11}, positive_persisted_numeric={12},
         )[0])
 
     # B449-03: Recovery oracle must reconcile generated, acknowledged, and stored sequences + config tables + SIGKILL guard
@@ -258,9 +268,9 @@ class PocBHarnessTest(unittest.TestCase):
     # B449-05, B449-06 & B449-07: Strict TLS/CA, no query passwords, no CLI cookie or BFF bypass, pinned Maven argv
     def test_b449_05_06_07_ui_guards_tls_and_pinned_maven_argv(self):
         with self.assertRaises(RuntimeError):
-            PocLabClients("https://localhost:28443", "http://127.0.0.1:28123", "pg", "u", "db", "cu", "cp", ca_cert=None)
+            PocLabClients("https://localhost:38443", "http://127.0.0.1:38123", "pg", "u", "db", "cu", "cp", ca_cert=None)
         with self.assertRaises(RuntimeError):
-            PocLabClients("https://evil.example.com:28443", "", "pg", "u", "db", "cu", "cp", ca_cert="/etc/hosts")
+            PocLabClients("https://evil.example.com:38443", "", "pg", "u", "db", "cu", "cp", ca_cert="/etc/hosts")
 
         receipt_src = (Path(__file__).resolve().parent / "poc_receipt.py").read_text(encoding="utf-8")
         self.assertNotIn("ssl.CERT_NONE", receipt_src)
@@ -322,6 +332,129 @@ class PocBHarnessTest(unittest.TestCase):
         m = quiet_window_metrics("/")
         self.assertEqual(3, len(m["loadavg"]))
         self.assertGreater(m["disk_free_gib"], 0)
+
+    def test_b449_r2_adversarial_counterexamples_fail_closed(self):
+        repo = Path(__file__).resolve().parents[2]
+        ui_script = str(Path(__file__).resolve().parent / "playwright_ui_poc.mjs")
+
+        # B449-01-R2: Direct JS live invocation at poc-lab UI URL MUST refuse (exit 2) before Chrome spawn.
+        if os.path.exists("/usr/local/bin/node") or os.path.exists("/usr/bin/node"):
+            with tempfile.TemporaryDirectory() as tmp:
+                loader = Path(tmp) / "deny-spawn-loader.mjs"
+                loader.write_text(
+                    "export async function load(url, ctx, nextLoad) {\n"
+                    "  if (url === 'node:child_process') {\n"
+                    "    return { shortCircuit: true, format: 'module',\n"
+                    "      source: 'export function spawn() { throw new Error(\"REACHED_SPAWN\"); }' };\n"
+                    "  }\n"
+                    "  return nextLoad(url, ctx);\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                hook = Path(tmp) / "deny-spawn.mjs"
+                hook.write_text(
+                    f"import {{ register }} from 'node:module';\n"
+                    f"register({loader.as_uri()!r});\n",
+                    encoding="utf-8",
+                )
+                r_live_js = subprocess.run(
+                    ["node", "--import", str(hook), ui_script, "--test-id", "POC-UI-01",
+                     "--ui-url", "https://localhost:33000", "--out-dir", str(Path(tmp) / "out")],
+                    cwd=str(repo), env={**os.environ, "CHROME_BIN": "/bin/true"},
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(2, r_live_js.returncode, r_live_js.stderr)
+                self.assertIn("BLOCKED", r_live_js.stderr)
+                self.assertNotIn("REACHED_SPAWN", r_live_js.stderr + r_live_js.stdout)
+
+        # B449-04-R2: case_return_code != 0, empty RESULT_SHA256SUMS, and reserved artifact overwrite must refuse/block.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cases = root / "cases"
+            with self.assertRaises(ValueError):
+                write_provisional_case_result(
+                    evidence_root=str(cases), test_id="POC-AVL-11", stage="DEV_TEST",
+                    candidate_commit="a" * 40, candidate_tree="b" * 40, command_argv=["x"],
+                    cwd=str(root), started_utc="2026-12-14T12:00:00Z", ended_utc="2026-12-14T12:00:01Z",
+                    case_return_code=0, assertion_outcome="PASS", expected_outcome="PASS",
+                    stdout_bytes=b"ok", stderr_bytes=b"",
+                    artifacts={"case-result.json": {"tampered": True}},
+                )
+
+            ev_inner_fail = write_provisional_case_result(
+                evidence_root=str(cases), test_id="POC-AVL-13A", stage="DEV_TEST",
+                candidate_commit="a" * 40, candidate_tree="b" * 40, command_argv=["x"],
+                cwd=str(root), started_utc="2026-12-14T12:00:00Z", ended_utc="2026-12-14T12:00:01Z",
+                case_return_code=17, assertion_outcome="PASS", expected_outcome="PASS",
+                stdout_bytes=b"ok", stderr_bytes=b"", guard_custody_completed=True,
+            )
+            launcher = root / "launcher1"
+            launcher.mkdir()
+            out_bytes = json.dumps({"results": [{"test_id": "POC-AVL-13A", "evidence": ev_inner_fail}]}).encode()
+            cmd = ["python3", "run_poc_b.py", "--test-id", "POC-AVL-13A"]
+            (launcher / "stdout.txt").write_bytes(out_bytes)
+            (launcher / "stderr.txt").write_bytes(b"")
+            (launcher / "command.json").write_text(json.dumps(cmd))
+            (launcher / "receipt.json").write_text(json.dumps({
+                "command": cmd, "exit_code": 0, "output_sha256": hashlib.sha256(out_bytes).hexdigest(),
+                "source_unchanged": True, "candidate_commit": "a" * 40, "candidate_tree": "b" * 40,
+                "cwd": str(root), "started_utc": "2026-12-14T12:00:00Z", "ended_utc": "2026-12-14T12:00:02Z",
+            }))
+            closed = finalize_receipts(str(launcher), str(cases))
+            self.assertEqual("BLOCKED", closed[0]["product_outcome"])
+
+            ev_empty_sums = write_provisional_case_result(
+                evidence_root=str(cases), test_id="POC-AVL-13B", stage="DEV_TEST",
+                candidate_commit="a" * 40, candidate_tree="b" * 40, command_argv=["x"],
+                cwd=str(root), started_utc="2026-12-14T12:00:00Z", ended_utc="2026-12-14T12:00:01Z",
+                case_return_code=0, assertion_outcome="PASS", expected_outcome="PASS",
+                stdout_bytes=b"ok", stderr_bytes=b"", guard_custody_completed=True,
+            )
+            (Path(ev_empty_sums) / "RESULT_SHA256SUMS").write_text("", encoding="utf-8")
+            launcher2 = root / "launcher2"
+            launcher2.mkdir()
+            out2 = json.dumps({"results": [{"test_id": "POC-AVL-13B", "evidence": ev_empty_sums}]}).encode()
+            (launcher2 / "stdout.txt").write_bytes(out2)
+            (launcher2 / "stderr.txt").write_bytes(b"")
+            (launcher2 / "command.json").write_text(json.dumps(cmd))
+            (launcher2 / "receipt.json").write_text(json.dumps({
+                "command": cmd, "exit_code": 0, "output_sha256": hashlib.sha256(out2).hexdigest(),
+                "source_unchanged": True, "candidate_commit": "a" * 40, "candidate_tree": "b" * 40,
+                "cwd": str(root), "started_utc": "2026-12-14T12:00:00Z", "ended_utc": "2026-12-14T12:00:02Z",
+            }))
+            with self.assertRaises(ValueError):
+                finalize_receipts(str(launcher2), str(cases))
+
+        # B449-02-R2: entityName cannot override conflicting entityId; AVL-02C requires per-family sequences
+        d04_grid = {"status": 200, "body": {"items": [{"id": "d4", "name": "branch-sw-02", "semanticState": "DOWN"}]}}
+        wrong_id_alert = {"status": 200, "body": {"items": [
+            {"entityId": "wrong-id", "entityName": "branch-sw-02", "semanticState": "DOWN", "lifecycleState": "NEW"}
+        ]}}
+        self.assertNotEqual("PASS", verify_availability_grid_case("POC-AVL-03", {"status": 200, "body": {}}, d04_grid, wrong_id_alert)[0])
+        self.assertNotEqual("PASS", verify_batch_ingestion_case(
+            "POC-AVL-02C", post_status=200, wm_before=10, wm_after=12,
+            submitted_sequences={11, 12}, submitted_icmp_sequences={11}, submitted_numeric_sequences={12},
+            persisted_icmp_sequences={11, 12}, persisted_numeric_sequences={999},
+        )[0])
+
+        # B449-03-R2: foreign ACK and NaN/negative drain elapsed time must not PASS
+        self.assertNotEqual("PASS", verify_recovery_sequence_accounting(
+            "POC-REC-02", generated_sequences={("e", "s", 11)}, acked_sequences={("e", "s", 999)},
+            stored_sequences_list=[("e", "s", 11), ("e", "s", 999)], drain_elapsed_sec=1.0,
+        )[0])
+        self.assertNotEqual("PASS", verify_recovery_sequence_accounting(
+            "POC-REC-02", generated_sequences={("e", "s", 11)}, acked_sequences={("e", "s", 11)},
+            stored_sequences_list=[("e", "s", 11)], drain_elapsed_sec=float("nan"),
+        )[0])
+
+        # B449-06-R2: Plaintext ClickHouse URL or dev port rejected as core_url
+        with tempfile.NamedTemporaryFile() as ca:
+            ca.write(b"dummy-ca")
+            ca.flush()
+            with self.assertRaises(RuntimeError):
+                PocLabClients("http://localhost:28123", "http://localhost:38123", "pg", "u", "db", "cu", "cp", ca_cert=ca.name)
+            with self.assertRaises(RuntimeError):
+                PocLabClients("https://localhost:28443", "http://localhost:38123", "pg", "u", "db", "cu", "cp", ca_cert=ca.name)
 
 
 if __name__ == "__main__":

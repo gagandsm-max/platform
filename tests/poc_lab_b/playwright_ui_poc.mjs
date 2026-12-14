@@ -8,9 +8,24 @@
  * Label: POC / NOT_CERTIFIED.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
+
+const LIVE_BROWSER_ENABLED = false;
+const ALLOWED_UI_ORIGINS = new Set([
+  'https://localhost:33000',
+  'https://127.0.0.1:33000',
+]);
+const BLOCKED_INCOMPLETE_TESTS = new Set([
+  'POC-UI-02',
+  'POC-UI-03',
+  'POC-UI-05',
+  'POC-UI-06',
+  'POC-UI-07',
+  'POC-UI-08',
+  'POC-ALR-04',
+]);
 
 const ROUTE_BY_TEST = {
   'POC-UI-01': '/network-health-overview',
@@ -60,11 +75,27 @@ const uiUrl = (args['ui-url'] || '').replace(/\/+$/, '');
 const outDir = args['out-dir'] || process.cwd();
 const tenantId = args['tenant-id'] || '';
 const cookieFile = args['cookie-file'] || '';
+const admittedSessionFile = args['admitted-session-file'] || '';
 const expectedTotal = Number(args['expected-total'] || '10');
 const acknowledgeAlertId = args['acknowledge-alert-id'] || '';
 
+function validateAdmittedSessionFile(sessionPath, expectedUiUrl) {
+  if (!sessionPath) {
+    throw new Error('BLOCKED: --admitted-session-file required; direct JS live entry without admitted session is prohibited (B449-01-R2)');
+  }
+  const st = lstatSync(sessionPath);
+  if (st.isSymbolicLink() || !st.isFile() || st.nlink !== 1 || (st.mode & 0o077) !== 0) {
+    throw new Error('BLOCKED: admitted-session-file must be a private (0600) singly-linked regular file');
+  }
+  const session = JSON.parse(readFileSync(sessionPath, 'utf-8'));
+  if (!session || session.approved !== true || !session.lease_id || session.ui_url !== expectedUiUrl) {
+    throw new Error('BLOCKED: admitted session is unapproved or origin-mismatched');
+  }
+  return session;
+}
+
 if (!testId) {
-  console.error('Usage: playwright_ui_poc.mjs --test-id POC-UI-01 --ui-url https://localhost:<port> --out-dir <dir>');
+  console.error('Usage: playwright_ui_poc.mjs --test-id POC-UI-01 --ui-url https://localhost:33000 --out-dir <dir>');
   process.exit(2);
 }
 if (args['self-check'] === 'true') {
@@ -75,9 +106,29 @@ if (args['cookie']) {
   console.error('BLOCKED: --cookie CLI argv forbidden; use private --cookie-file');
   process.exit(2);
 }
-if (!uiUrl || !uiUrl.startsWith('https://localhost:')) {
-  console.error('BLOCKED: --ui-url must target admitted https://localhost:<port> (Stage B live lab only)');
+let normalizedOrigin = '';
+try {
+  normalizedOrigin = new URL(uiUrl).origin;
+} catch {
+  normalizedOrigin = '';
+}
+if (!uiUrl || uiUrl !== normalizedOrigin || !ALLOWED_UI_ORIGINS.has(normalizedOrigin)) {
+  console.error('BLOCKED: --ui-url must match fixed poc-lab HTTPS UI origin (https://localhost:33000)');
   process.exit(3);
+}
+if (!LIVE_BROWSER_ENABLED) {
+  console.error('BLOCKED: live browser execution disabled pending reviewed host-controller/pinned-Playwright wiring and STAGE B GO (B449-01-R2 / B449-05)');
+  process.exit(2);
+}
+try {
+  validateAdmittedSessionFile(admittedSessionFile, normalizedOrigin);
+} catch (err) {
+  console.error(err.message);
+  process.exit(2);
+}
+if (BLOCKED_INCOMPLETE_TESTS.has(testId)) {
+  console.error(`BLOCKED: ${testId} incomplete assertion contract remains disabled pending full controls (B449-05)`);
+  process.exit(2);
 }
 
 const sessionCookie = readPrivateCookieFile(cookieFile);
@@ -227,94 +278,37 @@ try {
 
   const results = { testId, uiUrl, route, loadMs: [], consoleErrors: [], assertions: [] };
 
-  if (testId === 'POC-UI-01' || testId === 'POC-UI-04' || testId === 'POC-UI-07') {
-    const runs = testId === 'POC-UI-07' ? 20 : 1;
-    for (let i = 0; i < runs; i++) {
-      results.loadMs.push(await navigate(route));
-      if (i === 0) {
-        await sleep(600);
-        const text = await bodyText();
-        assert.ok(text.length > 0, 'Health dashboard rendered empty body');
-        if (testId === 'POC-UI-01') {
-          await screenshot('ui-01-health');
-          if (!tenantId) throw new Error('BLOCKED: POC-UI-01 requires --tenant-id');
-          const summary = await browserFetchJson(`/browser/api/v1/tenants/${tenantId}/query/health:summary`);
-          const grid = await browserFetchJson(`/browser/api/v1/tenants/${tenantId}/query/health:grid?limit=50`);
-          assert.equal(summary.status, 200, `BFF health:summary HTTP ${summary.status}`);
-          assert.equal(grid.status, 200, `BFF health:grid HTTP ${grid.status}`);
-          const items = grid.json?.items ?? [];
-          assert.equal(items.length, expectedTotal, `Expected ${expectedTotal} entities in health:grid, got ${items.length}`);
-          const byName = Object.fromEntries(items.map((x) => [x.name, x.semanticState]));
-          assert.notEqual(byName['branch-rtr-03'], 'DOWN', 'D05 must never appear as DOWN');
-          assert.notEqual(byName['fw-01'], 'DOWN', 'D06 must never appear as DOWN');
-          results.healthGrid = byName;
-          results.bodySample = text.slice(0, 1500);
-        }
-        if (testId === 'POC-UI-04') {
-          const staticMocks = networkRequests.filter((r) => /\/fixtures\/|mock.*\.json$/i.test(r.url));
-          assert.equal(staticMocks.length, 0, `Static mock fixtures requested: ${JSON.stringify(staticMocks)}`);
-          const apiCalls = networkResponses.filter((r) => r.url.includes('/api/v1/'));
-          assert.ok(apiCalls.length > 0, 'Expected live Core /api/v1/ requests');
-          assert.ok(apiCalls.every((r) => r.status === 200), `Non-200 API response: ${JSON.stringify(apiCalls)}`);
-          await screenshot('ui-04-live');
-        }
-      }
-    }
-    if (testId === 'POC-UI-07') {
-      const sorted = [...results.loadMs].sort((a, b) => a - b);
-      const p95 = sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1)];
-      results.p95Ms = p95;
-      assert.ok(p95 <= 3000, `UI page load p95 ${p95}ms exceeds P-20 (3000ms)`);
-      await screenshot('ui-07-final');
-    }
-  } else if (testId === 'POC-UI-02' || testId === 'POC-UI-03' || testId === 'POC-UI-05' || testId === 'POC-UI-06') {
-    throw new Error(`BLOCKED: ${testId} requires full DOM/ClickHouse/UI-action assertions before execution (B449-05)`);
-  } else if (testId === 'POC-ALR-04') {
-    if (!tenantId || !acknowledgeAlertId) {
-      throw new Error('BLOCKED: POC-ALR-04 requires --tenant-id and --acknowledge-alert-id');
-    }
+  if (BLOCKED_INCOMPLETE_TESTS.has(testId)) {
+    throw new Error(`BLOCKED: ${testId} requires full data-completion / entity-id / contract assertions before execution (B449-05)`);
+  }
+  if (testId === 'POC-UI-01' || testId === 'POC-UI-04') {
     results.loadMs.push(await navigate(route));
     await sleep(600);
-    const ackBtn = await evaluate(`(() => {
-      const btn = [...document.querySelectorAll('button')].find(b => /acknowledge/i.test(b.textContent || ''));
-      if (btn) { btn.click(); return 'clicked-ui-button'; }
-      return 'none';
-    })()`);
-    if (ackBtn === 'none') {
-      throw new Error('BLOCKED: UI Acknowledge button not present; refusing BFF API bypass');
+    const text = await bodyText();
+    assert.ok(text.length > 0, 'Health dashboard rendered empty body');
+    if (testId === 'POC-UI-01') {
+      await screenshot('ui-01-health');
+      if (!tenantId) throw new Error('BLOCKED: POC-UI-01 requires --tenant-id');
+      const summary = await browserFetchJson(`/browser/api/v1/tenants/${tenantId}/query/health:summary`);
+      const grid = await browserFetchJson(`/browser/api/v1/tenants/${tenantId}/query/health:grid?limit=50`);
+      assert.equal(summary.status, 200, `BFF health:summary HTTP ${summary.status}`);
+      assert.equal(grid.status, 200, `BFF health:grid HTTP ${grid.status}`);
+      const items = grid.json?.items ?? [];
+      assert.equal(items.length, expectedTotal, `Expected ${expectedTotal} entities in health:grid, got ${items.length}`);
+      const byName = Object.fromEntries(items.map((x) => [x.name, x.semanticState]));
+      assert.notEqual(byName['branch-rtr-03'], 'DOWN', 'D05 must never appear as DOWN');
+      assert.notEqual(byName['fw-01'], 'DOWN', 'D06 must never appear as DOWN');
+      results.healthGrid = byName;
+      results.bodySample = text.slice(0, 1500);
     }
-    await sleep(500);
-    await screenshot('poc-alr-04-alerts');
-    results.bodySample = (await bodyText()).slice(0, 1500);
-  } else if (testId === 'POC-UI-08') {
-    if (!tenantId) throw new Error('BLOCKED: POC-UI-08 requires --tenant-id');
-    results.loadMs.push(await navigate(route));
-    await sleep(600);
-    const beforeList = await browserFetchJson(`/browser/api/v1/tenants/${tenantId}/entities?limit=50`);
-    assert.equal(beforeList.status, 200, `Authorized positive GET entities must succeed, got ${beforeList.status}`);
-    const invalidPayloads = [
-      { name: '', mgmtIp: '10.0.0.1' },
-      { name: 'bad-ip-device', mgmtIp: '999.1.1.1' },
-      { name: 'neg-interval', mgmtIp: '10.0.0.2', pollIntervalSeconds: -5 },
-      { name: 'a'.repeat(300), mgmtIp: '10.0.0.3' },
-      { name: "' OR 1=1 --", mgmtIp: '10.0.0.4' },
-    ];
-    results.validationStatuses = [];
-    for (const payload of invalidPayloads) {
-      const r = await browserFetchJson(`/browser/api/v1/tenants/${tenantId}/entities`, {
-        method: 'POST',
-        headers: { accept: 'application/json', 'content-type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      assert.ok(r.status === 400 || r.status === 422, `Expected 400/422 validation rejection (not 401/403 auth failure), got ${r.status}`);
-      results.validationStatuses.push(r.status);
+    if (testId === 'POC-UI-04') {
+      const staticMocks = networkRequests.filter((r) => /\/fixtures\/|mock.*\.json$/i.test(r.url));
+      assert.equal(staticMocks.length, 0, `Static mock fixtures requested: ${JSON.stringify(staticMocks)}`);
+      const apiCalls = networkResponses.filter((r) => r.url.includes('/api/v1/'));
+      assert.ok(apiCalls.length > 0, 'Expected live Core /api/v1/ requests');
+      assert.ok(apiCalls.every((r) => r.status === 200), `Non-200 API response: ${JSON.stringify(apiCalls)}`);
+      await screenshot('ui-04-live');
     }
-    const afterList = await browserFetchJson(`/browser/api/v1/tenants/${tenantId}/entities?limit=50`);
-    assert.equal(afterList.status, 200);
-    assert.equal((afterList.json?.items ?? []).length, (beforeList.json?.items ?? []).length, 'Invalid payloads mutated entity list');
-    await screenshot('ui-08-provisioning');
-    const serverErrors = networkResponses.filter((r) => r.status >= 500);
-    assert.equal(serverErrors.length, 0, `HTTP 5xx observed: ${JSON.stringify(serverErrors)}`);
   }
 
   results.consoleErrors = [...consoleErrors];

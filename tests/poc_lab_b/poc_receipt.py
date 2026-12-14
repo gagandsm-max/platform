@@ -30,14 +30,38 @@ ALLOWED_STAGES = {"DEV_TEST", "INTEG_TEST"}
 ALLOWED_OUTCOMES = {"PASS", "FAIL", "BLOCKED", "NOT_RUN"}
 MAX_HTTP_BODY = 2 * 1024 * 1024
 MAX_EVIDENCE_BYTES = 2 * 1024 * 1024
-ALLOWED_LAB_ORIGINS = {
+PROTECTED_DEV_PORTS = frozenset({23000, 25432, 26379, 28123, 28443, 28445, 29000})
+ALLOWED_CORE_ORIGINS = frozenset({
+    ("https", "localhost", 38443),
+    ("https", "127.0.0.1", 38443),
+})
+ALLOWED_UI_ORIGINS = frozenset({
     ("https", "localhost", 33000),
-    ("https", "localhost", 38445),
-    ("https", "localhost", 28443),
-    ("https", "127.0.0.1", 28443),
-    ("http", "localhost", 28123),
-    ("http", "127.0.0.1", 28123),
-}
+    ("https", "127.0.0.1", 33000),
+})
+ALLOWED_CLICKHOUSE_ORIGINS = frozenset({
+    ("https", "localhost", 38123),
+    ("https", "127.0.0.1", 38123),
+    ("http", "localhost", 38123),
+    ("http", "127.0.0.1", 38123),
+})
+MANDATORY_CASE_FILES = frozenset({
+    "inner-command.json",
+    "case-stdout.txt",
+    "case-stderr.txt",
+    "case-result.json",
+})
+RESERVED_BUNDLE_FILENAMES = MANDATORY_CASE_FILES | frozenset({
+    "",
+    ".",
+    "..",
+    "receipt.json",
+    "command.json",
+    "stdout.txt",
+    "stderr.txt",
+    "SHA256SUMS",
+    "RESULT_SHA256SUMS",
+})
 BUILDER_B_AREAS = {"AVL", "ALR", "UI", "REC"}
 
 
@@ -57,25 +81,40 @@ def sha256_text(text: str) -> str:
     return sha256_bytes(text.encode("utf-8"))
 
 
-def is_allowed_lab_url(url: str) -> bool:
+def _match_origin(url: str, allowed_origins: frozenset) -> bool:
     parsed = urllib.parse.urlsplit(url)
     try:
         port = parsed.port
     except ValueError:
         return False
-    if port is None:
-        port = 443 if parsed.scheme == "https" else (80 if parsed.scheme == "http" else None)
+    if port is None or port in PROTECTED_DEV_PORTS:
+        return False
     return (
-        (parsed.scheme, parsed.hostname, port) in ALLOWED_LAB_ORIGINS
+        (parsed.scheme, parsed.hostname, port) in allowed_origins
         and parsed.username is None
         and parsed.password is None
         and not parsed.fragment
     )
 
 
-class _StrictLabRedirectHandler(urllib.request.HTTPRedirectHandler):
+def is_allowed_core_url(url: str) -> bool:
+    return _match_origin(url, ALLOWED_CORE_ORIGINS)
+
+
+def is_allowed_ui_url(url: str) -> bool:
+    return _match_origin(url, ALLOWED_UI_ORIGINS)
+
+
+def is_allowed_clickhouse_url(url: str) -> bool:
+    return _match_origin(url, ALLOWED_CLICKHOUSE_ORIGINS)
+
+
+class _OriginBoundRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, validator) -> None:
+        self._validator = validator
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not is_allowed_lab_url(newurl):
+        if not self._validator(newurl):
             raise RuntimeError("BLOCKED: redirect left admitted fixed lab origins")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -229,10 +268,10 @@ class PocLabClients:
     ) -> None:
         self.core_url = core_url.rstrip("/")
         self.ch_url = ch_url.rstrip("/")
-        if not is_allowed_lab_url(self.core_url):
-            raise RuntimeError("BLOCKED: core_url is outside fixed lab HTTPS origins")
-        if self.ch_url and not is_allowed_lab_url(self.ch_url):
-            raise RuntimeError("BLOCKED: ch_url is outside fixed lab origins")
+        if not is_allowed_core_url(self.core_url):
+            raise RuntimeError("BLOCKED: core_url must use fixed poc-lab HTTPS Core origin (https://localhost:38443)")
+        if self.ch_url and not is_allowed_clickhouse_url(self.ch_url):
+            raise RuntimeError("BLOCKED: ch_url must use fixed poc-lab ClickHouse origin (localhost:38123)")
         ca_path = _require_private_ca(ca_cert)
 
         self.pg_container = pg_container
@@ -269,8 +308,8 @@ class PocLabClients:
         if not path.startswith("/api/v1/"):
             raise RuntimeError("BLOCKED: Core request path must start with /api/v1/")
         url = f"{self.core_url}{path}"
-        if not is_allowed_lab_url(url):
-            raise RuntimeError("BLOCKED: target URL left fixed lab origins")
+        if not is_allowed_core_url(url):
+            raise RuntimeError("BLOCKED: target URL left fixed poc-lab Core HTTPS origin")
         headers = {"Accept": "application/json"}
         effective_token = token if token is not None else self.bearer_token
         if effective_token and not use_mtls:
@@ -284,7 +323,7 @@ class PocLabClients:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         ctx = self._mtls_ctx if (use_mtls and self._mtls_ctx is not None) else self._ssl_ctx
         opener = urllib.request.build_opener(
-            _StrictLabRedirectHandler(),
+            _OriginBoundRedirectHandler(is_allowed_core_url),
             urllib.request.HTTPSHandler(context=ctx),
         )
         try:
@@ -292,8 +331,8 @@ class PocLabClients:
                 raw_bytes = resp.read(MAX_HTTP_BODY + 1)
                 if len(raw_bytes) > MAX_HTTP_BODY:
                     raise RuntimeError("BLOCKED: Core response exceeded bound")
-                if not is_allowed_lab_url(resp.url):
-                    raise RuntimeError("BLOCKED: Core response URL left fixed lab origins")
+                if not is_allowed_core_url(resp.url):
+                    raise RuntimeError("BLOCKED: Core response URL left fixed poc-lab Core HTTPS origin")
                 raw = raw_bytes.decode("utf-8", errors="replace")
                 parsed = None
                 try:
@@ -316,8 +355,8 @@ class PocLabClients:
             raise RuntimeError("BLOCKED: Core transport failed (error details suppressed)") from None
 
     def clickhouse_query(self, sql: str) -> List[Dict[str, Any]]:
-        if not self.ch_url or not is_allowed_lab_url(self.ch_url):
-            raise RuntimeError("BLOCKED: ClickHouse URL missing or outside fixed lab origins")
+        if not self.ch_url or not is_allowed_clickhouse_url(self.ch_url):
+            raise RuntimeError("BLOCKED: ClickHouse URL missing or outside fixed poc-lab ClickHouse origin")
         full_sql = sql.strip().rstrip(";") + " FORMAT JSONEachRow"
         url = f"{self.ch_url}/"
         headers = {
@@ -325,10 +364,12 @@ class PocLabClients:
             "X-ClickHouse-Key": self.ch_password,
         }
         req = urllib.request.Request(url, data=full_sql.encode("utf-8"), headers=headers, method="POST")
-        opener = urllib.request.build_opener(
-            _StrictLabRedirectHandler(),
-            urllib.request.HTTPSHandler(context=self._ssl_ctx),
-        )
+        handlers: List[Any] = [_OriginBoundRedirectHandler(is_allowed_clickhouse_url)]
+        if urllib.parse.urlsplit(url).scheme == "https":
+            handlers.append(urllib.request.HTTPSHandler(context=self._ssl_ctx))
+        else:
+            handlers.append(urllib.request.HTTPHandler())
+        opener = urllib.request.build_opener(*handlers)
         try:
             with opener.open(req, timeout=15) as resp:
                 if resp.status != 200:
@@ -472,8 +513,15 @@ def write_provisional_case_result(
     }
     if artifacts:
         for fname, content in artifacts.items():
-            if "/" in fname or fname in ("", ".", "..", "receipt.json", "SHA256SUMS", "RESULT_SHA256SUMS"):
-                raise ValueError(f"Disallowed artifact filename: {fname}")
+            if (
+                not isinstance(fname, str)
+                or "/" in fname
+                or "\\" in fname
+                or Path(fname).name != fname
+                or fname in RESERVED_BUNDLE_FILENAMES
+                or fname in files
+            ):
+                raise ValueError(f"Disallowed or reserved artifact filename: {fname}")
             if isinstance(content, (dict, list)):
                 files[fname] = (json.dumps(content, indent=2, sort_keys=True) + "\n").encode("utf-8")
             else:
@@ -538,10 +586,33 @@ def finalize_receipts(launcher_dir: str, result_root: str) -> List[Dict[str, Any
         if case.get("independent") is not False:
             raise ValueError("Author-owned finalizer refuses independent=True claim")
 
-        for line in _read_bounded_regular(path / "RESULT_SHA256SUMS").decode("utf-8").splitlines():
-            expected_hash, name = line.split("  ", 1)
-            if "/" in name or name in ("", ".", "..") or sha256_bytes(_read_bounded_regular(path / name)) != expected_hash:
-                raise ValueError("Provisional case evidence digest mismatch")
+        raw_manifest = _read_bounded_regular(path / "RESULT_SHA256SUMS").decode("utf-8").splitlines()
+        if not raw_manifest:
+            raise ValueError("Empty RESULT_SHA256SUMS manifest")
+        manifest: Dict[str, str] = {}
+        for line in raw_manifest:
+            m = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+            if m is None:
+                raise ValueError("Malformed line in RESULT_SHA256SUMS")
+            expected_hash, name = m.group(1), m.group(2)
+            if (
+                "/" in name
+                or "\\" in name
+                or Path(name).name != name
+                or name in ("", ".", "..", "SHA256SUMS", "RESULT_SHA256SUMS", "receipt.json", "command.json", "stdout.txt", "stderr.txt")
+            ):
+                raise ValueError(f"Disallowed filename in RESULT_SHA256SUMS: {name}")
+            if name in manifest:
+                raise ValueError(f"Duplicate filename in RESULT_SHA256SUMS: {name}")
+            manifest[name] = expected_hash
+        if not MANDATORY_CASE_FILES.issubset(manifest.keys()):
+            raise ValueError("RESULT_SHA256SUMS missing mandatory provisional files")
+        for name, expected_hash in manifest.items():
+            if sha256_bytes(_read_bounded_regular(path / name)) != expected_hash:
+                raise ValueError(f"Provisional case evidence digest mismatch for {name}")
+        actual_bundle_files = {p.name for p in path.iterdir() if p.name != "RESULT_SHA256SUMS"}
+        if actual_bundle_files != set(manifest.keys()):
+            raise ValueError("Provisional case directory contents do not match RESULT_SHA256SUMS")
         if any(case[k] != parent[k] for k in ("candidate_commit", "candidate_tree")):
             raise ValueError("Launcher and case source identities differ")
         if sha256_bytes(_read_bounded_regular(path / "case-stdout.txt") + _read_bounded_regular(path / "case-stderr.txt")) != case["case_output_sha256"]:
@@ -551,6 +622,8 @@ def finalize_receipts(launcher_dir: str, result_root: str) -> List[Dict[str, Any
         reason = case.get("reason")
         if (
             assertion == "PASS"
+            and type(case.get("case_return_code")) is int
+            and case.get("case_return_code") == 0
             and parent["exit_code"] == 0
             and parent.get("source_unchanged") is True
             and case.get("guard_custody_completed") is True
@@ -562,7 +635,7 @@ def finalize_receipts(launcher_dir: str, result_root: str) -> List[Dict[str, Any
         else:
             outcome = "BLOCKED"
             if assertion == "PASS":
-                reason = "assertions passed, but overall launcher exit, source check, or guard custody did not qualify"
+                reason = "assertions passed, but inner case exit, overall launcher exit, source check, or guard custody did not qualify"
 
         receipt = {
             "receipt_id": case["result_id"],

@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -167,11 +168,21 @@ def batch_checksum(records: List[Dict[str, Any]]) -> str:
 
 
 def _alert_matches_device(alert: Dict[str, Any], device_name: str, entity_id: Optional[str] = None) -> bool:
-    if alert.get("entityName") == device_name:
+    alert_eid = alert.get("entityId")
+    alert_name = alert.get("entityName")
+    if entity_id:
+        if not alert_eid or str(alert_eid) != str(entity_id):
+            return False
+        if alert_name is not None and str(alert_name) != device_name:
+            return False
         return True
-    if entity_id and str(alert.get("entityId", "")) == str(entity_id):
+    return alert_name == device_name
+
+
+def _alert_matches_negative_target(alert: Dict[str, Any], device_name: str, entity_id: Optional[str] = None) -> bool:
+    if entity_id and alert.get("entityId") and str(alert.get("entityId")) == str(entity_id):
         return True
-    return False
+    return alert.get("entityName") == device_name
 
 
 def verify_availability_grid_case(
@@ -191,11 +202,18 @@ def verify_availability_grid_case(
     for item in items:
         name = item.get("name")
         state = item.get("semanticState")
-        if not isinstance(name, str) or not name.strip() or not isinstance(state, str) or state not in VALID_SEMANTIC_STATES:
-            return "FAIL", f"{test_id}: unnamed or invalid semanticState item in health:grid: {item!r}"
+        raw_id = item.get("id")
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or raw_id is None
+            or not str(raw_id).strip()
+            or not isinstance(state, str)
+            or state not in VALID_SEMANTIC_STATES
+        ):
+            return "FAIL", f"{test_id}: unnamed/unidentified or invalid semanticState item in health:grid: {item!r}"
         states[name] = state
-        if item.get("id") is not None:
-            entity_ids[name] = str(item.get("id"))
+        entity_ids[name] = str(raw_id)
 
     alert_items = (alerts.get("body") or {}).get("items") or []
     down_alerts = [a for a in alert_items if a.get("semanticState") == "DOWN"]
@@ -203,23 +221,27 @@ def verify_availability_grid_case(
     if test_id == "POC-AVL-03":
         d04_state = states.get("branch-sw-02")
         d04_id = entity_ids.get("branch-sw-02")
-        if d04_state is None:
-            return "BLOCKED", f"D04 (branch-sw-02) missing from health:grid; states={states}"
+        if d04_state is None or not d04_id:
+            return "BLOCKED", f"D04 (branch-sw-02) missing canonical identity in health:grid; states={states}"
         d04_down_alerts = [a for a in down_alerts if _alert_matches_device(a, "branch-sw-02", d04_id)]
-        false_down = [a for a in down_alerts if _alert_matches_device(a, "branch-rtr-03", entity_ids.get("branch-rtr-03")) or _alert_matches_device(a, "fw-01", entity_ids.get("fw-01"))]
+        false_down = [
+            a for a in down_alerts
+            if _alert_matches_negative_target(a, "branch-rtr-03", entity_ids.get("branch-rtr-03"))
+            or _alert_matches_negative_target(a, "fw-01", entity_ids.get("fw-01"))
+        ]
         if false_down:
             return "FAIL", f"Unexpected DOWN alert on non-DOWN device: {false_down}"
         if d04_state == "DOWN" and d04_down_alerts:
             return "PASS", f"D04 DOWN corroborated; d04_down_alerts={len(d04_down_alerts)} states={states}"
         if not d04_down_alerts:
-            return "BLOCKED", f"No DOWN alert for D04 (branch-sw-02); states={states}"
+            return "BLOCKED", f"No canonical DOWN alert for D04 (branch-sw-02, id={d04_id}); states={states}"
         return "FAIL", f"D04 state={d04_state}, d04_down_alerts={len(d04_down_alerts)}"
 
     if test_id == "POC-AVL-04":
         st = states.get("branch-rtr-03")
         if st is None:
             return "BLOCKED", f"D05 (branch-rtr-03) missing from health:grid; states={states}"
-        d05_down_alerts = [a for a in down_alerts if _alert_matches_device(a, "branch-rtr-03", entity_ids.get("branch-rtr-03"))]
+        d05_down_alerts = [a for a in down_alerts if _alert_matches_negative_target(a, "branch-rtr-03", entity_ids.get("branch-rtr-03"))]
         ok = st in ("MONITORING_DEGRADED", "DEGRADED") and not d05_down_alerts
         return ("PASS" if ok else "FAIL"), f"D05 branch-rtr-03 state={st} down_alerts={len(d05_down_alerts)}"
 
@@ -227,7 +249,7 @@ def verify_availability_grid_case(
         st = states.get("fw-01")
         if st is None:
             return "BLOCKED", f"D06 (fw-01) missing from health:grid; states={states}"
-        d06_down_alerts = [a for a in down_alerts if _alert_matches_device(a, "fw-01", entity_ids.get("fw-01"))]
+        d06_down_alerts = [a for a in down_alerts if _alert_matches_negative_target(a, "fw-01", entity_ids.get("fw-01"))]
         ok = st in ("MONITORING_DEGRADED", "UP") and not d06_down_alerts
         return ("PASS" if ok else "FAIL"), f"D06 fw-01 state={st} down_alerts={len(d06_down_alerts)}"
 
@@ -299,9 +321,15 @@ def verify_batch_ingestion_case(
     submitted_sequences: Set[int],
     persisted_icmp_sequences: Set[int],
     persisted_numeric_sequences: Set[int],
+    submitted_icmp_sequences: Optional[Set[int]] = None,
+    submitted_numeric_sequences: Optional[Set[int]] = None,
     positive_control_status: Optional[int] = None,
+    positive_submitted_icmp: Optional[Set[int]] = None,
+    positive_submitted_numeric: Optional[Set[int]] = None,
+    positive_persisted_icmp: Optional[Set[int]] = None,
+    positive_persisted_numeric: Optional[Set[int]] = None,
 ) -> Tuple[str, str]:
-    """Strict batch ingestion oracle requiring exact sequence correlation & negative-control proof."""
+    """Strict batch ingestion oracle requiring exact typed family sequence correlation & positive-control proof."""
     if not submitted_sequences:
         return "BLOCKED", f"{test_id}: no submitted batch sequences provided"
     if test_id in ("POC-AVL-01", "POC-AVL-02A"):
@@ -319,16 +347,28 @@ def verify_batch_ingestion_case(
             return "FAIL", f"{test_id}: submitted numeric sequences missing in ClickHouse"
         return "PASS", f"{test_id}: correlated {len(submitted_sequences)} numeric sequences"
     if test_id == "POC-AVL-02C":
+        if not submitted_icmp_sequences or not submitted_numeric_sequences:
+            return "BLOCKED", "POC-AVL-02C requires explicit non-empty submitted_icmp_sequences and submitted_numeric_sequences"
+        if (submitted_icmp_sequences | submitted_numeric_sequences) != submitted_sequences:
+            return "FAIL", "POC-AVL-02C: submitted family sets do not match submitted_sequences"
         if post_status != 200 or wm_after < max(submitted_sequences) or wm_after <= wm_before:
             return "FAIL", f"POC-AVL-02C: status={post_status}, wm={wm_before}->{wm_after}"
-        if not persisted_icmp_sequences or not persisted_numeric_sequences:
-            return "FAIL", "POC-AVL-02C: mixed batch requires BOTH ICMP and numeric rows persisted"
-        if not submitted_sequences.issubset(persisted_icmp_sequences | persisted_numeric_sequences):
-            return "FAIL", "POC-AVL-02C: not all mixed-batch sequences persisted"
-        return "PASS", f"POC-AVL-02C: mixed batch correlated ICMP={len(persisted_icmp_sequences)} numeric={len(persisted_numeric_sequences)}"
+        if not submitted_icmp_sequences.issubset(persisted_icmp_sequences):
+            return "FAIL", f"POC-AVL-02C: missing submitted ICMP sequences in ClickHouse ({sorted(submitted_icmp_sequences - persisted_icmp_sequences)})"
+        if not submitted_numeric_sequences.issubset(persisted_numeric_sequences):
+            return "FAIL", f"POC-AVL-02C: missing submitted numeric sequences in ClickHouse ({sorted(submitted_numeric_sequences - persisted_numeric_sequences)})"
+        return "PASS", f"POC-AVL-02C: mixed batch correlated ICMP={sorted(submitted_icmp_sequences)} numeric={sorted(submitted_numeric_sequences)}"
     if test_id == "POC-AVL-02D":
-        if positive_control_status != 200:
-            return "BLOCKED", f"POC-AVL-02D requires a valid mixed-batch positive control (got {positive_control_status})"
+        if (
+            positive_control_status != 200
+            or not positive_submitted_icmp
+            or not positive_submitted_numeric
+            or positive_persisted_icmp is None
+            or positive_persisted_numeric is None
+        ):
+            return "BLOCKED", f"POC-AVL-02D requires a verified mixed-batch positive control (status={positive_control_status})"
+        if not positive_submitted_icmp.issubset(positive_persisted_icmp) or not positive_submitted_numeric.issubset(positive_persisted_numeric):
+            return "FAIL", "POC-AVL-02D: positive mixed-batch control did not persist expected ICMP and numeric sequences"
         if post_status not in (400, 422):
             return "FAIL", f"POC-AVL-02D: malformed mixed batch expected 400/422, got {post_status}"
         if wm_after != wm_before:
@@ -336,7 +376,7 @@ def verify_batch_ingestion_case(
         leaked = submitted_sequences & (persisted_icmp_sequences | persisted_numeric_sequences)
         if leaked:
             return "FAIL", f"POC-AVL-02D: non-atomic partial persistence for malformed mixed batch: {sorted(leaked)}"
-        return "PASS", "POC-AVL-02D: malformed mixed batch atomically rejected with zero partial inserts"
+        return "PASS", "POC-AVL-02D: verified mixed-batch positive control persisted and malformed mixed batch atomically rejected"
     return "BLOCKED", f"{test_id}: batch correlation adapter incomplete"
 
 
@@ -348,12 +388,20 @@ def verify_recovery_sequence_accounting(
     stored_sequences_list: List[Tuple[str, str, int]],
     drain_elapsed_sec: float,
 ) -> Tuple[str, str]:
-    """Prove zero unaccounted loss (P-27=100%, P-28=0) across generated, ACKed, and stored sequences."""
+    """Prove zero unaccounted loss (P-27=100%, P-28=0) across scoped generated, ACKed, and stored sequences."""
     if not generated_sequences or not acked_sequences:
         return "BLOCKED", f"{test_id}: recovery accounting requires non-empty generated and ACKed sequences"
+    if isinstance(drain_elapsed_sec, bool) or not isinstance(drain_elapsed_sec, (int, float)) or not math.isfinite(drain_elapsed_sec) or drain_elapsed_sec < 0.0:
+        return "FAIL", f"{test_id}: invalid non-finite or negative drain_elapsed_sec={drain_elapsed_sec!r}"
     stored_set = set(stored_sequences_list)
     if len(stored_sequences_list) != len(stored_set):
         return "FAIL", f"{test_id}: duplicate uncollapsed rows in stored sequences ({len(stored_sequences_list)} != {len(stored_set)})"
+    unacked_generated = generated_sequences - acked_sequences
+    if unacked_generated:
+        return "FAIL", f"{test_id}: {len(unacked_generated)} generated sequences remain unacknowledged/unsettled"
+    foreign_acked = acked_sequences - generated_sequences
+    if foreign_acked:
+        return "FAIL", f"{test_id}: {len(foreign_acked)} ACKed sequences fall outside generated recovery scope"
     lost_acked = acked_sequences - stored_set
     if lost_acked:
         return "FAIL", f"{test_id}: lost {len(lost_acked)} ACKed sequences (P-27/P-28 violation)"
