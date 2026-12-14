@@ -835,6 +835,135 @@ class WpF1BusinessTimeHoldTest {
         assertTrue(resumed.pending());
     }
 
+    private static List<ThresholdExprV1> durationWindowShapes(String behavior) {
+        var duration = ThresholdExprV1.duration("duration", staticX("x"), 300, behavior,
+                "PAUSE".equals(behavior) ? 51_000 : 0);
+        var window = wrapApplicable("window", duration);
+        return List.of(window,
+                wrapApplicable("window", dependency(JSON.valueToTree(duration).toString())),
+                dependency(JSON.valueToTree(window).toString()),
+                ThresholdExprV1.group("group", new SubjectSelectorV1("TENANT", null, METRIC, null, false),
+                        window, "ANY", 1, null, null, 300, 0));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void observedClosedWindowNeverFiresAndFreshDurationCanFireAfterReopen(Path path) {
+        // Platform_22 §§6.1.3, 6.1.10: no firing during an ineligible interval.
+        // Full post-reopen duration is the conservative F1-09 restart policy.
+        for (String behavior : List.of("PAUSE", "RESET")) {
+            for (var root : durationWindowShapes(behavior)) {
+                for (int count : new int[]{2, 3}) {
+                    Fixture f = new Fixture(count, root, false);
+                    assertEquals(0, f.evaluate(WINDOW_CLOSE.minusSeconds(120), GOOD, X_BREACHING, path).created());
+                    var pre = f.evaluate(WINDOW_CLOSE.minusSeconds(60), GOOD, X_BREACHING, path);
+                    assertEquals(0, pre.created());
+                    assertEquals(2, pre.state().consecutiveTrueCount());
+                    var held = f.evaluate(WINDOW_CLOSE, GOOD, X_BREACHING, path);
+                    assertEquals(0, held.created());
+                    assertTrue(held.events().isEmpty());
+                    var resumed = f.evaluate(WINDOW_REOPEN, GOOD, X_BREACHING, path);
+                    assertEquals(0, resumed.created(), root.kind());
+                    assertEquals(0, resumed.resolved());
+                    for (int n = 1; n <= 4; n++) {
+                        assertEquals(0, f.evaluate(WINDOW_REOPEN.plusSeconds(60L * n),
+                                GOOD, X_BREACHING, path).created());
+                    }
+                    var fired = f.evaluate(WINDOW_REOPEN.plusSeconds(300), GOOD, X_BREACHING, path);
+                    assertEquals(1, fired.created(), root.kind());
+                    assertEquals(1L, fired.events().stream().filter(e -> "NEW".equals(e.toState())).count());
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void missedClosedWindowEvaluationCannotMakeIneligibleDurationFire(Path path) {
+        // §6.1.3/6.1.10: a scheduler interruption cannot turn a known ineligible interval
+        // into continuous qualified TRUE time. RESET is explicit, no ambiguity about PAUSE grace.
+        var duration = ThresholdExprV1.duration("duration", staticX("x"), 300, "RESET", 0);
+        var root = wrapApplicable("window", duration);
+        for (int count : new int[]{2, 3}) {
+            Fixture f = new Fixture(count, root, false);
+            var first = f.evaluate(WINDOW_CLOSE.minusSeconds(120), GOOD, X_BREACHING, path);
+            assertEquals(0, first.created());
+            var pre = f.evaluate(WINDOW_CLOSE.minusSeconds(60), GOOD, X_BREACHING, path);
+            assertEquals(0, pre.created());
+            assertEquals(2, pre.state().consecutiveTrueCount());
+            // Deliberately no evaluation at all during the closed window.
+            var resumed = f.evaluate(WINDOW_REOPEN, GOOD, X_BREACHING, path);
+            assertEquals(0, resumed.created(), "unobserved closed window cannot satisfy a duration");
+            assertTrue(resumed.events().isEmpty());
+            assertEquals(WINDOW_REOPEN, resumed.state().conditionStartedAt());
+            for (int n = 1; n <= 4; n++) {
+                assertEquals(0, f.evaluate(WINDOW_REOPEN.plusSeconds(60L * n),
+                        GOOD, X_BREACHING, path).created());
+            }
+            assertEquals(1, f.evaluate(WINDOW_REOPEN.plusSeconds(300), GOOD, X_BREACHING, path).created());
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void durationWindowHoldPreservesOpenAlertAndRequiresNewClearStreak(Path path) {
+        var duration = ThresholdExprV1.duration("duration", staticX("x"), 300, "RESET", 0);
+        var root = wrapApplicable("window", duration);
+        for (int count : new int[]{2, 3}) {
+            Fixture f = new Fixture(count, root);
+            var before = f.evaluate(WINDOW_CLOSE.minusSeconds(60), GOOD, X_HEALTHY, path);
+            before.expectOpenWithCount(1);
+            before.expectUntouched();
+            assertEquals(WINDOW_CLOSE.minusSeconds(60), before.state().lastUnknownAt());
+            var held = f.evaluate(WINDOW_CLOSE, GOOD, X_HEALTHY, path);
+            held.expectOpenWithCount(0);
+            held.expectUntouched();
+            assertEquals(before.state().lastUnknownAt(), held.state().lastUnknownAt(),
+                    "hold must not discard the recovery replay floor");
+            var old = f.evaluateObservedAt(WINDOW_REOPEN, WINDOW_CLOSE.minusSeconds(60),
+                    GOOD, X_HEALTHY, path);
+            old.expectOpenWithCount(0);
+            old.expectUntouched();
+            for (int n = 1; n <= count; n++) {
+                var tick = f.evaluate(WINDOW_REOPEN.plusSeconds(60L * n), GOOD, X_HEALTHY, path);
+                if (n == count) tick.expectResolved();
+                else tick.expectOpenWithCount(n);
+            }
+        }
+    }
+
+    @Test
+    void durationWindowHoldWithNoRunningClockDoesNotAlterPopulatedState() {
+        var root = wrapApplicable("window", ThresholdExprV1.duration("duration", staticX("x"), 300, "RESET", 0));
+        var state = new EvalStateSnapshot(0, 2, null, WINDOW_CLOSE.minusSeconds(60),
+                TriState.FALSE, WINDOW_CLOSE.minusSeconds(60), "123456", 42.5,
+                5, WINDOW_CLOSE.minusSeconds(120), true);
+        var held = ThresholdEvaluator.evaluateNode(root, ctx(WINDOW_CLOSE, GOOD, X_BREACHING, state));
+        assertEquals(TriState.UNKNOWN, held.outcome());
+        assertFalse(held.recoveryQualified());
+        assertEquals(state, held.nextState());
+    }
+
+    @Test
+    void CHARACTERIZATION_outerBusinessTimeWithResetConsecutivePreservesCountWhileHeld() {
+        // D-F1-07: §6.1.4 RESET applies to UNKNOWN/unqualified child evaluations.
+        // §6.1.10 does not explicitly define whether an inapplicable outer wrapper is such
+        // an evaluation or no child evaluation. Pin observed RESET behavior for adjudication,
+        // not a normative acceptance oracle. SKIP counterpart already exists in #438.
+        var root = wrapApplicable("window", ThresholdExprV1.consecutive("consecutive", staticX("x"), 3, "RESET"));
+        var first = breachCycle(root, WINDOW_CLOSE.minusSeconds(120), EvalStateSnapshot.initial());
+        var second = breachCycle(root, WINDOW_CLOSE.minusSeconds(60), first.nextState());
+        assertTrue(second.pending());
+        assertEquals(2, second.nextState().consecutiveTrueCount());
+        var held = breachCycle(root, WINDOW_CLOSE, second.nextState());
+        assertEquals(TriState.UNKNOWN, held.outcome());
+        assertFalse(held.recoveryQualified());
+        assertEquals(second.nextState(), held.nextState());
+        var reopened = breachCycle(root, WINDOW_REOPEN, held.nextState());
+        assertEquals(TriState.TRUE, reopened.outcome(), "characterizes preservation, not policy adjudication");
+        assertEquals(3, reopened.nextState().consecutiveTrueCount());
+    }
+
     private record Tick(int resolved, int created, EvalStateSnapshot state, AlertCurrent alert,
                         List<AlertLifecycleEvent> events) {
         void expectOpenWithCount(int count) {
