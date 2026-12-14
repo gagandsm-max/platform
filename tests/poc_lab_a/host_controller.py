@@ -15,7 +15,7 @@ from clients import Blocked, require_session
 from guard import OWNER, RUN, require_run
 
 IMAGE = "node@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5"
-MODES = {"ready", "unhealthy", "default-passwords"}
+MODES = {"ready", "initial-ready", "unhealthy", "default-passwords", "transport-ready"}
 REPO = Path(__file__).resolve().parents[2]
 SUPPORTED = {"POC-DEP-02", "POC-SEC-05"}
 
@@ -58,18 +58,52 @@ def remove_helper(session, name, run):
         raise Blocked("assertion helper cleanup failed")
 
 
-def assert_in_container(session, mode, payload):
+def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_seconds=30):
     require_session(session)
     if mode not in MODES:
         raise Blocked("unsupported container assertion")
+    if type(timeout_seconds) not in (int, float) or not 0 < timeout_seconds <= 30:
+        raise Blocked("bounded assertion deadline required")
     run = session.run
+    binding = getattr(session, "source_binding", None)
+    if binding is not None:
+        binding.verify()
+        if binding.harness_root != REPO:
+            raise Blocked("assertion source differs from pinned harness")
     name = "poc-lab-" + run + "-assert-" + uuid.uuid4().hex[:12]
     data = json.dumps({"mode": mode, "payload": payload}).encode()
     if len(data) > 2 * 1024 * 1024:
         raise Blocked("assertion input exceeds bound")
     result = None
     try:
-        result = subprocess.run(argv(REPO, name, run), input=data, capture_output=True, timeout=30)
+        command = argv(REPO, name, run)
+        if mode == "transport-ready":
+            # This path is only for the first-session composition with an exact
+            # bound source and an already admitted, live canonical guard lease.
+            if binding is None or transport_ca is None:
+                raise Blocked("contained transport requires bound first-session sources and CA")
+            ca = Path(transport_ca)
+            if ca.resolve() != getattr(session, "private_root", Path("/invalid")) / "certs/ca.crt":
+                raise Blocked("transport CA must be the admitted run's canonical CA")
+            from clients import private_file
+            private_file(ca)
+            network = session.config.get("networks", {}).get("platform_net", {}).get("name")
+            if not isinstance(network, str) or not network.startswith("poc-lab-" + run + "-"):
+                raise Blocked("fixed run-owned bridge network required")
+            rows = [r for r in session.backend.inventory() if r.get("kind") == "network" and r.get("name") == network]
+            if len(rows) != 1 or any(rows[0].get("labels", {}).get(key) != value for key, value in
+                    ((OWNER, "poc-lab"), (RUN, run), ("com.docker.compose.project", "poc-lab"))):
+                raise Blocked("transport network ownership not positively established")
+            consumers = rows[0].get("consumers")
+            if not isinstance(consumers, list) or any(any(c.get("labels", {}).get(key) != value for key, value in
+                    ((OWNER, "poc-lab"), (RUN, run), ("com.docker.compose.project", "poc-lab"))) for c in consumers):
+                raise Blocked("transport network has foreign or unknown consumers")
+            command[command.index("--network") + 1] = network
+            command[command.index(IMAGE):command.index(IMAGE)] = ["--volume", str(ca) + ":/poc/ca.crt:ro"]
+            command[-1] = "container_capture.py"
+        elif transport_ca is not None:
+            raise Blocked("CA mount is exclusive to the contained transport mode")
+        result = subprocess.run(command, input=data, capture_output=True, timeout=timeout_seconds)
     finally:
         # Also resolves orphaning on timeout/interrupt; lock is still held here.
         remove_helper(session, name, run)
@@ -84,22 +118,35 @@ def assert_in_container(session, mode, payload):
             raise ValueError()
         # No arbitrary output, raw private values or child stderr reaches receipts.
         actual = parsed.get("actual", {})
-        allowed = {"ready", "unhealthy_observed", "unhealthy_predicate_exit", "default_password_marker_occurrences"}
+        allowed = {"ready", "ui_tls_ready", "unhealthy_observed", "unhealthy_predicate_exit", "default_password_marker_occurrences"}
         if not isinstance(actual, dict) or set(actual) - allowed or any(type(v) not in (bool, int) for v in actual.values()):
             raise ValueError()
+        if result.returncode == 0:
+            if mode in ("ready", "initial-ready") and (set(actual) != {"ready"} or actual["ready"] is not True):
+                raise ValueError()
+            if mode == "transport-ready" and (set(actual) != {"ui_tls_ready"} or actual["ui_tls_ready"] is not True):
+                raise ValueError()
+            if mode == "default-passwords" and (set(actual) != {"default_password_marker_occurrences"}
+                    or type(actual["default_password_marker_occurrences"]) is not int
+                    or actual["default_password_marker_occurrences"] != 0):
+                raise ValueError()
+            if mode == "unhealthy" and (set(actual) != {"unhealthy_observed", "unhealthy_predicate_exit"}
+                    or actual["unhealthy_observed"] is not True
+                    or type(actual["unhealthy_predicate_exit"]) is not int or actual["unhealthy_predicate_exit"] == 0):
+                raise ValueError()
     except (ValueError, TypeError, AttributeError):
         raise Blocked("assertion protocol failed; private output suppressed") from None
     return result.returncode, actual
 
 
-def observe(session):
+def observe(session, timeout_seconds=10):
     """Capture Docker metadata only; product predicates live in the child."""
     require_session(session)
     template = ('{"Service":{{json .Service}},"State":{{json .State}},'
                 '"Health":{{json .Health}},"ExitCode":{{json .ExitCode}}}')
     status = subprocess.run(["docker", "compose", "-p", "poc-lab", "--profile", "dev", "-f", "-",
                              "ps", "--all", "--format", template],
-                            input=json.dumps(session.config).encode(), capture_output=True, timeout=10)
+                            input=json.dumps(session.config).encode(), capture_output=True, timeout=timeout_seconds)
     # No command stderr is exported: it can include expanded private config.
     if len(status.stdout) > 1024 * 1024:
         raise Blocked("Docker status exceeds observation bound")
@@ -111,8 +158,14 @@ def observe(session):
 def wait_for(session, mode, seconds):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        code, actual = assert_in_container(session, mode, observe(session))
+        payload = observe(session, timeout_seconds=max(.001, min(10, deadline-time.monotonic())))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        code, actual = assert_in_container(session, mode, payload, timeout_seconds=min(30, remaining))
         if code == 0:
+            if time.monotonic() > deadline:
+                raise AssertionError("readiness succeeded after the deadline")
             return actual
         time.sleep(min(1, max(0, deadline - time.monotonic())))
     raise AssertionError("container assertion did not succeed before the deadline")

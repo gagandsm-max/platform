@@ -101,3 +101,12 @@ entries, pure capture assertions, actual wire-field projections and remaining
 collectors. `--plan` exposes this partial preparation; all live entries stay false.
 SEC03 supplementary404 evidence is separate from strict403 and cannot produce
 parent credit. No case registry or receipt gate was weakened.
+
+## First-session composition
+
+See FIRST_SESSION.md. The separate first_session.py binds disjoint clean product
+and harness clones through a complete, approved source hash manifest. It composes
+the448 admitted session,460 host metadata/controller,461 contained strict transport
+and457 preparation without enabling their live flags. New initial-ready is only
+a session precondition, not DEP02 bootstrap or any parent-case PASS. No runtime
+was started by this composition; all actual GO/host/candidate/scope checks remain.

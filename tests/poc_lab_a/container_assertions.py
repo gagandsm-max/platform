@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "poc_lab"))
 from readiness import check
 
 MAX_INPUT = 2 * 1024 * 1024
-MODES = {"ready", "unhealthy", "default-passwords"}
+MODES = {"ready", "initial-ready", "unhealthy", "default-passwords"}
 
 
 def bootstrap(raw, code):
@@ -42,6 +42,12 @@ def evaluate(mode, payload):
     required, completed = tuple(payload["required"]), tuple(payload["completed"])
     if not required or not all(isinstance(name, str) for name in required + completed):
         raise ValueError("missing readiness contract")
+    if mode == "initial-ready":
+        minimum = {"postgres", "clickhouse", "kafka", "valkey", "core", "ui", "sensor-net"}
+        if not minimum.issubset(required) or "clickhouse-migrate" not in completed:
+            raise ValueError("initial readiness contract omits a frozen required service/one-shot")
+        check(raw, code, required, completed)
+        return {"ready": True}  # No bootstrap/DEP02 credit is implied.
     if mode == "ready":
         check(raw, code, required, completed)
         if bootstrap(raw, code) != 0:
