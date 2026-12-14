@@ -798,4 +798,89 @@ class PocR450FixesTest {
         assertEquals(100.0, nextRate.measuredValue(), 1e-6);
         assertTrue(nextRate.recoveryQualified());
     }
+
+    @Test
+    void r450_upgrade01_nullRecoveryWatermarkWithLegacyClearCountFailsClosedAsZero() {
+        AlertPolicyDefinitionV1 def = DefaultAvailabilityPolicyService.defaultDefinition();
+        UUID policyId = UUID.randomUUID();
+        TenantService tenants = mock(TenantService.class);
+        EntityService entities = mock(EntityService.class);
+        AlertPolicyRepository policyRepo = mock(AlertPolicyRepository.class);
+        AlertCurrentRepository alertRepo = mock(AlertCurrentRepository.class);
+        AlertLifecycleEventRepository eventRepo = mock(AlertLifecycleEventRepository.class);
+        EvidenceRefRepository evidenceRepo = mock(EvidenceRefRepository.class);
+        TelemetryHealthEvidencePort telemetryPort = mock(TelemetryHealthEvidencePort.class);
+        CollectorHealthPort collectorPort = mock(CollectorHealthPort.class);
+        MembershipRepository memberships = mock(MembershipRepository.class);
+        doNothing().when(tenants).requireExists(TENANT);
+
+        AlertPolicy active = new AlertPolicy(
+                policyId, TENANT, DefaultAvailabilityPolicyService.DEFAULT_POLICY_NAME, "DEVICE_DOWN",
+                Map.of("scopeKind", "TENANT"), "ACTIVE", 1, 1L, T0, T0, "sys");
+        AlertPolicyVersion version = new AlertPolicyVersion(
+                policyId, TENANT, 1, def, DefaultAvailabilityPolicyService.EVIDENCE_CONTRACT_REF,
+                new byte[]{1, 2, 3}, "ACTIVE", "bt-1", "sh-1", T0, "sys", T0);
+        Entity entity = new Entity(ENTITY, TENANT, "network_device", "sw-upgrade", null, null,
+                LifecycleState.ACTIVE, null, null, null, null, null, T0, T0, "sys", T0, T0);
+        String key = "policy:" + policyId + "|entity:" + ENTITY;
+        Instant t1 = T0.plusSeconds(30);
+        AtomicReference<AlertCurrent> openRef = new AtomicReference<>(new AlertCurrent(
+                UUID.randomUUID(), TENANT, key, ENTITY, policyId, 1,
+                "DOWN", "CRITICAL", "HIGH", "ACKNOWLEDGED", null, "lab-op", T0, List.of(),
+                3, T0.minusSeconds(60), T0, "evidence:3", null, 1L, T0.minusSeconds(60), T0));
+        // Upgraded pre-V040 row: legacy consecutiveClearCount=1 alongside recoveryLastObservedAt=null.
+        AtomicReference<EvalStateSnapshot> stateRef = new AtomicReference<>(new EvalStateSnapshot(
+                0, 1, null, null, TriState.FALSE, t1, null, 1.0, 1, T0.minusSeconds(60), false, null));
+
+        when(policyRepo.findPolicy(TENANT, policyId)).thenReturn(Optional.of(active));
+        when(policyRepo.findVersion(TENANT, policyId, 1)).thenReturn(Optional.of(version));
+        when(entities.list(eq(TENANT), eq(1), anyInt())).thenReturn(new PageResult<>(List.of(entity), 1, 500, 1, false));
+        when(collectorPort.assessEntities(eq(TENANT), any(), any()))
+                .thenAnswer(inv -> Map.of(ENTITY, healthy(inv.getArgument(2))));
+        when(policyRepo.loadEvalState(TENANT, policyId, ENTITY)).thenAnswer(inv -> stateRef.get());
+        doAnswer(inv -> {
+            stateRef.set(inv.getArgument(3));
+            return null;
+        }).when(policyRepo).saveEvalState(eq(TENANT), eq(policyId), eq(ENTITY), any(), any());
+        when(alertRepo.findOpenByTenantAndKeyForUpdate(TENANT, key))
+                .thenAnswer(inv -> Optional.ofNullable(openRef.get())
+                        .filter(a -> !"RESOLVED".equals(a.lifecycleState())));
+        when(alertRepo.updateAlertWithExpectedVersion(any(), anyLong())).thenAnswer(inv -> {
+            openRef.set(inv.getArgument(0));
+            return 1;
+        });
+        when(eventRepo.nextSeqForAlert(eq(TENANT), any())).thenReturn(2L);
+
+        AlertGenerationService gen = new AlertGenerationService(
+                tenants, entities, policyRepo, alertRepo, eventRepo, evidenceRepo,
+                telemetryPort, collectorPort, memberships, Clock.fixed(T0, ZoneOffset.UTC));
+
+        // 1) Replay proof at t1 (T0+30) on legacy count=1 + NULL recovery_last_observed_at MUST treat count as 0 (becomes 1, not 2, no early resolve)
+        Instant t2 = T0.plusSeconds(60);
+        var replayAfterNull = gen.evaluatePolicy(TENANT, policyId, t2, Map.of(ENTITY, Map.of(
+                "snmp.reachability", new MetricSample("snmp.reachability", 1.0, null, 1, t1, "state"),
+                "icmp.reachability", new MetricSample("icmp.reachability", 1.0, null, 1, t1, "state")
+        )), null, null, "eval");
+        assertEquals(0, replayAfterNull.alertsResolved(),
+                "Legacy clearCount=1 alongside NULL recovery_last_observed_at must be treated as 0 (count becomes 1, not 2)");
+        assertEquals(1, stateRef.get().consecutiveClearCount());
+        assertEquals(t1, stateRef.get().recoveryLastObservedAt());
+
+        // 2) Direct ThresholdEvaluator check: replay/stale or UNKNOWN/collector on count=1+null resets to 0
+        EvalStateSnapshot staleReplayState = new EvalStateSnapshot(
+                0, 1, null, null, TriState.FALSE, t1, null, 1.0, 1, T0.minusSeconds(60), false, null);
+        EvaluationDecision collectorBlocked = ThresholdEvaluator.evaluatePolicy(
+                def.rootCondition(), def.recoveryCondition(), def.severityMapping(), def.evidenceClass(),
+                new EvaluationContext(TENANT, ENTITY, t2, Map.of(),
+                        new CollectorHealthAssessment(CollectorHealthAssessment.OFFLINE, "s1", "offline", t2),
+                        openRef.get(), staleReplayState));
+        assertEquals(0, collectorBlocked.nextState().consecutiveClearCount());
+        assertFalse(collectorBlocked.recoveryQualified());
+
+        EvaluationDecision unknownSkipped = ThresholdEvaluator.evaluatePolicy(
+                def.rootCondition(), def.recoveryCondition(), def.severityMapping(), def.evidenceClass(),
+                new EvaluationContext(TENANT, ENTITY, t2, Map.of(), healthy(t2), openRef.get(), staleReplayState));
+        assertEquals(0, unknownSkipped.nextState().consecutiveClearCount());
+        assertFalse(unknownSkipped.recoveryQualified());
+    }
 }

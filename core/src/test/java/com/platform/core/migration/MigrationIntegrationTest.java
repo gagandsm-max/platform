@@ -1564,6 +1564,53 @@ class MigrationIntegrationTest {
                 "Successful repeat must remain idempotent across full catalogue");
     }
 
+    @Test
+    void v040BackfillsLegacyConsecutiveClearStreaksToZeroOnUpgrade() {
+        pg.runner(catalogThroughVersion("V039")).applyPendingMigrations();
+        JdbcTemplate jdbc = pg.jdbc();
+        UUID tenantId = UUID.fromString("018f0e0a-0000-7000-8000-000000000401");
+        UUID policyId = UUID.fromString("018f0e0a-0000-7000-8000-000000000402");
+        UUID entityId = UUID.fromString("018f0e0a-0000-7000-8000-000000000403");
+        jdbc.update("""
+                INSERT INTO platform.tenant (tenant_id, name, mode, status, timezone, created_at, updated_at)
+                VALUES (?::uuid, 'V040 Upgrade Tenant', 'SINGLE', 'ACTIVE', 'UTC', NOW(), NOW())
+                """, tenantId);
+        jdbc.update("""
+                INSERT INTO platform.entity (
+                    entity_id, tenant_id, entity_type, display_name, lifecycle_state,
+                    first_seen_at, last_seen_at, created_at, updated_at
+                ) VALUES (?::uuid, ?::uuid, 'network_device', 'sw-v040', 'ACTIVE', NOW(), NOW(), NOW(), NOW())
+                """, entityId, tenantId);
+        jdbc.update("""
+                INSERT INTO platform.alert_policy (
+                    policy_id, tenant_id, name, evidence_class, scope, lifecycle_state,
+                    current_version_no, version, created_at, updated_at, created_by
+                ) VALUES (?::uuid, ?::uuid, 'default-avail-v040', 'DEVICE_DOWN', '{"scopeKind":"TENANT"}'::jsonb,
+                          'ACTIVE', 1, 1, NOW(), NOW(), 'sys')
+                """, policyId, tenantId);
+        jdbc.update("""
+                INSERT INTO platform.alert_policy_eval_state (
+                    tenant_id, policy_id, entity_id, consecutive_true_count, consecutive_clear_count,
+                    last_eval_result, last_observed_at, updated_at
+                ) VALUES (?::uuid, ?::uuid, ?::uuid, 0, 1, 'FALSE', NOW(), NOW())
+                """, tenantId, policyId, entityId);
+
+        pg.migrate();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
+        Integer clearCount = jdbc.queryForObject("""
+                SELECT consecutive_clear_count
+                  FROM platform.alert_policy_eval_state
+                 WHERE tenant_id = ?::uuid AND policy_id = ?::uuid AND entity_id = ?::uuid
+                """, Integer.class, tenantId, policyId, entityId);
+        Object recoveryTs = jdbc.queryForObject("""
+                SELECT recovery_last_observed_at
+                  FROM platform.alert_policy_eval_state
+                 WHERE tenant_id = ?::uuid AND policy_id = ?::uuid AND entity_id = ?::uuid
+                """, Object.class, tenantId, policyId, entityId);
+        assertEquals(0, clearCount, "V040 must backfill legacy consecutive_clear_count to 0 fail closed");
+        assertNull(recoveryTs);
+    }
+
     private static void assertLegacyWatermarkConserved(Map<String, Object> before, Map<String, Object> after) {
         assertEquals(before.get("acked_through_sequence"), after.get("acked_through_sequence"));
         assertEquals(before.get("last_first_sequence"), after.get("last_first_sequence"));
