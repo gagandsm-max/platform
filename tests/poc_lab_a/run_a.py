@@ -16,7 +16,7 @@ from packet import load
 from runtime import admitted_session
 from guard import Refused
 from clients import Blocked
-from checks import CHECKS
+from host_controller import SUPPORTED, run_case
 
 WORKBOOK_SHA='c65302cd3799c925862d655d86ca3b3665251f9c9b8b882a23185cc7307c2fc6'
 
@@ -72,13 +72,13 @@ def execute(case,session,args,source,defer=False):
     started=utc();out=io.StringIO();err=io.StringIO();actual={};reason=None
     outcome,exit_code='BLOCKED',None
     with redirect_stdout(out),redirect_stderr(err):
-        if case['id'] not in CHECKS:
+        if case['id'] not in SUPPORTED:
             reason='full live adapter not implemented; no control or workbook credit'
         elif session is None:
             reason='Stage B not admitted; no live case executed'
         else:
             try:
-                actual=CHECKS[case['id']](session,args.private_root)
+                actual=run_case(session,case['id'])
                 outcome,exit_code='PASS',0
             except (Blocked,Refused) as exc:
                 # Our exception messages are constant boundary diagnostics, not response bodies.
@@ -150,7 +150,7 @@ def main():
         if args.plan:
             print(json.dumps({'mode':'PLAN_ONLY','workbook_sha256':WORKBOOK_SHA,
                   'cases':[{'id':case['id'],'area':case['area'],'level':case['level'],
-                            'live_adapter':case['id'] in CHECKS,'product_outcome':'NOT_RUN'} for case in cases]},indent=2))
+                            'live_adapter':case['id'] in SUPPORTED,'product_outcome':'NOT_RUN'} for case in cases]},indent=2))
             return 0
         if args.stage=='INTEG_TEST' and not args.candidate:
             raise Blocked('INTEG_TEST requires the named frozen candidate')
@@ -160,7 +160,7 @@ def main():
         else:
             if not all((args.run,args.config,args.private_root,args.candidate,args.approval_comment)):
                 raise Blocked('live cases require complete run/config/private-root/candidate/GO binding')
-            if not any(case['id'] in CHECKS for case in cases):
+            if not any(case['id'] in SUPPORTED for case in cases):
                 results=[execute(case,None,args,source) for case in cases]
             else:
                 # Guard startup, typed faults and cleanup use ONE admission/flock.
