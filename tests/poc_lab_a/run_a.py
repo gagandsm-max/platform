@@ -17,6 +17,9 @@ from runtime import admitted_session
 from guard import Refused
 from clients import Blocked
 from host_controller import SUPPORTED, run_case
+from checks import CHECKS
+from sec03_preparation import preparation_status
+from no_admission import preparation as no_admission_preparation
 
 WORKBOOK_SHA='c65302cd3799c925862d655d86ca3b3665251f9c9b8b882a23185cc7307c2fc6'
 
@@ -150,7 +153,10 @@ def main():
         if args.plan:
             print(json.dumps({'mode':'PLAN_ONLY','workbook_sha256':WORKBOOK_SHA,
                   'cases':[{'id':case['id'],'area':case['area'],'level':case['level'],
-                            'live_adapter':case['id'] in SUPPORTED,'product_outcome':'NOT_RUN'} for case in cases]},indent=2))
+                            'live_adapter':False,'legacy_definition_present':case['id'] in CHECKS,
+                            'partial_preparation':preparation_status() if case['id']=='POC-SEC-03' else
+                                next((row for row in no_admission_preparation() if row['id']==case['id']),None),
+                            'product_outcome':'NOT_RUN'} for case in cases]},indent=2))
             return 0
         if args.stage=='INTEG_TEST' and not args.candidate:
             raise Blocked('INTEG_TEST requires the named frozen candidate')
