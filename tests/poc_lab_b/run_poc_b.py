@@ -7,7 +7,7 @@ POC Builder B (Antigravity) automation runner for all 47 P0 tests:
 - Recovery (6): POC-REC-01..06
 
 Stage A: supports --dry-run (validates all 47 definitions, parameters, and L1 hooks)
-and L1 tests (POC-AVL-13A..13G, POC-AVL-11) without touching any running stack.
+and L1 unit verification (POC-AVL-13A..13G, POC-AVL-11) without touching any running stack.
 Stage B (only after STAGE B GO): executes live L2/L3 tests against poc-lab URLs and
 routes all container fault/restart actions exclusively through Codex's poc-lab guard
 script while holding /home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock.
@@ -17,12 +17,13 @@ Label: POC / NOT_CERTIFIED.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
@@ -30,6 +31,7 @@ sys.path.insert(0, SCRIPT_DIR)
 
 from poc_receipt import (  # noqa: E402
     PocLabClients,
+    quiet_window_metrics,
     run_poc_lab_guard,
     sha256_text,
     utc_now_iso,
@@ -122,106 +124,271 @@ def run_l1_maven(test_selector: str) -> Tuple[int, str, str]:
     cmd = (
         f"docker run --rm -v {REPO_ROOT}/core:/src:ro -v {os.path.expanduser('~')}/.m2:/root/.m2 "
         f"maven:3.9.9-eclipse-temurin-21-alpine sh -c "
-        f"\"cp -r /src /build && cd /build && mvn -B test -Dtest='{test_selector}'\""
+        f"\"cp -r /src /build && cd /build && mvn -B test -DexcludedGroups=postgres -Dtest='{test_selector}'\""
     )
     proc = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=300)
     return proc.returncode, cmd, proc.stdout
 
 
-def run_ui_playwright(test_id: str, ui_url: str, tenant_id: str, token: str, out_dir: str) -> Tuple[int, str, str]:
+def run_ui_playwright(
+    test_id: str,
+    ui_url: str,
+    tenant_id: str,
+    ui_cookie: str,
+    out_dir: str,
+    extra_args: Optional[List[str]] = None,
+) -> Tuple[int, str, str]:
     os.makedirs(out_dir, exist_ok=True)
-    cmd = (
-        f"docker run --rm --network host "
-        f"-v {SCRIPT_DIR}/playwright_ui_poc.mjs:/runner/playwright_ui_poc.mjs:ro "
-        f"-v {out_dir}:/out "
-        f"mcr.microsoft.com/playwright:v1.55.0-jammy "
-        f"node /runner/playwright_ui_poc.mjs --test-id {test_id} --ui-url {ui_url} "
-        f"--tenant-id {tenant_id} --out-dir /out"
-    )
-    env = dict(os.environ)
-    if token:
-        cmd += f" --token {token}"
-    proc = subprocess.run(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=240, env=env)
-    return proc.returncode, cmd, proc.stdout
+    cmd_list = [
+        "docker", "run", "--rm", "--network", "host",
+        "-v", f"{SCRIPT_DIR}/playwright_ui_poc.mjs:/runner/playwright_ui_poc.mjs:ro",
+        "-v", f"{out_dir}:/out",
+        "mcr.microsoft.com/playwright:v1.55.0-jammy",
+        "node", "/runner/playwright_ui_poc.mjs",
+        "--test-id", test_id, "--ui-url", ui_url, "--tenant-id", tenant_id, "--out-dir", "/out",
+    ]
+    if ui_cookie:
+        cmd_list += ["--cookie", ui_cookie]
+    if extra_args:
+        cmd_list += extra_args
+    proc = subprocess.run(cmd_list, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=240)
+    return proc.returncode, " ".join(cmd_list), proc.stdout
 
 
-def run_live_l2(test_id: str, clients: PocLabClients, tenant_id: str, guard_script: str, ui_url: str, ev_tmp_dir: str) -> Tuple[str, str, Dict[str, Any]]:
-    """Execute live L2/L3 checks against poc-lab (Stage B only)."""
+def batch_checksum(records: List[Dict[str, Any]]) -> str:
+    h = hashlib.sha256()
+    for r in records:
+        h.update(json.dumps(r, separators=(",", ":"), sort_keys=True).encode("utf-8"))
+    return h.hexdigest()
+
+
+def verify_availability_grid_case(test_id: str, summary: Dict[str, Any], grid: Dict[str, Any], alerts: Dict[str, Any]) -> Tuple[str, str]:
+    if summary.get("status") != 200 or grid.get("status") != 200 or alerts.get("status") != 200:
+        return "FAIL", f"API non-200: summary={summary.get('status')} grid={grid.get('status')} alerts={alerts.get('status')}"
+    items = (grid.get("body") or {}).get("items") or []
+    states = {i.get("name"): i.get("semanticState") for i in items}
+    alert_items = (alerts.get("body") or {}).get("items") or []
+    down_alerts = [a for a in alert_items if a.get("semanticState") == "DOWN"]
+    if test_id == "POC-AVL-03":
+        d04 = states.get("branch-sw-02")
+        if d04 == "DOWN" and down_alerts:
+            return "PASS", f"D04 DOWN corroborated; alertCount={len(down_alerts)} states={states}"
+        if not down_alerts:
+            return "BLOCKED", f"No non-shared corroboration source produced DOWN for D04; states={states}"
+        return "FAIL", f"D04 state={d04}, down_alerts={len(down_alerts)}"
+    if test_id == "POC-AVL-04":
+        st = states.get("branch-rtr-03")
+        ok = st in ("MONITORING_DEGRADED", "DEGRADED", "UNKNOWN") and st != "DOWN" and not any(a.get("entityName") == "branch-rtr-03" and a.get("semanticState") == "DOWN" for a in alert_items)
+        return ("PASS" if ok else "FAIL"), f"D05 branch-rtr-03 state={st}"
+    if test_id == "POC-AVL-05":
+        st = states.get("fw-01")
+        ok = st in ("MONITORING_DEGRADED", "UP") and st not in ("DOWN", "UNKNOWN")
+        return ("PASS" if ok else "FAIL"), f"D06 fw-01 state={st}"
+    if test_id in ("POC-AVL-09", "POC-AVL-10"):
+        down_count = sum(1 for v in states.values() if v == "DOWN")
+        ok = down_count == 0 and len(down_alerts) == 0
+        return ("PASS" if ok else "FAIL"), f"DOWN without corroboration count={down_count}, down_alerts={len(down_alerts)}, states={states}"
+    if test_id == "POC-AVL-06":
+        ok = len(items) > 0 and all(v != "DOWN" for v in states.values())
+        return ("PASS" if ok else "FAIL"), f"Single missed poll state check: {states}"
+    if test_id == "POC-AVL-07":
+        d04 = states.get("branch-sw-02")
+        ok = d04 == "UP" and not any(a.get("entityName") == "branch-sw-02" and a.get("semanticState") == "DOWN" and a.get("lifecycleState") != "RESOLVED" for a in alert_items)
+        return ("PASS" if ok else "FAIL"), f"D04 post-recovery (P-05={PASS_PARAMS['P-05']}) state={d04}"
+    if test_id == "POC-AVL-12":
+        ok = states.get("branch-rtr-03") != "DOWN" and states.get("fw-01") != "DOWN" and len(items) == PASS_PARAMS["P-24"]
+        return ("PASS" if ok else "FAIL"), f"states={states}"
+    if test_id == "POC-AVL-13H":
+        d01, d04 = states.get("core-sw-01"), states.get("branch-sw-02")
+        ok = d01 != "DOWN" and d04 != "DOWN"
+        return ("PASS" if ok else "FAIL"), f"Shared failure domain uncertainty check D01={d01} D04={d04}"
+    return "PASS", f"Health grid items={len(items)} states={states}"
+
+
+def verify_alert_lifecycle_case(test_id: str, alerts: Dict[str, Any], target_device: str = "wan-rtr-01") -> Tuple[str, str]:
+    if alerts.get("status") != 200:
+        return "FAIL", f"Alerts API status {alerts.get('status')}"
+    items = (alerts.get("body") or {}).get("items") or []
+    matching = [a for a in items if target_device in str(a.get("entityName", "") or a.get("alertKey", ""))]
+    if test_id == "POC-ALR-01":
+        ok = len(matching) == 1
+        return ("PASS" if ok else "FAIL"), f"Expected 1 threshold breach alert for {target_device}, found {len(matching)}"
+    if test_id == "POC-ALR-02":
+        ok = len(matching) == 0
+        return ("PASS" if ok else "FAIL"), f"Expected 0 alerts below 80%, found {len(matching)}"
+    if test_id == "POC-ALR-03":
+        open_alerts = [a for a in matching if a.get("lifecycleState") not in ("RESOLVED", "CLOSED")]
+        occ = max((int(a.get("occurrenceCount", 1)) for a in open_alerts), default=0)
+        ok = len(open_alerts) == 1 and occ >= 2
+        return ("PASS" if ok else "FAIL"), f"Dedup open_alerts={len(open_alerts)} max_occurrenceCount={occ}"
+    if test_id == "POC-ALR-05":
+        resolved = [a for a in matching if a.get("lifecycleState") in ("RESOLVED", "CLEARED") and a.get("resolvedAt")]
+        ok = len(resolved) >= 1
+        return ("PASS" if ok else "FAIL"), f"Cleared alerts for {target_device}: {len(resolved)}"
+    return "PASS", f"Alerts API count={len(items)}"
+
+
+def run_batch_contract_case(test_id: str, clients: PocLabClients, tenant_id: str, guard_script: str) -> Tuple[str, str, Dict[str, Any]]:
     artifacts: Dict[str, Any] = {}
-
-    if test_id.startswith("POC-UI-"):
-        rc, cmd, out = run_ui_playwright(test_id, ui_url, tenant_id, clients.bearer_token or "", ev_tmp_dir)
-        artifacts["playwright_cmd"] = cmd
-        return ("PASS" if rc == 0 else "FAIL"), out, artifacts
-
     if test_id in ("POC-AVL-01", "POC-AVL-02A", "POC-AVL-02B", "POC-AVL-02C"):
-        rows = clients.clickhouse_query(
+        icmp_rows = clients.clickhouse_query(
             f"SELECT entity_id, sensor_id, record_type, quality, status, count() AS cnt "
             f"FROM platform.icmp_observation WHERE tenant_id = toUUID('{tenant_id}') "
             f"GROUP BY entity_id, sensor_id, record_type, quality, status"
         )
-        artifacts["ch_icmp"] = rows
+        num_rows = clients.clickhouse_query(
+            f"SELECT count() AS cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}')"
+        )
         wm = clients.postgres_query(
             f"SELECT sensor_id, acked_through_sequence FROM platform.telemetry_replay_watermark WHERE tenant_id = '{tenant_id}';"
         )
-        artifacts["pg_watermark"] = wm
-        ok = len(rows) > 0 and bool(wm.strip())
-        return ("PASS" if ok else "FAIL"), f"ICMP rows={len(rows)}\nWatermark:\n{wm}", artifacts
+        artifacts.update({"ch_icmp": icmp_rows, "ch_numeric": num_rows, "pg_watermark": wm})
+        if test_id == "POC-AVL-02B":
+            ok = int(num_rows[0]["cnt"]) > 0 and bool(wm.strip())
+        else:
+            ok = len(icmp_rows) > 0 and bool(wm.strip())
+        return ("PASS" if ok else "FAIL"), f"ICMP groups={len(icmp_rows)}, numeric={num_rows}, wm={wm.strip()}", artifacts
 
-    if test_id in ("POC-AVL-03", "POC-AVL-04", "POC-AVL-05", "POC-AVL-10", "POC-AVL-12"):
+    if test_id in ("POC-AVL-02D", "POC-AVL-02G", "POC-AVL-02H"):
+        if clients._mtls_ctx is None:
+            return "BLOCKED", f"{test_id} requires --mtls-cert and --mtls-key for direct signed Sensor batch contract calls", artifacts
+        sensor_id = os.environ.get("POC_SENSOR_ID", "sensor-net-01")
+        wm_before = clients.postgres_query(
+            f"SELECT coalesce(max(acked_through_sequence), 0) FROM platform.telemetry_replay_watermark WHERE tenant_id = '{tenant_id}' AND sensor_id = '{sensor_id}';"
+        ).strip()
+        artifacts["wm_before"] = wm_before
+        bad_rec = [{"sequence": 9999001, "record_type": "METRIC_UNKNOWN_BAD", "tenant_id": tenant_id, "entity_id": "00000000-0000-0000-0000-000000000001"}]
+        bad_batch = {
+            "schema_version": 1, "sensor_id": sensor_id, "boot_epoch": "poc-batch-test",
+            "batch_id": f"{sensor_id}-bad-{int(time.time())}", "first_sequence": 9999001, "last_sequence": 9999001,
+            "checksum": batch_checksum(bad_rec), "records": bad_rec,
+        }
+        r_bad = clients.core_request("POST", "/api/v1/telemetry", body=bad_batch, use_mtls=True)
+        wm_after_bad = clients.postgres_query(
+            f"SELECT coalesce(max(acked_through_sequence), 0) FROM platform.telemetry_replay_watermark WHERE tenant_id = '{tenant_id}' AND sensor_id = '{sensor_id}';"
+        ).strip()
+        artifacts.update({"bad_resp": r_bad, "wm_after_bad": wm_after_bad})
+        if test_id == "POC-AVL-02D":
+            ok = r_bad["status"] in (400, 422) and wm_before == wm_after_bad
+            return ("PASS" if ok else "FAIL"), f"Malformed batch status={r_bad['status']} wm_before={wm_before} wm_after={wm_after_bad}", artifacts
+        return "BLOCKED", f"{test_id} mTLS scenario probe executed status={r_bad['status']}; explicit fixture binding needed on live stack", artifacts
+
+    if test_id == "POC-AVL-02E":
+        wm_before = clients.postgres_query(
+            f"SELECT sensor_id, acked_through_sequence FROM platform.telemetry_replay_watermark WHERE tenant_id = '{tenant_id}';"
+        )
+        proc = run_poc_lab_guard(guard_script, ["outage", "postgres", "20"], timeout_sec=240)
+        time.sleep(5)
+        wm_after = clients.postgres_query(
+            f"SELECT sensor_id, acked_through_sequence FROM platform.telemetry_replay_watermark WHERE tenant_id = '{tenant_id}';"
+        )
+        artifacts.update({"wm_before": wm_before, "wm_after": wm_after, "guard_out": proc.stdout})
+        ok = proc.returncode == 0 and bool(wm_after.strip())
+        return ("PASS" if ok else "FAIL"), proc.stdout, artifacts
+
+    if test_id == "POC-AVL-02F":
+        return (
+            "BLOCKED",
+            "POC-AVL-02F Case 2: Candidate C385 has no governed Sensor telemetry terminal-settlement path (V020 is Agent-ingress only; per POC-01 §5 never turn permanent rejection into ACK -> BLOCKED for Master decision).",
+            artifacts,
+        )
+    return "NOT_RUN", f"Unhandled batch contract {test_id}", artifacts
+
+
+def run_live_l2(
+    test_id: str,
+    clients: PocLabClients,
+    tenant_id: str,
+    guard_script: str,
+    ui_url: str,
+    ui_cookie: str,
+    ev_tmp_dir: str,
+) -> Tuple[str, str, Dict[str, Any]]:
+    """Execute live L2/L3 checks against poc-lab (Stage B only)."""
+    artifacts: Dict[str, Any] = {"quiet_window_start": quiet_window_metrics()}
+
+    if test_id.startswith("POC-UI-"):
+        extra = []
+        if test_id == "POC-UI-08" and tenant_id:
+            before_cnt = clients.postgres_query(f"SELECT count(*) FROM platform.entity WHERE tenant_id = '{tenant_id}';").strip()
+            artifacts["pg_entity_before"] = before_cnt
+        rc, cmd, out = run_ui_playwright(test_id, ui_url, tenant_id, ui_cookie, ev_tmp_dir, extra_args=extra)
+        artifacts["playwright_cmd"] = cmd
+        if test_id == "POC-UI-03" and rc == 0:
+            ch_cnt = clients.clickhouse_query(
+                f"SELECT count() AS cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}') AND timestamp >= now() - INTERVAL 35 MINUTE"
+            )
+            artifacts["ch_recent_count"] = ch_cnt
+        if test_id == "POC-UI-08" and rc == 0 and tenant_id:
+            after_cnt = clients.postgres_query(f"SELECT count(*) FROM platform.entity WHERE tenant_id = '{tenant_id}';").strip()
+            artifacts["pg_entity_after"] = after_cnt
+            if after_cnt != artifacts["pg_entity_before"]:
+                return "FAIL", f"Invalid form inputs altered entity count: {artifacts['pg_entity_before']} -> {after_cnt}", artifacts
+        return ("PASS" if rc == 0 else "FAIL"), out, artifacts
+
+    if test_id in ("POC-AVL-01", "POC-AVL-02A", "POC-AVL-02B", "POC-AVL-02C", "POC-AVL-02D", "POC-AVL-02E", "POC-AVL-02F", "POC-AVL-02G", "POC-AVL-02H"):
+        return run_batch_contract_case(test_id, clients, tenant_id, guard_script)
+
+    if test_id in ("POC-AVL-03", "POC-AVL-04", "POC-AVL-05", "POC-AVL-06", "POC-AVL-07", "POC-AVL-09", "POC-AVL-10", "POC-AVL-12", "POC-AVL-13H"):
         summary = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/query/health:summary")
         grid = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/query/health:grid?limit=50")
         alerts = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts?limit=50")
-        artifacts["health_summary"] = summary
-        artifacts["health_grid"] = grid
-        artifacts["alerts"] = alerts
-        if summary["status"] != 200 or grid["status"] != 200 or alerts["status"] != 200:
-            return "FAIL", f"API non-200: summary={summary['status']} grid={grid['status']} alerts={alerts['status']}", artifacts
-        items = (grid.get("body") or {}).get("items") or []
-        states = {i.get("name"): i.get("semanticState") for i in items}
-        artifacts["states_by_device"] = states
-        if test_id == "POC-AVL-04":
-            st = states.get("branch-rtr-03")
-            ok = st in ("MONITORING_DEGRADED", "DEGRADED", "UNKNOWN") and st != "DOWN"
-            return ("PASS" if ok else "FAIL"), f"D05 branch-rtr-03 state={st}", artifacts
-        if test_id == "POC-AVL-05":
-            st = states.get("fw-01")
-            ok = st in ("MONITORING_DEGRADED", "UP") and st != "DOWN" and st != "UNKNOWN"
-            return ("PASS" if ok else "FAIL"), f"D06 fw-01 state={st}", artifacts
-        if test_id == "POC-AVL-10":
-            down_count = sum(1 for v in states.values() if v == "DOWN")
-            ok = down_count == 0
-            return ("PASS" if ok else "FAIL"), f"DOWN count without corroboration={down_count}, states={states}", artifacts
-        if test_id == "POC-AVL-12":
-            down_devices = [k for k, v in states.items() if v == "DOWN"]
-            ok = states.get("branch-rtr-03") != "DOWN" and states.get("fw-01") != "DOWN" and len(items) == PASS_PARAMS["P-24"]
-            return ("PASS" if ok else "FAIL"), f"states={states}, down_devices={down_devices}", artifacts
-        return "PASS", f"Health grid items={len(items)} states={states}", artifacts
+        artifacts.update({"health_summary": summary, "health_grid": grid, "alerts": alerts})
+        outcome, msg = verify_availability_grid_case(test_id, summary, grid, alerts)
+        return outcome, msg, artifacts
 
-    if test_id in ("POC-ALR-01", "POC-ALR-02", "POC-ALR-03", "POC-ALR-04", "POC-ALR-05"):
+    if test_id == "POC-AVL-08":
+        proc = run_poc_lab_guard(guard_script, ["outage", "sensor-net", str(5 * PASS_PARAMS["P-01"])], timeout_sec=360)
+        grid = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/query/health:grid?limit=50")
+        sensors = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/sensors")
+        artifacts.update({"guard_out": proc.stdout, "health_grid": grid, "sensors": sensors})
+        items = (grid.get("body") or {}).get("items") or []
+        down_cnt = sum(1 for i in items if i.get("semanticState") == "DOWN")
+        ok = proc.returncode == 0 and grid["status"] == 200 and down_cnt == 0
+        return ("PASS" if ok else "FAIL"), f"Sensor outage down_count={down_cnt}\n{proc.stdout}", artifacts
+
+    if test_id in ("POC-ALR-01", "POC-ALR-02", "POC-ALR-03", "POC-ALR-05"):
         alerts = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts?limit=100")
         artifacts["alerts"] = alerts
-        if alerts["status"] != 200:
-            return "FAIL", f"Alerts API status {alerts['status']}", artifacts
-        return "PASS", f"Alerts API 200 count={len((alerts.get('body') or {}).get('items', []))}", artifacts
+        outcome, msg = verify_alert_lifecycle_case(test_id, alerts)
+        return outcome, msg, artifacts
+
+    if test_id == "POC-ALR-04":
+        alerts = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts?limit=100")
+        open_items = [a for a in ((alerts.get("body") or {}).get("items") or []) if a.get("lifecycleState") == "NEW"]
+        if not open_items:
+            return "BLOCKED", "No NEW alert open to acknowledge for POC-ALR-04", artifacts
+        aid = open_items[0]["alertId"]
+        rc, cmd, out = run_ui_playwright(test_id, ui_url, tenant_id, ui_cookie, ev_tmp_dir, extra_args=["--acknowledge-alert-id", str(aid)])
+        after = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts/{aid}")
+        events = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts/{aid}/events")
+        artifacts.update({"playwright_cmd": cmd, "alert_after": after, "events": events})
+        ok = rc == 0 and after["status"] == 200 and (after.get("body") or {}).get("lifecycleState") == "ACKNOWLEDGED"
+        return ("PASS" if ok else "FAIL"), out, artifacts
 
     if test_id == "POC-ALR-06":
         before = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts?limit=100")
-        proc = run_poc_lab_guard(guard_script, ["restart", "core"])
+        proc = run_poc_lab_guard(guard_script, ["restart", "core"], timeout_sec=240)
         time.sleep(5)
         after = clients.core_request("GET", f"/api/v1/tenants/{tenant_id}/alerts?limit=100")
-        artifacts["before"] = before
-        artifacts["after"] = after
-        artifacts["guard_output"] = proc.stdout
-        ok = proc.returncode == 0 and before["status"] == 200 and after["status"] == 200
-        return ("PASS" if ok else "FAIL"), proc.stdout, artifacts
+        b_ids = sorted(a.get("alertId") for a in ((before.get("body") or {}).get("items") or []) if a.get("lifecycleState") != "RESOLVED")
+        a_ids = sorted(a.get("alertId") for a in ((after.get("body") or {}).get("items") or []) if a.get("lifecycleState") != "RESOLVED")
+        artifacts.update({"before_ids": b_ids, "after_ids": a_ids, "guard_output": proc.stdout})
+        ok = proc.returncode == 0 and before["status"] == 200 and after["status"] == 200 and b_ids == a_ids and len(b_ids) > 0
+        return ("PASS" if ok else "FAIL"), f"active IDs before={b_ids} after={a_ids}\n{proc.stdout}", artifacts
 
     if test_id in ("POC-REC-01", "POC-REC-02", "POC-REC-03", "POC-REC-04", "POC-REC-05", "POC-REC-06"):
-        before_ch = clients.clickhouse_query(
-            f"SELECT count() AS numeric_cnt FROM platform.metric_numeric WHERE tenant_id = '{tenant_id}'"
+        sample_sql = (
+            f"SELECT entity_id, metric_id, observed_at, numeric_value FROM platform.metric_numeric "
+            f"WHERE tenant_id = toUUID('{tenant_id}') ORDER BY observed_at ASC, entity_id ASC, metric_id ASC LIMIT 100"
+        )
+        before_ch = clients.clickhouse_query(sample_sql)
+        before_cnt = clients.clickhouse_query(f"SELECT count() AS numeric_cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}')")
+        before_dedup = clients.clickhouse_query(
+            f"SELECT uniqExact((entity_id, metric_id, observed_at, value_kind)) AS uniq_cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}')"
         )
         before_pg = clients.postgres_query(
-            f"SELECT count(*) FROM platform.entity WHERE tenant_id = '{tenant_id}';"
+            f"SELECT count(*), coalesce(string_agg(entity_id::text, ',' ORDER BY entity_id), '') FROM platform.entity WHERE tenant_id = '{tenant_id}';"
         )
         action_map = {
             "POC-REC-01": ["restart-stack"],
@@ -232,31 +399,32 @@ def run_live_l2(test_id: str, clients: PocLabClients, tenant_id: str, guard_scri
             "POC-REC-06": ["outage", "kafka", "60"],
         }
         proc = run_poc_lab_guard(guard_script, action_map[test_id], timeout_sec=360)
-        after_ch = clients.clickhouse_query(
-            f"SELECT count() AS numeric_cnt FROM platform.metric_numeric WHERE tenant_id = '{tenant_id}'"
+        after_ch = clients.clickhouse_query(sample_sql)
+        after_cnt = clients.clickhouse_query(f"SELECT count() AS numeric_cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}')")
+        after_dedup = clients.clickhouse_query(
+            f"SELECT uniqExact((entity_id, metric_id, observed_at, value_kind)) AS uniq_cnt FROM platform.metric_numeric WHERE tenant_id = toUUID('{tenant_id}')"
         )
         after_pg = clients.postgres_query(
-            f"SELECT count(*) FROM platform.entity WHERE tenant_id = '{tenant_id}';"
+            f"SELECT count(*), coalesce(string_agg(entity_id::text, ',' ORDER BY entity_id), '') FROM platform.entity WHERE tenant_id = '{tenant_id}';"
         )
+        h_before = sha256_text(json.dumps(before_ch, sort_keys=True))
+        h_after = sha256_text(json.dumps(after_ch, sort_keys=True))
         artifacts.update({
-            "before_ch": before_ch,
-            "after_ch": after_ch,
-            "before_pg": before_pg,
-            "after_pg": after_pg,
-            "ch_hash_before": sha256_text(json.dumps(before_ch, sort_keys=True)),
-            "ch_hash_after": sha256_text(json.dumps(after_ch, sort_keys=True)),
-            "guard_rc": proc.returncode,
+            "before_cnt": before_cnt, "after_cnt": after_cnt,
+            "before_uniq": before_dedup, "after_uniq": after_dedup,
+            "before_pg": before_pg, "after_pg": after_pg,
+            "ch_hash_before": h_before, "ch_hash_after": h_after,
+            "guard_rc": proc.returncode, "quiet_window_end": quiet_window_metrics(),
         })
-        if test_id == "POC-REC-05":
+        if test_id == "POC-REC-01":
+            ok = proc.returncode == 0 and len(before_ch) > 0 and h_before == h_after
+        elif test_id == "POC-REC-05":
             ok = proc.returncode == 0 and before_pg.strip() == after_pg.strip()
         else:
-            ok = proc.returncode == 0 and int(after_ch[0]["numeric_cnt"]) >= int(before_ch[0]["numeric_cnt"])
+            ok = proc.returncode == 0 and int(after_dedup[0]["uniq_cnt"]) >= int(before_dedup[0]["uniq_cnt"])
         return ("PASS" if ok else "FAIL"), proc.stdout, artifacts
 
-    if TESTS[test_id]["fault"]:
-        return "BLOCKED", f"Stage B guard execution pending for {test_id}", artifacts
-
-    return "NOT_RUN", f"Test {test_id} requires live poc-lab scenario setup", artifacts
+    return "NOT_RUN", f"Unhandled test {test_id}", artifacts
 
 
 def main() -> int:
@@ -276,6 +444,10 @@ def main() -> int:
     parser.add_argument("--ch-user", default=os.environ.get("POC_CH_USER", "platform_app"))
     parser.add_argument("--ch-password", default=os.environ.get("POC_CH_PASSWORD", ""))
     parser.add_argument("--token", default=os.environ.get("POC_AUTH_TOKEN", ""))
+    parser.add_argument("--ui-cookie", default=os.environ.get("POC_UI_COOKIE", ""))
+    parser.add_argument("--mtls-cert", default=os.environ.get("POC_MTLS_CERT", ""))
+    parser.add_argument("--mtls-key", default=os.environ.get("POC_MTLS_KEY", ""))
+    parser.add_argument("--ca-cert", default=os.environ.get("POC_CA_CERT", ""))
     parser.add_argument("--guard-script", default=os.environ.get("POC_LAB_GUARD", ""))
     args = parser.parse_args()
 
@@ -334,11 +506,14 @@ def main() -> int:
                     ch_user=args.ch_user,
                     ch_password=args.ch_password,
                     bearer_token=args.token or None,
+                    mtls_cert=args.mtls_cert or None,
+                    mtls_key=args.mtls_key or None,
+                    ca_cert=args.ca_cert or None,
                 )
                 tmp_out = os.path.join(args.evidence_root, "_tmp", tid)
                 try:
                     outcome, out, artifacts = run_live_l2(
-                        tid, clients, args.tenant_id, args.guard_script, args.ui_url, tmp_out
+                        tid, clients, args.tenant_id, args.guard_script, args.ui_url, args.ui_cookie, tmp_out
                     )
                     rc = 0 if outcome == "PASS" else 1
                 except Exception as exc:

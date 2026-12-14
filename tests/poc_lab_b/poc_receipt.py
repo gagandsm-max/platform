@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-POC Builder B shared receipt, lock, guard, and Core/PG/CH assertion helpers.
+POC Builder B shared receipt, lock, guard, quiet-window, and Core/PG/CH assertion helpers.
 Label: POC / NOT_CERTIFIED.
 """
 from __future__ import annotations
@@ -10,12 +10,16 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import ssl
+import stat
 import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 CANONICAL_LOCK_PATH = "/home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock"
@@ -39,28 +43,58 @@ def sha256_text(text: str) -> str:
     return sha256_bytes(text.encode("utf-8"))
 
 
+def quiet_window_metrics(path: str = "/home/gagan") -> Dict[str, Any]:
+    """Capture host load average, free RAM (MiB), and free disk (GiB) per single-host Lead rules."""
+    load_1, load_5, load_15 = os.getloadavg()
+    mem_avail_kb: Optional[int] = None
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    mem_avail_kb = int(line.split()[1])
+                    break
+    except OSError:
+        mem_avail_kb = None
+    du = shutil.disk_usage(path if os.path.exists(path) else "/")
+    return {
+        "captured_utc": utc_now_iso(),
+        "loadavg": [round(load_1, 2), round(load_5, 2), round(load_15, 2)],
+        "mem_available_mib": round(mem_avail_kb / 1024, 1) if mem_avail_kb is not None else None,
+        "disk_free_gib": round(du.free / (1024 ** 3), 2),
+    }
+
+
 @contextmanager
 def canonical_runtime_lock(lock_path: str = CANONICAL_LOCK_PATH):
     """
     Acquire the canonical host-global runtime lock (Platform_13 §22) using flock.
-    Never unlinks, truncates, or recreates the lock file; fails visibly on contention.
+    Opens read-only without following symlinks; never unlinks, truncates, or recreates.
     """
-    if not os.path.exists(lock_path):
-        raise RuntimeError(
-            f"BLOCKED: canonical lock file missing at {lock_path}; refusing to create a second lock"
-        )
-    fd = os.open(lock_path, os.O_RDONLY)
+    p = Path(lock_path)
     try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise RuntimeError(
+            f"BLOCKED: canonical lock missing or symlink at {lock_path}; refusing to create a second lock"
+        ) from exc
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise RuntimeError(f"BLOCKED: lock must be a single-linked regular file ({lock_path})")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise RuntimeError(f"RUNTIME_BUSY: lock held by another owner ({lock_path})") from exc
+        current = p.stat(follow_symlinks=False)
+        if (before.st_dev, before.st_ino) != (current.st_dev, current.st_ino):
+            raise RuntimeError(f"BLOCKED: canonical lock inode changed during acquisition ({lock_path})")
         yield fd
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        except OSError:
+            pass
+        os.close(fd)
 
 
 def run_poc_lab_guard(guard_script: str, args: List[str], timeout_sec: int = 180) -> subprocess.CompletedProcess:
@@ -72,13 +106,19 @@ def run_poc_lab_guard(guard_script: str, args: List[str], timeout_sec: int = 180
         raise RuntimeError(
             f"BLOCKED: poc-lab guard script missing ({guard_script}); refusing direct container mutation"
         )
+    if guard_script.endswith(".py"):
+        runner = [sys.executable, guard_script]
+    elif guard_script.endswith(".sh"):
+        runner = ["bash", guard_script]
+    else:
+        runner = [guard_script] if os.access(guard_script, os.X_OK) else ["bash", guard_script]
     with canonical_runtime_lock():
-        cmd = ["bash", guard_script] + args
+        cmd = runner + args
         return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout_sec)
 
 
 class PocLabClients:
-    """Loopback Core API, ClickHouse HTTP, and poc-lab PostgreSQL query helper."""
+    """Loopback Core API, mTLS Sensor ingress, ClickHouse HTTP, and poc-lab PostgreSQL query helper."""
 
     def __init__(
         self,
@@ -91,6 +131,9 @@ class PocLabClients:
         ch_password: str,
         bearer_token: Optional[str] = None,
         compose_project: str = "poc-lab",
+        mtls_cert: Optional[str] = None,
+        mtls_key: Optional[str] = None,
+        ca_cert: Optional[str] = None,
     ) -> None:
         self.core_url = core_url.rstrip("/")
         self.ch_url = ch_url.rstrip("/")
@@ -104,25 +147,54 @@ class PocLabClients:
         self._ssl_ctx = ssl.create_default_context()
         self._ssl_ctx.check_hostname = False
         self._ssl_ctx.verify_mode = ssl.CERT_NONE
+        self._mtls_ctx: Optional[ssl.SSLContext] = None
+        if mtls_cert and mtls_key:
+            ctx = ssl.create_default_context(cafile=ca_cert) if ca_cert else ssl.create_default_context()
+            if not ca_cert:
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            ctx.load_cert_chain(certfile=mtls_cert, keyfile=mtls_key)
+            self._mtls_ctx = ctx
 
-    def core_request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None, token: Optional[str] = None) -> Dict[str, Any]:
+    def core_request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        token: Optional[str] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        use_mtls: bool = False,
+    ) -> Dict[str, Any]:
         url = f"{self.core_url}{path}"
         headers = {"Accept": "application/json"}
         effective_token = token if token is not None else self.bearer_token
-        if effective_token:
+        if effective_token and not use_mtls:
             headers["Authorization"] = f"Bearer {effective_token}"
+        if extra_headers:
+            headers.update(extra_headers)
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        ctx = self._mtls_ctx if (use_mtls and self._mtls_ctx is not None) else self._ssl_ctx
         try:
-            with urllib.request.urlopen(req, context=self._ssl_ctx, timeout=15) as resp:
+            with urllib.request.urlopen(req, context=ctx, timeout=15) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
-                return {"status": resp.status, "body": json.loads(raw) if raw.strip() else None, "raw": raw}
+                parsed = None
+                try:
+                    parsed = json.loads(raw) if raw.strip() else None
+                except json.JSONDecodeError:
+                    parsed = None
+                return {"status": resp.status, "body": parsed, "raw": raw}
         except urllib.error.HTTPError as err:
             raw = err.read().decode("utf-8", errors="replace")
-            return {"status": err.code, "body": None, "raw": raw}
+            parsed = None
+            try:
+                parsed = json.loads(raw) if raw.strip() else None
+            except json.JSONDecodeError:
+                parsed = None
+            return {"status": err.code, "body": parsed, "raw": raw}
 
     def clickhouse_query(self, sql: str) -> List[Dict[str, Any]]:
         full_sql = sql.strip().rstrip(";") + " FORMAT JSONEachRow"

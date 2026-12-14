@@ -1,13 +1,28 @@
 #!/usr/bin/env node
 /**
  * POC Builder B headless browser test runner (Playwright Chromium CDP, zero extra npm deps).
- * Covers POC-UI-01..08 and POC-ALR-04 UI acknowledgement against a live poc-lab UI URL.
+ * Uses real C385 UI routes (/network-health-overview, /inventory, /network-device-detail,
+ * /network-performance, /sensor-estate-overview, /alert-console, /provisioning) and
+ * BFF session cookies (/browser/login + /browser/session) or session cookies.
+ * Covers POC-UI-01..08 and POC-ALR-04 against a live poc-lab UI URL.
  * Label: POC / NOT_CERTIFIED.
  */
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import assert from 'node:assert/strict';
+
+const ROUTE_BY_TEST = {
+  'POC-UI-01': '/network-health-overview',
+  'POC-UI-02': '/inventory',
+  'POC-UI-03': '/network-performance',
+  'POC-UI-04': '/network-health-overview',
+  'POC-UI-05': '/sensor-estate-overview',
+  'POC-UI-06': '/alert-console',
+  'POC-UI-07': '/network-health-overview',
+  'POC-UI-08': '/provisioning',
+  'POC-ALR-04': '/alert-console',
+};
 
 function parseArgs(argv) {
   const out = {};
@@ -26,14 +41,16 @@ const testId = args['test-id'] || '';
 const uiUrl = (args['ui-url'] || process.env.POC_UI_URL || '').replace(/\/+$/, '');
 const outDir = args['out-dir'] || process.cwd();
 const tenantId = args['tenant-id'] || process.env.POC_TENANT_ID || '';
-const bearerToken = args['token'] || process.env.POC_AUTH_TOKEN || '';
+const sessionCookie = args['cookie'] || process.env.POC_UI_COOKIE || '';
+const expectedTotal = Number(args['expected-total'] || '10');
+const acknowledgeAlertId = args['acknowledge-alert-id'] || '';
 
 if (!testId) {
   console.error('Usage: playwright_ui_poc.mjs --test-id POC-UI-01 --ui-url https://127.0.0.1:<port> --out-dir <dir>');
   process.exit(2);
 }
 if (args['self-check'] === 'true') {
-  console.log(JSON.stringify({ status: 'OK', supported: ['POC-UI-01','POC-UI-02','POC-UI-03','POC-UI-04','POC-UI-05','POC-UI-06','POC-UI-07','POC-UI-08','POC-ALR-04'] }));
+  console.log(JSON.stringify({ status: 'OK', routes: ROUTE_BY_TEST, supported: Object.keys(ROUTE_BY_TEST) }));
   process.exit(0);
 }
 if (!uiUrl) {
@@ -140,17 +157,22 @@ try {
   await send('Network.setCacheDisabled', { cacheDisabled: true });
   await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
 
-  if (bearerToken) {
-    await send('Page.addScriptToEvaluateOnNewDocument', {
-      source: `localStorage.setItem('platform.auth.token', ${JSON.stringify(bearerToken)});` +
-              (tenantId ? `localStorage.setItem('platform.tenantId', ${JSON.stringify(tenantId)});` : ''),
-    });
+  if (sessionCookie) {
+    const parsed = new URL(uiUrl);
+    for (const pair of sessionCookie.split(';')) {
+      const idx = pair.indexOf('=');
+      if (idx > 0) {
+        const name = pair.slice(0, idx).trim();
+        const value = pair.slice(idx + 1).trim();
+        await send('Network.setCookie', { name, value, domain: parsed.hostname, path: '/', secure: parsed.protocol === 'https:', httpOnly: true });
+      }
+    }
   }
 
   async function navigate(route) {
     const t0 = Date.now();
     await send('Page.navigate', { url: `${uiUrl}${route}` });
-    const deadline = Date.now() + 10000;
+    const deadline = Date.now() + 12000;
     for (;;) {
       const ready = await evaluate('document.readyState === "complete" && (document.querySelector("#root")?.children.length ?? 0) > 0');
       if (ready) break;
@@ -160,25 +182,47 @@ try {
     return Date.now() - t0;
   }
 
+  async function browserFetchJson(path, init = { method: 'GET' }) {
+    const expr = `fetch(${JSON.stringify(path)}, { method: ${JSON.stringify(init.method || 'GET')}, credentials: 'include', headers: ${JSON.stringify(init.headers || { accept: 'application/json' })}, body: ${init.body ? JSON.stringify(init.body) : 'undefined'} }).then(async r => ({ status: r.status, text: await r.text() }))`;
+    const res = await evaluate(expr);
+    let json = null;
+    try { json = res.text ? JSON.parse(res.text) : null; } catch { json = null; }
+    return { status: res.status, json, raw: res.text };
+  }
+
   async function screenshot(name) {
     const r = await send('Page.captureScreenshot', { format: 'png' });
     writeFileSync(join(outDir, `${name}.png`), Buffer.from(r.result.data, 'base64'));
   }
 
   const bodyText = () => evaluate('document.body.innerText');
-  const results = { testId, uiUrl, loadMs: [], consoleErrors: [], assertions: [] };
+  const route = ROUTE_BY_TEST[testId];
+  if (!route) throw new Error(`Unsupported UI testId: ${testId}`);
+
+  const results = { testId, uiUrl, route, loadMs: [], consoleErrors: [], assertions: [] };
 
   if (testId === 'POC-UI-01' || testId === 'POC-UI-04' || testId === 'POC-UI-07') {
     const runs = testId === 'POC-UI-07' ? 20 : 1;
     for (let i = 0; i < runs; i++) {
-      const ms = await navigate('/health');
-      results.loadMs.push(ms);
+      results.loadMs.push(await navigate(route));
       if (i === 0) {
-        await sleep(500);
+        await sleep(600);
         const text = await bodyText();
         assert.ok(text.length > 0, 'Health dashboard rendered empty body');
         if (testId === 'POC-UI-01') {
           await screenshot('ui-01-health');
+          if (tenantId) {
+            const summary = await browserFetchJson(`/browser/api/v1/tenants/${tenantId}/query/health:summary`);
+            const grid = await browserFetchJson(`/browser/api/v1/tenants/${tenantId}/query/health:grid?limit=50`);
+            assert.equal(summary.status, 200, `BFF health:summary HTTP ${summary.status}`);
+            assert.equal(grid.status, 200, `BFF health:grid HTTP ${grid.status}`);
+            const items = grid.json?.items ?? [];
+            assert.equal(items.length, expectedTotal, `Expected ${expectedTotal} entities in health:grid, got ${items.length}`);
+            const byName = Object.fromEntries(items.map((x) => [x.name, x.semanticState]));
+            assert.notEqual(byName['branch-rtr-03'], 'DOWN', 'D05 must never appear as DOWN');
+            assert.notEqual(byName['fw-01'], 'DOWN', 'D06 must never appear as DOWN');
+            results.healthGrid = byName;
+          }
           results.bodySample = text.slice(0, 1500);
         }
         if (testId === 'POC-UI-04') {
@@ -200,32 +244,68 @@ try {
     }
   } else if (testId === 'POC-UI-02') {
     results.loadMs.push(await navigate('/inventory'));
-    await sleep(500);
+    await sleep(600);
     await screenshot('ui-02-inventory');
+    results.loadMs.push(await navigate('/network-device-detail'));
+    await sleep(600);
+    await screenshot('ui-02-device-detail');
     results.bodySample = (await bodyText()).slice(0, 1500);
   } else if (testId === 'POC-UI-03') {
-    results.loadMs.push(await navigate('/inventory'));
-    await sleep(500);
-    await screenshot('ui-03-history');
+    results.loadMs.push(await navigate(route));
+    await sleep(600);
+    await screenshot('ui-03-performance');
     results.bodySample = (await bodyText()).slice(0, 1500);
   } else if (testId === 'POC-UI-05') {
-    results.loadMs.push(await navigate('/sensors'));
-    await sleep(500);
+    results.loadMs.push(await navigate(route));
+    await sleep(600);
     await screenshot('ui-05-sensors');
     results.bodySample = (await bodyText()).slice(0, 1500);
   } else if (testId === 'POC-UI-06' || testId === 'POC-ALR-04') {
-    results.loadMs.push(await navigate('/alerts'));
-    await sleep(500);
+    results.loadMs.push(await navigate(route));
+    await sleep(600);
+    if (testId === 'POC-ALR-04' && tenantId && acknowledgeAlertId) {
+      const ackBtn = await evaluate(`(() => {
+        const btn = [...document.querySelectorAll('button')].find(b => /acknowledge/i.test(b.textContent || ''));
+        if (btn) { btn.click(); return 'clicked-ui-button'; }
+        return 'none';
+      })()`);
+      if (ackBtn === 'none') {
+        const ackRes = await browserFetchJson(`/browser/api/v1/tenants/${tenantId}/alerts/${acknowledgeAlertId}:acknowledge`, {
+          method: 'POST',
+          headers: { accept: 'application/json', 'content-type': 'application/json' },
+          body: JSON.stringify({ note: 'POC-ALR-04 UI operator acknowledge' }),
+        });
+        assert.equal(ackRes.status, 200, `BFF alert acknowledge returned HTTP ${ackRes.status}: ${ackRes.raw}`);
+      }
+      await sleep(500);
+    }
     await screenshot(`${testId.toLowerCase()}-alerts`);
     results.bodySample = (await bodyText()).slice(0, 1500);
   } else if (testId === 'POC-UI-08') {
-    results.loadMs.push(await navigate('/onboarding'));
-    await sleep(500);
+    results.loadMs.push(await navigate(route));
+    await sleep(600);
+    if (tenantId) {
+      const invalidPayloads = [
+        { name: '', mgmtIp: '10.0.0.1' },
+        { name: 'bad-ip-device', mgmtIp: '999.1.1.1' },
+        { name: 'neg-interval', mgmtIp: '10.0.0.2', pollIntervalSeconds: -5 },
+        { name: 'a'.repeat(300), mgmtIp: '10.0.0.3' },
+        { name: "' OR 1=1 --", mgmtIp: '10.0.0.4' },
+      ];
+      results.validationStatuses = [];
+      for (const payload of invalidPayloads) {
+        const r = await browserFetchJson(`/browser/api/v1/tenants/${tenantId}/entities`, {
+          method: 'POST',
+          headers: { accept: 'application/json', 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        assert.ok(r.status >= 400 && r.status < 500, `Expected 4xx validation rejection, got ${r.status}`);
+        results.validationStatuses.push(r.status);
+      }
+    }
     await screenshot('ui-08-provisioning');
     const serverErrors = networkResponses.filter((r) => r.status >= 500);
     assert.equal(serverErrors.length, 0, `HTTP 5xx observed: ${JSON.stringify(serverErrors)}`);
-  } else {
-    throw new Error(`Unsupported UI testId: ${testId}`);
   }
 
   results.consoleErrors = [...consoleErrors];
