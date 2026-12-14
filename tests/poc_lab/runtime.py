@@ -6,6 +6,7 @@ validated standalone configuration and the existing host-global flock. The lock
 remains held from inventory through startup, interactive faults and cleanup.
 """
 import argparse
+import copy
 from contextlib import contextmanager
 from types import SimpleNamespace
 import hashlib
@@ -213,6 +214,7 @@ class Session:
     def __init__(self, backend, config, run):
         self.backend, self.config, self.run = backend, config, run
         self.startup_attempted = False
+        self.saved_valkey_healthcheck = None
 
     def cleanup_if_started(self):
         if self.startup_attempted:
@@ -243,6 +245,24 @@ class Session:
             if not any(r["kind"] == "container" and r["name"] == target for r in current):
                 raise Refused("fault target does not exist in owned inventory")
             args = [action, service]
+        elif action in {"force-unhealthy", "restore-health"} and service == "valkey":
+            target = self.config["services"][service]["container_name"]
+            if not any(r["kind"] == "container" and r["name"] == target for r in current):
+                raise Refused("health fault target does not exist in owned inventory")
+            current_health = self.config["services"][service].get("healthcheck")
+            if action == "force-unhealthy":
+                if self.saved_valkey_healthcheck is not None or not current_health:
+                    raise Refused("health fault already active or original healthcheck missing")
+                self.saved_valkey_healthcheck = copy.deepcopy(current_health)
+                self.config["services"][service]["healthcheck"] = {
+                    "test": ["CMD", "/bin/false"], "interval": "1s", "timeout": "1s",
+                    "retries": 1, "start_period": "0s"}
+            else:
+                if self.saved_valkey_healthcheck is None:
+                    raise Refused("no active health fault to restore")
+                self.config["services"][service]["healthcheck"] = self.saved_valkey_healthcheck
+                self.saved_valkey_healthcheck = None
+            args = ["up", "-d", "--no-build", "--no-deps", "--force-recreate", service]
         elif action in MODEL_ACTIONS and service in self.config["services"] and isinstance(argument, str):
             value = model_value(action, service, argument)
             target = self.config["services"][service]["container_name"]

@@ -324,6 +324,28 @@ class RuntimeGuardTest(unittest.TestCase):
         session.act("stop", "core")
         self.assertEqual([["stop", "core"]], backend.calls)
 
+    def test_health_fault_is_fixed_to_owned_valkey_and_restores_original_probe(self):
+        service = copy.deepcopy(self.config["services"]["core"])
+        service["container_name"] = "poc-lab-fixture-valkey"
+        service["healthcheck"] = {"test": ["CMD", "original-probe"], "interval": "10s"}
+        self.config["services"]["valkey"] = service
+        row = copy.deepcopy(self.resource)
+        row.update(kind="container", name="poc-lab-fixture-valkey")
+        backend = self.backend([row])
+        session = Session(backend, self.config, self.run)
+        with self.assertRaises(Refused):
+            session.act("force-unhealthy", "core")
+        with self.assertRaises(Refused):
+            session.act("restore-health", "valkey")
+        self.assertEqual([], backend.calls)
+        original = copy.deepcopy(service["healthcheck"])
+        session.act("force-unhealthy", "valkey")
+        self.assertEqual(["CMD", "/bin/false"], service["healthcheck"]["test"])
+        session.act("restore-health", "valkey")
+        self.assertEqual(original, service["healthcheck"])
+        self.assertEqual([["up", "-d", "--no-build", "--no-deps", "--force-recreate", "valkey"]] * 2,
+                         backend.calls)
+
     def test_model_controls_are_bounded_and_recreate_only_owned_simulator(self):
         self.assertEqual("1250000", model_value("model-rate", "d02", "1250000"))
         for action, service, value in (("model-rate", "d02", "12500001"),
