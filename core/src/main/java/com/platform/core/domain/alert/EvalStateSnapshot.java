@@ -37,4 +37,20 @@ public record EvalStateSnapshot(
                 flapTransitions, flapWindowStartedAt, flapping
         );
     }
+
+    public EvalStateSnapshot withConsecutiveTrueCount(int count) {
+        return new EvalStateSnapshot(
+                count, consecutiveClearCount, conditionStartedAt, lastUnknownAt,
+                lastEvalResult, lastObservedAt, lastCounterValue, lastNumericValue,
+                flapTransitions, flapWindowStartedAt, flapping
+        );
+    }
+
+    public EvalStateSnapshot withConsecutiveClearCount(int count) {
+        return new EvalStateSnapshot(
+                consecutiveTrueCount, count, conditionStartedAt, lastUnknownAt,
+                lastEvalResult, lastObservedAt, lastCounterValue, lastNumericValue,
+                flapTransitions, flapWindowStartedAt, flapping
+        );
+    }
 }

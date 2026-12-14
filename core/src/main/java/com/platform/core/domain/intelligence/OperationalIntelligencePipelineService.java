@@ -5,7 +5,6 @@ import com.platform.core.api.dto.HealthQueryDtos.HealthSummaryDto;
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.alert.AlertGenerationService;
 import com.platform.core.domain.alert.AlertGenerationService.TenantEvaluationSummary;
-import com.platform.core.domain.alert.DefaultAvailabilityPolicyService;
 import com.platform.core.domain.health.HealthQueryService;
 import com.platform.core.domain.health.TelemetryArrivalListener;
 import com.platform.core.domain.incident.Incident;
@@ -98,12 +97,6 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
     private final AtomicLong lastCycleDurationMs = new AtomicLong(0);
     private final ConcurrentHashMap<UUID, TenantSelfObservability> tenantObservability = new ConcurrentHashMap<>();
     private final ExecutorService asyncExecutor;
-    private volatile DefaultAvailabilityPolicyService defaultAvailabilityPolicies;
-
-    @Autowired(required = false)
-    public void setDefaultAvailabilityPolicies(DefaultAvailabilityPolicyService defaultAvailabilityPolicies) {
-        this.defaultAvailabilityPolicies = defaultAvailabilityPolicies;
-    }
 
     private static final class TenantSelfObservability {
         final AtomicLong cyclesStarted = new AtomicLong(0);
@@ -362,9 +355,6 @@ public class OperationalIntelligencePipelineService implements TelemetryArrivalL
         long cycleStartNanos = System.nanoTime();
 
         try {
-            if (defaultAvailabilityPolicies != null) {
-                defaultAvailabilityPolicies.ensureDefaultPolicy(tenantId, "op-intel-bootstrap");
-            }
             // Pre-read ClickHouse telemetry outside the PostgreSQL FOR UPDATE NOWAIT transaction (M5 & OI9-04).
             AlertGenerationService.PrefetchedTenantTelemetry prefetched = alertGeneration.prefetchTenantTelemetry(
                     tenantId, now, maxPoliciesPerTenant, !bypassPolicyCadence);

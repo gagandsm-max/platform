@@ -94,18 +94,41 @@ public class AlertPolicyRepository {
                     :currentVersionNo, :version, :createdAt, :updatedAt, :createdBy
                 )
                 """,
-                new MapSqlParameterSource()
-                        .addValue("policyId", policy.policyId())
-                        .addValue("tenantId", policy.tenantId())
-                        .addValue("name", policy.name())
-                        .addValue("evidenceClass", policy.evidenceClass())
-                        .addValue("scope", scopeJson)
-                        .addValue("lifecycleState", policy.lifecycleState())
-                        .addValue("currentVersionNo", policy.currentVersionNo())
-                        .addValue("version", policy.version())
-                        .addValue("createdAt", JdbcTime.ts(policy.createdAt()))
-                        .addValue("updatedAt", JdbcTime.ts(policy.updatedAt()))
-                        .addValue("createdBy", policy.createdBy()));
+                policyParams(policy, scopeJson));
+    }
+
+    /**
+     * Inserts a policy atomically without aborting the PostgreSQL transaction on `(tenant_id, name)` conflict.
+     */
+    public boolean insertPolicyIfAbsent(AlertPolicy policy) {
+        String scopeJson = writeJson(policy.scope() == null ? Map.of() : policy.scope());
+        int rows = jdbc.update("""
+                INSERT INTO platform.alert_policy (
+                    policy_id, tenant_id, name, evidence_class, scope, lifecycle_state,
+                    current_version_no, version, created_at, updated_at, created_by
+                ) VALUES (
+                    :policyId, :tenantId, :name, :evidenceClass, CAST(:scope AS JSONB), :lifecycleState,
+                    :currentVersionNo, :version, :createdAt, :updatedAt, :createdBy
+                )
+                ON CONFLICT (tenant_id, name) DO NOTHING
+                """,
+                policyParams(policy, scopeJson));
+        return rows == 1;
+    }
+
+    private static MapSqlParameterSource policyParams(AlertPolicy policy, String scopeJson) {
+        return new MapSqlParameterSource()
+                .addValue("policyId", policy.policyId())
+                .addValue("tenantId", policy.tenantId())
+                .addValue("name", policy.name())
+                .addValue("evidenceClass", policy.evidenceClass())
+                .addValue("scope", scopeJson)
+                .addValue("lifecycleState", policy.lifecycleState())
+                .addValue("currentVersionNo", policy.currentVersionNo())
+                .addValue("version", policy.version())
+                .addValue("createdAt", JdbcTime.ts(policy.createdAt()))
+                .addValue("updatedAt", JdbcTime.ts(policy.updatedAt()))
+                .addValue("createdBy", policy.createdBy());
     }
 
     public void insertVersion(AlertPolicyVersion version) {
@@ -217,6 +240,13 @@ public class AlertPolicyRepository {
         return jdbc.query(
                 "SELECT * FROM platform.alert_policy WHERE tenant_id = :tenantId AND policy_id = :policyId",
                 Map.of("tenantId", tenantId, "policyId", policyId),
+                policyMapper).stream().findFirst();
+    }
+
+    public Optional<AlertPolicy> findPolicyByName(UUID tenantId, String name) {
+        return jdbc.query(
+                "SELECT * FROM platform.alert_policy WHERE tenant_id = :tenantId AND name = :name",
+                Map.of("tenantId", tenantId, "name", name),
                 policyMapper).stream().findFirst();
     }
 

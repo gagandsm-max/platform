@@ -37,6 +37,16 @@ public final class ThresholdEvaluator {
             String evidenceClass,
             EvaluationContext ctx
     ) {
+        return evaluatePolicy(root, null, severityMapping, evidenceClass, ctx);
+    }
+
+    public static EvaluationDecision evaluatePolicy(
+            ThresholdExprV1 root,
+            ThresholdExprV1 recoveryCondition,
+            SeverityMappingV1 severityMapping,
+            String evidenceClass,
+            EvaluationContext ctx
+    ) {
         // 1. Maintenance expected state overrides noisy alerting without dropping truth.
         if (ctx.maintenanceExpectedState()) {
             return new EvaluationDecision(
@@ -58,6 +68,13 @@ public final class ThresholdEvaluator {
         if (collector != null
                 && (CollectorHealthAssessment.OFFLINE.equals(collector.status())
                 || CollectorHealthAssessment.DEGRADED.equals(collector.status()))) {
+            EvalStateSnapshot collectorState = ctx.evalState();
+            if (recoveryCondition != null
+                    && "CONSECUTIVE".equals(recoveryCondition.kind())
+                    && "RESET".equals(recoveryCondition.unknownBehavior())
+                    && collectorState.consecutiveClearCount() > 0) {
+                collectorState = collectorState.withConsecutiveClearCount(0);
+            }
             return new EvaluationDecision(
                     TriState.UNKNOWN,
                     "MONITORING_DEGRADED",
@@ -65,7 +82,7 @@ public final class ThresholdEvaluator {
                     "LOW",
                     null,
                     "Collector health is " + collector.status() + " (" + collector.reason() + "); blocking target assertion",
-                    ctx.evalState(),
+                    collectorState,
                     List.of("COLLECTOR_" + collector.status()),
                     false
             );
@@ -82,6 +99,24 @@ public final class ThresholdEvaluator {
         }
         if (ctx.maintenanceSuppressAlerting() && !flags.contains("SUPPRESSED_MAINTENANCE")) {
             flags.add("SUPPRESSED_MAINTENANCE");
+        }
+
+        // 4b. Evaluate explicit recovery_condition (e.g. P-05 consecutive good cycles) without altering fire streaks.
+        boolean recoveryQualified = raw.outcome() == TriState.FALSE;
+        if (recoveryCondition != null) {
+            if (raw.outcome() == TriState.TRUE) {
+                recoveryQualified = false;
+                updated = updated.withConsecutiveClearCount(0);
+            } else {
+                EvaluationContext recoveryCtx = ctx.withEvalState(
+                        ctx.evalState().withConsecutiveTrueCount(ctx.evalState().consecutiveClearCount()));
+                EvaluationDecision rec = evaluateNode(recoveryCondition, recoveryCtx);
+                recoveryQualified = rec.outcome() == TriState.TRUE;
+                int nextClearCount = "CONSECUTIVE".equals(recoveryCondition.kind())
+                        ? rec.nextState().consecutiveTrueCount()
+                        : (recoveryQualified ? ctx.evalState().consecutiveClearCount() + 1 : 0);
+                updated = updated.withConsecutiveClearCount(nextClearCount);
+            }
         }
 
         // 5. Translate outcome + evidence class into canonical SemanticState + Confidence (distinct from Severity!).
@@ -102,7 +137,7 @@ public final class ThresholdEvaluator {
             }
             return new EvaluationDecision(
                     raw.outcome(), semanticState, severityMapping.onTrue(), confidence,
-                    raw.measuredValue(), raw.reason(), updated, List.copyOf(flags), raw.outcome() == TriState.FALSE);
+                    raw.measuredValue(), raw.reason(), updated, List.copyOf(flags), recoveryQualified);
         }
 
         if (raw.outcome() == TriState.TRUE) {
@@ -127,7 +162,7 @@ public final class ThresholdEvaluator {
                 raw.reason(),
                 updated,
                 List.copyOf(flags),
-                raw.outcome() == TriState.FALSE
+                recoveryQualified
         );
     }
 

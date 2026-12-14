@@ -1,26 +1,32 @@
 package com.platform.core.domain.alert;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.core.api.PageResult;
 import com.platform.core.domain.tenant.TenantService;
 import com.platform.core.id.UuidV7;
 import com.platform.core.persistence.AlertPolicyRepository;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
  * Ensures every tenant has an idempotent default DEVICE_DOWN availability policy
- * aligned with POC-01 §4 (P-04 = 3 consecutive windows across distinct sources).
+ * aligned with POC-01 §4 (P-04 = 3 consecutive failed cycles across distinct sources;
+ * P-05 = 2 consecutive good cycles to recover).
+ *
+ * <p>Per Platform_22 PRD-MIA-004 / REQ-MIA-004, this creates the default policy in
+ * {@code DRAFT} without literal backtest/shadow placeholders; promotion to {@code ACTIVE}
+ * proceeds through {@link AlertPolicyService#advanceLifecycle} (DRAFT -> BACKTEST -> SHADOW -> ACTIVE).
  */
 @Service
 public class DefaultAvailabilityPolicyService {
@@ -30,17 +36,40 @@ public class DefaultAvailabilityPolicyService {
 
     private final TenantService tenants;
     private final AlertPolicyRepository policies;
+    private final ObjectMapper mapper;
     private final Clock clock;
 
     @Autowired
+    public DefaultAvailabilityPolicyService(
+            TenantService tenants,
+            AlertPolicyRepository policies,
+            ObjectMapper mapper
+    ) {
+        this(tenants, policies, mapper, Clock.systemUTC());
+    }
+
     public DefaultAvailabilityPolicyService(TenantService tenants, AlertPolicyRepository policies) {
-        this(tenants, policies, Clock.systemUTC());
+        this(tenants, policies, defaultMapper(), Clock.systemUTC());
     }
 
     public DefaultAvailabilityPolicyService(TenantService tenants, AlertPolicyRepository policies, Clock clock) {
+        this(tenants, policies, defaultMapper(), clock);
+    }
+
+    DefaultAvailabilityPolicyService(
+            TenantService tenants,
+            AlertPolicyRepository policies,
+            ObjectMapper mapper,
+            Clock clock
+    ) {
         this.tenants = tenants;
         this.policies = policies;
+        this.mapper = mapper == null ? defaultMapper() : mapper;
         this.clock = clock == null ? Clock.systemUTC() : clock;
+    }
+
+    private static ObjectMapper defaultMapper() {
+        return new ObjectMapper().findAndRegisterModules();
     }
 
     public static AlertPolicyDefinitionV1 defaultDefinition() {
@@ -57,29 +86,45 @@ public class DefaultAvailabilityPolicyService {
         ThresholdExprV1 consecutive = ThresholdExprV1.consecutive(
                 "availability-p04", corroborated, 3, "RESET");
 
+        ThresholdExprV1 snmpGood = ThresholdExprV1.staticExpr(
+                "snmp-reachability-good", "snmp.reachability",
+                ComparisonV1.simple("EQ", 1.0, "state"),
+                null);
+        ThresholdExprV1 icmpGood = ThresholdExprV1.staticExpr(
+                "icmp-reachability-good", "icmp.reachability",
+                ComparisonV1.simple("EQ", 1.0, "state"),
+                null);
+        ThresholdExprV1 bothGood = ThresholdExprV1.composite(
+                "availability-recovery-sources", "AND", List.of(snmpGood, icmpGood));
+        ThresholdExprV1 recovery = ThresholdExprV1.consecutive(
+                "availability-p05-recovery", bothGood, 2, "RESET");
+
+        // LinkedHashMap preserves deterministic key order across JVMs for content_hash stability.
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("systemDefault", true);
+        metadata.put("corroborationRequired", true);
+        metadata.put("minCycles", 3);
+        metadata.put("recoveryCycles", 2);
+
         return new AlertPolicyDefinitionV1(
                 "1.0",
                 new SubjectSelectorV1("TENANT", null, "icmp.reachability", "availability", false),
                 "DEVICE_DOWN",
                 consecutive,
-                null,
+                recovery,
                 new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
                 new EvaluationCadenceV1("FIXED_INTERVAL", 30, 90),
                 EVIDENCE_CONTRACT_REF,
-                Map.of("systemDefault", true, "corroborationRequired", true, "minCycles", 3, "recoveryCycles", 2)
+                Collections.unmodifiableMap(metadata)
         );
     }
 
     @Transactional("transactionManager")
     public AlertPolicy ensureDefaultPolicy(UUID tenantId, String actorId) {
         tenants.requireExists(tenantId);
-        List<AlertPolicy> existing = policies.listPolicies(tenantId, null, PageResult.MAX_LIMIT, 0L);
-        for (AlertPolicy policy : existing) {
-            if (DEFAULT_POLICY_NAME.equals(policy.name())
-                    || (policy.evidenceClass() != null
-                    && policy.evidenceClass().toUpperCase(Locale.ROOT).contains("DEVICE_DOWN"))) {
-                return policy;
-            }
+        Optional<AlertPolicy> existing = findExistingDefaultOrActiveDeviceDown(tenantId);
+        if (existing.isPresent()) {
+            return existing.get();
         }
 
         AlertPolicyDefinitionV1 def = defaultDefinition();
@@ -88,7 +133,7 @@ public class DefaultAvailabilityPolicyService {
         Instant now = Instant.now(clock);
         UUID policyId = UuidV7.generate();
         String actor = (actorId == null || actorId.isBlank()) ? "system-bootstrap" : actorId;
-        byte[] contentHash = sha256(DEFAULT_POLICY_NAME + "|" + EVIDENCE_CONTRACT_REF);
+        byte[] contentHash = AlertPolicyService.hashDefinition(mapper, def);
 
         AlertPolicy policy = new AlertPolicy(
                 policyId,
@@ -96,7 +141,7 @@ public class DefaultAvailabilityPolicyService {
                 DEFAULT_POLICY_NAME,
                 "DEVICE_DOWN",
                 Map.of("scopeKind", "TENANT"),
-                "ACTIVE",
+                "DRAFT",
                 1,
                 1L,
                 now,
@@ -110,32 +155,57 @@ public class DefaultAvailabilityPolicyService {
                 def,
                 EVIDENCE_CONTRACT_REF,
                 contentHash,
-                "ACTIVE",
-                "system-default-availability-v1",
-                "system-default-availability-v1",
-                now,
-                actor,
+                "DRAFT",
+                null,
+                null,
+                null,
+                null,
                 now
         );
-        try {
-            policies.insertPolicy(policy);
+
+        // ON CONFLICT (tenant_id, name) DO NOTHING avoids aborting the PostgreSQL transaction (25P02).
+        if (policies.insertPolicyIfAbsent(policy)) {
             policies.insertVersion(version);
             return policy;
-        } catch (DuplicateKeyException conflict) {
-            return policies.listPolicies(tenantId, null, PageResult.MAX_LIMIT, 0L).stream()
-                    .filter(p -> DEFAULT_POLICY_NAME.equals(p.name())
-                            || (p.evidenceClass() != null
-                            && p.evidenceClass().toUpperCase(Locale.ROOT).contains("DEVICE_DOWN")))
-                    .findFirst()
-                    .orElseThrow(() -> conflict);
         }
+        return findExistingPolicy(tenantId, false)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Concurrent default policy insert conflicted but existing row was not found for tenant " + tenantId));
     }
 
-    private static byte[] sha256(String value) {
-        try {
-            return MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
+    private Optional<AlertPolicy> findExistingDefaultOrActiveDeviceDown(UUID tenantId) {
+        return findExistingPolicy(tenantId, true);
+    }
+
+    private Optional<AlertPolicy> findExistingPolicy(UUID tenantId, boolean includeActiveDeviceDown) {
+        Optional<AlertPolicy> byName = policies.findPolicyByName(tenantId, DEFAULT_POLICY_NAME);
+        if (byName.isPresent()) {
+            return byName;
         }
+        AlertPolicy activeDeviceDown = null;
+        long offset = 0L;
+        while (true) {
+            List<AlertPolicy> page = policies.listPolicies(tenantId, null, PageResult.MAX_LIMIT, offset);
+            if (page == null || page.isEmpty()) {
+                break;
+            }
+            for (AlertPolicy policy : page) {
+                if (DEFAULT_POLICY_NAME.equals(policy.name())) {
+                    return Optional.of(policy);
+                }
+                if (includeActiveDeviceDown
+                        && activeDeviceDown == null
+                        && "ACTIVE".equals(policy.lifecycleState())
+                        && policy.evidenceClass() != null
+                        && policy.evidenceClass().toUpperCase(Locale.ROOT).contains("DEVICE_DOWN")) {
+                    activeDeviceDown = policy;
+                }
+            }
+            if (page.size() < PageResult.MAX_LIMIT) {
+                break;
+            }
+            offset += PageResult.MAX_LIMIT;
+        }
+        return Optional.ofNullable(activeDeviceDown);
     }
 }

@@ -25,6 +25,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -114,21 +115,29 @@ class PocIcmpHealthAndDefaultPolicyTest {
     }
 
     @Test
-    void defaultAvailabilityPolicyBootstrapCreatesValidActiveDeviceDownPolicyWhenMissing() {
+    void defaultAvailabilityPolicyBootstrapCreatesValidDraftDeviceDownPolicyWhenMissing() {
         TenantService tenants = Mockito.mock(TenantService.class);
         AlertPolicyRepository policies = Mockito.mock(AlertPolicyRepository.class);
         doNothing().when(tenants).requireExists(TENANT);
+        when(policies.findPolicyByName(eq(TENANT), eq(DefaultAvailabilityPolicyService.DEFAULT_POLICY_NAME)))
+                .thenReturn(java.util.Optional.empty());
         when(policies.listPolicies(eq(TENANT), isNull(), anyInt(), anyLong())).thenReturn(List.of());
+        when(policies.insertPolicyIfAbsent(any())).thenReturn(true);
 
         DefaultAvailabilityPolicyService bootstrap = new DefaultAvailabilityPolicyService(
                 tenants, policies, Clock.fixed(NOW, ZoneOffset.UTC));
         AlertPolicy created = bootstrap.ensureDefaultPolicy(TENANT, "system-bootstrap");
 
-        assertEquals("ACTIVE", created.lifecycleState());
+        assertEquals("DRAFT", created.lifecycleState());
         assertEquals("DEVICE_DOWN", created.evidenceClass());
         ArgumentCaptor<AlertPolicyVersion> verCaptor = ArgumentCaptor.forClass(AlertPolicyVersion.class);
         verify(policies).insertVersion(verCaptor.capture());
-        AlertPolicyValidator.validateOrThrow(TENANT, verCaptor.getValue().definition());
+        AlertPolicyVersion captured = verCaptor.getValue();
+        assertNull(captured.backtestRef());
+        assertNull(captured.shadowRef());
+        assertNull(captured.activatedAt());
+        assertNull(captured.activatedBy());
+        AlertPolicyValidator.validateOrThrow(TENANT, captured.definition());
     }
 
     private static Entity entity(UUID id, String name) {
