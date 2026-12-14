@@ -69,10 +69,51 @@ public final class AlertPolicyValidator {
         }
         if (def.recoveryCondition() != null) {
             validateExpr(def.recoveryCondition(), "recovery_condition", 0, nodeCount, exprIds, errors);
+            validateRecoveryScope(def.recoveryCondition(), "recovery_condition", false, errors);
         }
 
         if (!errors.isEmpty()) {
             throw new DomainException("VALIDATION_FAILED", "Alert policy definition is invalid", errors);
+        }
+    }
+
+    /**
+     * Bounds V1 {@code recovery_condition} to stateless predicates or a single top-level
+     * {@code CONSECUTIVE} streak over stateless predicates. Temporal operators with their own
+     * clocks or counter/baseline state ({@code DURATION}, {@code RATE}, {@code BASELINE},
+     * {@code MISSING}, {@code GROUP}, {@code DEPENDENCY}, {@code BUSINESS_TIME}, or nested
+     * {@code CONSECUTIVE}) require separate persisted recovery state and are rejected fail-closed.
+     */
+    private static void validateRecoveryScope(
+            ThresholdExprV1 expr,
+            String path,
+            boolean insideConsecutive,
+            Map<String, String> errors
+    ) {
+        if (expr == null || expr.kind() == null) {
+            return;
+        }
+        switch (expr.kind()) {
+            case "STATIC" -> { }
+            case "COMPOSITE" -> {
+                if (expr.children() != null) {
+                    for (int i = 0; i < expr.children().size(); i++) {
+                        validateRecoveryScope(expr.children().get(i),
+                                path + ".children[" + i + "]", insideConsecutive, errors);
+                    }
+                }
+            }
+            case "CONSECUTIVE" -> {
+                if (insideConsecutive) {
+                    errors.put(path + ".kind",
+                            "Nested CONSECUTIVE is not supported in V1 recovery_condition");
+                    return;
+                }
+                validateRecoveryScope(expr.child(), path + ".child", true, errors);
+            }
+            default -> errors.put(path + ".kind",
+                    "Unsupported V1 recovery_condition kind " + expr.kind()
+                            + " (dedicated recovery temporal state is out of V1 scope)");
         }
     }
 
