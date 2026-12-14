@@ -737,6 +737,192 @@ class WpF1BusinessTimeHoldTest {
         f.evaluate(reopened.plusSeconds(180), GOOD, X_HEALTHY, path).expectResolved();
     }
 
+    private static ThresholdExprV1 wrapApplicable(String id, ThresholdExprV1 child) {
+        return windowOver(id, JSON.valueToTree(child).toString(), "UTC",
+                "00000000-0000-0001-0000-000000000007", "EARLIER_OFFSET");
+    }
+
+    private static ThresholdExprV1 cpuStatic() {
+        return ThresholdExprV1.staticExpr("cpu", METRIC,
+                ComparisonV1.simple("GT", 90.0, "%"), ComparisonV1.simple("LE", 75.0, "%"));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void applicableWrappersUseDecisiveChildProofAndNeverCountReplay(Path path) {
+        // Platform_22 §§6.1.8–10: a non-proving sibling cannot establish recovery.
+        var composite = and("and", cpuStatic(), staticX("x"));
+        for (var root : List.of(wrapApplicable("window", composite),
+                dependency(JSON.valueToTree(wrapApplicable("window", composite)).toString()),
+                ThresholdExprV1.duration("duration", composite, 120, "RESET", 0),
+                ThresholdExprV1.consecutive("consecutive", composite, 3, "RESET"))) {
+            for (int count : new int[]{2, 3}) {
+                Fixture f = new Fixture(count, root);
+                f.evaluate(START, GOOD, X_BREACHING, path).expectOpenWithCount(1);
+                var replay = f.evaluateSampleTimes(START.plusSeconds(60), START,
+                        START.plusSeconds(60), GOOD, X_BREACHING, path);
+                replay.expectOpenWithCount(1);
+                assertEquals(START, replay.state().lastUnknownAt(), root.kind());
+                for (int n = 2; n <= count; n++) {
+                    var tick = f.evaluate(START.plusSeconds(60L * n), GOOD, X_BREACHING, path);
+                    if (n == count) tick.expectResolved();
+                    else tick.expectOpenWithCount(n);
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void dependencyUnderNotUsesOnlyBreachingOrChildAsClearProof(Path path) {
+        var root = not("not", dependency(JSON.valueToTree(or("or", cpuStatic(), staticX("x"))).toString()));
+        for (int count : new int[]{2, 3}) {
+            Fixture f = new Fixture(count, root);
+            f.evaluate(START, GOOD, X_BREACHING, path).expectOpenWithCount(1);
+            var replay = f.evaluateSampleTimes(START.plusSeconds(60), START.plusSeconds(60),
+                    START, GOOD, X_BREACHING, path);
+            replay.expectOpenWithCount(1);
+            assertEquals(START, replay.state().lastUnknownAt());
+            for (int n = 2; n <= count; n++) {
+                var tick = f.evaluate(START.plusSeconds(60L * n), GOOD, X_BREACHING, path);
+                if (n == count) tick.expectResolved();
+                else tick.expectOpenWithCount(n);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void dependencyOverHeldCompositeCannotResolveBeforeWindowReopens(Path path) {
+        var root = dependency(JSON.valueToTree(wrapApplicable("window",
+                and("and", cpuStatic(), staticX("x")))).toString());
+        for (int count : new int[]{2, 3}) {
+            Fixture f = new Fixture(count, root);
+            for (int n = 0; n <= count; n++) {
+                var tick = f.evaluate(WINDOW_CLOSE.plusSeconds(60L * n), GOOD, X_BREACHING, path);
+                tick.expectOpenWithCount(0);
+                tick.expectUntouched();
+            }
+            for (int n = 1; n <= count; n++) {
+                var tick = f.evaluate(WINDOW_REOPEN.plusSeconds(60L * n), GOOD, X_BREACHING, path);
+                if (n == count) tick.expectResolved();
+                else tick.expectOpenWithCount(n);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Path.class)
+    void rootOrHealthyStaticAndHeldBusinessTimeRequiresAllFalseD_F1_06(Path path) {
+        // Platform_22 §§6.1.8, 6.1.10: FALSE OR UNKNOWN is UNKNOWN, not a clear.
+        var root = or("or", staticX("x"), businessTime("window", "IN_WINDOW"));
+        for (int count : new int[]{2, 3}) {
+            Fixture f = new Fixture(count, root);
+            for (int n = 0; n <= count; n++) {
+                Instant at = WINDOW_CLOSE.plusSeconds(60L * n);
+                var raw = policyDecision(root, ctx(at, GOOD, X_HEALTHY, f.persisted));
+                assertEquals(TriState.UNKNOWN, raw.outcome());
+                assertFalse(raw.recoveryQualified());
+                var tick = f.evaluate(at, GOOD, X_HEALTHY, path);
+                tick.expectOpenWithCount(0);
+                tick.expectUntouched();
+            }
+            for (int n = 1; n <= count; n++) {
+                var tick = f.evaluate(WINDOW_REOPEN.plusSeconds(60L * n), GOOD, X_HEALTHY, path);
+                if (n == count) tick.expectResolved();
+                else tick.expectOpenWithCount(n);
+            }
+        }
+    }
+
+    @Test
+    void qualifiedActiveSuppressDoesNotCreateOrEraseTechnicalEvidence() {
+        // Platform_22 §6.1.9: suppression overlays, but independent child clear still qualifies.
+        var root = dependency(JSON.valueToTree(staticX("x")).toString());
+        for (double value : new double[]{X_HEALTHY, X_BREACHING}) {
+            var original = ctx(START, GOOD, value, EvalStateSnapshot.initial());
+            var active = new EvaluationContext(TENANT, ENTITY, START, original.samples(),
+                    original.collectorHealth(), null, original.evalState(), Map.of(), true, true, false, false);
+            var unqualified = new EvaluationContext(TENANT, ENTITY, START, original.samples(),
+                    original.collectorHealth(), null, original.evalState(), Map.of(), true, false, false, false);
+            var child = ThresholdEvaluator.evaluateNode(root.child(), original);
+            var suppressed = ThresholdEvaluator.evaluateNode(root, active);
+            assertEquals(child.outcome(), suppressed.outcome());
+            assertEquals(child.semanticState(), suppressed.semanticState());
+            assertEquals(child.recoveryQualified(), suppressed.recoveryQualified());
+            assertEquals(child.nextState(), suppressed.nextState());
+            assertTrue(suppressed.overlayFlags().contains("SUPPRESSED_DEPENDENCY"));
+            assertEquals(child, ThresholdEvaluator.evaluateNode(root, unqualified));
+            assertEquals(child, ThresholdEvaluator.evaluateNode(root, original));
+        }
+    }
+
+    private static EvaluationDecision durationTick(ThresholdExprV1 root, Instant at, Double value,
+                                                     EvalStateSnapshot previous) {
+        Map<String, MetricSample> samples = value == null ? Map.of() :
+                Map.of(XREF, new MetricSample(XREF, value, null, GOOD, at, "%"));
+        var context = new EvaluationContext(TENANT, ENTITY, at, samples,
+                new CollectorHealthAssessment("HEALTHY", "SENSOR_ACTIVE", "sensor-1", at), null, previous);
+        return ThresholdEvaluator.evaluateNode(root, context);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 60, 61})
+    void durationGraceBoundaryExcludesUnknownInterval(int held) {
+        // Platform_22 §6.1.3 and Platform_17 DurationThresholdV1: <= grace preserves elapsed.
+        var root = ThresholdExprV1.duration("duration", staticX("x"), 120, "PAUSE", 60);
+        var start = durationTick(root, START, X_BREACHING, EvalStateSnapshot.initial());
+        var pause = durationTick(root, START.plusSeconds(40), null, start.nextState());
+        assertEquals(TriState.UNKNOWN, pause.outcome());
+        Instant resumeAt = START.plusSeconds(40 + held);
+        var resumed = durationTick(root, resumeAt, X_BREACHING, pause.nextState());
+        assertEquals(TriState.FALSE, resumed.outcome());
+        assertTrue(resumed.pending());
+        assertEquals(held <= 60 ? START.plusSeconds(held) : resumeAt, resumed.nextState().conditionStartedAt());
+        assertEquals(held <= 60 ? 2 : 1, resumed.nextState().consecutiveTrueCount());
+        int remaining = held <= 60 ? 80 : 120;
+        var before = durationTick(root, resumeAt.plusSeconds(remaining - 1), X_BREACHING, resumed.nextState());
+        assertTrue(before.pending());
+        assertEquals(TriState.TRUE, durationTick(root, resumeAt.plusSeconds(remaining), X_BREACHING,
+                before.nextState()).outcome());
+    }
+
+    @Test
+    void durationFalseAfterPauseResetsBeforeNextTrue() {
+        var root = ThresholdExprV1.duration("duration", staticX("x"), 120, "PAUSE", 60);
+        var start = durationTick(root, START, X_BREACHING, EvalStateSnapshot.initial());
+        var pause = durationTick(root, START.plusSeconds(40), null, start.nextState());
+        var clear = durationTick(root, START.plusSeconds(60), X_HEALTHY, pause.nextState());
+        assertEquals(TriState.FALSE, clear.outcome());
+        assertTrue(clear.recoveryQualified());
+        org.junit.jupiter.api.Assertions.assertNull(clear.nextState().conditionStartedAt());
+        var resumed = durationTick(root, START.plusSeconds(120), X_BREACHING, clear.nextState());
+        assertTrue(resumed.pending());
+        assertEquals(START.plusSeconds(120), resumed.nextState().conditionStartedAt());
+        assertEquals(1, resumed.nextState().consecutiveTrueCount());
+    }
+
+    @Test
+    void businessTimeOverDurationCannotUseIneligibleWallTimeToFire() {
+        // §§6.1.3, 6.1.10: duration requires continuous qualified TRUE time, not closed-window time.
+        var duration = ThresholdExprV1.duration("duration", staticX("x"), 300, "PAUSE", 51_000);
+        var root = wrapApplicable("window", duration);
+        var definition = new AlertPolicyDefinitionV1("1.0",
+                new SubjectSelectorV1("TENANT", null, METRIC, null, false), "CPU", root, null,
+                new SeverityMappingV1("CRITICAL", "CLEAR", "PRESERVE_ACTIVE"),
+                new EvaluationCadenceV1("FIXED_INTERVAL", 60, 300, 2), "f1-test", Map.of());
+        AlertPolicyValidator.validateOrThrow(TENANT, definition);
+        var first = breachCycle(root, WINDOW_CLOSE.minusSeconds(120), EvalStateSnapshot.initial());
+        var second = breachCycle(root, WINDOW_CLOSE.minusSeconds(60), first.nextState());
+        assertTrue(second.pending());
+        var held = breachCycle(root, WINDOW_CLOSE, second.nextState());
+        assertEquals(TriState.UNKNOWN, held.outcome());
+        assertFalse(held.recoveryQualified());
+        var resumed = breachCycle(root, WINDOW_REOPEN, held.nextState());
+        assertEquals(TriState.FALSE, resumed.outcome(), "closed-window time cannot satisfy duration");
+        assertTrue(resumed.pending());
+    }
+
     private record Tick(int resolved, int created, EvalStateSnapshot state, AlertCurrent alert,
                         List<AlertLifecycleEvent> events) {
         void expectOpenWithCount(int count) {
