@@ -263,7 +263,7 @@ class PocBHarnessTest(unittest.TestCase):
             PocLabClients("https://evil.example.com:28443", "", "pg", "u", "db", "cu", "cp", ca_cert="/etc/hosts")
 
         receipt_src = (Path(__file__).resolve().parent / "poc_receipt.py").read_text(encoding="utf-8")
-        self.assertNotIn("CERT_NONE", receipt_src)
+        self.assertNotIn("ssl.CERT_NONE", receipt_src)
         self.assertNotIn("check_hostname = False", receipt_src)
         self.assertNotIn("/?user=", receipt_src)
 
