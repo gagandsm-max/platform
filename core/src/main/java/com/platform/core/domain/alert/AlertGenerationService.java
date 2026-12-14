@@ -484,9 +484,9 @@ public class AlertGenerationService {
         final boolean streakPredatesActivation = stabilityCount > 1 && version.activatedAt() != null
                 && policies.latestEvalUpdatedAtForPolicy(tenantId, policyId)
                         .map(t -> t.isBefore(version.activatedAt())).orElse(false);
-        // POC WP-F1-12 (LEAD-AUTHORED, NOT_CERTIFIED): an interval no evaluation observed cannot be continuous
-        // qualified TRUE time for a DURATION (see ThresholdEvaluator.bridgeObservationGap).
-        final long maxObservationGapSeconds = observationGapSeconds(def.evaluationCadence());
+        // POC WP-F1-12 (LEAD-AUTHORED, NOT_CERTIFIED): an interval no evaluation covered cannot be continuous
+        // qualified TRUE time for a DURATION (see ThresholdEvaluator.bridgeEvaluationGap).
+        final long maxEvaluationSpacingSeconds = evaluationSpacingSeconds(def.evaluationCadence());
 
         for (Entity entity : targets) {
             UUID eid = entity.entityId();
@@ -507,8 +507,8 @@ public class AlertGenerationService {
                     samplesMap.getOrDefault(eid, Map.of()),
                     collector,
                     existingOpen.orElse(null),
-                    ThresholdEvaluator.bridgeObservationGap(
-                            def.rootCondition(), evalState, now, maxObservationGapSeconds),
+                    ThresholdEvaluator.bridgeEvaluationGap(
+                            def.rootCondition(), evalState, now, maxEvaluationSpacingSeconds),
                     Map.of(),
                     depSuppress,
                     false,
@@ -530,7 +530,9 @@ public class AlertGenerationService {
             decision = applyRecoveryStability(stabilityCount, def.rootCondition(), version.activatedAt(),
                     streakPredatesActivation, existingOpen.orElse(null), evalState, decision, ctx);
 
-            policies.saveEvalState(tenantId, policyId, eid, decision.nextState(), now);
+            // POC WP-F1-12: stamp the evaluation time; the repository stores it as updated_at and reads it back.
+            policies.saveEvalState(tenantId, policyId, eid,
+                    decision.nextState() == null ? null : decision.nextState().withLastEvaluatedAt(now), now);
 
             AlertCurrent persisted = persistDecision(
                     tenantId, policy, version, entity, alertKey, existingOpen.orElse(null), decision, now, actorId);
@@ -1088,16 +1090,27 @@ public class AlertGenerationService {
     private static final int DEFAULT_MAX_STALENESS_SECONDS = 300;
 
     /**
-     * The longest gap between two consecutive consumed observations that still counts as one continuous evidence
-     * stream: the policy's staleness bound (default 300 s, the bound applyFreshness uses) plus its evaluation
-     * interval (0 when absent, e.g. ON_EVIDENCE). A longer gap means evidence lapsed.
+     * Allowance for ordinary scheduler delay on top of the cadence-derived spacing (POC WP-F1-12 redesign). A policy
+     * that is evaluated late is not an interrupted policy; this must stay above the delay a loaded scheduler adds,
+     * because a false interruption restarts a DURATION clock and starves a healthy alert.
      */
-    private static long observationGapSeconds(EvaluationCadenceV1 cadence) {
+    private static final int EVALUATION_JITTER_SECONDS = 30;
+
+    /**
+     * The longest spacing between two consecutive evaluations of one policy and entity that still counts as continuous
+     * evaluation of a running DURATION. A fixed-interval policy tolerates one missed evaluation: two intervals plus the
+     * jitter allowance. An evidence-driven policy (no interval, e.g. ON_EVIDENCE) is evaluated as evidence arrives, so a
+     * silence longer than its staleness bound (default 300 s, the bound applyFreshness uses) plus the allowance is a
+     * lapse. A longer spacing means no evaluation covered the interval (Core or scheduler interruption, or a closed
+     * business-time window nobody evaluated), whatever the age of the samples then found.
+     */
+    private static long evaluationSpacingSeconds(EvaluationCadenceV1 cadence) {
+        if (cadence != null && cadence.intervalSeconds() != null && cadence.intervalSeconds() > 0) {
+            return 2L * cadence.intervalSeconds() + EVALUATION_JITTER_SECONDS;
+        }
         long maxStale = cadence == null || cadence.maxStalenessSeconds() == null || cadence.maxStalenessSeconds() <= 0
                 ? DEFAULT_MAX_STALENESS_SECONDS : cadence.maxStalenessSeconds();
-        long interval = cadence == null || cadence.intervalSeconds() == null || cadence.intervalSeconds() < 0
-                ? 0L : cadence.intervalSeconds();
-        return maxStale + interval;
+        return maxStale + EVALUATION_JITTER_SECONDS;
     }
 
     private static Map<UUID, Map<String, MetricSample>> toSamplesMap(Map<UUID, EntityTelemetrySnapshot> snapshots) {

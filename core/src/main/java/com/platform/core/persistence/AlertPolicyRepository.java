@@ -273,7 +273,9 @@ public class AlertPolicyRepository {
                         (Double) rs.getObject("last_numeric_value"),
                         rs.getInt("flap_transitions"),
                         JdbcTime.instant(rs.getTimestamp("flap_window_started_at")),
-                        rs.getBoolean("flapping")
+                        rs.getBoolean("flapping"),
+                        // POC WP-F1-12: the evaluation time is the row's updated_at (written by the same save).
+                        JdbcTime.instant(rs.getTimestamp("updated_at"))
                 )).stream().findFirst().orElseGet(EvalStateSnapshot::initial);
     }
 

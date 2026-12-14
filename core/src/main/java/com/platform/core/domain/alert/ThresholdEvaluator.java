@@ -46,7 +46,7 @@ public final class ThresholdEvaluator {
                     "HIGH",
                     null,
                     "Active maintenance window marks entity in EXPECTED_STATE",
-                    ctx.evalState(),
+                    interruptDurationClock(root, ctx.evalState(), ctx.evaluatedAt()),
                     List.of("MAINTENANCE_EXPECTED_STATE"),
                     true
             );
@@ -653,6 +653,13 @@ public final class ThresholdEvaluator {
      * would: PAUSE keeps the clock and notes the onset (an onset already recorded is kept), so the F1-08 resume branch
      * applies the configured grace; RESET clears the clock now. State without a running clock, or a tree without a
      * DURATION node, is returned unchanged, so every existing shape is unaffected.
+     *
+     * <p>D-F1-09 (Lead decision 14 Dec 2026 after Codex G-02 and ChatGPT handoff (7); LEAD-AUTHORED, NOT_CERTIFIED): the
+     * maintenance EXPECTED_STATE early exit is an interruption of the same kind. It returns before any technical sample
+     * is evaluated, so it is not evidence that the child stayed TRUE (Platform_22 s5, s6.1.3); handing the state back
+     * unchanged let the first evaluation after maintenance credit the whole window as continuous TRUE time and discarded
+     * any qualified FALSE sample seen during it. It now interrupts the clock exactly as an outage does: PAUSE keeps the
+     * elapsed time up to the first interrupted evaluation and applies the configured grace, RESET restarts.
      */
     private static EvalStateSnapshot interruptDurationClock(ThresholdExprV1 root, EvalStateSnapshot state, Instant now) {
         if (state == null || state.conditionStartedAt() == null) {
@@ -676,21 +683,28 @@ public final class ThresholdEvaluator {
     }
 
     /**
-     * POC WP-F1-12 (ChatGPT handoff (6), Duet P42 item 3 and Codex S-01 caveat, 14 Dec 2026; LEAD-AUTHORED,
-     * NOT_CERTIFIED; Platform_22 s6.1.3): a DURATION is continuous qualified TRUE time, but an evaluator that did not run
-     * (Core or scheduler interruption, a closed BUSINESS_TIME window nobody evaluated) leaves no evidence for the
-     * interval, and the first evaluation afterwards measured now - conditionStartedAt, crediting the unobserved interval
-     * in full. Evidence older than the policy's staleness bound is not operational evidence, so when the last consumed
-     * observation is older than {@code maxGapSeconds} (the caller passes max_staleness_seconds plus the evaluation
-     * interval) while a DURATION clock is running, the interval since that observation is recorded as an UNKNOWN onset
-     * at that observation. The existing F1-08 branches then apply the configured behavior: PAUSE within the grace shifts
-     * the start forward by the interval, otherwise (RESET, or beyond the grace) the clock restarts. An UNKNOWN onset that
-     * is already recorded, no running clock, no DURATION node or an observation inside the bound returns the state
-     * unchanged. Only the evaluation context is bridged; the persisted state is replaced by the evaluation's own result.
+     * POC WP-F1-12 redesign (Codex G-01/G-03, ChatGPT handoff (7), Duet P43 item D, 14 Dec 2026; LEAD-AUTHORED,
+     * NOT_CERTIFIED; Platform_22 s6.1.3): a DURATION is continuous qualified TRUE time, and the evidence for an interval
+     * is the evaluation that looked at it. An evaluator that did not run (Core or scheduler interruption, a closed
+     * BUSINESS_TIME window nobody evaluated) leaves no evidence for the interval, yet the first evaluation afterwards
+     * measured now - conditionStartedAt and credited it in full. The first version of this bridge (#443) measured the
+     * age of the last consumed observation instead, which confuses a sample's age with a lapse of evaluation: a healthy
+     * stream of valid, near-stale samples with ordinary scheduler jitter restarted the clock on every evaluation and the
+     * DURATION never fired. This version measures what matters: the time since the previous evaluation of this policy and
+     * entity ({@code state.lastEvaluatedAt()}, persisted as updated_at, stamped by the service). When that spacing
+     * exceeds {@code maxEvaluationSpacingSeconds} (the caller passes two evaluation intervals plus a jitter allowance, or
+     * max_staleness_seconds plus the allowance for an evidence-driven policy) while a DURATION clock is running, the
+     * interval since that evaluation is recorded as an UNKNOWN onset at that evaluation, and the existing F1-08
+     * branches apply the configured behavior: PAUSE within the grace shifts the start forward by the interval (elapsed
+     * time up to the last evaluation is kept), otherwise (RESET, or beyond the grace) the clock restarts. An unknown
+     * evaluation time (initial, legacy or hand-built state), an UNKNOWN onset already recorded, no running clock, no
+     * DURATION node or a spacing inside the bound returns the state unchanged. The caller feeds the result to the
+     * evaluation, including the early exits (collector, maintenance), so a real gap is not forgotten there; it is
+     * persisted by whatever the evaluation returns.
      */
-    public static EvalStateSnapshot bridgeObservationGap(ThresholdExprV1 root, EvalStateSnapshot state, Instant now,
-                                                         long maxGapSeconds) {
-        if (state == null || now == null || state.conditionStartedAt() == null || state.lastObservedAt() == null) {
+    public static EvalStateSnapshot bridgeEvaluationGap(ThresholdExprV1 root, EvalStateSnapshot state, Instant now,
+                                                        long maxEvaluationSpacingSeconds) {
+        if (state == null || now == null || state.conditionStartedAt() == null || state.lastEvaluatedAt() == null) {
             return state;
         }
         if (state.lastEvalResult() == TriState.UNKNOWN && state.lastUnknownAt() != null) {
@@ -699,13 +713,14 @@ public final class ThresholdEvaluator {
         if (!containsKind(root, "DURATION")) {
             return state;
         }
-        if (Duration.between(state.lastObservedAt(), now).compareTo(Duration.ofSeconds(maxGapSeconds)) <= 0) {
+        if (Duration.between(state.lastEvaluatedAt(), now)
+                .compareTo(Duration.ofSeconds(maxEvaluationSpacingSeconds)) <= 0) {
             return state;
         }
         return new EvalStateSnapshot(state.consecutiveTrueCount(), state.consecutiveClearCount(),
-                state.conditionStartedAt(), state.lastObservedAt(), TriState.UNKNOWN, state.lastObservedAt(),
+                state.conditionStartedAt(), state.lastEvaluatedAt(), TriState.UNKNOWN, state.lastObservedAt(),
                 state.lastCounterValue(), state.lastNumericValue(), state.flapTransitions(),
-                state.flapWindowStartedAt(), state.flapping());
+                state.flapWindowStartedAt(), state.flapping(), state.lastEvaluatedAt());
     }
 
     private static TriState kleeneAnd(List<EvaluationDecision> children) {
