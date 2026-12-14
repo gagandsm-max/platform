@@ -17,6 +17,56 @@ from prepare import add_simulators, transform
 from projection_permissions import FILES, plan as projection_plan
 
 
+class SessionEntryTest(unittest.TestCase):
+    def test_wrong_project_context_refuses_before_files_or_lock(self):
+        from runtime import admitted_session
+        with patch("runtime.CanonicalLock") as lock:
+            with self.assertRaises(Refused):
+                with admitted_session(project="amrudai-dev-20261201-lr02", run="fixture",
+                                      config="/must-not-be-opened", private_root="/private",
+                                      candidate="0" * 40, approval_comment=1):
+                    self.fail("wrong-project session yielded")
+            lock.assert_not_called()
+
+    def test_no_go_context_never_acquires_lock_or_discovers_docker(self):
+        from runtime import admitted_session
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            repo = Path(__file__).resolve().parents[2]
+            candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+            labels = {OWNER: "poc-lab", RUN: "fixture"}
+            config = {"name": "poc-lab", "services": {"core": {
+                "container_name": "poc-lab-fixture-core", "labels": labels,
+                "image": "approved-test-image", "networks": {"internal": {}}}},
+                "networks": {"internal": {"name": "poc-lab-fixture-network", "labels": labels}}}
+            path = root / "config.json"
+            path.write_text(json.dumps(config))
+            with patch("runtime.CanonicalLock") as lock, patch("runtime.Docker.inventory") as discovery:
+                with self.assertRaisesRegex(Refused, "Stage B GO comment required"):
+                    with admitted_session(project="poc-lab", run="fixture", config=path,
+                                          private_root=root, candidate=candidate, approval_comment=None):
+                        self.fail("session without GO yielded")
+                lock.assert_not_called()
+                discovery.assert_not_called()
+
+
+class IdentityPreparationTest(unittest.TestCase):
+    def test_normal_permission_catalog_and_readonly_denials(self):
+        from identity import bindings, directory_sql, OPERATOR, VIEWER
+        repo = Path(__file__).resolve().parents[2]
+        self.assertTrue(OPERATOR <= bindings(repo).keys())
+        self.assertTrue(VIEWER < OPERATOR)
+        self.assertTrue({"discovery.run", "credential.edit", "profile.assign"}.isdisjoint(VIEWER))
+        sql = directory_sql(repo)
+        self.assertIn("subject_tenant_scope", sql)
+        self.assertIn("BEGIN;", sql)
+        self.assertTrue(sql.endswith("COMMIT;\n"))
+        self.assertNotIn("platform.entity ", sql)
+        self.assertNotIn("platform.licence", sql)
+        self.assertNotIn("credential.reveal", sql)
+        self.assertNotIn("observation", sql)
+        self.assertNotIn("*", sql)
+
 class GuardTest(unittest.TestCase):
     def setUp(self):
         self.run = "fixture"

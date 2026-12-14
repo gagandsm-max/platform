@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 
 FILES = {
-    "core": {"ca.crt", "core-keystore.p12", "core-truststore.p12", "sensor-net.crt", "sensor-infra.crt", "sensor-net-02.crt"},
+    "core": {"ca.crt", "java.opts", "core-keystore.p12", "core-truststore.p12", "sensor-net.crt", "sensor-infra.crt", "sensor-net-02.crt"},
     "ui": {"ca.crt", "platform-dev.crt", "platform-dev.key"},
     "sensor-net": {"ca.crt", "sensor-net.crt", "sensor-net.key"},
     "sensor-infra": {"ca.crt", "sensor-infra.crt", "sensor-infra.key"},

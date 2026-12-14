@@ -60,6 +60,7 @@ def transform(config, run, private_root, repo, values):
             })
         if name == "valkey":
             service.setdefault("environment", {})["VALKEY_PASSWORD"] = values["VALKEY_PASSWORD"]
+            service["healthcheck"]["test"] = ["CMD-SHELL", 'valkey-cli -a "$$VALKEY_PASSWORD" ping | grep PONG || exit 1']
         if name == "sensor-net-02":
             # Include the secondary identity in the guarded dev session. It uses
             # its own cert/key and spool; enrollment is a separate prerequisite.
@@ -144,6 +145,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True)
     parser.add_argument("--private-root", type=Path, required=True)
+    parser.add_argument("--identity", action="store_true", help="prepare existing Keycloak overlay with private synthetic identity fixtures")
     parser.add_argument("--subnet", default="172.30.145.0/24")
     args = parser.parse_args()
     require_run(args.run)
@@ -155,20 +157,31 @@ def main():
     values = {key: secrets.token_hex(24) for key in SECRET_ENV}
     values.update({key: str(value) for key, value in PORT_ENV.items()})
     values["PLATFORM_DEV_CERT_DIR"] = str(root / "certs")
+    if args.identity:
+        from identity import ISSUER
+        values.update({key: secrets.token_hex(24) for key in
+                       ("KEYCLOAK_POSTGRES_PASSWORD", "KEYCLOAK_ADMIN_PASSWORD", "PLATFORM_BROWSER_OIDC_CLIENT_SECRET")})
+        values.update(PLATFORM_KEYCLOAK_POSTGRES_HOST_PORT="35433", PLATFORM_KEYCLOAK_HTTPS_HOST_PORT="38445",
+                      PLATFORM_OIDC_ISSUER_URI=ISSUER, PLATFORM_OIDC_PROVIDER_INSTANCE_ID="platform-keycloak-synthetic")
     private_write(root / "lab.env", "".join(f"{k}={v}\n" for k, v in sorted(values.items())))
     # A minimal inherited environment prevents shell/.env values from taking
     # precedence over this run's generated credentials and port allocation.
     env = {key: os.environ[key] for key in ("PATH", "HOME") if key in os.environ}
-    result = subprocess.run(["docker", "compose", "--env-file", str(root / "lab.env"),
+    command = ["docker", "compose", "--env-file", str(root / "lab.env"),
                              "-p", PROJECT, "--profile", "dev", "--profile", "scale", "-f", str(repo / "compose.yaml"),
-                             "config", "--format", "json"],
-                            cwd=repo, env=env, capture_output=True)
+                             "config", "--format", "json"]
+    if args.identity:
+        command[-3:-3] = ["--profile", "identity", "-f", str(repo / "compose.keycloak.yaml")]
+    result = subprocess.run(command, cwd=repo, env=env, capture_output=True)
     if result.returncode:
         # Do not print raw Compose errors; future versions may echo secret data.
         raise SystemExit("Compose rendering failed; no runtime action attempted")
     config = transform(json.loads(result.stdout), args.run, root, repo, values)
     config = add_simulators(config, args.run, root, repo, args.subnet)
     config = add_pki_projection(config, args.run, root, repo)
+    if args.identity:
+        from identity import prepare_identity
+        config = prepare_identity(config, args.run, root, repo, values)
     validate_config(PROJECT, args.run, config, root, repo)
     private_write(root / "compose.poc-lab.json", json.dumps(config, indent=2) + "\n")
     private_write(root / "source.json", json.dumps({

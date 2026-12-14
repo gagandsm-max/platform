@@ -17,7 +17,7 @@ Run from this directory with the host's existing Python 3.10+ standard library:
 ```sh
 python3 receipt.py --evidence-root /absolute/private/evidence
 python3 packet.py '/path/to/AmrudAi NMS POC Test Cases v2.2.xlsx'
-python3 prepare.py --run example-20261214 --private-root /private/new-run-directory
+python3 prepare.py --run example-20261214 --private-root /private/new-run-directory --identity
 python3 guard.py --project poc-lab --run example-20261214 \
   --config /private/new-run-directory/compose.poc-lab.json \
   --private-root /private/new-run-directory --repo-root /absolute/checkout
@@ -43,7 +43,8 @@ directory, mode-0600 generated secrets, and a **standalone rendered replacement*
 for the baseline Compose configuration, including the secondary Sensor and D01–D10.
 Do not merge it back with `compose.yaml`:
 Compose sequence merging could restore unsafe default ports. Ports are 35432,
-38123, 39000, 36379, 38443 and 33000, all bound to 127.0.0.1. Their availability
+38123, 39000, 36379, 38443 and 33000, with identity ports 35433 and 38445;
+all bind to 127.0.0.1. Their availability
 must be checked again under runtime admission. `prepare.py` does not generate
 certificates; `pki.py` creates a new private CA, Core/UI identities and three
 distinct Sensor identities with existing OpenSSL and the official JDK keytool.
@@ -141,10 +142,54 @@ Full transitive licence/CVE review remains outstanding; these dependencies are
 test-only, never shipped. Per-run PKI checks cover distinct keys/chains and
 unknown-CA/expired negative fixtures, without exercising actual TLS endpoints.
 
-Authentication is a remaining setup prerequisite: C385's base profile leaves
-OIDC blank and browser login disabled. The approved existing Keycloak overlay
-must be adapted to private run credentials and isolated ports before Stage B.
-The current rendered profile does not claim authenticated API readiness.
+## Normal lab identity and runner interface
+
+`prepare.py --identity` reuses the approved existing `compose.keycloak.yaml`
+services with run-specific names, volumes, loopback ports and generated database,
+admin and client passwords. Public issuer is `https://localhost:38445/realms/platform`;
+open the UI at `https://localhost:33000`. Explicit internal token/JWKS/userinfo
+URLs use `keycloak-proxy:8443` with a matching lab certificate SAN. No OS hosts
+file edit or password/direct-access grant is needed. Import only the public lab
+CA into the disposable test browser; never disable TLS validation for acceptance.
+
+Private `identity/logins.json` contains three separate operator/viewer/denied
+passwords. Never publish it or copy its contents into commands, logs or receipts.
+The operator has explicit existing tenant/resource permissions needed for the lab;
+viewer has read permissions; denied has no tenant membership. No credential
+REVEAL, licence-management or wildcard grant is installed. `identity-seed` uses
+normal directory tables after Core migrations/health, through a private PGPASSFILE.
+It seeds identities and the bootstrap tenant only, never inventory, observations,
+licences, capacity or fake success. The setup is a labelled lab fixture, not a
+production bootstrap/admin-provisioning claim. The viewer/admin negative controls
+must still run against actual routes and audit/state evidence.
+
+Java's outbound TLS truststore password enters through a mode-0600 Java argument
+file in Core's reader projection. `JAVA_TOOL_OPTIONS` is empty because the JVM
+prints it. UI lab access logging uses method/path without the query string to
+avoid retaining OAuth codes. The private rendered config has zero `change_in_prod`
+markers, including the Valkey health probe's unused default fallback. Component
+rendering, PKI and JVM argument parsing passed; actual Keycloak/seed/login/API
+execution remains NOT_RUN pending Stage B.
+
+A and B runners import `runtime.admitted_session` and enter it **once** around
+the complete live batch. This starts the integrated lab, so it requires Stage B GO:
+
+```python
+with admitted_session(project="poc-lab", run=run, config=config_path,
+                      private_root=private_root, candidate=full_sha,
+                      approval_comment=lead_go_comment_id) as lab:
+    # Readiness and case assertions run here, under the same canonical flock.
+    lab.act("stop", "sensor-net")  # typed fault only, when in approved scope
+    lab.act("start", "sensor-net")
+```
+
+Do not acquire another flock or spawn a second one-shot guard from inside this
+context. `lab.act` rechecks resource ownership before every mutation. Context exit,
+including an assertion/exception, performs owned cleanup and residual/foreign
+inventory checks before releasing custody. The interactive CLI uses this same
+admission path. Context-manager refusal controls use fixtures only; real admission,
+startup, faults and cleanup are NOT_RUN. Browser sessions and API evidence must
+use normal authorization; the interface is not a bypass for Stage B or RBAC.
 
 ## Evidence limits
 

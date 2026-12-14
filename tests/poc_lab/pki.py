@@ -70,7 +70,7 @@ def generate(root, run, keytool):
              "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign")
         for name, usage, san in (
                 ("core", "serverAuth", "DNS:core,DNS:localhost,IP:127.0.0.1"),
-                ("platform-dev", "serverAuth", "DNS:ui,DNS:localhost,IP:127.0.0.1"),
+                ("platform-dev", "serverAuth", "DNS:ui,DNS:keycloak-proxy,DNS:localhost,IP:127.0.0.1"),
                 ("sensor-net", "clientAuth", "DNS:sensor-net-01"),
                 ("sensor-infra", "clientAuth", "DNS:sensor-infra-01"),
                 ("sensor-net-02", "clientAuth", "DNS:sensor-net-02"),
@@ -101,8 +101,11 @@ def generate(root, run, keytool):
              "-certfile", "ca.crt", "-out", "core-keystore.p12", "-passout", "env:POC_STORE")
         call(str(keytool), "-importcert", "-noprompt", "-alias", "poc-ca", "-file", "ca.crt", "-storetype", "PKCS12",
              "-keystore", "core-truststore.p12", "-storepass:env", "POC_TRUST")
+        private_write(certs / "java.opts", "-Djavax.net.ssl.trustStore=/certs/core-truststore.p12\n"
+                      "-Djavax.net.ssl.trustStoreType=PKCS12\n"
+                      "-Djavax.net.ssl.trustStorePassword=" + values["PLATFORM_DEV_TRUSTSTORE_PASS"] + "\n")
         projections = {
-            "core": {name: name for name in ("ca.crt", "core-keystore.p12", "core-truststore.p12", "sensor-net.crt", "sensor-infra.crt", "sensor-net-02.crt")},
+            "core": {name: name for name in ("ca.crt", "java.opts", "core-keystore.p12", "core-truststore.p12", "sensor-net.crt", "sensor-infra.crt", "sensor-net-02.crt")},
             "ui": {name: name for name in ("ca.crt", "platform-dev.crt", "platform-dev.key")},
             "sensor-net": {name: name for name in ("ca.crt", "sensor-net.crt", "sensor-net.key")},
             "sensor-infra": {name: name for name in ("ca.crt", "sensor-infra.crt", "sensor-infra.key")},

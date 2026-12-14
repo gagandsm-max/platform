@@ -6,6 +6,8 @@ validated standalone configuration and the existing host-global flock. The lock
 remains held from inventory through startup, interactive faults and cleanup.
 """
 import argparse
+from contextlib import contextmanager
+from types import SimpleNamespace
 import hashlib
 import json
 from pathlib import Path
@@ -256,6 +258,80 @@ class Session:
         self.backend.mutate(self.config, args)
 
 
+def _session_inputs(args):
+    require_project(args.project)  # Wrong project refuses before ANY discovery.
+    require_run(args.run)
+    repo = Path(__file__).resolve().parents[2]
+    config = json.loads(args.config.read_text())
+    summary = validate_config(PROJECT, args.run, config, args.private_root, repo)
+    if len(args.candidate) != 40 or any(c not in "0123456789abcdef" for c in args.candidate):
+        raise Refused("candidate must be a full 40-hex SHA")
+    # No changed product/build source can be silently attributed to baseline.
+    changed = read_command(["git", "-C", str(repo), "diff", "--name-only", args.candidate, "--",
+                            "core", "ui", "sensor", "analytics", "deploy", "compose.yaml"])
+    if changed.strip():
+        raise Refused("runtime product/build source differs from candidate")
+    backend = Docker()
+    session = Session(backend, config, args.run)
+    return repo, config, summary, backend, session
+
+
+@contextmanager
+def admitted_session(*, project, run, config, private_root, candidate, approval_comment):
+    """One admission and one continuous canonical flock for a complete live batch.
+
+    Runners import this context manager and call the yielded Session.act() for
+    typed faults. Do not re-open/acquire the canonical lock in the runner.
+    The same fresh-clone, GO, ownership, port and cleanup checks as the CLI apply.
+    Entering this context starts the integrated lab: Stage B authority required.
+    """
+    args = SimpleNamespace(project=project, run=run, config=Path(config),
+                           private_root=Path(private_root), candidate=candidate,
+                           approval_comment=approval_comment)
+    repo, config, summary, backend, session = _session_inputs(args)
+    if not args.approval_comment:
+        raise Refused("Stage B GO comment required")
+    require_lab_checkout(repo, args.candidate)
+    comment = json.loads(read_command(["gh", "api", f"repos/{REPOSITORY}/issues/comments/{args.approval_comment}"]))
+    # Bind the comment to #391, not a GO-looking comment on another issue.
+    if not comment.get("issue_url", "").endswith("/issues/391"):
+        raise Refused("approval comment must be on issue 391")
+    body = authority(comment, args.candidate, socket.gethostname())
+    with CanonicalLock() as lease:
+        backend.lease, backend.approved = lease, True
+        resources, initial = session.inspect()
+        if initial:
+            raise Refused("existing run requires an explicit handoff; no adoption or cleanup")
+        routes = json.loads(read_command(["ip", "-json", "route", "show", "table", "all"]))
+        check_subnets(config, resources, routes)
+        dev_running = any(r["kind"] == "container" and r.get("running") and
+                          r["labels"].get("com.docker.compose.project") == PROTECTED_PROJECT for r in resources)
+        if dev_running and not coexistence_authorised(body):
+            raise Refused("Founder must stop dev stack, or explicitly authorise coexistence")
+        for service in config["services"].values():
+            for mount in service.get("volumes", []):
+                if mount.get("type") == "bind" and not Path(mount["source"]).exists():
+                    raise Refused("required bind source missing; prepare this run's certificates/fixtures first")
+        for port in summary["published_ports"]:
+            with socket.socket() as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                except OSError as exc:
+                    raise Refused("lab port conflict: " + str(port)) from exc
+        before = foreign_digest(resources, args.run, config)
+        try:
+            session.act("up")
+            yield session
+        finally:
+            try:
+                session.cleanup_if_started()
+                after, remaining = session.inspect()
+                if remaining or before != foreign_digest(after, args.run, config):
+                    raise Refused("cleanup residual or foreign inventory changed; preserve evidence and escalate")
+            finally:
+                backend.approved, backend.lease = False, None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True)
@@ -267,85 +343,39 @@ def main():
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     try:
-        require_project(args.project)  # Wrong project refuses before ANY discovery.
-        require_run(args.run)
-        repo = Path(__file__).resolve().parents[2]
-        config = json.loads(args.config.read_text())
-        summary = validate_config(PROJECT, args.run, config, args.private_root, repo)
-        if len(args.candidate) != 40 or any(c not in "0123456789abcdef" for c in args.candidate):
-            raise Refused("candidate must be a full 40-hex SHA")
-        # No changed product/build source can be silently attributed to baseline.
-        changed = read_command(["git", "-C", str(repo), "diff", "--name-only", args.candidate, "--",
-                                "core", "ui", "sensor", "analytics", "deploy", "compose.yaml"])
-        if changed.strip():
-            raise Refused("runtime product/build source differs from candidate")
-        backend = Docker()
-        session = Session(backend, config, args.run)
         if args.dry_run:
+            _, config, summary, _, session = _session_inputs(args)
             resources, _ = session.inspect()
             print(json.dumps({"mode": "DRY_RUN", **summary,
                               "would_touch": planned(config),
                               "foreign_inventory_sha256": foreign_digest(resources, args.run, config)}))
             return 0
-        if not args.approval_comment:
-            raise Refused("Stage B GO comment required")
-        require_lab_checkout(repo, args.candidate)
-        comment = json.loads(read_command(["gh", "api", f"repos/{REPOSITORY}/issues/comments/{args.approval_comment}"]))
-        # Bind the comment to #391, not a GO-looking comment on another issue.
-        if not comment.get("issue_url", "").endswith("/issues/391"):
-            raise Refused("approval comment must be on issue 391")
-        body = authority(comment, args.candidate, socket.gethostname())
-        with CanonicalLock() as lease:
-            backend.lease, backend.approved = lease, True
-            resources, initial = session.inspect()
-            if initial:
-                raise Refused("existing run requires an explicit handoff; no adoption or cleanup")
-            routes = json.loads(read_command(["ip", "-json", "route", "show", "table", "all"]))
-            check_subnets(config, resources, routes)
-            dev_running = any(r["kind"] == "container" and r.get("running") and
-                              r["labels"].get("com.docker.compose.project") == PROTECTED_PROJECT for r in resources)
-            if dev_running and not coexistence_authorised(body):
-                raise Refused("Founder must stop dev stack, or explicitly authorise coexistence")
-            for service in config["services"].values():
-                for mount in service.get("volumes", []):
-                    if mount.get("type") == "bind" and not Path(mount["source"]).exists():
-                        raise Refused("required bind source missing; prepare this run's certificates/fixtures first")
-            for port in summary["published_ports"]:
-                with socket.socket() as probe:
+        with admitted_session(project=args.project, run=args.run, config=args.config,
+                              private_root=args.private_root, candidate=args.candidate,
+                              approval_comment=args.approval_comment) as session:
+            config = session.config
+            print("Session holds canonical lock. Commands: stop/start/restart/pause/unpause SERVICE; model-* SERVICE VALUE; exit.")
+            while True:
+                try:
+                    words = input("poc-lab> ").split()
+                except EOFError:
+                    break
+                if words == ["exit"]:
+                    break
+                if not ((len(words) == 2 and words[0] in FAULTS) or
+                        (len(words) == 3 and words[0] in MODEL_ACTIONS)):
+                    print("REFUSED: action must be allowlisted with one service")
+                    continue
+                if words[1] not in config["services"]:
+                    print("REFUSED: unknown service; session preserved")
+                    continue
+                if words[0] in MODEL_ACTIONS:
                     try:
-                        probe.bind(("127.0.0.1", port))
-                    except OSError as exc:
-                        raise Refused("lab port conflict: " + str(port)) from exc
-            before = foreign_digest(resources, args.run, config)
-            try:
-                session.act("up")
-                print("Session holds canonical lock. Commands: stop/start/restart/pause/unpause SERVICE; model-* SERVICE VALUE; exit.")
-                while True:
-                    try:
-                        words = input("poc-lab> ").split()
-                    except EOFError:
-                        break
-                    if words == ["exit"]:
-                        break
-                    if not ((len(words) == 2 and words[0] in FAULTS) or
-                            (len(words) == 3 and words[0] in MODEL_ACTIONS)):
-                        print("REFUSED: action must be allowlisted with one service")
+                        model_value(*words)
+                    except Refused as exc:
+                        print("REFUSED: " + str(exc))
                         continue
-                    if words[1] not in config["services"]:
-                        print("REFUSED: unknown service; session preserved")
-                        continue
-                    if words[0] in MODEL_ACTIONS:
-                        try:
-                            model_value(*words)
-                        except Refused as exc:
-                            print("REFUSED: " + str(exc))
-                            continue
-                    session.act(*words)
-            finally:
-                session.cleanup_if_started()
-                after, remaining = session.inspect()
-                if remaining or before != foreign_digest(after, args.run, config):
-                    raise Refused("cleanup residual or foreign inventory changed; preserve evidence and escalate")
+                session.act(*words)
         return 0
     except (Refused, ValueError, OSError) as exc:
         print("REFUSED: " + str(exc))
