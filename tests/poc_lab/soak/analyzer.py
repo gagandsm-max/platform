@@ -143,8 +143,15 @@ STORE_FIELD_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+def _require_bytes_unit(field: str, unit: Any) -> str | None:
+    """Bounded unit contract: only literal 'bytes' is accepted; never invent a unit."""
+    if unit != "bytes":
+        return f"{field} unit must be exact literal 'bytes' (got {unit!r})"
+    return None
+
+
 def _validate_store_block(field: str, block: Any) -> str | None:
-    """Return None if validated; else NOT_MEASURED reason (never invent PASS)."""
+    """Return None if structure validated; else reason (never invent PASS)."""
     spec = STORE_FIELD_SPECS[field]
     if not isinstance(block, dict) or not block:
         return f"{field} empty or non-object (no validated schema/time/source/unit)"
@@ -178,11 +185,17 @@ def _validate_store_block(field: str, block: Any) -> str | None:
                     return f"{field} used_bytes invalid"
                 if _strict_nonneg_int(row.get("total_bytes")) is None:
                     return f"{field} total_bytes invalid"
-                if not isinstance(row.get("unit"), str) or not row["unit"].strip():
-                    return f"{field} sample unit missing"
+                unit_err = _require_bytes_unit(field, row.get("unit"))
+                if unit_err:
+                    return unit_err
             if field in ("clickhouse", "kafka", "postgres"):
-                if not isinstance(row.get("t"), str) or not row["t"].strip():
+                t = row.get("t")
+                if not isinstance(t, str) or not t.strip():
                     return f"{field} sample t missing"
+                try:
+                    parse_utc(t)
+                except (ValueError, TypeError):
+                    return f"{field} sample t not parseable UTC"
                 for bk in spec["required_sample_keys"]:
                     if bk == "t":
                         continue
@@ -196,13 +209,13 @@ def _validate_store_block(field: str, block: Any) -> str | None:
                 if type(row.get("rotated")) is not bool:
                     return f"{field} rotated must be bool"
         if field in ("clickhouse", "kafka", "postgres", "container_logs"):
-            unit = block.get("unit")
-            if not isinstance(unit, str) or not unit.strip():
-                return f"{field} unit missing"
+            unit_err = _require_bytes_unit(field, block.get("unit"))
+            if unit_err:
+                return unit_err
     if field == "storage_headroom_abort":
-        unit = block.get("unit")
-        if not isinstance(unit, str) or not unit.strip():
-            return f"{field} unit missing"
+        unit_err = _require_bytes_unit(field, block.get("unit"))
+        if unit_err:
+            return unit_err
         for k in ("capacity_bytes", "used_bytes"):
             if _strict_nonneg_int(block.get(k)) is None:
                 return f"{field}.{k} invalid"
@@ -212,9 +225,9 @@ def _validate_store_block(field: str, block: Any) -> str | None:
         if not isinstance(block.get("decision"), str) or not block["decision"].strip():
             return f"{field}.decision missing"
     if field == "spool":
-        unit = block.get("unit")
-        if not isinstance(unit, str) or not unit.strip():
-            return f"{field} unit missing"
+        unit_err = _require_bytes_unit(field, block.get("unit"))
+        if unit_err:
+            return unit_err
         for k in ("pending_records", "pending_bytes", "oldest_age_s"):
             if _strict_nonneg_int(block.get(k)) is None:
                 return f"{field}.{k} invalid"
@@ -814,18 +827,19 @@ def judge_obs_state_reconciliation(inp: SoakInputs) -> dict[str, Any]:
                 "SOK-01",
                 f"observation {oid!r} accepted with raw_row_count={raw} (0 stays 0; not coerced)",
             )
-        # accepted+accounted+ACKed requires independent identity evidence or NOT_MEASURED.
+        # accepted+accounted+ACKed requires structured independent identity evidence.
         if (
             state == "accepted"
             and o.get("accounted") is True
             and o.get("acked_for_deletion") is True
         ):
             ident = o.get("identity_evidence")
-            if not isinstance(ident, str) or not ident.strip():
+            id_err = _validate_identity_evidence(oid, ident)
+            if id_err is not None:
                 return _not_measured(
                     "SOK01_OBS_STATE_RECONCILIATION",
                     "SOK-01",
-                    "accepted+accounted+ACKed lacks independent identity_evidence; not PASS",
+                    id_err,
                     obs_id=oid,
                 )
     return _pass(
@@ -835,6 +849,49 @@ def judge_obs_state_reconciliation(inp: SoakInputs) -> dict[str, Any]:
         **counts,
         unique_ids=len(seen),
     )
+
+
+def _validate_identity_evidence(obs_id: str, ident: Any) -> str | None:
+    """Structured identity evidence only; a bare string/label is not reconciliation."""
+    if isinstance(ident, str):
+        return (
+            "identity_evidence must be a structured object with independent identity "
+            "fields (bare string/label is not reconciliation)"
+        )
+    if not isinstance(ident, dict) or not ident:
+        return "accepted+accounted+ACKed lacks structured identity_evidence; not PASS"
+    required = (
+        "schema",
+        "obs_id",
+        "persisted_identity",
+        "accepted_identity",
+        "source",
+        "evidence_sha256",
+    )
+    missing = [k for k in required if k not in ident]
+    if missing:
+        return f"identity_evidence missing fields {missing}"
+    if ident.get("schema") != "POC_SOAK_IDENTITY_EVIDENCE_V1":
+        return "identity_evidence.schema must be POC_SOAK_IDENTITY_EVIDENCE_V1"
+    if ident.get("obs_id") != obs_id:
+        return "identity_evidence.obs_id must match observation obs_id"
+    for k in ("persisted_identity", "accepted_identity", "source"):
+        if not isinstance(ident.get(k), str) or not str(ident.get(k)).strip():
+            return f"identity_evidence.{k} must be nonempty string"
+    digest = ident.get("evidence_sha256")
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(c not in "0123456789abcdef" for c in digest)
+    ):
+        return "identity_evidence.evidence_sha256 must be 64-hex"
+    # Independent identities must agree for reconciliation; mismatch is not measured PASS.
+    if ident["persisted_identity"] != ident["accepted_identity"]:
+        return (
+            "identity_evidence persisted_identity and accepted_identity disagree; "
+            "not reconciled"
+        )
+    return None
 
 
 def judge_logical_duplicates(inp: SoakInputs) -> dict[str, Any]:
@@ -1043,43 +1100,163 @@ def judge_memory_growth(inp: SoakInputs) -> dict[str, Any]:
     )
 
 
-def _store_metrics_or_nm(inp: SoakInputs, clause_id: str, field: str, message: str) -> dict[str, Any]:
+def _store_block_or_nm(
+    inp: SoakInputs, clause_id: str, field: str, missing_message: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Return (block, None) when structure OK; else (None, NOT_MEASURED clause)."""
     if inp.store_metrics is None:
-        return _not_measured(clause_id, "SOK-01", "store_metrics.json missing")
+        return None, _not_measured(clause_id, "SOK-01", "store_metrics.json missing")
     block = inp.store_metrics.get(field)
     if block is None:
-        return _not_measured(clause_id, "SOK-01", message)
+        return None, _not_measured(clause_id, "SOK-01", missing_message)
     reason = _validate_store_block(field, block)
     if reason is not None:
-        return _not_measured(
-            clause_id,
-            "SOK-01",
-            reason,
-            field=field,
-        )
-    return _pass(clause_id, "SOK-01", f"{field} schema/time/source/unit and oracle evidence validated", field=field)
+        return None, _not_measured(clause_id, "SOK-01", reason, field=field)
+    return block, None
 
 
 def judge_physical_fs_usage(inp: SoakInputs) -> dict[str, Any]:
-    return _store_metrics_or_nm(
+    block, nm = _store_block_or_nm(
         inp,
         "SOK01_PHYSICAL_FS_USAGE",
         "physical_filesystems",
         "physical_filesystems evidence missing (per-backing-FS, no double count)",
     )
+    if nm is not None:
+        return nm
+    assert block is not None
+    rows = block["filesystems"]
+    seen: set[str] = set()
+    for row in rows:
+        fs_id = row["fs_id"]
+        if fs_id in seen:
+            return _fail(
+                "SOK01_PHYSICAL_FS_USAGE",
+                "SOK-01",
+                "duplicate physical fs_id (backing FS must be unique; no double count)",
+                fs_id=fs_id,
+            )
+        seen.add(fs_id)
+        used = row["used_bytes"]
+        total = row["total_bytes"]
+        if total <= 0:
+            return _fail(
+                "SOK01_PHYSICAL_FS_USAGE",
+                "SOK-01",
+                "total_bytes must be > 0",
+                fs_id=fs_id,
+                total_bytes=total,
+            )
+        if used > total:
+            return _fail(
+                "SOK01_PHYSICAL_FS_USAGE",
+                "SOK-01",
+                "used_bytes must not exceed total_bytes",
+                fs_id=fs_id,
+                used_bytes=used,
+                total_bytes=total,
+            )
+    return _pass(
+        "SOK01_PHYSICAL_FS_USAGE",
+        "SOK-01",
+        "unique physical filesystems with used<=total",
+        filesystem_count=len(seen),
+    )
 
 
 def judge_storage_headroom_abort(inp: SoakInputs) -> dict[str, Any]:
-    return _store_metrics_or_nm(
+    block, nm = _store_block_or_nm(
         inp,
         "SOK01_STORAGE_HEADROOM_ABORT",
         "storage_headroom_abort",
         "capacity headroom / abort-before-80% evidence missing",
     )
+    if nm is not None:
+        return nm
+    assert block is not None
+    capacity = block["capacity_bytes"]
+    used = block["used_bytes"]
+    abort_before_pct = block["abort_before_pct"]
+    decision = block["decision"].strip().upper()
+    if capacity <= 0:
+        return _fail(
+            "SOK01_STORAGE_HEADROOM_ABORT",
+            "SOK-01",
+            "capacity_bytes must be > 0",
+            capacity_bytes=capacity,
+        )
+    if used > capacity:
+        return _fail(
+            "SOK01_STORAGE_HEADROOM_ABORT",
+            "SOK-01",
+            "used_bytes exceeds capacity_bytes",
+            used_bytes=used,
+            capacity_bytes=capacity,
+        )
+    used_pct = (used * 100.0) / capacity
+    # Real <80% headroom oracle (SOK / Lead NOTE 22): usage at or above 80% fails.
+    if used_pct >= 80.0:
+        return _fail(
+            "SOK01_STORAGE_HEADROOM_ABORT",
+            "SOK-01",
+            "used/capacity must stay below 80% safety headroom",
+            used_pct=used_pct,
+            used_bytes=used,
+            capacity_bytes=capacity,
+        )
+    # Abort threshold itself must be at or below the 80% safety line.
+    if abort_before_pct > 80:
+        return _fail(
+            "SOK01_STORAGE_HEADROOM_ABORT",
+            "SOK-01",
+            "abort_before_pct must be <= 80 (abort-before-80% semantics)",
+            abort_before_pct=abort_before_pct,
+        )
+    if decision not in ("ABORT", "CONTINUE"):
+        return _fail(
+            "SOK01_STORAGE_HEADROOM_ABORT",
+            "SOK-01",
+            "decision must be ABORT or CONTINUE",
+            decision=block["decision"],
+        )
+    # CONTINUE is only honest while usage remains below the declared abort threshold.
+    if decision == "CONTINUE" and used_pct >= float(abort_before_pct):
+        return _fail(
+            "SOK01_STORAGE_HEADROOM_ABORT",
+            "SOK-01",
+            "CONTINUE decision contradicts abort_before_pct vs measured usage",
+            used_pct=used_pct,
+            abort_before_pct=abort_before_pct,
+            decision=decision,
+        )
+    return _pass(
+        "SOK01_STORAGE_HEADROOM_ABORT",
+        "SOK-01",
+        "below-80% headroom and abort decision semantics validated",
+        used_pct=used_pct,
+        abort_before_pct=abort_before_pct,
+        decision=decision,
+    )
+
+
+def _growth_store_not_measured(
+    inp: SoakInputs, clause_id: str, field: str, missing: str
+) -> dict[str, Any]:
+    """Structure may validate; growth measurement stays NOT_MEASURED (no invented PASS)."""
+    block, nm = _store_block_or_nm(inp, clause_id, field, missing)
+    if nm is not None:
+        return nm
+    return _not_measured(
+        clause_id,
+        "SOK-01",
+        f"{field} structure present but growth/oracle measurement not established "
+        "(schema presence is not PASS)",
+        field=field,
+    )
 
 
 def judge_clickhouse_growth(inp: SoakInputs) -> dict[str, Any]:
-    return _store_metrics_or_nm(
+    return _growth_store_not_measured(
         inp,
         "SOK01_CLICKHOUSE_GROWTH",
         "clickhouse",
@@ -1088,7 +1265,7 @@ def judge_clickhouse_growth(inp: SoakInputs) -> dict[str, Any]:
 
 
 def judge_kafka_growth(inp: SoakInputs) -> dict[str, Any]:
-    return _store_metrics_or_nm(
+    return _growth_store_not_measured(
         inp,
         "SOK01_KAFKA_GROWTH",
         "kafka",
@@ -1097,7 +1274,7 @@ def judge_kafka_growth(inp: SoakInputs) -> dict[str, Any]:
 
 
 def judge_postgres_wal_growth(inp: SoakInputs) -> dict[str, Any]:
-    return _store_metrics_or_nm(
+    return _growth_store_not_measured(
         inp,
         "SOK01_POSTGRES_WAL_GROWTH",
         "postgres",
@@ -1106,7 +1283,7 @@ def judge_postgres_wal_growth(inp: SoakInputs) -> dict[str, Any]:
 
 
 def judge_spool_watermark(inp: SoakInputs) -> dict[str, Any]:
-    return _store_metrics_or_nm(
+    return _growth_store_not_measured(
         inp,
         "SOK01_SPOOL_WATERMARK",
         "spool",
@@ -1115,7 +1292,7 @@ def judge_spool_watermark(inp: SoakInputs) -> dict[str, Any]:
 
 
 def judge_log_rotation_disk(inp: SoakInputs) -> dict[str, Any]:
-    return _store_metrics_or_nm(
+    return _growth_store_not_measured(
         inp,
         "SOK01_LOG_ROTATION_DISK",
         "container_logs",
