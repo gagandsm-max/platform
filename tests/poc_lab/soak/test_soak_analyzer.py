@@ -13,10 +13,23 @@ from pathlib import Path
 
 from analyzer import (
     analyze,
+    judge_clickhouse_growth,
     judge_completeness,
+    judge_fault_execution_evidence,
+    judge_frozen_scope,
+    judge_kafka_growth,
+    judge_log_rotation_disk,
+    judge_logical_duplicates,
+    judge_memory_growth,
+    judge_obs_state_reconciliation,
     judge_peak_memory,
+    judge_physical_fs_usage,
+    judge_postgres_wal_growth,
     judge_restarts_oom,
+    judge_scheduler_counters,
     judge_silent_loss,
+    judge_spool_watermark,
+    judge_storage_headroom_abort,
 )
 from fixtures import (
     T0,
@@ -323,6 +336,162 @@ class CodexS478Counterexamples(unittest.TestCase):
                 0,
                 "unimplemented mandatory oracle clauses were omitted, not NOT_MEASURED",
             )
+
+
+
+
+class CodexS478ResidualCounterexamples(unittest.TestCase):
+    """Residual S478-01/S478-04 from CODEX REVIEW 7733698262 — failing-first."""
+
+    STORE_FIELDS = (
+        ("physical_filesystems", "SOK01_PHYSICAL_FS_USAGE", judge_physical_fs_usage),
+        ("storage_headroom_abort", "SOK01_STORAGE_HEADROOM_ABORT", judge_storage_headroom_abort),
+        ("clickhouse", "SOK01_CLICKHOUSE_GROWTH", judge_clickhouse_growth),
+        ("kafka", "SOK01_KAFKA_GROWTH", judge_kafka_growth),
+        ("postgres", "SOK01_POSTGRES_WAL_GROWTH", judge_postgres_wal_growth),
+        ("spool", "SOK01_SPOOL_WATERMARK", judge_spool_watermark),
+        ("container_logs", "SOK01_LOG_ROTATION_DISK", judge_log_rotation_disk),
+    )
+
+    def test_empty_store_objects_must_not_pass(self):
+        empty = {name: {} for name, _, _ in self.STORE_FIELDS}
+        inp = SoakInputs(Path("/tmp"), manifest=base_manifest(), store_metrics=empty)
+        for name, clause_id, fn in self.STORE_FIELDS:
+            with self.subTest(field=name):
+                row = fn(inp)
+                self.assertEqual(clause_id, row["id"])
+                self.assertNotEqual(
+                    "PASS",
+                    row["verdict"],
+                    f"empty {name} must not PASS",
+                )
+                self.assertEqual("NOT_MEASURED", row["verdict"], row)
+
+    def test_fault_id_only_with_wrong_timing_must_not_pass(self):
+        # Codex: known ID with start 1s / duration 0 / exit 1 is NOT the 120s outage at hour 12.
+        inp = SoakInputs(
+            Path("/tmp"),
+            manifest=base_manifest(),
+            fault_execution={
+                "executed": [
+                    {
+                        "fault_id": "core-outage-h12",
+                        "actual_start_offset_s": 1,
+                        "actual_duration_s": 0,
+                        "outcome": "FAILED",
+                        "exit_code": 1,
+                    }
+                ]
+            },
+        )
+        row = judge_fault_execution_evidence(inp)
+        self.assertNotEqual("PASS", row["verdict"], row)
+
+    def test_missing_declared_required_execution_must_not_pass(self):
+        inp = SoakInputs(
+            Path("/tmp"),
+            manifest=base_manifest(),
+            fault_execution={"executed": []},
+        )
+        row = judge_fault_execution_evidence(inp)
+        self.assertNotEqual("PASS", row["verdict"], row)
+
+    def test_scheduler_conservation_counterexample_fails(self):
+        # expected1/attempted0/completed1/failed100/missed100 must FAIL
+        slots = [
+            {
+                "slot_id": "bad-0",
+                "device_id": "D01",
+                "scheduled_at": _iso(T0),
+                "sensor_up": True,
+                "expected": 1,
+                "attempted": 0,
+                "completed": 1,
+                "failed": 100,
+                "missed": 100,
+            }
+        ]
+        inp = SoakInputs(Path("/tmp"), manifest=base_manifest(), slots=slots)
+        self.assertEqual("FAIL", judge_scheduler_counters(inp)["verdict"])
+        self.assertNotEqual("PASS", judge_completeness(inp)["verdict"])
+
+    def test_raw_row_count_zero_not_coerced_to_one(self):
+        inp = SoakInputs(
+            Path("/tmp"),
+            observations=[
+                {
+                    "obs_id": "z",
+                    "state": "accepted",
+                    "acked_for_deletion": True,
+                    "accounted": True,
+                    "raw_row_count": 0,
+                }
+            ],
+        )
+        row = judge_obs_state_reconciliation(inp)
+        self.assertNotEqual("PASS", row["verdict"], row)
+
+    def test_accepted_accounted_acked_without_identity_not_measured(self):
+        inp = SoakInputs(
+            Path("/tmp"),
+            observations=[
+                {
+                    "obs_id": "a1",
+                    "state": "accepted",
+                    "acked_for_deletion": True,
+                    "accounted": True,
+                    "raw_row_count": 1,
+                    # no identity_evidence
+                }
+            ],
+        )
+        row = judge_obs_state_reconciliation(inp)
+        self.assertEqual("NOT_MEASURED", row["verdict"], row)
+
+    def test_bool_coercion_rejected_on_scheduler_counters(self):
+        slots = [
+            {
+                "slot_id": "bool-0",
+                "device_id": "D01",
+                "scheduled_at": _iso(T0),
+                "sensor_up": True,
+                "expected": True,  # bool must not coerce to 1
+                "attempted": True,
+                "completed": True,
+                "failed": False,
+                "missed": False,
+            }
+        ]
+        self.assertEqual(
+            "FAIL",
+            judge_scheduler_counters(
+                SoakInputs(Path("/tmp"), manifest=base_manifest(), slots=slots)
+            )["verdict"],
+        )
+
+    def test_duplicate_devices_fail_frozen_scope(self):
+        m = base_manifest()
+        m["frozen_candidate_sha"] = "a" * 40
+        m["scenario_id"] = "SOK"
+        m["devices_in_scope"] = [f"D{i:02}" for i in range(1, 10)] + ["D01"]  # 10 with dup
+        self.assertEqual(
+            "FAIL",
+            judge_frozen_scope(SoakInputs(Path("/tmp"), manifest=m))["verdict"],
+        )
+
+    def test_memory_growth_not_measured_when_grid_incomplete(self):
+        # Incomplete hourly grid => growth NOT_MEASURED (fail-closed / not PASS)
+        with tempfile.TemporaryDirectory() as d:
+            from fixtures import write_bundle, base_hourly
+
+            write_bundle(
+                Path(d),
+                hourly=base_hourly(skip_hours={5}),
+            )
+            report = analyze(Path(d))
+            row = next(c for c in report["clauses"] if c["id"] == "SOK01_MEMORY_GROWTH_P18")
+            self.assertEqual("NOT_MEASURED", row["verdict"], row)
+            self.assertNotEqual("PASS", row["verdict"])
 
 
 if __name__ == "__main__":

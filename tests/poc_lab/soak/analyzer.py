@@ -80,6 +80,150 @@ def _positive_limit(value: Any) -> float | None:
     return x
 
 
+def _strict_nonneg_int(value: Any, *, allow_bool: bool = False) -> int | None:
+    """Reject bool/str/float coercion; require exact int >= 0."""
+    if isinstance(value, bool) and not allow_bool:
+        return None
+    if type(value) is not int:
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def _strict_bool(value: Any) -> bool | None:
+    if type(value) is not bool:
+        return None
+    return value
+
+
+STORE_FIELD_SPECS: dict[str, dict[str, Any]] = {
+    "physical_filesystems": {
+        "schema": "POC_SOAK_PHYSICAL_FS_V1",
+        "required_sample_keys": ("fs_id", "used_bytes", "total_bytes", "unit"),
+        "sample_list_key": "filesystems",
+        "extra_required": (),
+    },
+    "storage_headroom_abort": {
+        "schema": "POC_SOAK_STORAGE_HEADROOM_V1",
+        "required_sample_keys": (),
+        "sample_list_key": None,
+        "extra_required": ("capacity_bytes", "used_bytes", "abort_before_pct", "decision", "unit"),
+    },
+    "clickhouse": {
+        "schema": "POC_SOAK_CLICKHOUSE_V1",
+        "required_sample_keys": ("t", "raw_bytes", "canonical_bytes"),
+        "sample_list_key": "samples",
+        "extra_required": ("unit",),
+    },
+    "kafka": {
+        "schema": "POC_SOAK_KAFKA_V1",
+        "required_sample_keys": ("t", "topic_bytes", "consumer_lag"),
+        "sample_list_key": "samples",
+        "extra_required": ("unit",),
+    },
+    "postgres": {
+        "schema": "POC_SOAK_POSTGRES_V1",
+        "required_sample_keys": ("t", "db_bytes", "wal_bytes"),
+        "sample_list_key": "samples",
+        "extra_required": ("unit",),
+    },
+    "spool": {
+        "schema": "POC_SOAK_SPOOL_V1",
+        "required_sample_keys": (),
+        "sample_list_key": None,
+        "extra_required": ("pending_records", "pending_bytes", "oldest_age_s", "ack_watermark", "unit"),
+    },
+    "container_logs": {
+        "schema": "POC_SOAK_CONTAINER_LOGS_V1",
+        "required_sample_keys": ("container", "bytes", "rotated"),
+        "sample_list_key": "containers",
+        "extra_required": ("unit",),
+    },
+}
+
+
+def _validate_store_block(field: str, block: Any) -> str | None:
+    """Return None if validated; else NOT_MEASURED reason (never invent PASS)."""
+    spec = STORE_FIELD_SPECS[field]
+    if not isinstance(block, dict) or not block:
+        return f"{field} empty or non-object (no validated schema/time/source/unit)"
+    if block.get("schema") != spec["schema"]:
+        return f"{field} schema missing or not {spec['schema']}"
+    captured = block.get("captured_at")
+    if not isinstance(captured, str) or not captured.strip():
+        return f"{field} captured_at missing"
+    try:
+        parse_utc(captured)
+    except (ValueError, TypeError):
+        return f"{field} captured_at not parseable UTC"
+    source = block.get("source")
+    if not isinstance(source, str) or not source.strip():
+        return f"{field} source missing"
+    list_key = spec["sample_list_key"]
+    if list_key is not None:
+        rows = block.get(list_key)
+        if not isinstance(rows, list) or not rows:
+            return f"{field}.{list_key} empty (no samples)"
+        for row in rows:
+            if not isinstance(row, dict):
+                return f"{field}.{list_key} entry not object"
+            for rk in spec["required_sample_keys"]:
+                if rk not in row:
+                    return f"{field} sample missing {rk}"
+            if field == "physical_filesystems":
+                if not isinstance(row.get("fs_id"), str) or not row["fs_id"].strip():
+                    return f"{field} fs_id missing"
+                if _strict_nonneg_int(row.get("used_bytes")) is None:
+                    return f"{field} used_bytes invalid"
+                if _strict_nonneg_int(row.get("total_bytes")) is None:
+                    return f"{field} total_bytes invalid"
+                if not isinstance(row.get("unit"), str) or not row["unit"].strip():
+                    return f"{field} sample unit missing"
+            if field in ("clickhouse", "kafka", "postgres"):
+                if not isinstance(row.get("t"), str) or not row["t"].strip():
+                    return f"{field} sample t missing"
+                for bk in spec["required_sample_keys"]:
+                    if bk == "t":
+                        continue
+                    if _strict_nonneg_int(row.get(bk)) is None:
+                        return f"{field} sample {bk} invalid"
+            if field == "container_logs":
+                if not isinstance(row.get("container"), str) or not row["container"].strip():
+                    return f"{field} container missing"
+                if _strict_nonneg_int(row.get("bytes")) is None:
+                    return f"{field} bytes invalid"
+                if type(row.get("rotated")) is not bool:
+                    return f"{field} rotated must be bool"
+        if field in ("clickhouse", "kafka", "postgres", "container_logs"):
+            unit = block.get("unit")
+            if not isinstance(unit, str) or not unit.strip():
+                return f"{field} unit missing"
+    if field == "storage_headroom_abort":
+        unit = block.get("unit")
+        if not isinstance(unit, str) or not unit.strip():
+            return f"{field} unit missing"
+        for k in ("capacity_bytes", "used_bytes"):
+            if _strict_nonneg_int(block.get(k)) is None:
+                return f"{field}.{k} invalid"
+        ab = block.get("abort_before_pct")
+        if type(ab) is not int or isinstance(ab, bool) or not (0 < ab <= 100):
+            return f"{field}.abort_before_pct invalid"
+        if not isinstance(block.get("decision"), str) or not block["decision"].strip():
+            return f"{field}.decision missing"
+    if field == "spool":
+        unit = block.get("unit")
+        if not isinstance(unit, str) or not unit.strip():
+            return f"{field} unit missing"
+        for k in ("pending_records", "pending_bytes", "oldest_age_s"):
+            if _strict_nonneg_int(block.get(k)) is None:
+                return f"{field}.{k} invalid"
+        if not isinstance(block.get("ack_watermark"), str) or not block["ack_watermark"].strip():
+            return f"{field}.ack_watermark missing"
+    return None
+
+
+
 def _fault_applies(
     *,
     offset_s: float,
@@ -313,8 +457,15 @@ def judge_completeness(inp: SoakInputs) -> dict[str, Any]:
         )
     try:
         t0 = parse_utc(inp.manifest["t0"])
+        end = parse_utc(inp.manifest["end"])
     except (KeyError, ValueError, TypeError) as exc:
-        return _fail("SOK01_COMPLETENESS_P17", "SOK-01", f"manifest t0 parse error: {exc}")
+        return _fail("SOK01_COMPLETENESS_P17", "SOK-01", f"manifest t0/end parse error: {exc}")
+    if int((end - t0).total_seconds()) != SOAK_DURATION_S:
+        return _fail(
+            "SOK01_COMPLETENESS_P17",
+            "SOK-01",
+            "scheduler grid denominator unbound: manifest duration != 86400s",
+        )
 
     faults = list(inp.manifest.get("fault_schedule") or [])
     expected = 0
@@ -347,12 +498,31 @@ def judge_completeness(inp: SoakInputs) -> dict[str, Any]:
                 )
             scheduled = parse_utc(slot["scheduled_at"])
             offset = (scheduled - t0).total_seconds()
-            sensor_up = bool(slot.get("sensor_up", True))
-            exp = int(slot["expected"])
-            comp = int(slot["completed"])
-            attempted = int(slot.get("attempted", 0))
-            failed = int(slot.get("failed", 0))
-            missed = int(slot.get("missed", 0))
+            if "sensor_up" not in slot:
+                return _fail(
+                    "SOK01_COMPLETENESS_P17",
+                    "SOK-01",
+                    f"slot {slot_id!r} sensor_up missing",
+                )
+            sensor_up = _strict_bool(slot.get("sensor_up"))
+            if sensor_up is None:
+                return _fail(
+                    "SOK01_COMPLETENESS_P17",
+                    "SOK-01",
+                    f"slot {slot_id!r} sensor_up must be strict bool",
+                )
+            exp = _strict_nonneg_int(slot.get("expected"))
+            comp = _strict_nonneg_int(slot.get("completed"))
+            attempted = _strict_nonneg_int(slot.get("attempted"))
+            failed = _strict_nonneg_int(slot.get("failed"))
+            missed = _strict_nonneg_int(slot.get("missed"))
+            if None in (exp, comp, attempted, failed, missed):
+                return _fail(
+                    "SOK01_COMPLETENESS_P17",
+                    "SOK-01",
+                    f"slot {slot_id!r} counters must be strict nonneg ints "
+                    "(no bool/str/float coercion)",
+                )
         except (KeyError, ValueError, TypeError) as exc:
             return _fail("SOK01_COMPLETENESS_P17", "SOK-01", f"slot parse error: {exc}")
 
@@ -363,12 +533,31 @@ def judge_completeness(inp: SoakInputs) -> dict[str, Any]:
             ("failed", failed),
             ("missed", missed),
         ):
-            if val < 0:
+            if val is None or val < 0:
                 return _fail(
                     "SOK01_COMPLETENESS_P17",
                     "SOK-01",
                     f"slot {slot_id!r} {name} must be nonnegative",
                 )
+        if offset < 0 or offset >= SOAK_DURATION_S:
+            return _fail(
+                "SOK01_COMPLETENESS_P17",
+                "SOK-01",
+                f"slot {slot_id!r} scheduled_at outside [t0,end) grid",
+                offset_s=offset,
+            )
+        # Bind scheduler denominator conservation on the completeness path too.
+        if exp != comp + failed + missed or attempted != comp + failed:
+            return _fail(
+                "SOK01_COMPLETENESS_P17",
+                "SOK-01",
+                f"slot {slot_id!r} scheduler conservation/denominator binding failed",
+                expected=exp,
+                attempted=attempted,
+                completed=comp,
+                failed=failed,
+                missed=missed,
+            )
         if comp > exp:
             return _fail(
                 "SOK01_COMPLETENESS_P17",
@@ -430,6 +619,7 @@ def judge_scheduler_counters(inp: SoakInputs) -> dict[str, Any]:
         )
     required = ("expected", "attempted", "completed", "failed", "missed")
     for slot in inp.slots:
+        vals: dict[str, int] = {}
         for key in required:
             if key not in slot:
                 return _fail(
@@ -438,26 +628,39 @@ def judge_scheduler_counters(inp: SoakInputs) -> dict[str, Any]:
                     f"slot missing scheduler counter {key}",
                     slot_id=slot.get("slot_id"),
                 )
-            try:
-                v = int(slot[key])
-            except (TypeError, ValueError):
+            v = _strict_nonneg_int(slot[key])
+            if v is None:
                 return _fail(
                     "SOK01_SCHEDULER_COUNTERS",
                     "SOK-01",
-                    f"slot {key} not an integer",
+                    f"slot {key} must be strict non-negative int (no bool/str/float coercion)",
                     slot_id=slot.get("slot_id"),
+                    value=slot[key],
                 )
-            if v < 0:
-                return _fail(
-                    "SOK01_SCHEDULER_COUNTERS",
-                    "SOK-01",
-                    f"slot {key} negative",
-                    slot_id=slot.get("slot_id"),
-                )
+            vals[key] = v
+        # Conservation: expected == completed + failed + missed;
+        # attempted == completed + failed (every attempt reaches a terminal non-miss state;
+        # missed are non-attempts).
+        if vals["expected"] != vals["completed"] + vals["failed"] + vals["missed"]:
+            return _fail(
+                "SOK01_SCHEDULER_COUNTERS",
+                "SOK-01",
+                "scheduler conservation failed: expected != completed+failed+missed",
+                slot_id=slot.get("slot_id"),
+                **vals,
+            )
+        if vals["attempted"] != vals["completed"] + vals["failed"]:
+            return _fail(
+                "SOK01_SCHEDULER_COUNTERS",
+                "SOK-01",
+                "scheduler conservation failed: attempted != completed+failed",
+                slot_id=slot.get("slot_id"),
+                **vals,
+            )
     return _pass(
         "SOK01_SCHEDULER_COUNTERS",
         "SOK-01",
-        "scheduler counters present on all slots",
+        "scheduler counters present and arithmetically conserved on all slots",
         slots=len(inp.slots),
     )
 
@@ -585,20 +788,46 @@ def judge_obs_state_reconciliation(inp: SoakInputs) -> dict[str, Any]:
                 f"observation {oid!r} has invalid state {state!r}",
             )
         counts[str(state)] += 1
-        try:
-            raw = int(o.get("raw_row_count") or 1)
-        except (TypeError, ValueError):
+        if "raw_row_count" not in o:
             return _fail(
                 "SOK01_OBS_STATE_RECONCILIATION",
                 "SOK-01",
-                f"observation {oid!r} raw_row_count invalid",
+                f"observation {oid!r} raw_row_count missing",
             )
-        if raw < 1:
+        raw = o.get("raw_row_count")
+        if type(raw) is not int or isinstance(raw, bool):
             return _fail(
                 "SOK01_OBS_STATE_RECONCILIATION",
                 "SOK-01",
-                f"observation {oid!r} raw_row_count < 1",
+                f"observation {oid!r} raw_row_count invalid type (strict int required; 0 stays 0)",
             )
+        if raw < 0:
+            return _fail(
+                "SOK01_OBS_STATE_RECONCILIATION",
+                "SOK-01",
+                f"observation {oid!r} raw_row_count negative",
+            )
+        # Preserve zero; do not coerce to 1. Zero raw rows cannot reconcile accepted identity.
+        if state == "accepted" and raw < 1:
+            return _fail(
+                "SOK01_OBS_STATE_RECONCILIATION",
+                "SOK-01",
+                f"observation {oid!r} accepted with raw_row_count={raw} (0 stays 0; not coerced)",
+            )
+        # accepted+accounted+ACKed requires independent identity evidence or NOT_MEASURED.
+        if (
+            state == "accepted"
+            and o.get("accounted") is True
+            and o.get("acked_for_deletion") is True
+        ):
+            ident = o.get("identity_evidence")
+            if not isinstance(ident, str) or not ident.strip():
+                return _not_measured(
+                    "SOK01_OBS_STATE_RECONCILIATION",
+                    "SOK-01",
+                    "accepted+accounted+ACKed lacks independent identity_evidence; not PASS",
+                    obs_id=oid,
+                )
     return _pass(
         "SOK01_OBS_STATE_RECONCILIATION",
         "SOK-01",
@@ -617,14 +846,21 @@ def judge_logical_duplicates(inp: SoakInputs) -> dict[str, Any]:
     raw_extras = 0
     logical_dupes = 0
     for o in inp.observations:
-        try:
-            raw = int(o.get("raw_row_count") or 1)
-        except (TypeError, ValueError):
+        if "raw_row_count" not in o:
             return _fail(
                 "SOK01_LOGICAL_DUPLICATE_RULE",
                 "SOK-01",
-                "raw_row_count invalid",
+                "raw_row_count missing",
                 obs_id=o.get("obs_id"),
+            )
+        raw = o.get("raw_row_count")
+        if type(raw) is not int or isinstance(raw, bool) or raw < 0:
+            return _fail(
+                "SOK01_LOGICAL_DUPLICATE_RULE",
+                "SOK-01",
+                "raw_row_count invalid (strict nonneg int; 0 stays 0; no or-1)",
+                obs_id=o.get("obs_id"),
+                value=raw,
             )
         if raw > 1:
             raw_extras += raw - 1
@@ -749,11 +985,32 @@ def judge_error_signatures(inp: SoakInputs) -> dict[str, Any]:
 
 
 def judge_memory_growth(inp: SoakInputs) -> dict[str, Any]:
+    # Fail-closed scope: growth PASS requires a VALID complete hourly grid binding.
+    # Invalid/incomplete grid => NOT_MEASURED (never PASS independently of grid validity).
+    grid = judge_hourly_grid_binding(inp)
+    if grid["verdict"] != VERDICT_PASS:
+        return _not_measured(
+            "SOK01_MEMORY_GROWTH_P18",
+            "SOK-01",
+            "memory growth NOT_MEASURED until hourly grid binding is PASS "
+            f"(grid_verdict={grid['verdict']}: {grid.get('message')})",
+            grid_verdict=grid["verdict"],
+            grid_message=grid.get("message"),
+        )
     if inp.hourly is None:
         return _not_measured(
             "SOK01_MEMORY_GROWTH_P18", "SOK-01", "hourly_snapshots.json missing"
         )
-    snaps = {int(s["hour"]): s for s in (inp.hourly.get("snapshots") or []) if "hour" in s}
+    snaps = {}
+    for s in inp.hourly.get("snapshots") or []:
+        hour = _strict_nonneg_int(s.get("hour"))
+        if hour is None:
+            return _not_measured(
+                "SOK01_MEMORY_GROWTH_P18",
+                "SOK-01",
+                "hour not strict int under grid-gated growth",
+            )
+        snaps[hour] = s
     if 2 not in snaps or 24 not in snaps:
         return _not_measured(
             "SOK01_MEMORY_GROWTH_P18",
@@ -792,7 +1049,15 @@ def _store_metrics_or_nm(inp: SoakInputs, clause_id: str, field: str, message: s
     block = inp.store_metrics.get(field)
     if block is None:
         return _not_measured(clause_id, "SOK-01", message)
-    return _pass(clause_id, "SOK-01", f"{field} evidence present", **{field: block})
+    reason = _validate_store_block(field, block)
+    if reason is not None:
+        return _not_measured(
+            clause_id,
+            "SOK-01",
+            reason,
+            field=field,
+        )
+    return _pass(clause_id, "SOK-01", f"{field} schema/time/source/unit and oracle evidence validated", field=field)
 
 
 def judge_physical_fs_usage(inp: SoakInputs) -> dict[str, Any]:
@@ -865,10 +1130,21 @@ def judge_frozen_scope(inp: SoakInputs) -> dict[str, Any]:
     devices = inp.manifest.get("devices_in_scope")
     scenario = inp.manifest.get("scenario_id")
     missing = []
-    if not isinstance(frozen, str) or len(frozen) != 40:
+    if not isinstance(frozen, str) or len(frozen) != 40 or any(
+        c not in "0123456789abcdef" for c in frozen
+    ):
         missing.append("frozen_candidate_sha")
     if not isinstance(devices, list) or len(devices) != 10:
         missing.append("devices_in_scope(10)")
+    elif not all(isinstance(d, str) and d.strip() for d in devices):
+        missing.append("devices_in_scope(identity)")
+    elif len(set(devices)) != len(devices):
+        return _fail(
+            "SOK01_FROZEN_SCOPE",
+            "SOK-01",
+            "devices_in_scope must be unique (length alone is insufficient)",
+            devices=devices,
+        )
     if not isinstance(scenario, str) or not scenario.strip():
         missing.append("scenario_id")
     if missing:
@@ -881,7 +1157,7 @@ def judge_frozen_scope(inp: SoakInputs) -> dict[str, Any]:
     return _pass(
         "SOK01_FROZEN_SCOPE",
         "SOK-01",
-        "frozen scope declared",
+        "frozen scope declared with unique devices",
         frozen_candidate_sha=frozen,
         devices=len(devices),
         scenario_id=scenario,
@@ -899,26 +1175,119 @@ def judge_fault_execution_evidence(inp: SoakInputs) -> dict[str, Any]:
             "SOK-01",
             "fault_execution.json missing (actual fault execution vs declared schedule)",
         )
-    declared = {f.get("id") for f in (inp.manifest.get("fault_schedule") or [])}
-    executed = inp.fault_execution.get("executed") or []
+    declared_list = list(inp.manifest.get("fault_schedule") or [])
+    if not declared_list:
+        return _not_measured(
+            "SOK01_FAULT_EXECUTION_EVIDENCE",
+            "SOK-01",
+            "manifest fault_schedule empty",
+        )
+    declared_by_id: dict[str, dict[str, Any]] = {}
+    for f in declared_list:
+        fid = f.get("id")
+        if not isinstance(fid, str) or not fid.strip():
+            return _fail(
+                "SOK01_FAULT_EXECUTION_EVIDENCE",
+                "SOK-01",
+                "declared fault missing id",
+            )
+        if fid in declared_by_id:
+            return _fail(
+                "SOK01_FAULT_EXECUTION_EVIDENCE",
+                "SOK-01",
+                f"duplicate declared fault_id {fid!r}",
+            )
+        declared_by_id[fid] = f
+    executed = inp.fault_execution.get("executed")
     if not isinstance(executed, list) or not executed:
         return _not_measured(
             "SOK01_FAULT_EXECUTION_EVIDENCE",
             "SOK-01",
             "fault_execution.executed empty",
         )
+    seen: set[str] = set()
     for ev in executed:
-        if ev.get("fault_id") not in declared:
+        if not isinstance(ev, dict):
+            return _fail(
+                "SOK01_FAULT_EXECUTION_EVIDENCE",
+                "SOK-01",
+                "executed entry not an object",
+            )
+        fid = ev.get("fault_id")
+        if fid not in declared_by_id:
             return _fail(
                 "SOK01_FAULT_EXECUTION_EVIDENCE",
                 "SOK-01",
                 "executed fault_id not in declared schedule",
-                fault_id=ev.get("fault_id"),
+                fault_id=fid,
             )
+        if fid in seen:
+            return _fail(
+                "SOK01_FAULT_EXECUTION_EVIDENCE",
+                "SOK-01",
+                f"duplicate executed fault_id {fid!r}",
+            )
+        seen.add(fid)
+        decl = declared_by_id[fid]
+        actual_start = _strict_nonneg_int(ev.get("actual_start_offset_s"))
+        actual_dur = _strict_nonneg_int(ev.get("actual_duration_s"))
+        if actual_start is None or actual_dur is None:
+            return _fail(
+                "SOK01_FAULT_EXECUTION_EVIDENCE",
+                "SOK-01",
+                "executed fault missing strict actual_start_offset_s/actual_duration_s",
+                fault_id=fid,
+            )
+        decl_start = _strict_nonneg_int(decl.get("start_offset_s"))
+        decl_dur = _strict_nonneg_int(decl.get("duration_s"))
+        if decl_start is None or decl_dur is None:
+            return _fail(
+                "SOK01_FAULT_EXECUTION_EVIDENCE",
+                "SOK-01",
+                "declared fault start/duration not strict ints",
+                fault_id=fid,
+            )
+        if actual_start != decl_start or actual_dur != decl_dur:
+            return _fail(
+                "SOK01_FAULT_EXECUTION_EVIDENCE",
+                "SOK-01",
+                "executed fault start/duration does not match declared required execution",
+                fault_id=fid,
+                actual_start_offset_s=actual_start,
+                actual_duration_s=actual_dur,
+                declared_start_offset_s=decl_start,
+                declared_duration_s=decl_dur,
+            )
+        outcome = ev.get("outcome")
+        exit_code = ev.get("exit_code")
+        if outcome not in ("COMPLETED", "SUCCESS"):
+            return _fail(
+                "SOK01_FAULT_EXECUTION_EVIDENCE",
+                "SOK-01",
+                "executed fault outcome must be COMPLETED or SUCCESS",
+                fault_id=fid,
+                outcome=outcome,
+            )
+        if type(exit_code) is not int or isinstance(exit_code, bool) or exit_code != 0:
+            return _fail(
+                "SOK01_FAULT_EXECUTION_EVIDENCE",
+                "SOK-01",
+                "executed fault exit_code must be strict int 0",
+                fault_id=fid,
+                exit_code=exit_code,
+            )
+    missing = sorted(set(declared_by_id) - seen)
+    if missing:
+        return _fail(
+            "SOK01_FAULT_EXECUTION_EVIDENCE",
+            "SOK-01",
+            "not all declared required executions present in fault_execution",
+            missing_fault_ids=missing,
+        )
     return _pass(
         "SOK01_FAULT_EXECUTION_EVIDENCE",
         "SOK-01",
-        "fault execution evidence bound to declared schedule",
+        "fault execution proves start/duration/outcome for all declared required executions",
         executed_count=len(executed),
     )
 

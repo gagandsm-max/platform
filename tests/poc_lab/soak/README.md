@@ -17,10 +17,18 @@ evidence), judge each SOK-01 and SOK-02 clause separately as **PASS**, **FAIL** 
 A missing input is **NOT_MEASURED**, never PASS. Fixture PASS is never parent credit.
 Literal workbook row 86/87 coverage is in `coverage_map.py` — every mandatory clause is
 emitted (store metrics / frozen scope / fault-execution stay NOT_MEASURED until evidence
-exists). SOK-02 peak/throttle require complete 60 s coverage for the declared window and
-manifest containers; sparse stats cannot PASS. Fault exclusion derives from event time
-AND device/container identity against the pre-declared fault; a caller boolean is never
-proof. CLI exit 0 means only that a report was emitted — not soak PASS.
+exists). Empty store objects without validated schema/time/source/unit and the relevant
+oracle stay **NOT_MEASURED** (never PASS). Fault execution must prove actual start,
+duration and outcome for **all** declared required executions (an ID alone is not
+evidence). Scheduler counters must conserve: `expected == completed+failed+missed` and
+`attempted == completed+failed` (strict ints; no bool/str coercion). `raw_row_count` 0
+stays 0 (no `or 1`); accepted+accounted+ACKed without `identity_evidence` is
+**NOT_MEASURED**. Memory growth is gated on hourly grid PASS (**NOT_MEASURED** otherwise).
+`devices_in_scope` requires uniqueness, not length alone. SOK-02 peak/throttle require
+complete 60 s coverage for the declared window and manifest containers; sparse stats
+cannot PASS. Fault exclusion derives from event time AND device/container identity
+against the pre-declared fault; a caller boolean is never proof. CLI exit 0 means only
+that a report was emitted — not soak PASS.
 
 Live adapters in `live_adapters.py` are interfaces only — no docker/psql/ClickHouse/network.
 
