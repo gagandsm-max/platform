@@ -14,11 +14,18 @@ Given two release archives and two lab archives (Spring Boot fat JARs):
 2. Expand entries/classes/resources/Boot index/manifest/layers/nested dependency hashes and
    compare release↔lab against an explicit reviewed delta list (`POC_BUILD_COMPARE_DELTA_V1`).
    Fail on unexplained difference, duplicate factory, unexpected resource, leftover class.
-3. Scan the **release** for forbidden seams by parsing class-file constant pools, descriptors
-   and private constructors (not word-grep alone): boolean engineering opt-in seams, engineering
-   protected type literal, engineering/provisional classes, Spring bean/resource entries.
-4. Guard Dockerfile `COPY` against JAR wildcards that can select a lab/stale JAR beside the real one.
-5. Emit a JSON report with digests and a clear PASS/FAIL check list.
+3. Scan the **release** for forbidden seams by parsing class-file constant pools and **every**
+   constructor/method name, access flag and descriptor (package-private/private/protected/public),
+   rejecting known opt-in signatures and callable equivalents (BC477-01). Look-alike Java 21
+   class shapes are compiled with `javac --release 21` in a pinned JDK `--network=none` container
+   under `fixtures/seam_lookalikes/`.
+4. Guard Dockerfile `COPY`/`ADD` by binding the actual source basename and optional `--from` stage
+   to the intended archive; wrong exact archive, variables, stage/path mismatch, shell/JSON forms
+   and unsupported/ambiguous instructions fail closed (BC477-02). Wildcards remain forbidden.
+5. Reject duplicate non-directory ZIP entry paths before indexing (BC477-03).
+6. Validate the delta-list schema/kinds and enforce supplied `sha256_release` / `sha256_lab` pins
+   against real entry bytes; unsupported kinds fail closed (BC477-04).
+7. Emit a JSON report with digests and a clear PASS/FAIL check list.
 
 Delta list format: [DELTA_LIST_FORMAT.md](DELTA_LIST_FORMAT.md).
 

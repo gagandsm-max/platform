@@ -1,22 +1,38 @@
 #!/usr/bin/env python3
-"""Failing-first then green controls for build_compare (stdlib only)."""
+"""Failing-first then green controls for build_compare (stdlib only).
+
+Includes Codex BC477-01..04 red cases retained as author controls, plus javac
+Java 21 look-alike seam shapes compiled --network=none.
+"""
 from __future__ import annotations
 
 import json
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
-from compare import run_comparison
-from dockerfile_guard import find_jar_wildcard_copies
+from classfile import parse_class_file
+from compare import SCHEMA, compare_flavours, run_comparison
+from dockerfile_guard import bind_copy_to_intended, find_jar_wildcard_copies, guard_copy_directory
+from inventory import JarInventory, inventory_jar
+from seams import scan_release_seams
 from synthetic import (
     clean_release_lab_pair,
+    fixture_delta_wrong_pins,
+    fixture_duplicate_archive_entries,
     fixture_duplicate_factory,
+    fixture_exact_copy_wrong_archive,
     fixture_extra_class_in_release,
+    fixture_javac_package_private_seams,
     fixture_pair_mismatch,
     fixture_release_with_seam,
     fixture_stale_jar_wildcard,
     fixture_unexplained_drift,
+)
+
+LOOKALIKE_ROOT = (
+    Path(__file__).resolve().parent / "fixtures" / "seam_lookalikes" / "classes"
 )
 
 
@@ -136,6 +152,229 @@ class BuildCompareFailingFirstTest(unittest.TestCase):
             self.assertEqual("NOT_RUN", report["parentOutcome"])
             self.assertEqual("OFF", report["liveMode"])
             self.assertEqual(0, report["fail_count"])
+
+    # --- BC477-01: package-private opt-in constructors (javac look-alikes) ---
+
+    def test_08_javac_package_private_opt_in_constructors_rejected(self):
+        for rel, simple, desc_substr in (
+            (
+                "com/platform/core/domain/licensing/EffectiveGrantVerifier.class",
+                "EffectiveGrantVerifier",
+                "(Z)V",
+            ),
+            (
+                "com/platform/core/domain/provisioningprofile/QualifiedWorkloadModelService.class",
+                "QualifiedWorkloadModelService",
+                "ObjectMapper;Z)V",
+            ),
+        ):
+            with self.subTest(cls=simple):
+                blob = (LOOKALIKE_ROOT / rel).read_bytes()
+                info = parse_class_file(blob)
+                ctors = [m for m in info.methods if m.name == "<init>"]
+                self.assertTrue(any(m.access == "package-private" for m in ctors), ctors)
+                self.assertTrue(
+                    any(desc_substr in m.descriptor for m in ctors),
+                    [(m.access, m.descriptor) for m in ctors],
+                )
+                inv = JarInventory(
+                    "lookalike",
+                    len(blob),
+                    "unused",
+                    class_blobs={"BOOT-INF/classes/" + rel: blob},
+                )
+                findings = scan_release_seams(inv)
+                self.assertTrue(
+                    findings,
+                    f"package-private boolean seam was accepted: {simple}",
+                )
+                self.assertTrue(
+                    any(f.get("id") == "SEAM_BOOLEAN_OPT_IN_CTOR" for f in findings),
+                    findings,
+                )
+
+        with tempfile.TemporaryDirectory() as raw:
+            fx = fixture_javac_package_private_seams(Path(raw))
+            report = run_comparison(
+                release_a=str(fx["release_a"]),
+                release_b=str(fx["release_b"]),
+                lab_a=str(fx["lab_a"]),
+                lab_b=str(fx["lab_b"]),
+            )
+            self.assertEqual("FAIL", report["verdict"])
+            seam = [c for c in report["checks"] if c["id"] == "RELEASE_SEAM_SCAN"][0]
+            self.assertEqual("FAIL", seam["verdict"])
+            blob = json.dumps(seam)
+            self.assertIn("EffectiveGrantVerifier", blob)
+            self.assertIn("QualifiedWorkloadModelService", blob)
+
+    # --- BC477-02: exact COPY must bind to intended archive ---
+
+    def test_09_exact_copy_of_lab_jar_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "release.jar").touch()
+            (Path(d) / "lab.jar").touch()
+            findings = guard_copy_directory(
+                dockerfile_text="COPY --from=builder /build/target/lab.jar /app/core.jar\n",
+                directory=d,
+                intended_jar_name="release.jar",
+            )
+            self.assertTrue(findings, "exact COPY of lab.jar must fail when intended is release.jar")
+            self.assertTrue(
+                any(f.get("id") == "DOCKERFILE_COPY_WRONG_ARCHIVE" for f in findings),
+                findings,
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            fx = fixture_exact_copy_wrong_archive(Path(raw))
+            report = run_comparison(
+                release_a=str(fx["release_a"]),
+                release_b=str(fx["release_b"]),
+                lab_a=str(fx["lab_a"]),
+                lab_b=str(fx["lab_b"]),
+                delta_path=str(fx["delta"]),
+                dockerfile=str(fx["dockerfile"]),
+                copy_dir=str(fx["copy_dir"]),
+                intended_jar=str(fx["intended_jar"]),
+                expected_from_stage="builder",
+            )
+            self.assertEqual("FAIL", report["verdict"])
+            guard = [c for c in report["checks"] if c["id"] == "DOCKERFILE_COPY_GUARD"][0]
+            self.assertEqual("FAIL", guard["verdict"])
+
+    def test_10_copy_variable_and_json_forms_fail_closed(self):
+        var_findings = bind_copy_to_intended(
+            dockerfile_text="COPY ${JAR_PATH} /app/core.jar\n",
+            intended_jar_name="release.jar",
+        )
+        self.assertTrue(any(f.get("id") == "DOCKERFILE_COPY_VARIABLE" for f in var_findings), var_findings)
+
+        json_findings = bind_copy_to_intended(
+            dockerfile_text='COPY ["lab.jar", "/app/core.jar"]\n',
+            intended_jar_name="release.jar",
+        )
+        self.assertTrue(
+            any(f.get("id") == "DOCKERFILE_COPY_WRONG_ARCHIVE" for f in json_findings),
+            json_findings,
+        )
+
+        stage_findings = bind_copy_to_intended(
+            dockerfile_text="COPY --from=other /build/target/release.jar /app/core.jar\n",
+            intended_jar_name="release.jar",
+            expected_from_stage="builder",
+        )
+        self.assertTrue(
+            any(f.get("id") == "DOCKERFILE_COPY_STAGE_MISMATCH" for f in stage_findings),
+            stage_findings,
+        )
+
+    # --- BC477-03: duplicate archive entries ---
+
+    def test_11_duplicate_archive_entry_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for flavour in ("release", "lab"):
+                p = Path(d) / (flavour + ".jar")
+                paths.append(p)
+                with zipfile.ZipFile(p, "w") as z:
+                    z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
+                    z.writestr("application.properties", "ordinary=true\n")
+                    if flavour == "release":
+                        z.writestr("application.properties", "ordinary=true\n")
+            r = compare_flavours(
+                release_jar=str(paths[0]),
+                lab_jar=str(paths[1]),
+                delta={"schema": SCHEMA, "allowed": []},
+            )
+            self.assertEqual("FAIL", r["verdict"], "duplicate inventory folded silently")
+            self.assertTrue(
+                any(c["id"] == "ARCHIVE_DUPLICATE_ENTRIES" for c in r["checks"]),
+                r["checks"],
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            fx = fixture_duplicate_archive_entries(Path(raw))
+            inv = inventory_jar(str(fx["release_a"]))
+            self.assertEqual(["application.properties"], inv.duplicate_paths)
+
+    # --- BC477-04: delta digest pins ---
+
+    def test_12_provided_delta_digest_must_match(self):
+        with tempfile.TemporaryDirectory() as d:
+            paths = []
+            for flavour in ("release", "lab"):
+                p = Path(d) / (flavour + ".jar")
+                paths.append(p)
+                with zipfile.ZipFile(p, "w") as z:
+                    z.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\n")
+                    z.writestr("application.properties", flavour)
+            r = compare_flavours(
+                release_jar=str(paths[0]),
+                lab_jar=str(paths[1]),
+                delta={
+                    "schema": SCHEMA,
+                    "allowed": [
+                        {
+                            "path": "application.properties",
+                            "kind": "content_diff",
+                            "reason": "test pinned delta",
+                            "sha256_release": "0" * 64,
+                            "sha256_lab": "0" * 64,
+                        }
+                    ],
+                },
+            )
+            self.assertEqual("FAIL", r["verdict"], "reviewed delta digest was ignored")
+            self.assertTrue(
+                any(c["id"] == "DELTA_DIGEST_PINS" and c["verdict"] == "FAIL" for c in r["checks"]),
+                r["checks"],
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            fx = fixture_delta_wrong_pins(Path(raw))
+            report = run_comparison(
+                release_a=str(fx["release_a"]),
+                release_b=str(fx["release_b"]),
+                lab_a=str(fx["lab_a"]),
+                lab_b=str(fx["lab_b"]),
+                delta_path=str(fx["delta"]),
+            )
+            self.assertEqual("FAIL", report["verdict"])
+            pins = [c for c in report["checks"] if c["id"] == "DELTA_DIGEST_PINS"][0]
+            self.assertEqual("FAIL", pins["verdict"])
+
+    def test_13_unsupported_delta_kind_fails_closed(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fx = clean_release_lab_pair(Path(raw))
+            bad = Path(raw) / "bad-delta.json"
+            bad.write_text(
+                json.dumps(
+                    {
+                        "schema": SCHEMA,
+                        "label": "POC / NOT_CERTIFIED",
+                        "allowed": [
+                            {
+                                "path": "x",
+                                "kind": "not_a_real_kind",
+                                "reason": "should fail closed",
+                            }
+                        ],
+                        "forbidden_in_release": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report = run_comparison(
+                release_a=str(fx["release_a"]),
+                release_b=str(fx["release_b"]),
+                lab_a=str(fx["lab_a"]),
+                lab_b=str(fx["lab_b"]),
+                delta_path=str(bad),
+            )
+            self.assertEqual("FAIL", report["verdict"])
+            self.assertTrue(
+                any(c["id"] == "DELTA_SCHEMA" and c["verdict"] == "FAIL" for c in report["checks"])
+            )
 
 
 if __name__ == "__main__":

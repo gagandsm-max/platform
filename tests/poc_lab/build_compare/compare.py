@@ -7,16 +7,69 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from dockerfile_guard import guard_copy_directory
-from inventory import inventory_jar, inventory_public, sha256_file
+from inventory import DuplicateArchiveEntryError, inventory_jar, inventory_public, sha256_file
 from seams import scan_release_seams
 
 SCHEMA = "POC_BUILD_COMPARE_DELTA_V1"
 LABEL = "POC / NOT_CERTIFIED"
+ALLOWED_KINDS = frozenset({
+    "lab_only",
+    "release_only",
+    "content_diff",
+    "manifest_attr",
+    "boot_index",
+    "layer",
+    "nested_digest",
+})
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _validate_delta(data: Dict[str, Any]) -> List[str]:
+    """Return schema/validation error strings; empty means OK."""
+    errs: List[str] = []
+    if data.get("schema") != SCHEMA:
+        errs.append(f"delta list schema must be {SCHEMA}")
+    if data.get("label") not in (None, LABEL) and data.get("label") != LABEL:
+        # label recommended; wrong label is a schema defect
+        errs.append(f"label must be {LABEL!r} when present")
+    if "allowed" not in data or not isinstance(data.get("allowed"), list):
+        errs.append("allowed must be an array")
+        return errs
+    if "forbidden_in_release" in data and not isinstance(data["forbidden_in_release"], list):
+        errs.append("forbidden_in_release must be an array of strings")
+    for i, row in enumerate(data.get("allowed") or []):
+        if not isinstance(row, dict):
+            errs.append(f"allowed[{i}] must be an object")
+            continue
+        path = row.get("path")
+        kind = row.get("kind")
+        reason = row.get("reason")
+        if not isinstance(path, str) or not path:
+            errs.append(f"allowed[{i}].path must be a non-empty string")
+        if kind not in ALLOWED_KINDS:
+            errs.append(
+                f"allowed[{i}].kind unsupported {kind!r}; "
+                f"allowed kinds={sorted(ALLOWED_KINDS)}"
+            )
+        if not isinstance(reason, str) or not reason.strip():
+            errs.append(f"allowed[{i}].reason must be a non-empty string")
+        for pin_key in ("sha256_release", "sha256_lab"):
+            if pin_key not in row:
+                continue
+            val = row[pin_key]
+            if val is None:
+                continue
+            if not isinstance(val, str) or not HEX64.match(val):
+                errs.append(
+                    f"allowed[{i}].{pin_key} must be null or 64-hex lowercase SHA-256"
+                )
+    return errs
 
 
 def _load_delta(path: Optional[str]) -> Dict[str, Any]:
@@ -31,10 +84,12 @@ def _load_delta(path: Optional[str]) -> Dict[str, Any]:
             "notes": "empty delta (flavours must be identical)",
         }
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if data.get("schema") != SCHEMA:
-        raise ValueError(f"delta list schema must be {SCHEMA}")
+    errs = _validate_delta(data)
+    if errs:
+        raise ValueError("; ".join(errs))
     data.setdefault("allowed", [])
     data.setdefault("forbidden_in_release", [])
+    data.setdefault("label", LABEL)
     return data
 
 
@@ -66,16 +121,6 @@ def compare_flavours(
     lab_jar: str,
     delta: Dict[str, Any],
 ) -> Dict[str, Any]:
-    rel = inventory_jar(release_jar)
-    lab = inventory_jar(lab_jar)
-    rel_map = {p: e.sha256 for p, e in rel.entry_map().items()}
-    lab_map = {p: e.sha256 for p, e in lab.entry_map().items()}
-    observed = _diff_maps(rel_map, lab_map)
-
-    # Nested dependency digests
-    nested_rel, nested_lab = rel.nested_jars, lab.nested_jars
-    nested_obs = _diff_maps(nested_rel, nested_lab)
-
     checks: List[Dict[str, Any]] = []
     fails = 0
 
@@ -86,7 +131,64 @@ def compare_flavours(
         if not ok:
             fails += 1
 
-    # Allowed delta matching
+    # Schema validation (also for in-memory deltas from tests)
+    schema_errs = _validate_delta(delta) if delta.get("schema") else [f"delta list schema must be {SCHEMA}"]
+    if schema_errs:
+        add("DELTA_SCHEMA", False, "; ".join(schema_errs), errors=schema_errs)
+        return {
+            "release": None,
+            "lab": None,
+            "checks": checks,
+            "fail_count": fails,
+            "verdict": "FAIL",
+        }
+    add("DELTA_SCHEMA", True, "delta schema/types/kinds OK")
+
+    rel = inventory_jar(release_jar)
+    lab = inventory_jar(lab_jar)
+
+    if rel.duplicate_paths:
+        add(
+            "ARCHIVE_DUPLICATE_ENTRIES",
+            False,
+            f"release archive has duplicate non-directory paths: {rel.duplicate_paths}",
+            paths=rel.duplicate_paths,
+            archive="release",
+        )
+    if lab.duplicate_paths:
+        add(
+            "ARCHIVE_DUPLICATE_ENTRIES",
+            False,
+            f"lab archive has duplicate non-directory paths: {lab.duplicate_paths}",
+            paths=lab.duplicate_paths,
+            archive="lab",
+        )
+    if rel.duplicate_paths or lab.duplicate_paths:
+        return {
+            "release": inventory_public(rel),
+            "lab": inventory_public(lab),
+            "checks": checks,
+            "fail_count": fails,
+            "verdict": "FAIL",
+        }
+
+    try:
+        rel_map = {p: e.sha256 for p, e in rel.entry_map().items()}
+        lab_map = {p: e.sha256 for p, e in lab.entry_map().items()}
+    except DuplicateArchiveEntryError as exc:
+        add("ARCHIVE_DUPLICATE_ENTRIES", False, str(exc))
+        return {
+            "release": inventory_public(rel),
+            "lab": inventory_public(lab),
+            "checks": checks,
+            "fail_count": fails,
+            "verdict": "FAIL",
+        }
+
+    observed = _diff_maps(rel_map, lab_map)
+    nested_rel, nested_lab = rel.nested_jars, lab.nested_jars
+    nested_obs = _diff_maps(nested_rel, nested_lab)
+
     allowed = delta.get("allowed") or []
     used: Set[Tuple[str, str]] = set()
     allowed_keys = {(a["path"], a["kind"]) for a in allowed}
@@ -116,7 +218,6 @@ def compare_flavours(
             if p in nested_rel and p in nested_lab
             else ("release_only" if p in nested_rel else "lab_only")
         )
-        # normalize nested path key as NESTED:basename for allowlist convenience
         basename = Path(p).name
         if explain(p, "nested_digest") or explain(f"NESTED:{basename}", "nested_digest") or explain(p, kind):
             continue
@@ -132,6 +233,58 @@ def compare_flavours(
         observed=observed,
     )
 
+    # Enforce supplied sha256_release / sha256_lab pins against real bytes.
+    pin_failures = []
+    for row in allowed:
+        path = row["path"]
+        kind = row["kind"]
+        if path.startswith("NESTED:"):
+            continue
+        rel_hash = rel_map.get(path)
+        lab_hash = lab_map.get(path)
+        if "sha256_release" in row and row["sha256_release"] is not None:
+            if rel_hash is None:
+                pin_failures.append({
+                    "path": path,
+                    "pin": "sha256_release",
+                    "expected": row["sha256_release"],
+                    "actual": None,
+                    "detail": "path absent from release",
+                })
+            elif rel_hash != row["sha256_release"]:
+                pin_failures.append({
+                    "path": path,
+                    "pin": "sha256_release",
+                    "expected": row["sha256_release"],
+                    "actual": rel_hash,
+                })
+        if "sha256_lab" in row and row["sha256_lab"] is not None:
+            if lab_hash is None:
+                pin_failures.append({
+                    "path": path,
+                    "pin": "sha256_lab",
+                    "expected": row["sha256_lab"],
+                    "actual": None,
+                    "detail": "path absent from lab",
+                })
+            elif lab_hash != row["sha256_lab"]:
+                pin_failures.append({
+                    "path": path,
+                    "pin": "sha256_lab",
+                    "expected": row["sha256_lab"],
+                    "actual": lab_hash,
+                })
+        # content_diff without pins is allowed; pins when present must match.
+        _ = kind  # kind already schema-validated
+    add(
+        "DELTA_DIGEST_PINS",
+        not pin_failures,
+        "supplied sha256_release/sha256_lab pins match archive bytes"
+        if not pin_failures
+        else f"delta digest pin mismatch: {pin_failures}",
+        failures=pin_failures,
+    )
+
     unused = [a for a in allowed if (a["path"], a["kind"]) not in used]
     add(
         "DELTA_UNUSED_ROWS",
@@ -140,7 +293,6 @@ def compare_flavours(
         unused=unused,
     )
 
-    # Leftover / forbidden paths in release
     for forbid in delta.get("forbidden_in_release") or []:
         add(
             "FORBIDDEN_IN_RELEASE",
@@ -151,7 +303,6 @@ def compare_flavours(
             path=forbid,
         )
 
-    # Duplicate factory / seams on release
     seam_findings = scan_release_seams(rel)
     add(
         "RELEASE_SEAM_SCAN",
@@ -162,7 +313,6 @@ def compare_flavours(
         findings=seam_findings,
     )
 
-    # Manifest / boot index presence recorded (informational PASS if parseable)
     add("RELEASE_MANIFEST_PRESENT", bool(rel.manifest), f"manifest keys={sorted(rel.manifest)}")
     add("LAB_MANIFEST_PRESENT", bool(lab.manifest), f"manifest keys={sorted(lab.manifest)}")
 
@@ -185,8 +335,8 @@ def run_comparison(
     dockerfile: Optional[str] = None,
     copy_dir: Optional[str] = None,
     intended_jar: Optional[str] = None,
+    expected_from_stage: Optional[str] = None,
 ) -> Dict[str, Any]:
-    delta = _load_delta(delta_path)
     report: Dict[str, Any] = {
         "schema": "POC_BUILD_COMPARE_REPORT_V1",
         "label": LABEL,
@@ -198,6 +348,19 @@ def run_comparison(
         "checks": [],
         "verdict": "FAIL",
     }
+
+    try:
+        delta = _load_delta(delta_path)
+    except ValueError as exc:
+        report["checks"].append({
+            "id": "DELTA_SCHEMA",
+            "verdict": "FAIL",
+            "detail": str(exc),
+        })
+        report["fail_count"] = 1
+        report["pass_count"] = 0
+        report["verdict"] = "FAIL"
+        return report
 
     pair_rel = _pair_identity(release_a, release_b, "release")
     pair_lab = _pair_identity(lab_a, lab_b, "lab")
@@ -213,7 +376,6 @@ def run_comparison(
         "detail": pair_lab,
     })
 
-    # Cross-flavour uses first of each pair
     cross = compare_flavours(release_jar=release_a, lab_jar=lab_a, delta=delta)
     report["cross_flavour"] = cross
     report["checks"].extend(cross["checks"])
@@ -231,6 +393,7 @@ def run_comparison(
                 dockerfile_text=text,
                 directory=copy_dir,
                 intended_jar_name=intended_jar,
+                expected_from_stage=expected_from_stage,
             )
             report["dockerfile_guard"] = findings
             report["checks"].append({
@@ -257,6 +420,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--dockerfile", default=None, help="Dockerfile path or literal text")
     p.add_argument("--copy-dir", default=None, help="Directory Dockerfile would COPY jars from")
     p.add_argument("--intended-jar", default=None, help="Exact intended JAR filename")
+    p.add_argument("--expected-from-stage", default=None, help="Optional required --from stage")
     p.add_argument("--out", default=None, help="Write JSON report to path")
     args = p.parse_args(argv)
 
@@ -269,6 +433,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         dockerfile=args.dockerfile,
         copy_dir=args.copy_dir,
         intended_jar=args.intended_jar,
+        expected_from_stage=args.expected_from_stage,
     )
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.out:

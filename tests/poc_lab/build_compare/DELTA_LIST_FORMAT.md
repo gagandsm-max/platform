@@ -43,6 +43,8 @@ Rules enforced by the tool:
 3. An `allowed` row that does not correspond to an observed difference is reported as unused (FAIL unless `strict_unused=false` is set — default **strict**: unused rows FAIL to keep the list honest).
 4. `lab_only` paths must not appear in release; `release_only` must not appear in lab.
 5. Unexplained shared-byte drift of the outer archives (same flavour pair) is always FAIL and cannot be waived by this file.
+6. Schema/types are validated: `kind` must be one of the listed values; `reason` non-empty; unsupported kinds **fail closed**.
+7. When `sha256_release` and/or `sha256_lab` are supplied (non-null), they must be 64-hex and **must equal** the real archive entry bytes. Wrong pins FAIL (BC477-04). Omitting the fields leaves pin enforcement inactive for that row.
 
 ## Example (illustrative only)
 
