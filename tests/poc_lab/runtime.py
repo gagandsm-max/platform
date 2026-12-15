@@ -59,6 +59,13 @@ def read_command(argv):
     return result.stdout
 
 
+def compose_profile_args(config):
+    """Only the fixed dev/identity profiles; no caller-selected activation."""
+    services = config.get("services", {})
+    identity = {"keycloak", "keycloak-postgres", "keycloak-proxy", "identity-seed"}
+    return ["--profile", "dev"] + (["--profile", "identity"] if identity.intersection(services) else [])
+
+
 class Docker:
     lease = None
     approved = False
@@ -124,7 +131,7 @@ class Docker:
         if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
             raise Refused("canonical lock inode changed during session")
         # Use the validated in-memory bytes, never re-read an editable config.
-        result = subprocess.run(["docker", "compose", "-p", PROJECT, "--profile", "dev",
+        result = subprocess.run(["docker", "compose", "-p", PROJECT, *compose_profile_args(config),
                                  "-f", "-", *args], input=json.dumps(config).encode(),
                                 capture_output=True)
         if result.returncode:
