@@ -5,17 +5,21 @@
 ## Scope
 - Path: `tests/poc_lab/c4/**` only
 - Canonical encoder + strict validator
-- `vectors.json` ACCEPT / REJECT (each reject names the broken rule)
+- `vectors.json` ENCODING_ONLY / REJECT (former ACCEPT relabelled; each reject names the broken rule)
+- Complete `MonitorTemplate` + `plan_sha256` reference from product head `de25af59` (`monitor_contract.py`)
+- Three states: `CONTRACT_VALID` / `ENCODING_ONLY_NOT_VALIDATED` / `REJECT` (`assess_contract`)
+- Prints `PLAN_HASH_UNVERIFIED_AGAINST_JAVA` until Codex Java goldens exist
 - No Core code, keys, signing, secrets, or concrete capacity coefficients beyond fixture placeholders
 
 ## Layout
 | File | Role |
 |---|---|
-| `canonical.py` | encoder / validator |
-| `fixtures.py` | minimal valid artifact builder |
-| `vectors.json` | ACCEPT + REJECT vectors |
-| `test_c4_encoding.py` | failing-first then ACCEPT unittest |
-| `OPEN_QUESTIONS.md` | ambiguous/missing contract rules (no guessing) |
+| `canonical.py` | encoder / validator / `assess_contract` |
+| `monitor_contract.py` | complete MonitorTemplate + plan hash port (de25af59 file:line) |
+| `fixtures.py` | minimal complete-template artifact builder |
+| `vectors.json` | ENCODING_ONLY + REJECT + depth boundary vectors |
+| `test_c4_encoding.py` | failing-first then ENCODING_ONLY unittest |
+| `OPEN_QUESTIONS.md` | resolved NOTE 21 items + remaining OPEN IDs |
 
 ## Pinned offline control
 ```bash
