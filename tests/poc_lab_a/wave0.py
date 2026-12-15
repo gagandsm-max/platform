@@ -43,8 +43,9 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, indent=2, sort_keys=True, allow_nan=False) + '\n')
 
 
-def tool(image, mounts, workdir=None, env=()):
-    cmd = ['docker', 'run', '--rm', '--pull=never', '--network=none', '--read-only', '--cap-drop=ALL',
+def tool(image, mounts, workdir=None, env=(), *, network='none'):
+    require(network in ('none', 'bridge'), 'only fixed none/native-unit bridge modes allowed')
+    cmd = ['docker', 'run', '--rm', '--pull=never', '--network=' + network, '--read-only', '--cap-drop=ALL',
            '--security-opt=no-new-privileges:true', '--user', f'{os.getuid()}:{os.getgid()}',
            '--cpus=2', '--memory=2g', '--pids-limit=256', '--tmpfs', '/tmp:rw,exec,size=512m,mode=1777']
     for source, target, readonly in mounts:
@@ -116,7 +117,7 @@ class Run:
 
 def candidate_copy(run):
     target = run.output / 'build-source'
-    shutil.copytree(run.binding.product_root, target, ignore=shutil.ignore_patterns('.git'))
+    shutil.copytree(run.binding.product_root, target, symlinks=True, ignore=shutil.ignore_patterns('.git'))
     return target
 
 
@@ -129,7 +130,8 @@ def go_command(run, source, command, *, native_agent_control=False):
                        (cache, '/cache', False)], '/src/sensor',
                 ['GOTOOLCHAIN=local', 'GOMAXPROCS=2', 'GOMEMLIMIT=1200MiB',
                  'GOCACHE=/cache', 'GOMODCACHE=/mod', 'GOPROXY=off', 'CGO_ENABLED=0',
-                 *(['PLATFORM_RUN_NATIVE_COUNTER64_LIVE=1'] if native_agent_control else [])]) + ['sh', '-c', '/usr/local/go/bin/go version && ' + command]
+                 *(['PLATFORM_RUN_NATIVE_COUNTER64_LIVE=1'] if native_agent_control else [])],
+                network='bridge' if native_agent_control else 'none') + ['sh', '-c', '/usr/local/go/bin/go version && ' + command]
 
 
 def collect_snm(run):
@@ -218,7 +220,7 @@ def collect_regression(run):
     java_cache = run.output / 'm2'
     java_cache.mkdir()
     folder, code = run.execute('java', tool(MAVEN, [(source, '/src', False), (m2, '/seed', True),
-        (java_cache, '/m2', False)], '/src', ['MAVEN_OPTS=-Xmx1536m']) + ['sh', '-c',
+        (java_cache, '/m2', False)], '/src', ['MAVEN_OPTS=-Xmx768m', 'MAVEN_CONFIG=/tmp/.m2']) + ['sh', '-c',
         'cp -a /seed/. /m2/ && mvn -B -o -Dmaven.repo.local=/m2 -f core/pom.xml test -DexcludedGroups=postgres'], 2400)
     try:
         require(code == 0, 'Java suite process failed')
@@ -226,9 +228,9 @@ def collect_regression(run):
     except (Invalid, ValueError, ET_ERROR) as error:
         failures.append('java: ' + str(error))
     # Reports are preserved with the actual build tree; no imported summary can stand in.
-    npm_cache = Path('/home/gagan/.npm')
-    folder, code = run.execute('ui', tool(NODE, [(source, '/src', False), (npm_cache, '/npm-seed', True)],
-        '/src/ui') + ['sh', '-c', 'cp -a /npm-seed /tmp/npm-cache && npm ci --offline --cache /tmp/npm-cache '
+    npm_cache = Path('/home/gagan/.npm/_cacache')
+    folder, code = run.execute('ui', tool(NODE, [(source, '/src', False), (npm_cache, '/tmp/npm-cache/_cacache', True)],
+        '/src/ui') + ['sh', '-c', 'npm ci --offline --cache /tmp/npm-cache '
          '--ignore-scripts && npm run test:unit'], 1800)
     try:
         require(code == 0, 'UI suite process failed')
@@ -245,6 +247,7 @@ def collect_regression(run):
     return run.finish({'observed_suite_counts': reports, 'test_changes': change, 'failures': failures,
                        'observed_baseline_counts': BASELINE, 'count_comparison': count_comparison,
                        'historical_baseline_skips': {'agent_go': 2},
+                       'native_agent_context': 'disposable default-bridge container NIC/proc only; no ports, credentials or lab network',
                        'baseline_commit': C385,
                        'missing_controls': ['independent exact-diff TEST_CHANGE approval for every changed test/runner',
                            'full PostgreSQL integration reports (not admitted by this offline collector)',

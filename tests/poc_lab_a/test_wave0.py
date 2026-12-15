@@ -118,6 +118,32 @@ class Controller(unittest.TestCase):
         self.assertNotIn('docker.sock', ' '.join(command))
         self.assertRegex(command[-1], r'@sha256:[0-9a-f]{64}$')
 
+    def test_candidate_export_preserves_tracked_symlinks(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        import wave0
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/'source'
+            source.mkdir()
+            (source/'target').write_text('public synthetic fixture')
+            (source/'alias').symlink_to('target')
+            run=SimpleNamespace(output=root/'output', binding=SimpleNamespace(product_root=source))
+            run.output.mkdir()
+            copied=wave0.candidate_copy(run)
+            self.assertTrue((copied/'alias').is_symlink())
+            self.assertEqual((copied/'alias').readlink(), Path('target'))
+
+    def test_native_proc_context_is_explicit_and_bounded(self):
+        import wave0
+        command=wave0.tool(wave0.GOLANG, [], network='bridge')
+        self.assertIn('--network=bridge', command)
+        self.assertNotIn('--privileged',command)
+        self.assertFalse(any(x in ('-p','--publish','--network=host') for x in command))
+        with self.assertRaises(r.Invalid):
+            wave0.tool(wave0.GOLANG, [], network='host')
+
     def test_marker_strings_never_approve_test_changes(self):
         diff = 'diff --git a/core/src/test/X.java b/core/src/test/X.java\n-assertTrue(x);\n+// approved TEST_CHANGE PASS'
         self.assertTrue(r.test_changes(diff)['review_required'])

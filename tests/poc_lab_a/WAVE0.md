@@ -11,7 +11,11 @@ cases would cross Stage B. We reuse its exact fresh-clone `SourceBinding`,
 canonical source/hash manifest (new files fall inside its existing inventory),
 and existing read-only `CanonicalLock`. No Compose, ports, fault, helper-network,
 credential, licence, Docker-socket mount, or stack API is used. Only fixed,
-pinned disposable toolchains run under the host lock. No image pull is implicit.
+pinned disposable toolchains run under the host lock. The full Agent suite alone
+uses the existing default Docker bridge so its explicitly enabled native /proc
+NIC control sees a genuine non-loopback container interface. It creates no lab
+network, publishes no port, mounts no host /proc, has no lab credentials, and
+never connects to poc-lab; scanner/Sensor/Maven/UI use network none. No image pull is implicit.
 Missing cache/image/resources fail closed. Tools are not installed on the host.
 
 ## Frozen oracle and clause mapping
@@ -120,3 +124,13 @@ Go uses the pre-existing official `golang:1.27.1-bookworm` image pinned by
 `sha256:648f440f42a0958804efb24df176f806f9d353b41f1c0627f666428e40310f6b`;
 Agent requires Go1.27, so the old Sensor-only Go1.26 toolchain is insufficient
 for the full-suite collector. No host toolchain is mounted or executed.
+
+Author rehearsal exposed and preserved two collector defects, not product bugs:
+`copytree` dereferenced tracked eBPF symlinks and falsely tripped OSS124 manifest;
+now it preserves symlinks (failing-first control). Copying the entire host npm
+cache into bounded tmpfs exhausted it; now only `_cacache` is mounted read-only,
+with no `_npx`, logs, settings or credentials. An actual offline npm-ci/unit probe
+passed with this mount. A real non-loopback NIC is required by the enabled native
+Agent control; network-none correctly failed that precondition, so only that
+fixed unit container uses the ordinary bridge as explicitly recorded above.
+No product assertion/gate was deleted, suppressed, filtered or redefined.
