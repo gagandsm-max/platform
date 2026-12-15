@@ -19,7 +19,7 @@ import re
 import os
 
 from guard import (CanonicalLock, OWNER, PROJECT, RUN, Refused, require_project,
-                   require_run, validate_config, validate_inventory)
+                   require_run, validate_config, validate_inventory, validate_output_dir)
 from oracle import DEVICES
 
 REPOSITORY = "gagandsm-max/platform"
@@ -304,11 +304,25 @@ def _session_inputs(args):
     session = Session(backend, config, args.run)
     session.source_binding = binding
     session.private_root = Path(args.private_root).resolve()
+    raw_output_dir = getattr(args, "output_dir", None)
+    if raw_output_dir is not None:
+        canonical_out = validate_output_dir(
+            raw_output_dir,
+            args.run,
+            args.private_root,
+            repo,
+            harness_root=binding.harness_root if binding is not None else None,
+        )
+        session.output_dir = canonical_out
+        session.output_custody = {"owner": PROJECT, "run": args.run, "path": str(canonical_out)}
+    else:
+        session.output_dir = None
+        session.output_custody = None
     return repo, config, summary, backend, session
 
 
 @contextmanager
-def admitted_session(*, project, run, config, private_root, candidate, approval_comment, source_binding=None):
+def admitted_session(*, project, run, config, private_root, candidate, approval_comment, source_binding=None, output_dir=None):
     """One admission and one continuous canonical flock for a complete live batch.
 
     Runners import this context manager and call the yielded Session.act() for
@@ -318,7 +332,8 @@ def admitted_session(*, project, run, config, private_root, candidate, approval_
     """
     args = SimpleNamespace(project=project, run=run, config=Path(config),
                            private_root=Path(private_root), candidate=candidate,
-                           approval_comment=approval_comment, source_binding=source_binding)
+                           approval_comment=approval_comment, source_binding=source_binding,
+                           output_dir=output_dir)
     repo, config, summary, backend, session = _session_inputs(args)
     if not args.approval_comment:
         raise Refused("Stage B GO comment required")

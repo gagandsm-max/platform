@@ -21,7 +21,7 @@ for _p in (str(POC_LAB), str(POC_LAB_A)):
         sys.path.insert(0, _p)
 
 from clients import Blocked, private_file  # noqa: E402
-from guard import OWNER, PROJECT, RUN, require_run  # noqa: E402
+from guard import OWNER, PROJECT, RUN, Refused, require_run, validate_output_dir  # noqa: E402
 import host_controller as launcher_host  # noqa: E402
 
 LIVE_WIRING_ENABLED = False
@@ -74,18 +74,52 @@ def _attest_transport_network_and_ca(session: Any, ca_file: Path) -> tuple[str, 
     return network, ca
 
 
+def validate_session_output_dir(session: Any) -> Path:
+    """Validate and return the fixed, approved #467 session output directory with positive custody."""
+    launcher_host.require_session(session)
+    require_run(session.run)
+    binding = getattr(session, "source_binding", None)
+    if binding is None:
+        raise LiveWiringBlocked("BLOCKED: #467 source_binding required on admitted session")
+    binding.verify()
+    if binding.harness_root != launcher_host.REPO:
+        raise LiveWiringBlocked("BLOCKED: assertion source differs from pinned #467 harness")
+
+    raw_out = getattr(session, "output_dir", None)
+    custody = getattr(session, "output_custody", None)
+    if raw_out is None or not isinstance(custody, dict):
+        raise LiveWiringBlocked("BLOCKED: fixed #467 session output_dir and custody required")
+    if (
+        custody.get("owner") != PROJECT
+        or custody.get("run") != session.run
+        or custody.get("path") != str(raw_out)
+    ):
+        raise LiveWiringBlocked("BLOCKED: session output custody does not match active run")
+    private_root = getattr(session, "private_root", None)
+    if private_root is None:
+        raise LiveWiringBlocked("BLOCKED: admitted session private_root required")
+    try:
+        safe_out = validate_output_dir(
+            raw_out,
+            session.run,
+            private_root,
+            binding.product_root,
+            harness_root=binding.harness_root,
+        )
+    except Refused as exc:
+        raise LiveWiringBlocked(f"BLOCKED: {exc}") from exc
+    return safe_out
+
+
 def build_playwright_argv(
     *,
     session: Any,
     ca_file: Path,
-    out_dir: Path,
     name: str,
 ) -> List[str]:
-    """Build hardened Playwright child argv delegating base prefix & custody to #467."""
+    """Build hardened Playwright child argv using #467's fixed session output path (no caller out_dir)."""
     network, ca = _attest_transport_network_and_ca(session, ca_file)
-    safe_out = Path(out_dir).resolve()
-    if safe_out.is_relative_to("/home/gagan/nms") or safe_out.is_relative_to("/home/gagan/amrudai-evidence/runtime"):
-        raise LiveWiringBlocked("BLOCKED: protected toolchain output path")
+    safe_out = validate_session_output_dir(session)
 
     # Derive the hardened container prefix directly from #467's host_controller.argv.
     base = launcher_host.argv(launcher_host.REPO, name, session.run)
@@ -103,6 +137,7 @@ def build_playwright_argv(
         "--env", "ALL_PROXY=",
         PINNED_PLAYWRIGHT_IMAGE,
         "node", "/src/tests/poc_lab_b/playwright_ui_poc.mjs",
+        "--out-dir", "/run/poc/out",
         "--bridge-ui-host", "ui",
         "--bridge-idp-host", "keycloak-proxy",
     ]

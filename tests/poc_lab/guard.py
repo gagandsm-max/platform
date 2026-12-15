@@ -39,6 +39,49 @@ def owned(labels, run):
             and labels.get(OWNER) == PROJECT and labels.get(RUN) == run)
 
 
+def validate_output_dir(output_dir, run, private_root, repo_root, harness_root=None):
+    """Validate an existing, canonical, run-owned 0700 evidence output directory."""
+    require_run(run)
+    if not isinstance(output_dir, (str, Path)) or not str(output_dir):
+        raise Refused("fixed session output directory required")
+    raw = Path(output_dir)
+    if not raw.is_absolute() or ".." in raw.parts or raw == Path("/"):
+        raise Refused("session output directory must be a non-root canonical absolute path")
+    cur = raw
+    while True:
+        if cur.is_symlink():
+            raise Refused("session output directory and its ancestors must not be symlinks")
+        if cur == cur.parent:
+            break
+        cur = cur.parent
+    try:
+        info = raw.lstat()
+    except OSError as exc:
+        raise Refused("session output directory must already exist") from exc
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise Refused("session output directory must be a real directory")
+    if info.st_uid != os.getuid() or (info.st_mode & 0o077) != 0:
+        raise Refused("session output directory must be owned by caller with 0700 mode")
+    if Path(os.path.realpath(raw)) != raw:
+        raise Refused("session output directory must already be canonical")
+    if not re.fullmatch(rf"{re.escape(PROJECT)}-{re.escape(run)}-[a-z0-9][a-z0-9-]{{0,31}}", raw.name):
+        raise Refused("session output directory name must be bound to this run")
+    disallowed = [
+        Path("/home/gagan/nms"),
+        Path("/home/gagan/amrudai-evidence/runtime"),
+        Path(private_root),
+        Path(private_root).resolve(),
+        Path(repo_root),
+        Path(repo_root).resolve(),
+    ]
+    if harness_root is not None:
+        disallowed.extend([Path(harness_root), Path(harness_root).resolve()])
+    for bad in disallowed:
+        if raw == bad or raw.is_relative_to(bad) or bad.is_relative_to(raw):
+            raise Refused("session output directory overlaps protected, private, or source root")
+    return raw
+
+
 def validate_inventory(project, run, resources):
     """Check a proposed affected-resource list, including attached consumers.
 
