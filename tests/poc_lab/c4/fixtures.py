@@ -24,6 +24,35 @@ def complete_icmp_template() -> Dict[str, Any]:
     }
 
 
+def complete_snmp_template() -> Dict[str, Any]:
+    """Complete MonitorTemplate — SNMP GET branch (matches C4_JAVA_GOLDEN case shape)."""
+    return {
+        "monitorDefinitionId": "fixture-snmp",
+        "schedulingClass": "OPERATIONAL_DETAIL",
+        "executionClass": "NETWORK_POLL",
+        "cadenceMs": 30000,
+        "freshnessMs": 60000,
+        "phaseVersion": 1,
+        "executionTimeoutMs": 1000,
+        "protocol": "SNMP",
+        "snmp": {
+            "port": 161,
+            "version": "2c",
+            "operation": "GET",
+            "oids": ["1.3.6.1.2.1.1.3.0"],
+            "timeoutMs": 500,
+            "limits": {
+                "maxOids": 16,
+                "maxWalkEntries": 100,
+                "maxBulkRepetitions": 8,
+                "maxResults": 100,
+                "maxResultBytes": 4096,
+            },
+        },
+        "icmp": None,
+    }
+
+
 def minimal_artifact() -> Dict[str, Any]:
     monitors = [complete_icmp_template()]
     core_rid = "core-fs-1"

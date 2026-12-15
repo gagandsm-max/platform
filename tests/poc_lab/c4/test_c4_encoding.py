@@ -17,9 +17,12 @@ from canonical import (
     encode_envelope,
     validate_envelope_bytes,
 )
-from fixtures import complete_icmp_template, minimal_artifact
+from fixtures import complete_icmp_template, complete_snmp_template, minimal_artifact
 from monitor_contract import (
+    ContractReject,
     JAVA_GOLDEN_SHA256,
+    JAVA_INT_MAX,
+    JAVA_LONG_MAX,
     PLAN_HASH_UNVERIFIED,
     STATUS_ENCODING_ONLY,
     STATUS_REJECT,
@@ -29,6 +32,7 @@ from monitor_contract import (
     reference_plan_sha256,
     reject_wrong_claimed_plan_hash,
     serialize_plan_hash_input,
+    validate_complete_monitor_template,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -249,6 +253,54 @@ class C4EncodingTests(unittest.TestCase):
         ]
         env, _, _ = encode_envelope(art, APPROVAL)
         self.assertTrue(env.startswith(b"{"))
+
+    def test_16_native_java_integer_boundaries(self) -> None:
+        """C4-NATIVE-01: 18 below/equal/above controls matching Codex native probe."""
+        import copy
+
+        fields = (
+            ("phaseVersion", JAVA_INT_MAX, "icmp"),
+            ("maxOids", JAVA_INT_MAX, "snmp"),
+            ("maxWalkEntries", JAVA_INT_MAX, "snmp"),
+            ("maxBulkRepetitions", JAVA_LONG_MAX, "snmp"),
+            ("maxResults", JAVA_INT_MAX, "snmp"),
+            ("maxResultBytes", JAVA_INT_MAX, "snmp"),
+        )
+        checks = 0
+        for field, native_max, kind in fields:
+            for delta in (-1, 0, 1):
+                value = native_max + delta
+                with self.subTest(field=field, delta=delta, value=value):
+                    if kind == "icmp":
+                        tmpl = complete_icmp_template()
+                        tmpl["phaseVersion"] = value
+                    else:
+                        tmpl = complete_snmp_template()
+                        tmpl["snmp"] = copy.deepcopy(tmpl["snmp"])
+                        tmpl["snmp"]["limits"][field] = value
+                    if delta <= 0:
+                        out = validate_complete_monitor_template(tmpl)
+                        if field == "phaseVersion":
+                            self.assertEqual(out["phaseVersion"], value)
+                        else:
+                            self.assertEqual(out["snmp"]["limits"][field], value)
+                    else:
+                        with self.assertRaises(ContractReject) as ctx:
+                            validate_complete_monitor_template(tmpl)
+                        self.assertIn(field, ctx.exception.rule)
+                checks += 1
+        self.assertEqual(18, checks)
+
+    def test_17_native_boundary_wrong_claim_rejected(self) -> None:
+        """A template claiming max+1 must not validate even if other fields are legal."""
+        tmpl = complete_snmp_template()
+        tmpl["snmp"]["limits"]["maxOids"] = JAVA_INT_MAX + 1
+        with self.assertRaises(ContractReject):
+            validate_complete_monitor_template(tmpl)
+        tmpl2 = complete_icmp_template()
+        tmpl2["phaseVersion"] = JAVA_INT_MAX + 1
+        with self.assertRaises(ContractReject):
+            validate_complete_monitor_template(tmpl2)
 
 
 if __name__ == "__main__":

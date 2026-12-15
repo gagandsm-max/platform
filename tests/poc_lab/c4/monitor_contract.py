@@ -70,8 +70,20 @@ MAX_SNMP_TIMEOUT_MS = 60 * 1_000  # :40
 MIN_PORT = 1  # :41
 MAX_PORT = 65_535  # :42
 MIN_PHASE_VERSION = 1  # :43
+# Native Java type ceilings (MonitoringProfileService.phaseVersion int;
+# SnmpParams maxOids/maxWalkEntries/maxResults/maxResultBytes int;
+# maxBulkRepetitions long). Codex C4-NATIVE-01 / native probe.
+JAVA_INT_MAX = 2_147_483_647
+JAVA_LONG_MAX = 9_223_372_036_854_775_807
 SNMP_OPS = frozenset({"GET", "GETNEXT", "GETBULK", "WALK", "BULKWALK"})
 SNMP_VERSIONS = frozenset({"1", "2c", "3"})
+SNMP_LIMIT_NATIVE_MAX = {
+    "maxOids": JAVA_INT_MAX,
+    "maxWalkEntries": JAVA_INT_MAX,
+    "maxBulkRepetitions": JAVA_LONG_MAX,
+    "maxResults": JAVA_INT_MAX,
+    "maxResultBytes": JAVA_INT_MAX,
+}
 
 MONITOR_TEMPLATE_KEYS = (
     "monitorDefinitionId",
@@ -125,6 +137,17 @@ def _strict_int(value: Any) -> int:
     if type(value) is not int or isinstance(value, bool):
         raise ContractReject("monitor_templates_int", "strict JSON integer required (no bool/float)")
     return value
+
+
+def _require_native_int(field: str, value: Any, *, minimum: int, maximum: int) -> int:
+    """Strict int within a native Java int/long inclusive range (C4-NATIVE-01)."""
+    v = _strict_int(value)
+    if v < minimum or v > maximum:
+        raise ContractReject(
+            field,
+            f"{field} out of native range [{minimum}..{maximum}]",
+        )
+    return v
 
 
 def _require_str(field: str, value: Any, *, max_len: int) -> str:
@@ -200,9 +223,12 @@ def validate_complete_monitor_template(tmpl: Any) -> dict[str, Any]:
     freshness = _strict_int(ordered["freshnessMs"])
     if not (MIN_FRESHNESS_MS <= freshness <= MAX_FRESHNESS_MS):
         raise ContractReject("freshnessMs", "freshnessMs out of bounds")
-    phase = _strict_int(ordered["phaseVersion"])
-    if phase < MIN_PHASE_VERSION:
-        raise ContractReject("phaseVersion", "phaseVersion must be >= 1")
+    phase = _require_native_int(
+        "phaseVersion",
+        ordered["phaseVersion"],
+        minimum=MIN_PHASE_VERSION,
+        maximum=JAVA_INT_MAX,
+    )
     timeout = _strict_int(ordered["executionTimeoutMs"])
     if not (MIN_EXECUTION_TIMEOUT_MS <= timeout <= MAX_EXECUTION_TIMEOUT_MS):
         raise ContractReject("executionTimeoutMs", "executionTimeoutMs out of bounds")
@@ -294,9 +320,13 @@ def _validate_snmp(snmp: Any, *, execution_timeout_ms: int) -> dict[str, Any]:
         )
     clean_limits = {}
     for k in SNMP_LIMIT_KEYS:
-        v = _strict_int(limits[k])
-        if v <= 0:
-            raise ContractReject("snmp.limits", "snmp.limits values must be positive")
+        # Positive and within native Java int32/int64 (C4-NATIVE-01); do not accept max+1.
+        v = _require_native_int(
+            f"snmp.limits.{k}",
+            limits[k],
+            minimum=1,
+            maximum=SNMP_LIMIT_NATIVE_MAX[k],
+        )
         clean_limits[k] = v
     return {
         "port": port,
@@ -395,8 +425,8 @@ def reference_plan_sha256(
 ) -> tuple[str, str | None]:
     """SHA-256 of plan-hash INPUT matching QualifiedWorkloadModelService.planSha256 :72-76.
 
-    Second return is PLAN_HASH_UNVERIFIED_AGAINST_JAVA until Java golden equality
-    and wrong-claimed-hash negatives both pass; otherwise None.
+    Second return is PLAN_HASH_UNVERIFIED_AGAINST_JAVA when Java golden equality
+    or wrong-claimed-hash negatives fail; otherwise None.
     """
     raw = serialize_plan_hash_input(monitors, core_resource_id, sensor_storage_resource_id)
     digest = hashlib.sha256(raw).hexdigest()
