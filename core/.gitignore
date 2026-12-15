@@ -1,2 +1,7 @@
 # Separate engineering output must never be staged as source.
 target-engineering/
+# Root build/ ignore must not hide these Java source packages.
+!src/release/java/com/platform/core/build/
+!src/release/java/com/platform/core/build/*.java
+!src/engineering/java/com/platform/core/build/
+!src/engineering/java/com/platform/core/build/*.java
