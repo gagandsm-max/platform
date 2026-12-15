@@ -16,5 +16,11 @@ POC / NOT_CERTIFIED. Offline proof harness for observed envelope / spool-record 
 REPO_ROOT=/path/to/clone/with/de25af59 ./tests/poc_lab/envelope_bound/run_harness.sh
 ```
 
-## Not proven by a single observed vector
-Completeness of the worst-case domain, live executor write-branch matrix, uploader batch packing, and Core 512 KiB / 2 MiB acceptance remain separate gates (Core stays NOT_PROVEN until the Java hop runs).
+## Numeric-only second pass
+- `TestNumericOnlyMatrixAndFit`: BULKWALK K∈{1,2,3,5,9} × R∈{1,24,48}, GET 128, ICMP repeat; linear fit; 393216/524288 gate flags
+- Encodings: Counter64/Gauge32/TimeTicks maxima, Integer32 minimum, long CanonicalOID-accepted OID text
+- `TestDiskSinkDurableAppendAndRefuse` + executor invalid-payload no-write
+- Core hop: `./run_core_hop.sh` (pinned Maven image; offline `b2-maven-cache-20261215` if present)
+
+## Status labels
+All sizes are **OBSERVED** for constructed legal vectors. "Worst legal" completeness and any ceiling remain **BLOCKED** until Codex field/cardinality review. **No ceiling chosen.**
