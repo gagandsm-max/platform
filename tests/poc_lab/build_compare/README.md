@@ -25,10 +25,16 @@ Given two release archives and two lab archives (Spring Boot fat JARs):
    Rejects traversal (`..`), abs/rel ambiguity, variables, globs and unresolvable forms; records
    bindings (`stage`, normalised source, dest, intended SHA-256) in the report (BC477-02).
    Wrong basename, JSON and variable controls remain. Wildcards remain forbidden.
-5. Reject duplicate non-directory ZIP entry paths before indexing (BC477-03).
-6. Validate the delta-list schema/kinds and enforce supplied `sha256_release` / `sha256_lab` pins
+5. **BC477-05:** when Dockerfile+copy-dir are supplied, enforce
+   `COPY_DIGEST_EQUALS_RELEASE_PAIR`: the copy-dir intended JAR SHA-256 must equal **both**
+   compared release archives (`release_a` and `release_b`). A mismatch is REJECT; recording
+   `intended_sha256` alone is not enough. Neighbours: `release_b` drift, differently-named
+   sibling holding correct bytes while the intended name holds lab bytes, and stale
+   `intended_sha256` values in bindings.
+6. Reject duplicate non-directory ZIP entry paths before indexing (BC477-03).
+7. Validate the delta-list schema/kinds and enforce supplied `sha256_release` / `sha256_lab` pins
    against real entry bytes; unsupported kinds fail closed (BC477-04).
-7. Emit a JSON report with digests and a clear PASS/FAIL check list.
+8. Emit a JSON report with digests and a clear PASS/FAIL check list.
 
 Delta list format: [DELTA_LIST_FORMAT.md](DELTA_LIST_FORMAT.md).
 

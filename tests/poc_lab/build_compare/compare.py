@@ -325,6 +325,122 @@ def compare_flavours(
     }
 
 
+def _enforce_copy_digest_equals_release_pair(
+    *,
+    copy_dir: str,
+    intended_jar: str,
+    release_a: str,
+    release_b: str,
+    bindings: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """BC477-05: copy-dir JAR SHA-256 must equal release_a and release_b.
+
+    A mismatch is REJECT. Binding/recording without equality is not enough.
+    Neighbours covered: release_b drift, differently-named sibling in copy-dir,
+    and stale intended_sha256 values in bindings that disagree with live hashes.
+    """
+    detail: Dict[str, Any] = {
+        "copy_dir": copy_dir,
+        "intended_jar": intended_jar,
+        "release_a": release_a,
+        "release_b": release_b,
+    }
+    local_path = Path(copy_dir) / intended_jar
+    if not local_path.is_file():
+        return {
+            "id": "COPY_DIGEST_EQUALS_RELEASE_PAIR",
+            "verdict": "FAIL",
+            "detail": {
+                **detail,
+                "reason": "intended copy-dir JAR missing; cannot bind digest to release pair",
+                "local_path": str(local_path),
+            },
+        }
+
+    copy_sha = sha256_file(str(local_path))
+    rel_a_sha = sha256_file(release_a)
+    rel_b_sha = sha256_file(release_b)
+    detail.update(
+        {
+            "copy_sha256": copy_sha,
+            "release_a_sha256": rel_a_sha,
+            "release_b_sha256": rel_b_sha,
+            "local_path": str(local_path),
+        }
+    )
+
+    # Stale binding intended_sha256 must not disagree with the live copy-dir hash.
+    stale_bindings = []
+    for b in bindings:
+        recorded = b.get("intended_sha256")
+        if recorded is None:
+            continue
+        if not isinstance(recorded, str) or not HEX64.match(recorded):
+            stale_bindings.append(
+                {"reason": "intended_sha256 not 64-hex", "recorded": recorded, "binding": b}
+            )
+        elif recorded != copy_sha:
+            stale_bindings.append(
+                {
+                    "reason": "binding intended_sha256 disagrees with live copy-dir hash",
+                    "recorded": recorded,
+                    "live_copy_sha256": copy_sha,
+                    "binding": b,
+                }
+            )
+    if stale_bindings:
+        return {
+            "id": "COPY_DIGEST_EQUALS_RELEASE_PAIR",
+            "verdict": "FAIL",
+            "detail": {**detail, "reason": "stale_or_invalid_intended_sha256", "stale": stale_bindings},
+        }
+
+    # Differently named sibling in copy-dir must not be treated as the release artifact.
+    # Only the intended name is compared; siblings are ignored for PASS — but if the
+    # intended bytes do not match the release pair, REJECT even when a sibling matches.
+    siblings = []
+    dir_path = Path(copy_dir)
+    if dir_path.is_dir():
+        for p in sorted(dir_path.iterdir()):
+            if p.is_file() and p.suffix == ".jar" and p.name != intended_jar:
+                siblings.append({"name": p.name, "sha256": sha256_file(str(p))})
+    detail["sibling_jars"] = siblings
+
+    if rel_a_sha != rel_b_sha:
+        return {
+            "id": "COPY_DIGEST_EQUALS_RELEASE_PAIR",
+            "verdict": "FAIL",
+            "detail": {
+                **detail,
+                "reason": "release_a/release_b pair digests differ; copy cannot bind to both",
+            },
+        }
+    if copy_sha != rel_a_sha or copy_sha != rel_b_sha:
+        sibling_matches_release = any(s["sha256"] == rel_a_sha for s in siblings)
+        return {
+            "id": "COPY_DIGEST_EQUALS_RELEASE_PAIR",
+            "verdict": "FAIL",
+            "detail": {
+                **detail,
+                "reason": (
+                    "copy-dir intended JAR digest != compared release archive pair "
+                    "(renamed lab/engineering bytes under the release filename are REJECT)"
+                ),
+                "sibling_matches_release_but_intended_does_not": sibling_matches_release,
+            },
+        }
+
+    return {
+        "id": "COPY_DIGEST_EQUALS_RELEASE_PAIR",
+        "verdict": "PASS",
+        "detail": {
+            **detail,
+            "reason": "copy-dir intended JAR SHA-256 equals release_a and release_b",
+            "digest_bound": True,
+        },
+    }
+
+
 def run_comparison(
     *,
     release_a: str,
@@ -409,6 +525,17 @@ def run_comparison(
                 "findings": guard.get("findings") or [],
                 "bindings": guard.get("bindings") or [],
             })
+
+            # BC477-05: copy-dir intended JAR bytes must equal BOTH compared release archives.
+            # Recording intended_sha256 alone is not enforcement.
+            digest_check = _enforce_copy_digest_equals_release_pair(
+                copy_dir=copy_dir,
+                intended_jar=intended_jar,
+                release_a=release_a,
+                release_b=release_b,
+                bindings=guard.get("bindings") or [],
+            )
+            report["checks"].append(digest_check)
 
     # NOT_VERIFIED (missing/mismatched stage or unbound approved path) never certifies
     fails = sum(

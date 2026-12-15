@@ -318,6 +318,135 @@ class BuildCompareFailingFirstTest(unittest.TestCase):
             )
             self.assertEqual("NOT_VERIFIED", result["status"])
 
+    # --- BC477-05: copy-dir JAR digest must equal compared release pair ---
+
+    def test_09c_bc477_05_renamed_lab_bytes_under_release_name_rejected(self):
+        """Codex BC477-05 counterexample (failing-first then fix).
+
+        Clean release/lab pair, correct full path and builder stage; only
+        copy-dir/platform-core.jar replaced by lab archive bytes must NOT PASS.
+        """
+        with tempfile.TemporaryDirectory() as raw:
+            fx = clean_release_lab_pair(Path(raw))
+
+            def run():
+                return run_comparison(
+                    release_a=str(fx["release_a"]),
+                    release_b=str(fx["release_b"]),
+                    lab_a=str(fx["lab_a"]),
+                    lab_b=str(fx["lab_b"]),
+                    delta_path=str(fx["delta"]),
+                    dockerfile=str(fx["dockerfile"]),
+                    copy_dir=str(fx["copy_dir"]),
+                    intended_jar=str(fx["intended_jar"]),
+                    expected_from_stage=fx["expected_from_stage"],
+                    approved_container_source_path=fx["approved_container_source_path"],
+                )
+
+            positive = run()
+            self.assertEqual(
+                "PASS",
+                positive["verdict"],
+                "valid matching positive must pass before negative",
+            )
+            digest_ok = [
+                c for c in positive["checks"] if c["id"] == "COPY_DIGEST_EQUALS_RELEASE_PAIR"
+            ][0]
+            self.assertEqual("PASS", digest_ok["verdict"])
+
+            # Codex counterexample: rename lab bytes onto the intended release filename.
+            (fx["copy_dir"] / fx["intended_jar"]).write_bytes(fx["lab_a"].read_bytes())
+            negative = run()
+            self.assertNotEqual(
+                "PASS",
+                negative["verdict"],
+                "lab archive renamed to intended release name must not PASS",
+            )
+            digest_fail = [
+                c for c in negative["checks"] if c["id"] == "COPY_DIGEST_EQUALS_RELEASE_PAIR"
+            ][0]
+            self.assertEqual("FAIL", digest_fail["verdict"])
+
+    def test_09d_bc477_05_neighbours_release_b_sibling_stale_binding(self):
+        """Neighbours: release_b mismatch, differently-named sibling, stale intended_sha256."""
+        with tempfile.TemporaryDirectory() as raw:
+            fx = clean_release_lab_pair(Path(raw))
+            # Neighbour 1: release_b diverges from release_a while copy matches release_a.
+            fx["release_b"].write_bytes(fx["lab_a"].read_bytes())
+            report = run_comparison(
+                release_a=str(fx["release_a"]),
+                release_b=str(fx["release_b"]),
+                lab_a=str(fx["lab_a"]),
+                lab_b=str(fx["lab_b"]),
+                delta_path=str(fx["delta"]),
+                dockerfile=str(fx["dockerfile"]),
+                copy_dir=str(fx["copy_dir"]),
+                intended_jar=str(fx["intended_jar"]),
+                expected_from_stage=fx["expected_from_stage"],
+                approved_container_source_path=fx["approved_container_source_path"],
+            )
+            self.assertNotEqual("PASS", report["verdict"])
+            # RELEASE_PAIR_BYTE_IDENTICAL already fails; digest check must also FAIL.
+            digest = [
+                c for c in report["checks"] if c["id"] == "COPY_DIGEST_EQUALS_RELEASE_PAIR"
+            ][0]
+            self.assertEqual("FAIL", digest["verdict"])
+
+        with tempfile.TemporaryDirectory() as raw:
+            fx = clean_release_lab_pair(Path(raw))
+            # Neighbour 2: differently named sibling holds correct release bytes;
+            # intended name holds lab bytes — still REJECT (sibling must not rescue).
+            (fx["copy_dir"] / "other-release.jar").write_bytes(fx["release_a"].read_bytes())
+            (fx["copy_dir"] / fx["intended_jar"]).write_bytes(fx["lab_a"].read_bytes())
+            report = run_comparison(
+                release_a=str(fx["release_a"]),
+                release_b=str(fx["release_b"]),
+                lab_a=str(fx["lab_a"]),
+                lab_b=str(fx["lab_b"]),
+                delta_path=str(fx["delta"]),
+                dockerfile=str(fx["dockerfile"]),
+                copy_dir=str(fx["copy_dir"]),
+                intended_jar=str(fx["intended_jar"]),
+                expected_from_stage=fx["expected_from_stage"],
+                approved_container_source_path=fx["approved_container_source_path"],
+            )
+            self.assertNotEqual("PASS", report["verdict"])
+            digest = [
+                c for c in report["checks"] if c["id"] == "COPY_DIGEST_EQUALS_RELEASE_PAIR"
+            ][0]
+            self.assertEqual("FAIL", digest["verdict"])
+            self.assertTrue(
+                digest["detail"].get("sibling_matches_release_but_intended_does_not"),
+                digest["detail"],
+            )
+
+        with tempfile.TemporaryDirectory() as raw:
+            fx = clean_release_lab_pair(Path(raw))
+            # Neighbour 3: stale intended_sha256 in bindings disagrees with live copy.
+            # Simulate by writing correct bytes then monkey-patching via a forged guard
+            # path is hard; instead assert that after replacing copy bytes the recorded
+            # binding hash from a prior PASS no longer equals the live copy (enforced
+            # live: binding intended_sha256 must equal live copy_sha which must equal
+            # release). Replace copy with lab; binding will record lab hash; release
+            # pair still release — FAIL on digest inequality (already covered). Here
+            # force a stale recorded value by rewriting binding after guard via a
+            # direct helper call.
+            from compare import _enforce_copy_digest_equals_release_pair
+            from inventory import sha256_file
+
+            live = sha256_file(str(fx["copy_dir"] / fx["intended_jar"]))
+            stale = "0" * 64
+            self.assertNotEqual(live, stale)
+            check = _enforce_copy_digest_equals_release_pair(
+                copy_dir=str(fx["copy_dir"]),
+                intended_jar=str(fx["intended_jar"]),
+                release_a=str(fx["release_a"]),
+                release_b=str(fx["release_b"]),
+                bindings=[{"intended_sha256": stale, "path_bound": True}],
+            )
+            self.assertEqual("FAIL", check["verdict"])
+            self.assertEqual("stale_or_invalid_intended_sha256", check["detail"]["reason"])
+
     def test_10_copy_variable_and_json_forms_fail_closed(self):
         var_findings = bind_copy_to_intended(
             dockerfile_text="COPY ${JAR_PATH} /app/core.jar\n",
