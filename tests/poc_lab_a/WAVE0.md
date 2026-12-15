@@ -134,3 +134,18 @@ passed with this mount. A real non-loopback NIC is required by the enabled nativ
 Agent control; network-none correctly failed that precondition, so only that
 fixed unit container uses the ordinary bridge as explicitly recorded above.
 No product assertion/gate was deleted, suppressed, filtered or redefined.
+
+Receipt closure: the host controller is quiet. Its primary `output_sha256`
+binds its actual empty stdout then stderr; `[python_executable, script, ...]`
+is the exact command. Child commands each bind their own true exit and
+stdout-then-stderr digest. The explicitly named `combined_child_output_sha256`
+is aggregation only, never mislabelled controller output. Record external
+process exit/output with the existing capture wrapper as well; a receipt never
+stands in for observing its command's real exit. `INCOMPLETE` remains until
+finalization succeeds; interrupted/failed finalization is not usable evidence.
+A PASS also requires the fixed expected set of successful child execution
+records; no zero-execution component PASS is possible. GRD01 still BLOCKED.
+Older raw author rehearsals used child aggregation in the primary output field;
+their primary receipts are marked nonqualifying by custody errata. Original
+per-child execution records/counts remain source-bound observations, not parent
+credit. No historical receipt is overwritten or silently repaired.

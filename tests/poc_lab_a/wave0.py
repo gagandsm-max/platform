@@ -67,6 +67,8 @@ class Run:
                         for root in [binding.product_root, binding.harness_root]), 'evidence must be disjoint from sources')
         out.mkdir(mode=0o700, parents=False)
         self.commands = []
+        self.finished = False
+        (out / 'INCOMPLETE').write_text('collection not finalized; never qualifying evidence\n')
         self.started = now()
 
     def execute(self, name, argv, timeout=1200):
@@ -93,6 +95,19 @@ class Run:
         return folder, code
 
     def finish(self, details, code, outcome):
+        require(not self.finished, 'collection already finalized or finalization failed')
+        require(outcome in ('PASS', 'FAIL', 'BLOCKED'), 'invalid component outcome')
+        if outcome == 'PASS':
+            expected = {'POC-SNM-14': ['five-cases'],
+                        'POC-GRD-03': ['scanner-version', 'scanner-positive', 'scanner-candidate']}
+            require(code == 0 and self.test_id in expected
+                    and [x['job'] for x in self.commands] == expected[self.test_id]
+                    and all(x['exit_code'] == 0 for x in self.commands),
+                    'component PASS requires all actual fixed child execution records')
+        else:
+            require(code != 0, 'non-PASS needs a nonzero controller exit')
+        code = 0 if outcome == 'PASS' else 2 if outcome == 'BLOCKED' else 1
+        self.finished = True
         self.binding.verify()
         write_json(self.output / 'source-manifest.json', self.meta)
         write_json(self.output / 'result.json', details)
@@ -101,17 +116,22 @@ class Run:
         receipt = {'receipt_id': self.output.name, 'test_or_job_id': self.test_id,
                    'candidate_commit': self.meta['candidate_commit'], 'candidate_tree': self.meta['candidate_tree'],
                    'harness_commit': self.meta['harness_commit'], 'harness_tree': self.meta['harness_tree'],
-                   'command': sys.argv, 'cwd': str(Path.cwd()), 'started_utc': self.started, 'ended_utc': now(),
+                   'command': [sys.executable, *sys.argv], 'cwd': str(Path.cwd()), 'started_utc': self.started, 'ended_utc': now(),
                    'exit_code': code, 'product_outcome': outcome, 'parent_case_outcome': 'NOT_RUN',
                    'expected_outcome': 'complete workbook evidence; separate independent executor/freeze adjudication required',
-                   'output_sha256': digest(combined), 'executor_family': 'codex', 'code_author_family': 'codex',
+                   'output_sha256': digest(b''), 'combined_child_output_sha256': digest(combined),
+                   'result_sha256': digest((self.output / 'result.json').read_bytes()), 'executor_family': 'codex', 'code_author_family': 'codex',
                    'independent': False, 'stage': 'DEV_TEST', 'scope': 'OFFLINE_COMPONENT_EVIDENCE; frozen selection and independent credit external',
                    'commands': self.commands, 'workbook_sha256': WORKBOOK_SHA}
+        # The controller is quiet; each child has its own exact command/output digest.
+        # Do not hash child bytes while claiming they were controller stdout.
+        (self.output / 'stdout.txt').write_bytes(b'')
+        (self.output / 'stderr.txt').write_bytes(b'')
         write_json(self.output / 'receipt.json', receipt)
-        files = sorted(x for x in self.output.rglob('*') if x.is_file() and x.name != 'SHA256SUMS')
+        excluded = {self.output / 'SHA256SUMS', self.output / 'INCOMPLETE'}
+        files = sorted(x for x in self.output.rglob('*') if x.is_file() and x not in excluded)
         (self.output / 'SHA256SUMS').write_text(''.join(f'{digest(x.read_bytes())}  {x.relative_to(self.output)}\n' for x in files))
-        print(json.dumps({'test_id': self.test_id, 'job_outcome': outcome, 'parent_case_outcome': 'NOT_RUN',
-                          'receipt_sha256': digest((self.output / 'receipt.json').read_bytes())}))
+        (self.output / 'INCOMPLETE').unlink()
         return code
 
 
@@ -180,7 +200,7 @@ def collect_secrets(run):
     # A separate real scratch branch, never the candidate, proves the default detector.
     scratch = run.output / 'positive-source'
     scratch.mkdir(mode=0o700)
-    subprocess.run(['git', 'init', '-q', '-b', 'wave0-fake-token-positive', str(scratch)], check=True)
+    subprocess.run(['git', 'init', '-q', '-b', 'wave0-fake-token-positive', str(scratch)], check=True, capture_output=True)
     token = 'ghp_' + ''.join('0123456789abcdefghijklmnopqrstuvwxyz'[i % 36] for i in range(36))
     (scratch / 'planted.txt').write_text('synthetic_fake_token_for_scanner_control=' + token + '\n')
     positive = scan(run, 'scanner-positive', scratch)
@@ -282,6 +302,8 @@ def main():
                 return {'POC-SNM-14': collect_snm, 'POC-GRD-03': collect_secrets,
                         'POC-GRD-01': collect_regression}[args.case](run)
             except (Invalid, ValueError, KeyError, OSError, Blocked, Refused, subprocess.SubprocessError):
+                if run.finished:
+                    raise
                 return run.finish({'missing_controls': ['collector refused; inspect private command evidence'],
                                    'source_manifest_sha256': args.manifest_sha256}, 2, 'BLOCKED')
     except (Invalid, ValueError, OSError, Blocked, Refused):

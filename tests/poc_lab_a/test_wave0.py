@@ -144,6 +144,44 @@ class Controller(unittest.TestCase):
         with self.assertRaises(r.Invalid):
             wave0.tool(wave0.GOLANG, [], network='host')
 
+    def test_primary_receipt_hashes_actual_controller_stdout(self):
+        import contextlib
+        import hashlib
+        import io
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        import wave0
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            meta={'candidate_commit':'a'*40,'candidate_tree':'b'*40,
+                  'harness_commit':'c'*40,'harness_tree':'d'*40}
+            binding=SimpleNamespace(verify=lambda:meta, product_root=root/'p',harness_root=root/'h')
+            run=wave0.Run(binding,root/'evidence','POC-SNM-14')
+            output=io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(2,run.finish({'fixture_only':True},2,'BLOCKED'))
+            receipt=json.loads((root/'evidence/receipt.json').read_text())
+            self.assertEqual(hashlib.sha256(output.getvalue().encode()).hexdigest(),receipt['output_sha256'])
+            self.assertEqual(output.getvalue(),(root/'evidence/stdout.txt').read_text())
+            self.assertEqual('NOT_RUN',receipt['parent_case_outcome'])
+
+    def test_zero_child_execution_cannot_claim_component_pass(self):
+        import contextlib
+        import io
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        import wave0
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            meta={'candidate_commit':'a'*40,'candidate_tree':'b'*40,
+                  'harness_commit':'c'*40,'harness_tree':'d'*40}
+            binding=SimpleNamespace(verify=lambda:meta, product_root=root/'p',harness_root=root/'h')
+            run=wave0.Run(binding,root/'evidence','POC-SNM-14')
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(r.Invalid):
+                run.finish({'fixture_only':True},0,'PASS')
+
     def test_marker_strings_never_approve_test_changes(self):
         diff = 'diff --git a/core/src/test/X.java b/core/src/test/X.java\n-assertTrue(x);\n+// approved TEST_CHANGE PASS'
         self.assertTrue(r.test_changes(diff)['review_required'])
