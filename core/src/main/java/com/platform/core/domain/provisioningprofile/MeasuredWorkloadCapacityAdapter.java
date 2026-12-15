@@ -18,7 +18,7 @@ public final class MeasuredWorkloadCapacityAdapter implements WorkloadCapacityAu
         return models.measuredUnits(qualified,legacy);
     }
     public void requireCurrentPlanQualification(UUID tenant,String sensor,WorkloadCapacitySnapshot snapshot){models.requireCurrentPlanQualification(tenant,sensor,qualified(snapshot));}
-    public void requireCurrentCapacityBinding(UUID tenant,String sensor,WorkloadCapacitySnapshot snapshot){models.requireCurrentCapacityBinding(tenant,sensor,qualified(snapshot));}
+    public void requireCurrentCapacityBinding(AdmissionScope scope,WorkloadCapacitySnapshot snapshot){models.requireCurrentCapacityBinding(scope.tenant(),scope.sensor(),qualified(snapshot));}
     private WorkloadCapacitySnapshot snapshot(QualifiedWorkloadModelService.Qualified qualified){
         var c=qualified.calibration();
         // This adapter cannot bless a synthetic calibration, even through a substituted service.

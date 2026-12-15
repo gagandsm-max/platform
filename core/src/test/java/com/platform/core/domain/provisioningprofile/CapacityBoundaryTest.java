@@ -18,4 +18,10 @@ class CapacityBoundaryTest {
         var input=Class.forName("com.platform.core.controller.ProvisioningResourceObservationController$Observation");
         assertEquals(WorkloadCapacityAuthority.class.getName()+"$SchedulerObservation",input.getMethod("scheduler").getReturnType().getName());
     }
+    @Test void admissionScopeCarriesTheEntityAndExactProfilePlan() throws Exception {
+        var scope=Class.forName("com.platform.core.domain.provisioningprofile.AdmissionScope");
+        assertTrue(scope.isRecord());
+        assertArrayEquals(new String[]{"tenant","entity","sensor","profileId","profileVersion","profileDigest","planSha256"},java.util.Arrays.stream(scope.getRecordComponents()).map(java.lang.reflect.RecordComponent::getName).toArray(String[]::new));
+        assertNotNull(WorkloadCapacityAuthority.class.getMethod("requireCurrentCapacityBinding",scope,WorkloadCapacitySnapshot.class));
+    }
 }

@@ -1,7 +1,7 @@
 # WO-A1a capacity boundary (POC / NOT_CERTIFIED)
 
 Source dependency and review base: #480 de25af591b50813aff31f8fd2465034cf59d570c.
-Authority: Lead20 and BuilderA dispatch15Dec17:24. No formula/calibration values,
+Authority: Lead20 and BuilderA dispatch15Dec17:24. Lead23 adds AdmissionScope(tenant,entity,sensor,profileId,profileVersion,profileDigest,planSha256) at the pre-reservation current-binding call. The measured adapter delegates using tenant/Sensor and ignores the extra fields; A1b must actually enforce them. The caller reuses immutable profile content for the existing plan hash, with no new database lookup. No formula/calibration values,
 engineering adapter, context loader, new persistence or runtime admission is added.
 
 Common callers receive WorkloadCapacityAuthority and an immutable explicit-origin

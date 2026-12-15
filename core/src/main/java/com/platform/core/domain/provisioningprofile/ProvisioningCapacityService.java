@@ -54,7 +54,7 @@ public class ProvisioningCapacityService {
             if(!r.key().startsWith(rows.get(0).kind()+":"))throw new DomainException("CAPACITY_IDENTITY_CONFLICT","Resource kind contradicts physical allocation identity");
             budgets.add(rows.get(0));
         }
-        workload.requireCurrentCapacityBinding(tenant,sensor,qualified);
+        workload.requireCurrentCapacityBinding(new AdmissionScope(tenant,entity,sensor,profile.profileId(),profile.version(),profile.digest(),workload.planSha256(profile.definition())),qualified);
         Instant until=budgets.stream().map(Budget::until).min(Comparator.naturalOrder()).orElseThrow();
         if(qualified.authorityUntil().isBefore(until))until=qualified.authorityUntil();
         // A profile change/reassignment must release its old reservations through the governed deactivation path.

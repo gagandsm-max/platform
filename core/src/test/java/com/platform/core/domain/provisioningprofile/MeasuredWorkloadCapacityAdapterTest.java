@@ -38,7 +38,7 @@ class MeasuredWorkloadCapacityAdapterTest {
         var legacy=new QualifiedWorkloadModelService.SchedulerObservation("RUNNING",1,2,3,4,5,6);
         when(models.measuredUnits(q,legacy)).thenReturn(new BigDecimal("123.45"));
         assertEquals(new BigDecimal("123.45"),adapter.occupancyUnits(s,observed));
-        UUID tenant=UUID.randomUUID();adapter.requireCurrentPlanQualification(tenant,"sensor",s);adapter.requireCurrentCapacityBinding(tenant,"sensor",s);
+        UUID tenant=UUID.randomUUID();adapter.requireCurrentPlanQualification(tenant,"sensor",s);adapter.requireCurrentCapacityBinding(new AdmissionScope(tenant,UUID.randomUUID(),"sensor",UUID.randomUUID(),7,"c".repeat(64),"d".repeat(64)),s);
         verify(models).measuredUnits(same(q),eq(legacy));verify(models).requireCurrentPlanQualification(tenant,"sensor",q);verify(models).requireCurrentCapacityBinding(tenant,"sensor",q);
     }
     @Test void anAdapterCannotAcceptAnotherInstancesSnapshotOrProvisionalOrigin(){

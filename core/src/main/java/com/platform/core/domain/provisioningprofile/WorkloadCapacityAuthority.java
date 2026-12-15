@@ -12,5 +12,5 @@ public interface WorkloadCapacityAuthority {
  String planSha256(MonitoringProfileService.ProfileDefinition definition);
  BigDecimal occupancyUnits(WorkloadCapacitySnapshot snapshot,SchedulerObservation observed);
  void requireCurrentPlanQualification(UUID tenant,String sensor,WorkloadCapacitySnapshot snapshot);
- void requireCurrentCapacityBinding(UUID tenant,String sensor,WorkloadCapacitySnapshot snapshot);
+ void requireCurrentCapacityBinding(AdmissionScope scope,WorkloadCapacitySnapshot snapshot);
 }
