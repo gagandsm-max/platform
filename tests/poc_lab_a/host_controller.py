@@ -16,7 +16,7 @@ from guard import OWNER, RUN, require_run
 from runtime import compose_profile_args
 
 IMAGE = "node@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5"
-MODES = {"ready", "initial-ready", "unhealthy", "default-passwords", "transport-ready", "wave1-config", "wave1-ports", "wave1-tls", "wave1-deploy"}
+MODES = {"ready", "initial-ready", "unhealthy", "default-passwords", "transport-ready", "wave1-config", "wave1-ports", "wave1-tls", "wave1-deploy", "identity-api", "product-ready", "product-unhealthy"}
 REPO = Path(__file__).resolve().parents[2]
 SUPPORTED = {"POC-DEP-02", "POC-SEC-05"}
 
@@ -78,9 +78,13 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
     result = None
     try:
         command = argv(REPO, name, run)
+        if mode in {'product-ready','product-unhealthy'}:
+            from api_wave import require_product
+            helper=require_product(session,'DEP02')
+            command[command.index(IMAGE):command.index(IMAGE)]=['--volume',str(helper)+':/poc/product-compose-readiness.sh:ro']
         if mode in {"wave1-config", "wave1-ports", "wave1-deploy"}:
             command[-1] = "wave1_assertions.py"
-        if mode in {"transport-ready", "wave1-tls"}:
+        if mode in {"transport-ready", "wave1-tls", "identity-api"}:
             # This path is only for the first-session composition with an exact
             # bound source and an already admitted, live canonical guard lease.
             if binding is None or transport_ca is None:
@@ -104,6 +108,12 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
             command[command.index("--network") + 1] = network
             command[command.index(IMAGE):command.index(IMAGE)] = ["--volume", str(ca) + ":/poc/ca.crt:ro"]
             command[-1] = "container_capture.py"
+            if mode=='identity-api':
+                logins=session.private_root/'identity/logins.json'
+                private_file(logins)
+                if logins.resolve()!=logins:raise Blocked('identity file escaped private root')
+                command[command.index(IMAGE):command.index(IMAGE)]=['--volume',str(logins)+':/poc/logins.json:ro']
+                command[-1]='api_capture.py'
             if mode == "wave1-tls":
                 for identity_name,target in (("sensor-net.crt","sensor.crt"),("sensor-net.key","sensor.key")):
                     identity = session.private_root / "certs" / identity_name
@@ -129,6 +139,11 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
             raise ValueError()
         # No arbitrary output, raw private values or child stderr reaches receipts.
         actual = parsed.get("actual", {})
+        if mode=='identity-api':
+            from api_contract import validate_actual
+            if result.returncode==0:return 0,validate_actual(actual)
+            if actual:raise ValueError()
+            return result.returncode,{}
         allowed = {"ready", "ui_tls_ready", "unhealthy_observed", "unhealthy_predicate_exit", "default_password_marker_occurrences",
                    "bootstrap_enabled", "bootstrap_present", "bootstrap_mechanism_observed", "environment_sources", "lab_env_examined",
                    "loopback_bindings", "port80_listener_count", "ui_tls_positive", "core_tls_positive", "old_tls_peer_alerts", "plaintext_refused_endpoints",
@@ -136,7 +151,7 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
         if not isinstance(actual, dict) or set(actual) - allowed or any(type(v) not in (bool, int) for v in actual.values()):
             raise ValueError()
         if result.returncode == 0:
-            if mode in ("ready", "initial-ready") and (set(actual) != {"ready"} or actual["ready"] is not True):
+            if mode in ("ready", "initial-ready", "product-ready") and (set(actual) != {"ready"} or actual["ready"] is not True):
                 raise ValueError()
             if mode == "transport-ready" and (set(actual) != {"ui_tls_ready"} or actual["ui_tls_ready"] is not True):
                 raise ValueError()
@@ -144,7 +159,7 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
                     or type(actual["default_password_marker_occurrences"]) is not int
                     or actual["default_password_marker_occurrences"] != 0):
                 raise ValueError()
-            if mode == "unhealthy" and (set(actual) != {"unhealthy_observed", "unhealthy_predicate_exit"}
+            if mode in {"unhealthy","product-unhealthy"} and (set(actual) != {"unhealthy_observed", "unhealthy_predicate_exit"}
                     or actual["unhealthy_observed"] is not True
                     or type(actual["unhealthy_predicate_exit"]) is not int or actual["unhealthy_predicate_exit"] == 0):
                 raise ValueError()

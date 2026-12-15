@@ -12,13 +12,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "poc_lab"))
 from readiness import check
 
 MAX_INPUT = 2 * 1024 * 1024
-MODES = {"ready", "initial-ready", "unhealthy", "default-passwords"}
+MODES = {"ready", "initial-ready", "unhealthy", "default-passwords", "product-ready", "product-unhealthy"}
 
 
-def bootstrap(raw, code):
+def bootstrap(raw, code, product=False):
     rows = json.loads(raw) if raw.strip().startswith("[") else [json.loads(line) for line in raw.splitlines() if line.strip()]
     data = "\n".join("|".join(str(row.get(key, "")) for key in ("Service", "State", "Health", "ExitCode")) for row in rows)
-    helper = Path(__file__).resolve().parents[1] / "helpers/compose-readiness.sh"
+    helper = Path('/poc/product-compose-readiness.sh') if product else Path(__file__).resolve().parents[1] / "helpers/compose-readiness.sh"
     if not helper.is_file():
         raise ValueError("required DEP02 helper absent from candidate")
     return subprocess.run(["bash", "-c", 'source "$1" && platform_assert_compose_ready "$2" "$3"',
@@ -29,6 +29,8 @@ def bootstrap(raw, code):
 def evaluate(mode, payload):
     if mode not in MODES or not isinstance(payload, dict):
         raise ValueError("unsupported assertion protocol")
+    product = mode.startswith('product-')
+    mode = mode.removeprefix('product-')
     if mode == "default-passwords":
         config = payload["config"]
         if not isinstance(config, dict) or not isinstance(config.get("services"), dict):
@@ -50,7 +52,7 @@ def evaluate(mode, payload):
         return {"ready": True}  # No bootstrap/DEP02 credit is implied.
     if mode == "ready":
         check(raw, code, required, completed)
-        if bootstrap(raw, code) != 0:
+        if bootstrap(raw, code, product) != 0:
             raise AssertionError("bootstrap predicate rejected healthy control")
         # Fixture controls do not substitute for the separately observed fault.
         for empty, failed in (("", 0), ("", 17)):
@@ -60,7 +62,7 @@ def evaluate(mode, payload):
                 pass
             else:
                 raise AssertionError("readiness accepted empty or failed capture")
-            if bootstrap(empty, failed) == 0:
+            if bootstrap(empty, failed, product) == 0:
                 raise AssertionError("bootstrap accepted empty or failed capture")
         return {"ready": True}
     rows = json.loads(raw) if raw.strip().startswith("[") else [json.loads(line) for line in raw.splitlines() if line.strip()]
@@ -69,7 +71,7 @@ def evaluate(mode, payload):
     # Negative control must fail because of Valkey, not another missing service.
     repaired = json.dumps([{**row, "Health": "healthy"} if row.get("Service") == "valkey" else row for row in rows])
     check(repaired, code, required, completed)
-    if bootstrap(repaired, code) != 0:
+    if bootstrap(repaired, code, product) != 0:
         raise ValueError("unhealthy observation has unrelated readiness failures")
     try:
         check(raw, code, required, completed)
@@ -77,7 +79,7 @@ def evaluate(mode, payload):
         pass
     else:
         raise AssertionError("readiness accepted observed unhealthy state")
-    result = bootstrap(raw, code)
+    result = bootstrap(raw, code, product)
     if result == 0:
         raise AssertionError("bootstrap accepted observed unhealthy state")
     return {"unhealthy_observed": True, "unhealthy_predicate_exit": result}
