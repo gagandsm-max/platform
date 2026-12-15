@@ -5,8 +5,30 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict
 
+from monitor_contract import reference_plan_sha256
+
+
+def complete_icmp_template() -> Dict[str, Any]:
+    """Complete MonitorTemplate (MonitoringProfileService.java:25-27) — ICMP branch."""
+    return {
+        "monitorDefinitionId": "icmp.reachability",
+        "schedulingClass": "LIVENESS",
+        "executionClass": "NETWORK_POLL",
+        "cadenceMs": 60000,
+        "freshnessMs": 120000,
+        "phaseVersion": 1,
+        "executionTimeoutMs": 1000,
+        "protocol": "ICMP",
+        "snmp": None,
+        "icmp": {"ipVersion": 4, "samples": 1, "timeoutMs": 1000},
+    }
+
 
 def minimal_artifact() -> Dict[str, Any]:
+    monitors = [complete_icmp_template()]
+    core_rid = "core-fs-1"
+    sensor_rid = "sensor-fs-1"
+    plan_sha, _ = reference_plan_sha256(monitors, core_rid, sensor_rid)
     return {
         "schema": "POC_PROVISIONAL_CAPACITY_V1",
         "trust_class": "ENGINEERING_TRUST",
@@ -53,8 +75,8 @@ def minimal_artifact() -> Dict[str, Any]:
                 "id": "a1",
                 "statement": "CPU estimate is UNMEASURED upper bound.",
                 "source_reference": "basis:offline-note",
-                "conservative_direction": "increase_demand",
-                "sensitivity": "linear_with_poll_count",
+                "conservative_direction": "UP",
+                "sensitivity": "MEDIUM",
             }
         ],
         "measurements": {
@@ -72,16 +94,16 @@ def minimal_artifact() -> Dict[str, Any]:
                 "dimension": "provisional_work_units_per_active_job",
                 "value": "1.5",
                 "assumption_id": "a1",
-                "conservative_direction": "increase_demand",
-                "sensitivity": "linear_with_poll_count",
+                "conservative_direction": "UP",
+                "sensitivity": "LOW",
             }
         ],
         "plans": [
             {
-                "plan_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
-                "monitor_templates": [{"protocol": "ICMP", "sampleCount": 5, "optionalBranch": None}],
-                "core_resource_id": "core-fs-1",
-                "sensor_storage_resource_id": "sensor-fs-1",
+                "plan_sha256": plan_sha,
+                "monitor_templates": monitors,
+                "core_resource_id": core_rid,
+                "sensor_storage_resource_id": sensor_rid,
                 "desired_control_checksum": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
                 "desired_recurring_checksum": "1111111111111111111111111111111111111111111111111111111111111111",
                 "demand": {

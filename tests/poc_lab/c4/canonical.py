@@ -13,6 +13,26 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
+from monitor_contract import (
+    DIRECTIONS,
+    SENSITIVITIES,
+    STATUS_CONTRACT_VALID,
+    STATUS_ENCODING_ONLY,
+    STATUS_REJECT,
+    PLAN_HASH_UNVERIFIED,
+    PRODUCT_HEAD,
+    ContractReject,
+    ID_VALIDATORS,
+    open_id_items,
+    reference_plan_sha256,
+    validate_complete_monitor_template,
+    validate_direction,
+    validate_monitor_templates_complete,
+    validate_sensitivity,
+    validate_sensor_id,
+    validate_text_provenance,
+)
+
 SCHEMA_LITERAL = "POC_PROVISIONAL_CAPACITY_V1"
 TRUST_CLASS = "ENGINEERING_TRUST"
 CALIBRATION_CLASS = "PROVISIONAL_CALIBRATION"
@@ -126,8 +146,8 @@ UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
-# Provisional pending authoritative validators (OPEN_QUESTIONS #3).
-PROVISIONAL_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+# sensor_id bound to AgentControlService.requireSensorId; run_id remains OPEN.
+PROVISIONAL_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")  # run_id only until product validator found
 PRINTABLE_ASCII_RE = re.compile(r"^[\x20-\x7E]+$")
 # Nonnegative decimal string: 0 or [1-9][0-9]* with optional fraction without trailing zeros.
 NONNEG_INT_STR = re.compile(r"^(0|[1-9][0-9]*)$")
@@ -476,42 +496,12 @@ def _scan_forbidden_number_tokens(text: str) -> None:
         _reject("json_syntax", f"unexpected character {ch!r} at {i}")
 
 
-def _validate_monitor_templates(templates: Any) -> None:
-    """Opaque structural check only — see OPEN_QUESTIONS #1."""
-    if not isinstance(templates, list):
-        _reject("monitor_templates_type", "monitor_templates must be an array")
-    if not templates:
-        _reject("monitor_templates_empty", "monitor_templates must be nonempty pending closed catalogue")
-
-    def walk(node: Any, depth: int) -> None:
-        if depth > MAX_DEPTH:
-            _reject("depth_exceeded", f"depth > {MAX_DEPTH}")
-        if isinstance(node, dict):
-            for k, v in node.items():
-                if not isinstance(k, str):
-                    _reject("monitor_templates_key", "keys must be strings")
-                walk(v, depth + 1)
-        elif isinstance(node, list):
-            for v in node:
-                walk(v, depth + 1)
-        elif isinstance(node, bool):
-            _reject("monitor_templates_bool", "JSON booleans forbidden in monitor_templates")
-        elif isinstance(node, int):
-            if isinstance(node, bool):
-                _reject("monitor_templates_bool", "booleans forbidden")
-            if node < -LONG_MAX or node > LONG_MAX:
-                _reject("monitor_templates_int_range", "integer out of signed64")
-        elif isinstance(node, float):
-            _reject("monitor_templates_float", "floats forbidden")
-        elif node is None:
-            return
-        elif isinstance(node, str):
-            return
-        else:
-            _reject("monitor_templates_type", f"unsupported type {type(node)!r}")
-
-    for el in templates:
-        walk(el, 1)
+def _validate_monitor_templates(templates: Any) -> list:
+    """Complete MonitorTemplate contract from de25af59 (NOTE 21 / CODEX #482)."""
+    try:
+        return validate_monitor_templates_complete(templates)
+    except ContractReject as exc:
+        _reject(exc.rule, exc.message)
 
 
 def validate_artifact_object(artifact: Mapping[str, Any]) -> None:
@@ -524,6 +514,12 @@ def validate_artifact_object(artifact: Mapping[str, Any]) -> None:
         _reject("calibration_class", f"calibration_class must be {CALIBRATION_CLASS}")
     if artifact["measurement_status"] != MEASUREMENT_STATUS:
         _reject("measurement_status", f"measurement_status must be {MEASUREMENT_STATUS}")
+
+    # NOTE 21 depth: root=1; every nested value (scalars included) adds one; max 16.
+    # Checked early so depth_exceeded is not masked by later field-type rules.
+    depth_early = _depth_of(artifact, 1)
+    if depth_early > MAX_DEPTH:
+        _reject("depth_exceeded", f"artifact depth {depth_early} exceeds {MAX_DEPTH}")
 
     model_id = artifact["model_id"]
     if not isinstance(model_id, str) or not MODEL_ID_RE.match(model_id):
@@ -562,9 +558,14 @@ def validate_artifact_object(artifact: Mapping[str, Any]) -> None:
 
     scope = artifact["scope"]
     _object_keys_exact("scope_keys", scope, SCOPE_KEYS)
-    for k in ("run_id", "sensor_id"):
-        if not isinstance(scope[k], str) or not PROVISIONAL_ID_RE.match(scope[k]):
-            _reject(k, "provisional ID pattern failed (OPEN: authoritative validator)")
+    # sensor_id: AgentControlService.requireSensorId :616-622 at de25af59
+    try:
+        validate_sensor_id(scope["sensor_id"])
+    except ContractReject as exc:
+        _reject(exc.rule, exc.message)
+    # run_id: OPEN — no product validator found; keep provisional shape for encoding only
+    if not isinstance(scope["run_id"], str) or not PROVISIONAL_ID_RE.match(scope["run_id"]):
+        _reject("run_id", "provisional ID pattern failed; product validator OPEN")
     for k in ("deployment_uuid", "tenant_uuid"):
         if not isinstance(scope[k], str) or not UUID_RE.match(scope[k]):
             _reject(k, "lowercase UUID required")
@@ -618,11 +619,13 @@ def validate_artifact_object(artifact: Mapping[str, Any]) -> None:
                 f"resources.{node_name}.storage_available_bytes",
                 "available must be <= total",
             )
-        _require_printable(
-            f"resources.{node_name}.storage_resource_id",
-            node["storage_resource_id"],
-            max_len=256,
-        )
+        try:
+            validate_text_provenance(
+                f"resources.{node_name}.storage_resource_id",
+                node["storage_resource_id"],
+            )
+        except ContractReject as exc:
+            _reject(exc.rule, exc.message)
         del cpu, mem
 
     assumptions = artifact["assumptions"]
@@ -637,8 +640,11 @@ def validate_artifact_object(artifact: Mapping[str, Any]) -> None:
         assumption_ids.append(aid)
         _require_printable("assumption.statement", a["statement"])
         _require_printable("assumption.source_reference", a["source_reference"])
-        _require_printable("assumption.conservative_direction", a["conservative_direction"])
-        _require_printable("assumption.sensitivity", a["sensitivity"])
+        try:
+            validate_direction(a["conservative_direction"])
+            validate_sensitivity(a["sensitivity"])
+        except ContractReject as exc:
+            _reject(exc.rule, exc.message)
     if assumption_ids != sorted(assumption_ids):
         _reject("assumptions_order", "assumptions must be sorted unique by id")
     if len(set(assumption_ids)) != len(assumption_ids):
@@ -676,8 +682,11 @@ def validate_artifact_object(artifact: Mapping[str, Any]) -> None:
         )
         if c["assumption_id"] not in assumption_ids:
             _reject("coefficient.assumption_id", "unknown assumption_id")
-        _require_printable("coefficient.conservative_direction", c["conservative_direction"])
-        _require_printable("coefficient.sensitivity", c["sensitivity"])
+        try:
+            validate_direction(c["conservative_direction"])
+            validate_sensitivity(c["sensitivity"])
+        except ContractReject as exc:
+            _reject(exc.rule, exc.message)
     if coeff_ids != sorted(coeff_ids) or len(set(coeff_ids)) != len(coeff_ids):
         _reject("coefficients_order", "coefficients must be sorted unique by id")
 
@@ -691,10 +700,18 @@ def validate_artifact_object(artifact: Mapping[str, Any]) -> None:
         _object_keys_exact("plan_keys", p, PLAN_KEYS)
         ph = _require_hex("plan.plan_sha256", p["plan_sha256"], 64)
         plan_hashes.append(ph)
-        _validate_monitor_templates(p["monitor_templates"])
-        _require_printable("plan.core_resource_id", p["core_resource_id"], max_len=256)
-        _require_printable(
-            "plan.sensor_storage_resource_id", p["sensor_storage_resource_id"], max_len=256
+        monitors = _validate_monitor_templates(p["monitor_templates"])
+        try:
+            validate_text_provenance("plan.core_resource_id", p["core_resource_id"])
+            validate_text_provenance(
+                "plan.sensor_storage_resource_id", p["sensor_storage_resource_id"]
+            )
+        except ContractReject as exc:
+            _reject(exc.rule, exc.message)
+        # Reference plan hash computed for assess_contract; Java goldens pending.
+        # Mismatch vs Python reference does not REJECT encoding (NOTE 21 / PLAN_HASH_UNVERIFIED).
+        reference_plan_sha256(
+            monitors, p["core_resource_id"], p["sensor_storage_resource_id"]
         )
         _require_hex("plan.desired_control_checksum", p["desired_control_checksum"], 64)
         _require_hex("plan.desired_recurring_checksum", p["desired_recurring_checksum"], 64)
@@ -742,9 +759,7 @@ def validate_artifact_object(artifact: Mapping[str, Any]) -> None:
     if plan_hashes != sorted(plan_hashes) or len(set(plan_hashes)) != len(plan_hashes):
         _reject("plans_order", "plans must be sorted unique by plan_sha256")
 
-    depth = _depth_of(artifact, 1)
-    if depth > MAX_DEPTH:
-        _reject("depth_exceeded", f"artifact depth {depth} exceeds {MAX_DEPTH}")
+    # depth already enforced early (NOTE 21)
 
 
 def encode_artifact(artifact: Mapping[str, Any]) -> Tuple[bytes, str]:
@@ -817,3 +832,69 @@ def validate_artifact_bytes(data: bytes) -> Tuple[Any, str]:
     if raw != data:
         _reject("artifact_noncanonical", "input bytes are not canonical")
     return obj, digest
+
+
+def assess_contract(artifact: Mapping[str, Any]) -> dict[str, Any]:
+    """Return CONTRACT_VALID | ENCODING_ONLY_NOT_VALIDATED | REJECT with reasons.
+
+    Any unresolved item (OPEN ID validator, PLAN_HASH_UNVERIFIED_AGAINST_JAVA,
+    incomplete template caught as encoding-only path) forces ENCODING_ONLY.
+    Structural/literal violations REJECT.
+    """
+    open_items = list(open_id_items())
+    notes: list[str] = [
+        f"product_head={PRODUCT_HEAD}",
+        "MonitorTemplate/validate: MonitoringProfileService.java:25-27,81-109",
+        "planSha256: QualifiedWorkloadModelService.java:72-76",
+        f"ID_VALIDATORS={ID_VALIDATORS}",
+    ]
+    try:
+        # Mutating plan annotations happen inside validate; use a shallow-safe path:
+        import copy
+
+        art = copy.deepcopy(dict(artifact))
+        validate_artifact_object(art)
+        raw, digest = encode_artifact(art)
+        if len(raw) > MAX_ARTIFACT_BYTES:
+            return {
+                "status": STATUS_REJECT,
+                "rule": "artifact_size",
+                "message": f"canonical artifact {len(raw)} exceeds {MAX_ARTIFACT_BYTES}",
+                "notes": notes,
+            }
+    except C4Error as exc:
+        return {
+            "status": STATUS_REJECT,
+            "rule": exc.rule,
+            "message": exc.message,
+            "notes": notes,
+        }
+
+    # Encoding succeeded. Unresolved items force ENCODING_ONLY.
+    unresolved = list(open_items)
+    unresolved.append(PLAN_HASH_UNVERIFIED)
+    plan_refs = []
+    for p in art.get("plans") or []:
+        ref_hash, flag = reference_plan_sha256(
+            p["monitor_templates"],
+            p["core_resource_id"],
+            p["sensor_storage_resource_id"],
+        )
+        plan_refs.append(
+            {
+                "claimed": p.get("plan_sha256"),
+                "python_ref": ref_hash,
+                "status": flag,
+                "matches_python_ref": p.get("plan_sha256") == ref_hash,
+            }
+        )
+    # Until Codex Java golden vectors exist, never elevate to CONTRACT_VALID.
+    return {
+        "status": STATUS_ENCODING_ONLY,
+        "artifact_sha256": digest,
+        "unresolved": unresolved,
+        "plan_hash_refs": plan_refs,
+        "notes": notes,
+        "PLAN_HASH_UNVERIFIED_AGAINST_JAVA": PLAN_HASH_UNVERIFIED,
+    }
+

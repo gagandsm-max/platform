@@ -1,17 +1,39 @@
-# WO-C4 OPEN questions — POC / NOT_CERTIFIED
+# WO-C4 OPEN questions — resolved / remaining (NOTE 21 / CODEX #482)
 
-Rules from issue comments `7732057053` and `7732067281` that are ambiguous or missing for a byte-identical reference implementation. **No guess was coded**; each item is fail-closed as noted in `canonical.py` / vectors.
+Product head: `de25af591b50813aff31f8fd2465034cf59d570c`. POC / NOT_CERTIFIED.
 
-1. **MonitorTemplate wire shape (clarification 7732067281).** Quote: `monitor_templates MUST retain the existing MonitorTemplate contract's numeric JSON INTEGER tokens and null optional protocol branches.` and `Existing template integer ranges/validators and canonical planSha256 remain authoritative`. The C4 text does not enumerate the MonitorTemplate fields, optional-null branches, or integer ranges. **OPEN:** exact field list, optionality, integer bounds, and planSha256 algorithm. This reference accepts only an opaque JSON array under `monitor_templates` whose elements are objects whose values are recursively limited to: objects, arrays, UTF-8 strings, JSON integers, and JSON null — and still rejects floats/exponents/unknown top-level plan fields. It does **not** claim MonitorTemplate semantic validity or planSha256 recomputation.
+## Closed by Lead NOTE 21 (implemented)
 
-2. **Closed enums for assumption/coefficient `conservative_direction` and `sensitivity`.** Quote: `unknown direction/sensitivity denies`. Allowed literals are not listed. **OPEN:** closed string sets. This reference requires nonempty printable-ASCII strings in length 1..2048 and rejects empty/unknown-by-absence only; it does not invent enum members.
+1. **MonitorTemplate** — complete contract from `MonitoringProfileService.MonitorTemplate` / `validate` (`MonitoringProfileService.java:25-27,81-109`). Partial templates REJECT.
+2. **Closed enums** — `conservative_direction ∈ {UP, DOWN}`; `sensitivity ∈ {LOW, MEDIUM, HIGH}`.
+3. **Depth** — root depth 1; every nested value (scalars included) adds one; max 16; vectors at 15/16/17.
+4. **Decimals** — no trailing fractional zeros, no trailing point, no negative zero (stricter reject retained).
+5. **Size** — 262144 bytes on the artifact object only; vectors at 262143/262144/262145.
+6. **plan_sha256** — recomputed from `QualifiedWorkloadModelService.planSha256` (`:72-76`) shape; prints `PLAN_HASH_UNVERIFIED_AGAINST_JAVA` until Codex Java goldens exist.
+7. **storage_resource_id** — `MonitoringProfileService.text` `:110` only.
 
-3. **Scope ID validators.** Quote: `IDs use existing canonical validators`. Exact patterns for `run_id`, `deployment_uuid`, `tenant_uuid`, `sensor_id` are not in the C4 text. **OPEN.** This reference enforces: `deployment_uuid`/`tenant_uuid`/each `entity_ids[]` as lowercase UUID hex-with-hyphens; `sensor_id` and `run_id` as printable ASCII length 1..128 matching `[A-Za-z0-9._:-]+` as a **provisional** shape pending the authoritative validators — flagged provisional in code comments, not claimed as product authority.
+## Three result states
 
-4. **JSON depth counting.** Quote: `depth16`. Whether the root object counts as depth 1 is not explicit. **OPEN.** This reference counts the root artifact object as depth 1 and rejects when any node would exceed 16.
+| Status | Meaning |
+|--------|---------|
+| `CONTRACT_VALID` | encoding + complete template + all ID validators resolved + Java-verified plan hash |
+| `ENCODING_ONLY_NOT_VALIDATED` | encoding/structure OK but unresolved item remains (current default until Java goldens) |
+| `REJECT` | structural/literal/contract violation |
 
-5. **Decimal trailing zeros.** The proposal forbids exponents and leading zeros, but does not explicitly ban fractional trailing zeros (e.g. `1.10`). The WO-C4 adversarial brief requires REJECT vectors for trailing zeros. **OPEN vs proposal text;** vectors treat trailing fractional zeros as REJECT under rule `decimal_trailing_fraction_zeros` until Lead/Codex clarifies.
+Any unresolved item forces `ENCODING_ONLY_NOT_VALIDATED`. Former ACCEPT vectors relabelled `ENCODING_ONLY_*`.
 
-6. **`resources.*.storage_resource_id` format.** Not specified beyond presence among exact keys. **OPEN.** Treated as nonempty printable ASCII 1..256 pending catalogue.
+## Still OPEN (forces ENCODING_ONLY)
 
-7. **Envelope vs artifact size bound.** Quote: `Maximum encoded artifact262144bytes`. Whether the bound applies to the artifact object alone (as hashed) or the full envelope is slightly ambiguous given envelope wrapper fields. **OPEN.** This reference applies 262144 to the canonical **artifact** bytes (the hashed object), matching `artifact_sha256 is SHA256 of the canonical artifact object only`.
+| ID | Status |
+|----|--------|
+| `run_id` | OPEN — no product validator found at de25af59 for C4 `scope.run_id` |
+| `plan_sha256` vs Java | OPEN — awaiting Codex Java golden vectors |
+
+## Bound validators (file:line at de25af59)
+
+- `monitorDefinitionId`: `RecurringScheduleBounds.requireId` `:84-89`
+- `schedulingClass` / `executionClass`: `requireClass` `:92-100` + sets `:47-66`; `NETWORK_POLL` required `:90`
+- `sensor_id`: `AgentControlService.requireSensorId` `:616-622`
+- `coreResourceId` / `sensorStorageResourceId` / `storage_resource_id`: `MonitoringProfileService.text` `:110`
+- ICMP bounds: `IcmpParams.java:8-22`
+- SNMP bounds: `RecurringScheduleBounds.requireSnmp` `:230+`
