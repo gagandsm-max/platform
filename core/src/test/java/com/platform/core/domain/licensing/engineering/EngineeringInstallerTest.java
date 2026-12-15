@@ -70,6 +70,8 @@ class EngineeringInstallerTest {
         m.put("wire_profile", "amrudai.licence.wire.v0.1.0-s1-candidate");
         m.put("trust_revision", 1L);
         m.put("tenant_id", "018f0e0a-0000-7000-8000-000000000001");
+        m.put("sensor_id", "sensor-lab-01");
+        m.put("entity_ids", List.of("01940000-0000-7000-8000-000000000101"));
         m.put("scope_id", "01940000-0000-7000-8000-000000000020");
         m.put("deployment_scope_id", "01940000-0000-7000-8000-000000000030");
         m.put("trust_keys", List.of(Map.of(
@@ -96,6 +98,22 @@ class EngineeringInstallerTest {
                 "profile_id", "01940000-0000-7000-8000-000000000040",
                 "profile_version", 1L
         )));
+        var binding = new TreeMap<String, Object>();
+        binding.put("binding_id", "bind-e1-01");
+        binding.put("entity_id", "01940000-0000-7000-8000-000000000101");
+        binding.put("sensor_id", "sensor-lab-01");
+        binding.put("profile_id", "01940000-0000-7000-8000-000000000040");
+        binding.put("profile_version", 1L);
+        binding.put("profile_digest_sha256", hex64("profile-digest-01"));
+        binding.put("plan_sha256", hex64("plan-digest-01"));
+        binding.put("desired_control_checksum", hex64("control-checksum-01"));
+        binding.put("desired_recurring_checksum", hex64("recurring-checksum-01"));
+        binding.put("multiplicity", 1);
+        binding.put("exclusivity_group", "NONE");
+        binding.put("coexistence_group", "NONE");
+        m.put("plan_bindings", List.of(binding));
+        m.put("exclusive_alternatives", List.of());
+        m.put("coexisting_alternatives", List.of());
         m.put("clock_evidence", Map.of(
                 "observed_utc", "2026-12-15T11:55:00Z",
                 "clock_verified_until", "2026-12-20T00:00:00Z",
@@ -128,7 +146,12 @@ class EngineeringInstallerTest {
 
     @Test
     void reservedInstallerClassesExistOnlyInEngineeringVariant() throws Exception {
-        List<String> names = List.of("LabApprovalContext", "EngineeringInstallerStartupGate", "GovernedEngineeringInstaller");
+        List<String> names = List.of(
+                "LabApprovalContext",
+                "EngineeringInstallerStartupGate",
+                "GovernedEngineeringInstaller",
+                "BoundedEvidenceReader"
+        );
         if (!isEngineeringBuild()) {
             for (String n : names) {
                 assertThrows(ClassNotFoundException.class, () -> Class.forName(PREFIX + n),

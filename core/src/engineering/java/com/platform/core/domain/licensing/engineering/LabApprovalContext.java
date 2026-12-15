@@ -36,6 +36,10 @@ public final class LabApprovalContext {
     public static final List<String> LIMITATIONS = List.of("AL-LIC-01", "AL-CAL-01");
     public static final String WIRE_PROFILE = "amrudai.licence.wire.v0.1.0-s1-candidate";
     public static final Set<String> REQUIRED_PROFILES = Set.of("dev", "identity", "poc-engineering");
+    public static final int MAX_ENTITIES = 10;
+    public static final int MAX_PLAN_BINDINGS = 64;
+    public static final long MAX_PINNED_JSON_BYTES = 262_144L;
+    private static final String SAFE_ID_RE = "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$";
     public static final Set<String> ALLOWED_ARTIFACT_KINDS = Set.of(
             "manifest", "screenshot", "pdf_export", "csv_export", "audit_json", "receipt",
             "formula_basis", "c4_artifact", "aggregate_fit_report"
@@ -65,6 +69,11 @@ public final class LabApprovalContext {
     public record CatalogueBinding(String moduleId, String meterKey, String unit, String accountingBasis,
                                    long revision, String approvalReference) {}
     public record ProfileBinding(UUID tenantId, UUID profileId, long profileVersion) {}
+    public record PlanBinding(String bindingId, UUID entityId, String sensorId, UUID profileId,
+                              long profileVersion, String profileDigestSha256, String planSha256,
+                              String desiredControlChecksum, String desiredRecurringChecksum,
+                              int multiplicity, String exclusivityGroup, String coexistenceGroup) {}
+    public record AlternativeGroup(String group, List<String> bindingIds) {}
     public record ClockEvidence(Instant observedUtc, Instant clockVerifiedUntil, String source, String evidenceSha256) {}
 
     private final String approvalId;
@@ -83,11 +92,16 @@ public final class LabApprovalContext {
     private final String wireProfile;
     private final long trustRevision;
     private final UUID tenantId;
+    private final String sensorId;
+    private final List<UUID> entityIds;
     private final UUID scopeId;
     private final UUID deploymentScopeId;
     private final List<TrustKeyBinding> trustKeys;
     private final List<CatalogueBinding> catalogueBindings;
     private final List<ProfileBinding> profileBindings;
+    private final List<PlanBinding> planBindings;
+    private final List<AlternativeGroup> exclusiveAlternatives;
+    private final List<AlternativeGroup> coexistingAlternatives;
     private final ClockEvidence clockEvidence;
     private final Instant issuedUtc;
     private final Instant expiresUtc;
@@ -98,10 +112,12 @@ public final class LabApprovalContext {
             String candidateCommit, String candidateTree, String engineeringBuildSha256,
             String sourceManifestSha256, List<EvidenceRef> evidenceRefs, UUID deploymentId,
             long deploymentEpoch, String proofKeySha256, String productVersion, String wireProfile,
-            long trustRevision, UUID tenantId, UUID scopeId, UUID deploymentScopeId,
+            long trustRevision, UUID tenantId, String sensorId, List<UUID> entityIds,
+            UUID scopeId, UUID deploymentScopeId,
             List<TrustKeyBinding> trustKeys, List<CatalogueBinding> catalogueBindings,
-            List<ProfileBinding> profileBindings, ClockEvidence clockEvidence,
-            Instant issuedUtc, Instant expiresUtc, String approvalDigestSha256
+            List<ProfileBinding> profileBindings, List<PlanBinding> planBindings,
+            List<AlternativeGroup> exclusiveAlternatives, List<AlternativeGroup> coexistingAlternatives,
+            ClockEvidence clockEvidence, Instant issuedUtc, Instant expiresUtc, String approvalDigestSha256
     ) {
         this.approvalId = approvalId;
         this.recordedBy = recordedBy;
@@ -119,11 +135,16 @@ public final class LabApprovalContext {
         this.wireProfile = wireProfile;
         this.trustRevision = trustRevision;
         this.tenantId = tenantId;
+        this.sensorId = sensorId;
+        this.entityIds = List.copyOf(entityIds);
         this.scopeId = scopeId;
         this.deploymentScopeId = deploymentScopeId;
         this.trustKeys = List.copyOf(trustKeys);
         this.catalogueBindings = List.copyOf(catalogueBindings);
         this.profileBindings = List.copyOf(profileBindings);
+        this.planBindings = List.copyOf(planBindings);
+        this.exclusiveAlternatives = List.copyOf(exclusiveAlternatives);
+        this.coexistingAlternatives = List.copyOf(coexistingAlternatives);
         this.clockEvidence = clockEvidence;
         this.issuedUtc = issuedUtc;
         this.expiresUtc = expiresUtc;
@@ -146,11 +167,16 @@ public final class LabApprovalContext {
     public String wireProfile() { return wireProfile; }
     public long trustRevision() { return trustRevision; }
     public UUID tenantId() { return tenantId; }
+    public String sensorId() { return sensorId; }
+    public List<UUID> entityIds() { return entityIds; }
     public UUID scopeId() { return scopeId; }
     public UUID deploymentScopeId() { return deploymentScopeId; }
     public List<TrustKeyBinding> trustKeys() { return trustKeys; }
     public List<CatalogueBinding> catalogueBindings() { return catalogueBindings; }
     public List<ProfileBinding> profileBindings() { return profileBindings; }
+    public List<PlanBinding> planBindings() { return planBindings; }
+    public List<AlternativeGroup> exclusiveAlternatives() { return exclusiveAlternatives; }
+    public List<AlternativeGroup> coexistingAlternatives() { return coexistingAlternatives; }
     public ClockEvidence clockEvidence() { return clockEvidence; }
     public Instant issuedUtc() { return issuedUtc; }
     public Instant expiresUtc() { return expiresUtc; }
@@ -171,8 +197,10 @@ public final class LabApprovalContext {
                 "schema_version", "approval_id", "recorded_by", "founder_quote_ref", "run_id",
                 "candidate_commit", "candidate_tree", "engineering_build_sha256", "source_manifest_sha256",
                 "evidence_refs", "deployment_id", "deployment_epoch", "proof_key_sha256", "product_version",
-                "wire_profile", "trust_revision", "tenant_id", "scope_id", "deployment_scope_id",
+                "wire_profile", "trust_revision", "tenant_id", "sensor_id", "entity_ids",
+                "scope_id", "deployment_scope_id",
                 "trust_keys", "required_profiles", "catalogue_bindings", "profile_bindings",
+                "plan_bindings", "exclusive_alternatives", "coexisting_alternatives",
                 "clock_evidence", "issued_utc", "expires_utc", "trust_class", "calibration_class",
                 "limitations", "approval_digest_sha256"
         ));
@@ -192,16 +220,15 @@ public final class LabApprovalContext {
         String candTree = reqHex(root.path("candidate_tree"), 40, "LICENCE_APPROVAL_INVALID", "candidate_tree");
         String engBuild = requireNonFabricatedHex64(root.path("engineering_build_sha256").asText(null), "LICENCE_APPROVAL_INVALID", "engineering_build_sha256");
         String manifestSha = requireNonFabricatedHex64(root.path("source_manifest_sha256").asText(null), "LICENCE_APPROVAL_INVALID", "source_manifest_sha256");
-        if (expectedManifestSha256 != null) {
-            String pinnedManifest = requireNonFabricatedHex64(expectedManifestSha256, "LICENCE_APPROVAL_INVALID", "expected_manifest_sha256");
-            if (!manifestSha.equals(pinnedManifest)) {
-                throw denied("LICENCE_APPROVAL_INVALID", "source_manifest_sha256 does not match Founder/STAGE B GO pin");
-            }
+        // R484-01: external manifest pin is mandatory; null or mismatch refuses unconditionally.
+        String pinnedManifest = requireNonFabricatedHex64(expectedManifestSha256, "LICENCE_APPROVAL_INVALID", "expected_manifest_sha256");
+        if (!manifestSha.equals(pinnedManifest)) {
+            throw denied("LICENCE_APPROVAL_INVALID", "source_manifest_sha256 does not match Founder/STAGE B GO pin");
         }
 
         List<EvidenceRef> evidence = parseEvidenceRefs(root.get("evidence_refs"));
         UUID deploymentId = reqUuid(root, "deployment_id");
-        long epoch = reqLong(root, "deployment_epoch", 0L);
+        long epoch = reqLong(root, "deployment_epoch", 0L, Long.MAX_VALUE);
         String proofKeySha = requireNonFabricatedHex64(
                 root.path("proof_key_sha256").asText(null),
                 "LICENCE_DEPLOYMENT_PROOF_KEY_MISSING",
@@ -215,8 +242,10 @@ public final class LabApprovalContext {
         if (!WIRE_PROFILE.equals(wireProfile)) {
             throw denied("LICENCE_APPROVAL_INVALID", "Unsupported wire_profile");
         }
-        long trustRevision = reqLong(root, "trust_revision", 1L);
+        long trustRevision = reqLong(root, "trust_revision", 1L, Long.MAX_VALUE);
         UUID tenantId = reqUuid(root, "tenant_id");
+        String sensorId = reqSensorId(root);
+        List<UUID> entityIds = parseSortedUniqueEntityIds(root.get("entity_ids"));
         UUID scopeId = reqUuid(root, "scope_id");
         UUID deploymentScopeId = reqUuid(root, "deployment_scope_id");
 
@@ -227,6 +256,11 @@ public final class LabApprovalContext {
         }
         List<CatalogueBinding> catalogue = parseCatalogue(root.get("catalogue_bindings"), approvalId);
         List<ProfileBinding> profiles = parseProfiles(root.get("profile_bindings"), tenantId);
+        List<PlanBinding> planBindings = parsePlanBindings(root.get("plan_bindings"), sensorId, entityIds, profiles);
+        List<AlternativeGroup> exclusiveAlternatives = parseAlternativeGroups(
+                root.get("exclusive_alternatives"), "exactly_one_of_binding_ids", 2, planBindings, true);
+        List<AlternativeGroup> coexistingAlternatives = parseAlternativeGroups(
+                root.get("coexisting_alternatives"), "all_of_binding_ids", 1, planBindings, false);
         ClockEvidence clock = parseClock(root.get("clock_evidence"));
 
         Instant issued = reqInstant(root, "issued_utc", "LICENCE_APPROVAL_INVALID");
@@ -263,19 +297,20 @@ public final class LabApprovalContext {
         if (!actualDigest.equals(declaredDigest)) {
             throw denied("LICENCE_APPROVAL_INVALID", "approval_digest_sha256 mismatch against canonical body");
         }
-        if (expectedApprovalDigestSha256 != null) {
-            String pinned = requireNonFabricatedHex64(expectedApprovalDigestSha256, "LICENCE_APPROVAL_INVALID", "expected_approval_digest_sha256");
-            if (!actualDigest.equals(pinned)) {
-                throw denied("LICENCE_APPROVAL_INVALID", "approval_digest_sha256 does not match Founder/STAGE B GO pin");
-            }
+        // R484-01: external approval_digest_sha256 pin is mandatory; null or mismatch refuses unconditionally.
+        String pinned = requireNonFabricatedHex64(expectedApprovalDigestSha256, "LICENCE_APPROVAL_INVALID", "expected_approval_digest_sha256");
+        if (!actualDigest.equals(pinned)) {
+            throw denied("LICENCE_APPROVAL_INVALID", "approval_digest_sha256 does not match Founder/STAGE B GO pin");
         }
 
         return new LabApprovalContext(
                 approvalId, recordedBy, founderQuoteRef, runId,
                 candCommit, candTree, engBuild, manifestSha, evidence,
                 deploymentId, epoch, proofKeySha, productVersion, wireProfile, trustRevision,
-                tenantId, scopeId, deploymentScopeId, trustKeys, catalogue, profiles, clock,
-                issued, expires, actualDigest
+                tenantId, sensorId, entityIds, scopeId, deploymentScopeId,
+                trustKeys, catalogue, profiles, planBindings,
+                exclusiveAlternatives, coexistingAlternatives,
+                clock, issued, expires, actualDigest
         );
     }
 
@@ -370,13 +405,16 @@ public final class LabApprovalContext {
             if (fname.startsWith("/") || fname.contains("..") || fname.contains("\\") || !seen.add(fname)) {
                 throw denied("LICENCE_APPROVAL_INVALID", "Unsafe or duplicate evidence filename");
             }
-            long sz = reqLong(item, "byte_size", 1L);
+            long sz = reqLong(item, "byte_size", 1L, BoundedEvidenceReader.HARD_MAX_BYTES);
             String sha = requireNonFabricatedHex64(item.path("sha256").asText(null), "LICENCE_APPROVAL_INVALID", "evidence_ref.sha256");
             String kind = reqText(item, "artifact_kind", 32);
             if (!ALLOWED_ARTIFACT_KINDS.contains(kind)) {
                 throw denied("LICENCE_APPROVAL_INVALID", "Unsupported evidence artifact_kind: " + kind);
             }
             if (REQUIRED_PINNED_JSON_KINDS.contains(kind)) {
+                if (sz > MAX_PINNED_JSON_BYTES) {
+                    throw denied("LICENCE_APPROVAL_INVALID", kind + " byte_size exceeds 262144 bytes");
+                }
                 if (!fname.toLowerCase(Locale.ROOT).endsWith(".json")) {
                     throw denied("LICENCE_APPROVAL_INVALID", kind + " evidence_ref must be a .json file");
                 }
@@ -410,7 +448,7 @@ public final class LabApprovalContext {
                 throw denied("LICENCE_TRUST_INVALID", "trust_key purpose must be issuer.grant");
             }
             String spkiSha = requireNonFabricatedHex64(k.path("spki_sha256").asText(null), "LICENCE_TRUST_INVALID", "spki_sha256");
-            long rev = reqLong(k, "trust_revision", 1L);
+            long rev = reqLong(k, "trust_revision", 1L, Long.MAX_VALUE);
             if (rev != expectedRevision) {
                 throw denied("LICENCE_TRUST_INVALID", "trust_key revision mismatch");
             }
@@ -448,7 +486,7 @@ public final class LabApprovalContext {
             String meter = reqText(c, "meter_key", 64);
             String unit = reqText(c, "unit", 16);
             String basis = reqText(c, "accounting_basis", 64);
-            long rev = reqLong(c, "revision", 1L);
+            long rev = reqLong(c, "revision", 1L, Long.MAX_VALUE);
             String ref = reqText(c, "approval_reference", 256);
             if (!"COUNT".equals(unit) || !"CANONICAL_ENTITY_COUNT".equals(basis) || !expectedApprovalId.equals(ref)) {
                 throw denied("LICENCE_APPROVAL_INVALID", "Invalid catalogue binding contract");
@@ -469,9 +507,225 @@ public final class LabApprovalContext {
             if (!t.equals(expectedTenant)) {
                 throw denied("LICENCE_APPROVAL_INVALID", "profile_binding tenant_id mismatch");
             }
-            out.add(new ProfileBinding(t, reqUuid(p, "profile_id"), reqLong(p, "profile_version", 1L)));
+            out.add(new ProfileBinding(t, reqUuid(p, "profile_id"), reqLong(p, "profile_version", 1L, Long.MAX_VALUE)));
         }
         return out;
+    }
+
+    private static String reqSensorId(JsonNode root) {
+        JsonNode v = root.get("sensor_id");
+        if (v == null || !v.isTextual()) {
+            throw denied("LICENCE_APPROVAL_INVALID", "Invalid sensor_id");
+        }
+        String s = v.textValue();
+        if (s.isBlank() || !s.equals(s.strip()) || s.length() > 128
+                || !s.chars().allMatch(c -> c >= 0x20 && c <= 0x7E)) {
+            throw denied("LICENCE_APPROVAL_INVALID", "sensor_id must be 1..128 trimmed printable ASCII characters");
+        }
+        return s;
+    }
+
+    private static List<UUID> parseSortedUniqueEntityIds(JsonNode arr) {
+        if (arr == null || !arr.isArray() || arr.isEmpty() || arr.size() > MAX_ENTITIES) {
+            throw denied("LICENCE_APPROVAL_INVALID", "entity_ids must contain 1.." + MAX_ENTITIES + " UUIDs");
+        }
+        List<UUID> out = new ArrayList<>(arr.size());
+        String prevCanonical = null;
+        for (JsonNode item : arr) {
+            if (item == null || !item.isTextual()) {
+                throw denied("LICENCE_APPROVAL_INVALID", "entity_ids elements must be canonical UUID strings");
+            }
+            String raw = item.textValue();
+            UUID id;
+            try {
+                id = UUID.fromString(raw);
+            } catch (IllegalArgumentException ex) {
+                throw denied("LICENCE_APPROVAL_INVALID", "Invalid UUID in entity_ids: " + raw);
+            }
+            String canonical = id.toString();
+            if (!canonical.equals(raw)) {
+                throw denied("LICENCE_APPROVAL_INVALID", "entity_ids must use lowercase canonical UUID format");
+            }
+            if (prevCanonical != null && canonical.compareTo(prevCanonical) <= 0) {
+                throw denied("LICENCE_APPROVAL_INVALID", "entity_ids must be strictly sorted unique lexicographically");
+            }
+            prevCanonical = canonical;
+            out.add(id);
+        }
+        return out;
+    }
+
+    private static List<PlanBinding> parsePlanBindings(
+            JsonNode arr,
+            String expectedSensorId,
+            List<UUID> allowedEntities,
+            List<ProfileBinding> declaredProfiles
+    ) {
+        if (arr == null || !arr.isArray() || arr.isEmpty() || arr.size() > MAX_PLAN_BINDINGS) {
+            throw denied("LICENCE_APPROVAL_INVALID", "plan_bindings must contain 1.." + MAX_PLAN_BINDINGS + " entries");
+        }
+        Set<UUID> entitySet = new HashSet<>(allowedEntities);
+        Set<UUID> coveredEntities = new HashSet<>();
+        Set<String> profileKeys = new HashSet<>();
+        for (ProfileBinding pb : declaredProfiles) {
+            profileKeys.add(pb.profileId() + ":" + pb.profileVersion());
+        }
+        Set<String> coveredProfileKeys = new HashSet<>();
+        Set<String> ungroupedKeys = new HashSet<>();
+        List<PlanBinding> out = new ArrayList<>(arr.size());
+        String prevBindingId = null;
+
+        for (JsonNode b : arr) {
+            requireObjectKeys(b, Set.of(
+                    "binding_id", "entity_id", "sensor_id", "profile_id", "profile_version",
+                    "profile_digest_sha256", "plan_sha256", "desired_control_checksum",
+                    "desired_recurring_checksum", "multiplicity", "exclusivity_group", "coexistence_group"
+            ));
+            String bindingId = reqText(b, "binding_id", 128);
+            if (!bindingId.matches(SAFE_ID_RE)) {
+                throw denied("LICENCE_APPROVAL_INVALID", "Invalid binding_id: " + bindingId);
+            }
+            if (prevBindingId != null && bindingId.compareTo(prevBindingId) <= 0) {
+                throw denied("LICENCE_APPROVAL_INVALID", "plan_bindings must be sorted unique by binding_id");
+            }
+            prevBindingId = bindingId;
+
+            UUID entityId = reqUuid(b, "entity_id");
+            if (!entitySet.contains(entityId)) {
+                throw denied("LICENCE_APPROVAL_INVALID", "plan_binding entity_id absent from entity_ids: " + entityId);
+            }
+            coveredEntities.add(entityId);
+
+            String sensorId = reqText(b, "sensor_id", 128);
+            if (!expectedSensorId.equals(sensorId)) {
+                throw denied("LICENCE_APPROVAL_INVALID", "plan_binding sensor_id mismatch for binding " + bindingId);
+            }
+
+            UUID profileId = reqUuid(b, "profile_id");
+            long profileVersion = reqLong(b, "profile_version", 1L, Long.MAX_VALUE);
+            String pKey = profileId + ":" + profileVersion;
+            if (!profileKeys.contains(pKey)) {
+                throw denied("LICENCE_APPROVAL_INVALID", "plan_binding profile not declared in profile_bindings: " + pKey);
+            }
+            coveredProfileKeys.add(pKey);
+
+            String profileDigest = requireNonFabricatedHex64(b.path("profile_digest_sha256").asText(null),
+                    "LICENCE_APPROVAL_INVALID", "plan_binding.profile_digest_sha256");
+            String planSha = requireNonFabricatedHex64(b.path("plan_sha256").asText(null),
+                    "LICENCE_APPROVAL_INVALID", "plan_binding.plan_sha256");
+            String controlChecksum = requireNonFabricatedHex64(b.path("desired_control_checksum").asText(null),
+                    "LICENCE_APPROVAL_INVALID", "plan_binding.desired_control_checksum");
+            String recurringChecksum = requireNonFabricatedHex64(b.path("desired_recurring_checksum").asText(null),
+                    "LICENCE_APPROVAL_INVALID", "plan_binding.desired_recurring_checksum");
+
+            int multiplicity = reqInt(b, "multiplicity", 1, 1);
+            String exGroup = reqGroupRef(b, "exclusivity_group");
+            String coGroup = reqGroupRef(b, "coexistence_group");
+            if ("NONE".equals(exGroup) && "NONE".equals(coGroup)) {
+                String uniqueKey = entityId + "|" + pKey + "|" + planSha;
+                if (!ungroupedKeys.add(uniqueKey)) {
+                    throw denied("LICENCE_APPROVAL_INVALID",
+                            "Duplicate entity/profile/plan binding without explicit alternative group: " + bindingId);
+                }
+            }
+            out.add(new PlanBinding(
+                    bindingId, entityId, sensorId, profileId, profileVersion,
+                    profileDigest, planSha, controlChecksum, recurringChecksum,
+                    multiplicity, exGroup, coGroup
+            ));
+        }
+
+        if (!coveredEntities.equals(entitySet)) {
+            throw denied("LICENCE_APPROVAL_INVALID", "Every entity in entity_ids must have at least one plan_binding");
+        }
+        if (!coveredProfileKeys.equals(profileKeys)) {
+            throw denied("LICENCE_APPROVAL_INVALID", "Every profile_binding must be referenced in plan_bindings");
+        }
+        return out;
+    }
+
+    private static List<AlternativeGroup> parseAlternativeGroups(
+            JsonNode arr,
+            String listField,
+            int minMembers,
+            List<PlanBinding> bindings,
+            boolean exclusive
+    ) {
+        if (arr == null || !arr.isArray() || arr.size() > MAX_PLAN_BINDINGS) {
+            throw denied("LICENCE_APPROVAL_INVALID", "Alternative groups must be a bounded JSON array");
+        }
+        Map<String, PlanBinding> byId = new HashMap<>();
+        Set<String> declaredGroupNames = new HashSet<>();
+        for (PlanBinding b : bindings) {
+            byId.put(b.bindingId(), b);
+            String g = exclusive ? b.exclusivityGroup() : b.coexistenceGroup();
+            if (!"NONE".equals(g)) {
+                declaredGroupNames.add(g);
+            }
+        }
+
+        List<AlternativeGroup> out = new ArrayList<>(arr.size());
+        Set<String> seenGroups = new HashSet<>();
+        Set<String> groupedBindings = new HashSet<>();
+        String prevGroup = null;
+        for (JsonNode node : arr) {
+            requireObjectKeys(node, Set.of("group", listField));
+            String group = reqText(node, "group", 128);
+            if ("NONE".equals(group) || !group.matches(SAFE_ID_RE)) {
+                throw denied("LICENCE_APPROVAL_INVALID", "Invalid alternative group name: " + group);
+            }
+            if (prevGroup != null && group.compareTo(prevGroup) <= 0) {
+                throw denied("LICENCE_APPROVAL_INVALID", "Alternative groups must be sorted unique by group");
+            }
+            prevGroup = group;
+            seenGroups.add(group);
+
+            JsonNode membersNode = node.get(listField);
+            if (membersNode == null || !membersNode.isArray() || membersNode.size() < minMembers || membersNode.size() > MAX_PLAN_BINDINGS) {
+                throw denied("LICENCE_APPROVAL_INVALID",
+                        "Alternative group " + group + " requires at least " + minMembers + " binding IDs");
+            }
+            List<String> memberIds = new ArrayList<>(membersNode.size());
+            String prevId = null;
+            for (JsonNode idNode : membersNode) {
+                if (idNode == null || !idNode.isTextual()) {
+                    throw denied("LICENCE_APPROVAL_INVALID", "Binding ID in alternative group must be a string");
+                }
+                String bid = idNode.textValue();
+                if (prevId != null && bid.compareTo(prevId) <= 0) {
+                    throw denied("LICENCE_APPROVAL_INVALID", "Binding IDs in group " + group + " must be sorted unique");
+                }
+                prevId = bid;
+                PlanBinding target = byId.get(bid);
+                if (target == null) {
+                    throw denied("LICENCE_APPROVAL_INVALID", "Unknown binding_id in alternative group: " + bid);
+                }
+                String bindingGroup = exclusive ? target.exclusivityGroup() : target.coexistenceGroup();
+                if (!group.equals(bindingGroup)) {
+                    throw denied("LICENCE_APPROVAL_INVALID",
+                            "plan_binding " + bid + " group mismatch against " + group);
+                }
+                if (!groupedBindings.add(bid)) {
+                    throw denied("LICENCE_APPROVAL_INVALID", "Binding belongs to multiple groups: " + bid);
+                }
+                memberIds.add(bid);
+            }
+            out.add(new AlternativeGroup(group, List.copyOf(memberIds)));
+        }
+
+        if (!seenGroups.equals(declaredGroupNames)) {
+            throw denied("LICENCE_APPROVAL_INVALID",
+                    "Every non-NONE group on plan_bindings must match an alternative group rule");
+        }
+        return out;
+    }
+
+    private static String reqGroupRef(JsonNode n, String field) {
+        String g = reqText(n, field, 128);
+        if (!"NONE".equals(g) && !g.matches(SAFE_ID_RE)) {
+            throw denied("LICENCE_APPROVAL_INVALID", "Invalid group identifier in " + field + ": " + g);
+        }
+        return g;
     }
 
     private static ClockEvidence parseClock(JsonNode n) {
@@ -535,12 +789,28 @@ public final class LabApprovalContext {
         }
     }
 
-    private static long reqLong(JsonNode n, String field, long min) {
+    private static long reqLong(JsonNode n, String field, long min, long max) {
         JsonNode v = n.get(field);
-        if (v == null || !v.isIntegralNumber() || v.longValue() < min) {
-            throw denied("LICENCE_APPROVAL_INVALID", "Invalid integer field: " + field);
+        if (v == null || !v.isIntegralNumber() || !v.canConvertToLong()) {
+            throw denied("LICENCE_APPROVAL_INVALID", "Out-of-range or non-integral integer field: " + field);
         }
-        return v.longValue();
+        long val = v.longValue();
+        if (val < min || val > max) {
+            throw denied("LICENCE_APPROVAL_INVALID", "Integer field out of bounds: " + field);
+        }
+        return val;
+    }
+
+    private static int reqInt(JsonNode n, String field, int min, int max) {
+        JsonNode v = n.get(field);
+        if (v == null || !v.isIntegralNumber() || !v.canConvertToInt()) {
+            throw denied("LICENCE_APPROVAL_INVALID", "Out-of-range or non-integral 32-bit integer field: " + field);
+        }
+        int val = v.intValue();
+        if (val < min || val > max) {
+            throw denied("LICENCE_APPROVAL_INVALID", "Integer field out of bounds: " + field);
+        }
+        return val;
     }
 
     private static Instant reqInstant(JsonNode n, String field, String code) {

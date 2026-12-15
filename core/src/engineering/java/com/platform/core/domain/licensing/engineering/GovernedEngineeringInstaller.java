@@ -7,6 +7,7 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import java.nio.file.Path;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.*;
@@ -18,12 +19,11 @@ import java.util.*;
  * 2. Real external proof_key_sha256 check -> refuses LICENCE_DEPLOYMENT_PROOF_KEY_MISSING
  *    when no genuine proof-key writer exists; never fabricates/zeros.
  * 3. P-256 SPKI verification + real DB clock_timestamp() expiry (zero 15-day grace).
- * 4. Establish platform.licence_deployment BEFORE platform.licence_trust_key or grants.
- * 5. Bind platform.licence_trust_key (synthetic=TRUE, <= context.expiresUtc), tenant,
- *    catalogue, profile bindings, and append-only platform.licence_state_history ledger.
+ * 4. Acquire locks in global order (licence_deployment -> tenant -> trust_key -> catalogue/profile).
+ * 5. Complete binding verification against existing rows (never inherit looser expiry or un-revoke).
  */
 @Service
-@Transactional(value = "transactionManager", propagation = Propagation.MANDATORY, noRollbackFor = DomainException.class)
+@Transactional(value = "transactionManager", propagation = Propagation.MANDATORY)
 public class GovernedEngineeringInstaller {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final NamedParameterJdbcTemplate jdbc;
@@ -66,39 +66,64 @@ public class GovernedEngineeringInstaller {
 
         Instant dbNow = jdbc.queryForObject("SELECT clock_timestamp()", Map.of(), Timestamp.class).toInstant();
         if (!dbNow.isBefore(context.expiresUtc())) {
-            recordHistory(context, "CONTEXT_EXPIRED", "LICENCE_CONTEXT_EXPIRED", dbNow);
             throw new DomainException("LICENCE_CONTEXT_EXPIRED", "Approval context expired at PostgreSQL clock");
         }
         if (!dbNow.isBefore(context.clockEvidence().clockVerifiedUntil())) {
             throw new DomainException("LICENCE_CLOCK_UNVERIFIED", "Clock evidence expired at PostgreSQL clock");
         }
-        if (jdbc.query("SELECT tenant_id FROM platform.tenant WHERE tenant_id=:tenant FOR SHARE",
-                Map.of("tenant", context.tenantId()), (rs, n) -> rs.getObject(1)).size() != 1) {
-            throw new DomainException("LICENCE_APPROVAL_INVALID", "Target tenant missing in platform.tenant");
+        for (var tk : context.trustKeys()) {
+            Instant keyUntil = tk.validUntil().isBefore(context.expiresUtc()) ? tk.validUntil() : context.expiresUtc();
+            if (!keyUntil.isAfter(tk.validFrom()) || !dbNow.isBefore(keyUntil)) {
+                throw new DomainException("LICENCE_TRUST_INVALID", "Trust key validity window expired or invalid: " + tk.kid());
+            }
         }
 
         Instant effectiveClockUntil = context.clockEvidence().clockVerifiedUntil().isBefore(context.expiresUtc())
                 ? context.clockEvidence().clockVerifiedUntil()
                 : context.expiresUtc();
 
-        // Step 3 (MUST precede trust key & grant verification): establish platform.licence_deployment.
+        // Global lock order §1: lock active platform.licence_deployment BEFORE platform.tenant.
         var activeRows = jdbc.query(
-                "SELECT deployment_id, epoch, proof_key_sha256, trust_revision FROM platform.licence_deployment WHERE active FOR UPDATE",
+                "SELECT deployment_id, epoch, proof_key_sha256, product_version, wire_profile, trust_revision, clock_verified_until, authority_evidence FROM platform.licence_deployment WHERE active FOR UPDATE",
                 Map.of(),
-                (rs, n) -> Map.of(
-                        "deployment_id", rs.getObject(1, UUID.class),
-                        "epoch", rs.getLong(2),
-                        "proof_key_sha256", rs.getString(3),
-                        "trust_revision", rs.getLong(4)
-                )
+                (rs, n) -> {
+                    Map<String, Object> m = new HashMap<>();
+                    m.put("deployment_id", rs.getObject(1, UUID.class));
+                    m.put("epoch", rs.getLong(2));
+                    m.put("proof_key_sha256", rs.getString(3));
+                    m.put("product_version", rs.getString(4));
+                    m.put("wire_profile", rs.getString(5));
+                    m.put("trust_revision", rs.getLong(6));
+                    Timestamp ts = rs.getTimestamp(7);
+                    m.put("clock_verified_until", ts == null ? null : ts.toInstant());
+                    m.put("authority_evidence", rs.getString(8));
+                    return m;
+                }
         );
+
+        // Global lock order §2: verify/share-lock target tenant after deployment lock.
+        if (jdbc.query("SELECT tenant_id FROM platform.tenant WHERE tenant_id=:tenant FOR SHARE",
+                Map.of("tenant", context.tenantId()), (rs, n) -> rs.getObject(1)).size() != 1) {
+            throw new DomainException("LICENCE_APPROVAL_INVALID", "Target tenant missing in platform.tenant");
+        }
+
         if (!activeRows.isEmpty()) {
             var row = activeRows.get(0);
+            Instant existingClockUntil = (Instant) row.get("clock_verified_until");
             if (!context.deploymentId().equals(row.get("deployment_id"))
                     || !Long.valueOf(context.deploymentEpoch()).equals(row.get("epoch"))
                     || !verifiedProofKey.equals(row.get("proof_key_sha256"))
-                    || !Long.valueOf(context.trustRevision()).equals(row.get("trust_revision"))) {
-                throw new DomainException("LICENCE_DEPLOYMENT_CONFLICT", "Active deployment differs from approval binding");
+                    || !context.productVersion().equals(row.get("product_version"))
+                    || !context.wireProfile().equals(row.get("wire_profile"))
+                    || !Long.valueOf(context.trustRevision()).equals(row.get("trust_revision"))
+                    || !context.approvalDigestSha256().equals(row.get("authority_evidence"))
+                    || existingClockUntil == null
+                    || !existingClockUntil.equals(effectiveClockUntil)
+                    || existingClockUntil.isAfter(effectiveClockUntil)) {
+                throw new DomainException("LICENCE_DEPLOYMENT_CONFLICT", "Active deployment binding differs from approved context");
+            }
+            if (!dbNow.isBefore(existingClockUntil)) {
+                throw new DomainException("LICENCE_CLOCK_UNVERIFIED", "Existing deployment clock_verified_until expired");
             }
         } else {
             var dp = new MapSqlParameterSource("id", context.deploymentId())
@@ -124,24 +149,46 @@ public class GovernedEngineeringInstaller {
             byte[] spkiDer = trustSpkiByKid.get(tk.kid());
             var kp = new MapSqlParameterSource("dep", context.deploymentId()).addValue("kid", tk.kid());
             var existing = jdbc.query(
-                    "SELECT issuer_id, purpose, spki, trust_revision, synthetic FROM platform.licence_trust_key WHERE deployment_id=:dep AND kid=:kid FOR UPDATE",
+                    "SELECT issuer_id, purpose, spki, trust_revision, synthetic, valid_from, valid_until, revoked, qualification_reference FROM platform.licence_trust_key WHERE deployment_id=:dep AND kid=:kid FOR UPDATE",
                     kp,
-                    (rs, n) -> Map.of(
-                            "issuer_id", rs.getString(1),
-                            "purpose", rs.getString(2),
-                            "spki", rs.getBytes(3),
-                            "rev", rs.getLong(4),
-                            "syn", rs.getBoolean(5)
-                    )
+                    (rs, n) -> {
+                        Map<String, Object> m = new HashMap<>();
+                        m.put("issuer_id", rs.getString(1));
+                        m.put("purpose", rs.getString(2));
+                        m.put("spki", rs.getBytes(3));
+                        m.put("rev", rs.getLong(4));
+                        m.put("syn", rs.getBoolean(5));
+                        Timestamp vf = rs.getTimestamp(6);
+                        Timestamp vu = rs.getTimestamp(7);
+                        m.put("valid_from", vf == null ? null : vf.toInstant());
+                        m.put("valid_until", vu == null ? null : vu.toInstant());
+                        m.put("revoked", rs.getBoolean(8));
+                        m.put("qref", rs.getString(9));
+                        return m;
+                    }
             );
             if (!existing.isEmpty()) {
                 var row = existing.get(0);
+                if (Boolean.TRUE.equals(row.get("revoked"))) {
+                    throw new DomainException("LICENCE_TRUST_KEY_CONFLICT",
+                            "Trust key is revoked and cannot be un-revoked or reused: " + tk.kid());
+                }
+                Instant existingValidFrom = (Instant) row.get("valid_from");
+                Instant existingValidUntil = (Instant) row.get("valid_until");
                 if (!tk.issuerId().equals(row.get("issuer_id"))
                         || !tk.purpose().equals(row.get("purpose"))
                         || !Arrays.equals(spkiDer, (byte[]) row.get("spki"))
                         || !Long.valueOf(tk.trustRevision()).equals(row.get("rev"))
-                        || !Boolean.TRUE.equals(row.get("syn"))) {
-                    throw new DomainException("LICENCE_TRUST_KEY_CONFLICT", "Trust key kid collides with different binding: " + tk.kid());
+                        || !Boolean.TRUE.equals(row.get("syn"))
+                        || !tk.validFrom().equals(existingValidFrom)
+                        || existingValidUntil == null
+                        || !existingValidUntil.equals(keyUntil)
+                        || existingValidUntil.isAfter(context.expiresUtc())
+                        || !context.approvalId().equals(row.get("qref"))) {
+                    throw new DomainException("LICENCE_TRUST_KEY_CONFLICT", "Trust key kid collides with different or looser binding: " + tk.kid());
+                }
+                if (!dbNow.isBefore(existingValidUntil)) {
+                    throw new DomainException("LICENCE_TRUST_INVALID", "Existing trust key validity expired: " + tk.kid());
                 }
             } else {
                 kp.addValue("issuer", tk.issuerId())
@@ -195,6 +242,26 @@ public class GovernedEngineeringInstaller {
             recordHistory(context, "PROFILE_BOUND", pb.profileId() + ":" + pb.profileVersion(), dbNow);
         }
         return effectiveClockUntil;
+    }
+
+    public Instant installWithEvidenceCapture(
+            LabApprovalContext context,
+            Map<String, byte[]> trustSpkiByKid,
+            Collection<String> activeProfiles,
+            boolean engineeringStartupEnabled,
+            boolean runtimeHotReloadAttempt,
+            String externalProofKeySha256,
+            Path evidenceDir
+    ) {
+        Objects.requireNonNull(context, "approval context required");
+        BoundedEvidenceReader.capturePinnedSet(
+                evidenceDir,
+                context.evidenceRefs(),
+                LabApprovalContext.REQUIRED_PINNED_JSON_KINDS,
+                LabApprovalContext.MAX_PINNED_JSON_BYTES
+        );
+        return install(context, trustSpkiByKid, activeProfiles,
+                engineeringStartupEnabled, runtimeHotReloadAttempt, externalProofKeySha256);
     }
 
     private void recordHistory(LabApprovalContext ctx, String action, String detail, Instant occurredAt) {
