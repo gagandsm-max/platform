@@ -11,6 +11,9 @@ import com.platform.core.domain.inventory.Entity;
 import com.platform.core.domain.inventory.EntityService;
 import com.platform.core.domain.inventory.LifecycleState;
 import com.platform.core.domain.tenant.TenantService;
+import com.platform.core.ingestion.icmp.IcmpObservationDecoder;
+import com.platform.core.ingestion.icmp.IcmpObservationV1;
+import com.platform.core.ingestion.icmp.IcmpQuality;
 import com.platform.core.persistence.AlertCurrentRepository;
 import com.platform.core.persistence.AlertLifecycleEventRepository;
 import com.platform.core.persistence.AlertPolicyRepository;
@@ -19,9 +22,11 @@ import com.platform.core.persistence.MembershipRepository;
 import com.platform.core.telemetry.read.ClickHouseTelemetryHealthReader;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Method;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -30,6 +35,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -41,17 +47,21 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * Composition rehearsal controls (#452 + #454 + #453 + #450 R4).
+ * Composition rehearsal controls (#452 + #454 + #453 + #450 R4 + C1-ORACLE-01 fixture fix).
  * Verifies:
- * 1) ClickHouseTelemetryHealthReader per-metric timestamps on typed ICMP projections;
- * 2) qualifyDeviceDown explicit recoveryCondition path (including R450-UPGRADE-01 fail-closed NULL watermark);
- * 3) qualifyDeviceDown null recoveryCondition path through hasFreshHealthyRecoveryLeaf.
+ * 1) Decoder-validated typed ICMP envelope preserves projected value 1 / quality 1 and per-metric timestamp/Sensor;
+ * 2) Paired stale (age 60s > max 30s) vs fresh (age 0s) evaluation across BOTH qualifyDeviceDown paths
+ *    with fresh SNMP failure and newer CPU sample via actual AlertGenerationService.toSamplesMap;
+ * 3) qualifyDeviceDown explicit recoveryCondition path (including R450-UPGRADE-01 fail-closed NULL watermark);
+ * 4) qualifyDeviceDown null recoveryCondition path through hasFreshHealthyRecoveryLeaf.
  */
 class Candidate1CompositionRehearsalTest {
 
     private static final UUID TENANT = UUID.fromString("018f0e0a-0000-7000-8000-000000000001");
     private static final UUID ENTITY = UUID.fromString("018f0e0a-0000-7000-8000-000000000009");
     private static final Instant T0 = Instant.parse("2026-12-14T10:00:00Z");
+    private static final DateTimeFormatter CH_TS = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS")
+            .withZone(ZoneOffset.UTC);
 
     private static CollectorHealthAssessment healthy(Instant at) {
         return new CollectorHealthAssessment(CollectorHealthAssessment.HEALTHY, "sensor-net-01", "Sensor healthy", at);
@@ -64,27 +74,76 @@ class Candidate1CompositionRehearsalTest {
                 3, at.minusSeconds(60), at, "ev:3", null, 1L, at, at);
     }
 
+    private static String validGoodIcmpEnvelope(Instant collectedAt) {
+        Instant startedAt = collectedAt.minusMillis(100);
+        return """
+                {
+                  "schemaVersion":1,
+                  "batchId":"icmp-c1-oracle-01-batch",
+                  "recordType":"icmp_observation_v1",
+                  "collectedAt":"%s",
+                  "sensorId":"sensor-net-01",
+                  "tenantId":"%s",
+                  "entityId":"%s",
+                  "job":{"jobId":"icmp-job-1","assignmentKey":"icmp-assign-1","assignmentVersion":1,"attempt":1},
+                  "protocol":"ICMP",
+                  "protocolVersion":"4",
+                  "operation":"ECHO",
+                  "status":"COLLECTED",
+                  "quality":"GOOD",
+                  "protocolSchemaVersion":1,
+                  "protocolPayload":{
+                    "schemaVersion":1,
+                    "target":"192.0.2.9",
+                    "ipVersion":4,
+                    "source":"SENSOR_PING_SOCKET",
+                    "startedAt":"%s",
+                    "completedAt":"%s",
+                    "requestedSamples":2,
+                    "received":2,
+                    "packetLossPct":0.0,
+                    "minRttMicros":1200,
+                    "avgRttMicros":1500,
+                    "maxRttMicros":1800,
+                    "samples":[
+                      {"sequence":1,"success":true,"rttMicros":1200},
+                      {"sequence":2,"success":true,"rttMicros":1800}
+                    ]
+                  }
+                }
+                """.formatted(collectedAt, TENANT, ENTITY, startedAt, collectedAt);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, MetricSample> actualToSamplesMap(
+            EntityTelemetrySnapshot snapshot
+    ) throws Exception {
+        Method m = AlertGenerationService.class.getDeclaredMethod("toSamplesMap", UUID.class, Map.class);
+        m.setAccessible(true);
+        Map<UUID, Map<String, MetricSample>> mapped = (Map<UUID, Map<String, MetricSample>>) m.invoke(
+                null, TENANT, Map.of(ENTITY, snapshot));
+        return mapped.get(ENTITY);
+    }
+
     @Test
     void oldHealthyIcmpPlusNewerUnrelatedTelemetryRetainsStaleIcmpTimestampAndDoesNotRecover() throws Exception {
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        IcmpObservationDecoder decoder = new IcmpObservationDecoder(mapper);
         ClickHouseTelemetryHealthReader reader = new ClickHouseTelemetryHealthReader(
                 "clickhouse", 8123, "platform_app", "unused", mapper);
 
-        String icmpPayload = mapper.writeValueAsString(Map.of(
-                "schemaVersion", 1,
-                "status", "COLLECTED",
-                "evidence", Map.of(
-                        "sent", 3,
-                        "received", 3,
-                        "packetLossPct", 0.0,
-                        "avgRttMicros", 1200
-                )
-        ));
+        Instant oldIcmpTs = T0.minusSeconds(600);
+        String icmpPayload = validGoodIcmpEnvelope(oldIcmpTs);
+        IcmpObservationV1 decoded = decoder.decode(icmpPayload);
+        assertEquals("COLLECTED", decoded.status());
+        assertEquals(IcmpQuality.GOOD, decoded.quality());
+        assertEquals(2, decoded.evidence().received());
+
         String chJsonLines = String.join("\n",
                 mapper.writeValueAsString(Map.of(
                         "entity_id", ENTITY.toString(),
                         "metric_id", "icmp.observation@sensor-net-01",
-                        "latest_ts", "2026-12-14 09:50:00.000", // T0 - 600s (old healthy ICMP)
+                        "latest_ts", CH_TS.format(oldIcmpTs), // T0 - 600s (old healthy ICMP)
                         "latest_value", 1.0,
                         "latest_counter_value", icmpPayload,
                         "latest_quality", 1,
@@ -95,7 +154,7 @@ class Candidate1CompositionRehearsalTest {
                 mapper.writeValueAsString(Map.of(
                         "entity_id", ENTITY.toString(),
                         "metric_id", "cpu.utilization",
-                        "latest_ts", "2026-12-14 10:00:00.000", // T0 (newer unrelated telemetry)
+                        "latest_ts", CH_TS.format(T0), // T0 (newer unrelated telemetry)
                         "latest_value", 22.5,
                         "latest_counter_value", "",
                         "latest_quality", 1,
@@ -107,7 +166,10 @@ class Candidate1CompositionRehearsalTest {
 
         Map<UUID, EntityTelemetrySnapshot> parsed = reader.parseSnapshots(chJsonLines);
         EntityTelemetrySnapshot snap = parsed.get(ENTITY);
-        Instant oldIcmpTs = T0.minusSeconds(600);
+        assertEquals(1.0, snap.numericMetrics().get("icmp.reachability"));
+        assertEquals(1.0, snap.numericMetrics().get("icmp.reachability@sensor-net-01"));
+        assertEquals(1, snap.metricQualities().get("icmp.reachability"));
+        assertEquals(1, snap.metricQualities().get("icmp.reachability@sensor-net-01"));
         assertEquals(T0, snap.latestTimestamp());
         assertEquals(oldIcmpTs, snap.metricTimestamps().get("icmp.reachability"),
                 "Old healthy ICMP must retain T0-600s per-metric timestamp instead of inheriting cpu.utilization@T0");
@@ -173,6 +235,148 @@ class Candidate1CompositionRehearsalTest {
     }
 
     @Test
+    void c1Oracle01ValidIcmpPairedStaleVsFreshRecoveryAcrossBothPaths() throws Exception {
+        ObjectMapper mapper = new ObjectMapper().findAndRegisterModules();
+        IcmpObservationDecoder decoder = new IcmpObservationDecoder(mapper);
+        ClickHouseTelemetryHealthReader reader = new ClickHouseTelemetryHealthReader(
+                "clickhouse", 8123, "platform_app", "unused", mapper);
+
+        AlertPolicyDefinitionV1 def = DefaultAvailabilityPolicyService.defaultDefinition();
+        ThresholdExprV1 icmpGood = ThresholdExprV1.staticExpr(
+                "icmp-reachability-good", "icmp.reachability",
+                ComparisonV1.simple("EQ", 1.0, "state"), null);
+        ThresholdExprV1 explicitIcmpRecovery = ThresholdExprV1.consecutive(
+                "icmp-p05-recovery", icmpGood, 2, "RESET");
+        UUID policyId = UUID.randomUUID();
+        AlertCurrent open = openDownAlert(policyId, T0.minusSeconds(120));
+        EvalStateSnapshot oneClear = new EvalStateSnapshot(
+                0, 1, null, null, TriState.FALSE, T0.minusSeconds(90), null, 1.0, 1,
+                T0.minusSeconds(90), false, T0.minusSeconds(90));
+        long maxEvidenceAgeSeconds = 30L;
+
+        // Case A: Stale ICMP (age 60s > maxEvidenceAgeSeconds 30s), fresh SNMP failure @T0, newer CPU @T0
+        Instant staleTs = T0.minusSeconds(60);
+        String staleEnvelope = validGoodIcmpEnvelope(staleTs);
+        assertEquals(IcmpQuality.GOOD, decoder.decode(staleEnvelope).quality());
+        String staleLines = String.join("\n",
+                mapper.writeValueAsString(Map.of(
+                        "entity_id", ENTITY.toString(),
+                        "metric_id", "icmp.observation@sensor-net-01",
+                        "latest_ts", CH_TS.format(staleTs),
+                        "latest_value", 1.0,
+                        "latest_counter_value", staleEnvelope,
+                        "latest_quality", 1,
+                        "latest_sensor_id", "sensor-net-01",
+                        "latest_protocol", "ICMP",
+                        "sample_count", 1
+                )),
+                mapper.writeValueAsString(Map.of(
+                        "entity_id", ENTITY.toString(),
+                        "metric_id", "snmp.reachability",
+                        "latest_ts", CH_TS.format(T0),
+                        "latest_value", 0.0,
+                        "latest_counter_value", "",
+                        "latest_quality", 1,
+                        "latest_sensor_id", "sensor-net-01",
+                        "latest_protocol", "SNMP",
+                        "sample_count", 1
+                )),
+                mapper.writeValueAsString(Map.of(
+                        "entity_id", ENTITY.toString(),
+                        "metric_id", "cpu.utilization",
+                        "latest_ts", CH_TS.format(T0),
+                        "latest_value", 35.0,
+                        "latest_counter_value", "",
+                        "latest_quality", 1,
+                        "latest_sensor_id", "agent-01",
+                        "latest_protocol", "AGENT",
+                        "sample_count", 1
+                ))
+        );
+        EntityTelemetrySnapshot staleSnap = reader.parseSnapshots(staleLines).get(ENTITY);
+        assertEquals(1.0, staleSnap.numericMetrics().get("icmp.reachability"));
+        assertEquals(1, staleSnap.metricQualities().get("icmp.reachability"));
+        assertEquals(staleTs, staleSnap.metricTimestamps().get("icmp.reachability"));
+        assertEquals("sensor-net-01", staleSnap.metricSensors().get("icmp.reachability"));
+        Map<String, MetricSample> staleSamples = actualToSamplesMap(staleSnap);
+        EvaluationContext staleCtx = new EvaluationContext(
+                TENANT, ENTITY, T0, staleSamples, healthy(T0), open, oneClear,
+                Map.of(), false, false, false, false, maxEvidenceAgeSeconds, true, "HIGH", false);
+
+        EvaluationDecision staleExplicit = ThresholdEvaluator.evaluatePolicy(
+                def.rootCondition(), explicitIcmpRecovery, def.severityMapping(), def.evidenceClass(), staleCtx);
+        assertFalse(staleExplicit.recoveryQualified(), "Stale ICMP (60s > max 30s) must NOT qualify explicit recovery");
+        assertNotEquals("UP", staleExplicit.semanticState());
+        assertNotEquals(2, staleExplicit.nextState().consecutiveClearCount());
+
+        EvaluationDecision staleNull = ThresholdEvaluator.evaluatePolicy(
+                def.rootCondition(), null, def.severityMapping(), def.evidenceClass(), staleCtx);
+        assertFalse(staleNull.recoveryQualified(), "Stale ICMP (60s > max 30s) must NOT qualify null-recovery path");
+        assertNotEquals("UP", staleNull.semanticState());
+        assertNotEquals(2, staleNull.nextState().consecutiveClearCount());
+
+        // Case B: Fresh ICMP (age 0s <= maxEvidenceAgeSeconds 30s), same fresh SNMP failure @T0 and CPU @T0
+        String freshEnvelope = validGoodIcmpEnvelope(T0);
+        assertEquals(IcmpQuality.GOOD, decoder.decode(freshEnvelope).quality());
+        String freshLines = String.join("\n",
+                mapper.writeValueAsString(Map.of(
+                        "entity_id", ENTITY.toString(),
+                        "metric_id", "icmp.observation@sensor-net-01",
+                        "latest_ts", CH_TS.format(T0),
+                        "latest_value", 1.0,
+                        "latest_counter_value", freshEnvelope,
+                        "latest_quality", 1,
+                        "latest_sensor_id", "sensor-net-01",
+                        "latest_protocol", "ICMP",
+                        "sample_count", 1
+                )),
+                mapper.writeValueAsString(Map.of(
+                        "entity_id", ENTITY.toString(),
+                        "metric_id", "snmp.reachability",
+                        "latest_ts", CH_TS.format(T0),
+                        "latest_value", 0.0,
+                        "latest_counter_value", "",
+                        "latest_quality", 1,
+                        "latest_sensor_id", "sensor-net-01",
+                        "latest_protocol", "SNMP",
+                        "sample_count", 1
+                )),
+                mapper.writeValueAsString(Map.of(
+                        "entity_id", ENTITY.toString(),
+                        "metric_id", "cpu.utilization",
+                        "latest_ts", CH_TS.format(T0),
+                        "latest_value", 35.0,
+                        "latest_counter_value", "",
+                        "latest_quality", 1,
+                        "latest_sensor_id", "agent-01",
+                        "latest_protocol", "AGENT",
+                        "sample_count", 1
+                ))
+        );
+        EntityTelemetrySnapshot freshSnap = reader.parseSnapshots(freshLines).get(ENTITY);
+        assertEquals(1.0, freshSnap.numericMetrics().get("icmp.reachability"));
+        assertEquals(1, freshSnap.metricQualities().get("icmp.reachability"));
+        assertEquals(T0, freshSnap.metricTimestamps().get("icmp.reachability"));
+        assertEquals("sensor-net-01", freshSnap.metricSensors().get("icmp.reachability"));
+        Map<String, MetricSample> freshSamples = actualToSamplesMap(freshSnap);
+        EvaluationContext freshCtx = new EvaluationContext(
+                TENANT, ENTITY, T0, freshSamples, healthy(T0), open, oneClear,
+                Map.of(), false, false, false, false, maxEvidenceAgeSeconds, true, "HIGH", false);
+
+        EvaluationDecision freshExplicit = ThresholdEvaluator.evaluatePolicy(
+                def.rootCondition(), explicitIcmpRecovery, def.severityMapping(), def.evidenceClass(), freshCtx);
+        assertTrue(freshExplicit.recoveryQualified(), "Fresh GOOD ICMP (0s <= max 30s) must qualify explicit recovery");
+        assertEquals("UP", freshExplicit.semanticState());
+        assertEquals(2, freshExplicit.nextState().consecutiveClearCount());
+
+        EvaluationDecision freshNull = ThresholdEvaluator.evaluatePolicy(
+                def.rootCondition(), null, def.severityMapping(), def.evidenceClass(), freshCtx);
+        assertTrue(freshNull.recoveryQualified(), "Fresh GOOD ICMP (0s <= max 30s) must qualify null-recovery path");
+        assertEquals("UP", freshNull.semanticState());
+        assertEquals(2, freshNull.nextState().consecutiveClearCount());
+    }
+
+    @Test
     void qualifyDeviceDownExplicitRecoveryConditionPathEnforcesFreshWatermarkAndNullWatermarkFailClosed() {
         AlertPolicyDefinitionV1 def = DefaultAvailabilityPolicyService.defaultDefinition();
         UUID policyId = UUID.randomUUID();
@@ -180,7 +384,6 @@ class Candidate1CompositionRehearsalTest {
         Instant t1 = T0.plusSeconds(30);
         Instant t2 = T0.plusSeconds(60);
 
-        // 1) Legacy/upgraded row with consecutiveClearCount=1 and NULL recoveryLastObservedAt must fail closed as 0 -> becomes 1 (not 2)
         EvalStateSnapshot legacyNullState = new EvalStateSnapshot(
                 0, 1, null, null, TriState.FALSE, t1, null, 1.0, 1, T0.minusSeconds(60), false, null);
         EvaluationDecision legacyReplay = ThresholdEvaluator.evaluatePolicy(
@@ -194,7 +397,6 @@ class Candidate1CompositionRehearsalTest {
         assertEquals(1, legacyReplay.nextState().consecutiveClearCount());
         assertEquals(t1, legacyReplay.nextState().recoveryLastObservedAt());
 
-        // 2) Replaying identical t1 again does not increment (remains 1, still held at DOWN)
         EvaluationDecision sameProofReplay = ThresholdEvaluator.evaluatePolicy(
                 def.rootCondition(), def.recoveryCondition(), def.severityMapping(), def.evidenceClass(),
                 new EvaluationContext(TENANT, ENTITY, t2.plusSeconds(15), Map.of(
@@ -205,7 +407,6 @@ class Candidate1CompositionRehearsalTest {
         assertEquals("DOWN", sameProofReplay.semanticState());
         assertEquals(1, sameProofReplay.nextState().consecutiveClearCount());
 
-        // 3) Second fresh healthy observation at t2 > t1 qualifies recovery -> UP
         EvaluationDecision secondFresh = ThresholdEvaluator.evaluatePolicy(
                 def.rootCondition(), def.recoveryCondition(), def.severityMapping(), def.evidenceClass(),
                 new EvaluationContext(TENANT, ENTITY, t2.plusSeconds(30), Map.of(
@@ -227,7 +428,6 @@ class Candidate1CompositionRehearsalTest {
         Instant t1 = T0.plusSeconds(30);
         Instant t2 = T0.plusSeconds(60);
 
-        // Prior clear cycle=1 observed at t1; replaying t1 (not strictly after prevObs=t1) fails hasFreshHealthyRecoveryLeaf
         EvalStateSnapshot clearOneAtT1 = new EvalStateSnapshot(
                 0, 1, null, null, TriState.FALSE, t1, null, 1.0, 0, t1, false, null);
         EvaluationDecision staleLeafDecision = ThresholdEvaluator.evaluatePolicy(
@@ -241,7 +441,6 @@ class Candidate1CompositionRehearsalTest {
         assertEquals("DOWN", staleLeafDecision.semanticState());
         assertEquals(1, staleLeafDecision.nextState().consecutiveClearCount());
 
-        // Fresh healthy observations at t2 > t1 satisfy hasFreshHealthyRecoveryLeaf and reach MIN_DOWN_RECOVERY_CYCLES=2
         EvaluationDecision freshLeafDecision = ThresholdEvaluator.evaluatePolicy(
                 root, null, sev, "DEVICE_DOWN",
                 new EvaluationContext(TENANT, ENTITY, t2.plusSeconds(10), Map.of(
