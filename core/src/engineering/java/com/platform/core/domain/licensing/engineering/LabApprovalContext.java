@@ -38,7 +38,10 @@ public final class LabApprovalContext {
     public static final Set<String> REQUIRED_PROFILES = Set.of("dev", "identity", "poc-engineering");
     public static final Set<String> ALLOWED_ARTIFACT_KINDS = Set.of(
             "manifest", "screenshot", "pdf_export", "csv_export", "audit_json", "receipt",
-            "formula_basis", "c4_artifact"
+            "formula_basis", "c4_artifact", "aggregate_fit_report"
+    );
+    public static final Set<String> REQUIRED_PINNED_JSON_KINDS = Set.of(
+            "formula_basis", "c4_artifact", "aggregate_fit_report"
     );
     public static final Set<String> ALLOWED_CLOCK_SOURCES = Set.of(
             "postgres_clock_timestamp", "host_monotonic_ntp", "chrony_ntp"
@@ -359,11 +362,12 @@ public final class LabApprovalContext {
             throw denied("LICENCE_APPROVAL_INVALID", "Non-empty bounded evidence_refs required");
         }
         Set<String> seen = new HashSet<>();
+        Set<String> pinnedJsonKinds = new HashSet<>();
         List<EvidenceRef> out = new ArrayList<>();
         for (JsonNode item : arr) {
             requireObjectKeys(item, Set.of("filename", "byte_size", "sha256", "artifact_kind"));
             String fname = reqText(item, "filename", 256);
-            if (fname.startsWith("/") || fname.contains("..") || !seen.add(fname)) {
+            if (fname.startsWith("/") || fname.contains("..") || fname.contains("\\") || !seen.add(fname)) {
                 throw denied("LICENCE_APPROVAL_INVALID", "Unsafe or duplicate evidence filename");
             }
             long sz = reqLong(item, "byte_size", 1L);
@@ -372,7 +376,19 @@ public final class LabApprovalContext {
             if (!ALLOWED_ARTIFACT_KINDS.contains(kind)) {
                 throw denied("LICENCE_APPROVAL_INVALID", "Unsupported evidence artifact_kind: " + kind);
             }
+            if (REQUIRED_PINNED_JSON_KINDS.contains(kind)) {
+                if (!fname.toLowerCase(Locale.ROOT).endsWith(".json")) {
+                    throw denied("LICENCE_APPROVAL_INVALID", kind + " evidence_ref must be a .json file");
+                }
+                if (!pinnedJsonKinds.add(kind)) {
+                    throw denied("LICENCE_APPROVAL_INVALID", "Duplicate required evidence_ref kind: " + kind);
+                }
+            }
             out.add(new EvidenceRef(fname, sz, sha, kind));
+        }
+        if (!pinnedJsonKinds.equals(REQUIRED_PINNED_JSON_KINDS)) {
+            throw denied("LICENCE_APPROVAL_INVALID",
+                    "evidence_refs must pin formula_basis, c4_artifact, and aggregate_fit_report");
         }
         return out;
     }

@@ -60,7 +60,8 @@ class EngineeringInstallerTest {
         m.put("evidence_refs", List.of(
                 Map.of("filename", "manifest.json", "byte_size", 512, "sha256", hex64("ev-manifest"), "artifact_kind", "manifest"),
                 Map.of("filename", "formula_basis.json", "byte_size", 1024, "sha256", hex64("ev-basis"), "artifact_kind", "formula_basis"),
-                Map.of("filename", "c4_artifact.json", "byte_size", 2048, "sha256", hex64("ev-c4"), "artifact_kind", "c4_artifact")
+                Map.of("filename", "c4_artifact.json", "byte_size", 2048, "sha256", hex64("ev-c4"), "artifact_kind", "c4_artifact"),
+                Map.of("filename", "aggregate_fit_report.json", "byte_size", 1536, "sha256", hex64("ev-agg-fit"), "artifact_kind", "aggregate_fit_report")
         ));
         m.put("deployment_id", "01940000-0000-7000-8000-000000000010");
         m.put("deployment_epoch", 1L);
@@ -155,10 +156,22 @@ class EngineeringInstallerTest {
         String digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(canonicalBytes(base)));
         base.put("approval_digest_sha256", digest);
 
-        // Positive bind including formula_basis + c4_artifact + informational recorded_by
+        // Positive bind including formula_basis + c4_artifact + aggregate_fit_report + informational recorded_by
         Object ctx = parse.invoke(null, canonicalBytes(base), digest, base.get("source_manifest_sha256"), NOW);
         assertEquals("gagandsm-max", ctxClass.getMethod("recordedBy").invoke(ctx));
         assertEquals(proofSha, ctxClass.getMethod("proofKeySha256").invoke(ctx));
+
+        // 0. Missing any required pin (formula_basis, c4_artifact, aggregate_fit_report) refuses with LICENCE_APPROVAL_INVALID
+        for (String missingKind : List.of("formula_basis", "c4_artifact", "aggregate_fit_report")) {
+            var missingPin = validContextMap(proofSha, spkiSha);
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> refs = (List<Map<String, Object>>) missingPin.get("evidence_refs");
+            missingPin.put("evidence_refs", refs.stream().filter(r -> !missingKind.equals(r.get("artifact_kind"))).toList());
+            String md = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(canonicalBytes(missingPin)));
+            missingPin.put("approval_digest_sha256", md);
+            DomainException pinEx = invokeDomain(parse, null, canonicalBytes(missingPin), md, missingPin.get("source_manifest_sha256"), NOW);
+            assertEquals("LICENCE_APPROVAL_INVALID", pinEx.getCode());
+        }
 
         // 1. Missing or fabricated constant proof_key_sha256 refuses with LICENCE_DEPLOYMENT_PROOF_KEY_MISSING
         for (String fake : List.of("", "0".repeat(64), "a".repeat(64))) {
