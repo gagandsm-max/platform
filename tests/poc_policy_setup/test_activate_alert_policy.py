@@ -248,6 +248,10 @@ def _write_valid_replay_bundle(
         "tick_count": len(sh_ticks),
         "ticks": sh_ticks,
     }
+    gen_stdout = b"PocOfflinePolicyReplayCli stdout\n"
+    gen_stderr = b"PocOfflinePolicyReplayCli stderr\n"
+    gen_combined = gen_stdout + gen_stderr
+    gen_sha = hashlib.sha256(gen_combined).hexdigest()
     exec_rec = {
         "schema_version": "1.0",
         "candidate_commit": commit,
@@ -258,16 +262,32 @@ def _write_valid_replay_bundle(
             f"com.platform.core.domain.alert.PocOfflinePolicyReplayCli --out-dir /out --candidate-commit {commit} --candidate-tree {tree}",
         ],
         "exit_code": 0,
-        "output_sha256": "e" * 64,
+        "output_archive_file": aap.GENERATOR_OUTPUT_FILENAME,
+        "stdout_byte_length": len(gen_stdout),
+        "stderr_byte_length": len(gen_stderr),
+        "stdout_sha256": hashlib.sha256(gen_stdout).hexdigest(),
+        "stderr_sha256": hashlib.sha256(gen_stderr).hexdigest(),
+        "output_sha256": gen_sha,
         "execution_engine": aap.EXECUTION_ENGINE,
         "source_export": "git-archive",
         "m2_repo_mount": "/m2-repo:ro",
     }
+    (base / aap.GENERATOR_OUTPUT_FILENAME).write_bytes(gen_combined)
     (base / "default-policy-definition.json").write_bytes(def_bytes)
     (base / "backtest-replay-receipt.json").write_text(json.dumps(bt), encoding="utf-8")
     (base / "shadow-replay-receipt.json").write_text(json.dumps(sh), encoding="utf-8")
     (base / "replay-execution-receipt.json").write_text(json.dumps(exec_rec), encoding="utf-8")
     return base
+
+
+class _ResponseOverrideClient(_StubApiClient):
+    def __init__(self, *, mutator):
+        super().__init__()
+        self._mutator = mutator
+
+    def request(self, method: str, path: str, body=None, extra_headers=None):
+        resp = super().request(method, path, body=body, extra_headers=extra_headers)
+        return self._mutator(method, path, body, resp)
 
 
 class ActivateAlertPolicyTest(unittest.TestCase):
@@ -486,6 +506,209 @@ class ActivateAlertPolicyTest(unittest.TestCase):
             self.assertNotIn("AlertPolicyRepository", src)
             self.assertNotIn("INSERT INTO", src)
             self.assertNotIn("ssl.CERT_NONE", src)
+
+    def test_r465_01_activation_revalidates_bundle_bytes_and_refuses_mismatch_with_zero_mutations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            replay_dir = _write_valid_replay_bundle(root / "replays", commit=COMMIT_A, tree=TREE_A)
+            bundle = aap.verify_generated_replay_bundle(replay_dir, expected_commit=COMMIT_A, expected_tree=TREE_A)
+
+            # 1. Valid bundle A passed with candidate B -> zero API calls, truthful failure audit
+            client = _StubApiClient()
+            with self.assertRaises(ValueError):
+                aap.activate_policy(
+                    client=client,
+                    tenant_id="01940000-0000-7000-8000-000000000001",
+                    policy_name=aap.DEFAULT_POLICY_NAME,
+                    replay_bundle=bundle,
+                    audit_root=str(root / "audit-mismatch"),
+                    candidate_commit=COMMIT_B,
+                    candidate_tree=TREE_B,
+                )
+            self.assertEqual([], client.calls)
+            audits = list((root / "audit-mismatch").rglob("policy-activation-audit.json"))
+            self.assertEqual(1, len(audits))
+            failed = json.loads(audits[0].read_text(encoding="utf-8"))
+            self.assertEqual("FAILED", failed["final_state"])
+            self.assertEqual([], failed["steps"])
+            self.assertEqual(COMMIT_B, failed["claimed_candidate_commit"])
+            self.assertEqual(TREE_B, failed["claimed_candidate_tree"])
+            self.assertEqual(COMMIT_A, failed["candidate_commit"])
+            self.assertEqual(TREE_A, failed["candidate_tree"])
+            self.assertEqual(COMMIT_A, failed["bundle_verified_identity"]["execution_candidate_commit"])
+            chk = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=audits[0].parent, capture_output=True, text=True, check=False)
+            self.assertEqual(0, chk.returncode, chk.stdout + chk.stderr)
+
+            # 2. Tampering mutable dict summary or raw bytes also refuses with zero API calls
+            tampered_dict = dict(bundle)
+            tampered_dict["candidate_commit"] = COMMIT_B
+            client2 = _StubApiClient()
+            with self.assertRaises(ValueError):
+                aap.activate_policy(
+                    client=client2,
+                    tenant_id="01940000-0000-7000-8000-000000000001",
+                    policy_name=aap.DEFAULT_POLICY_NAME,
+                    replay_bundle=tampered_dict,
+                    audit_root=str(root / "audit-tamper"),
+                    candidate_commit=COMMIT_A,
+                    candidate_tree=TREE_A,
+                )
+            self.assertEqual([], client2.calls)
+
+    def test_r465_02_rejects_version_drift_and_wrong_policy_id_on_readback_and_advance(self):
+        tenant = "01940000-0000-7000-8000-000000000001"
+        wrong_id = "01940000-0000-7000-8000-00000000dead"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            replay_dir = _write_valid_replay_bundle(root / "replays", commit=COMMIT_A, tree=TREE_A)
+            bundle = aap.verify_generated_replay_bundle(replay_dir, expected_commit=COMMIT_A, expected_tree=TREE_A)
+
+            # 1. Read-back concurrent version drift (version 1 -> 2 with same definition/refs)
+            def _version_drift(method, path, body, resp):
+                if method == "GET" and path.endswith(f"/alert-policies/{_StubApiClient().policy_id}"):
+                    resp["body"]["currentVersionNo"] = 2
+                return resp
+
+            c_ver = _ResponseOverrideClient(mutator=_version_drift)
+            with self.assertRaises(RuntimeError) as ctx1:
+                aap.activate_policy(
+                    client=c_ver,
+                    tenant_id=tenant,
+                    policy_name=aap.DEFAULT_POLICY_NAME,
+                    replay_bundle=bundle,
+                    audit_root=str(root / "audit-ver-drift"),
+                    candidate_commit=COMMIT_A,
+                    candidate_tree=TREE_A,
+                )
+            self.assertIn("currentVersionNo drift", str(ctx1.exception))
+            ver_audit = json.loads(next((root / "audit-ver-drift").rglob("policy-activation-audit.json")).read_text())
+            self.assertEqual("FAILED", ver_audit["final_state"])
+            self.assertEqual(1, ver_audit["version_no"])
+            self.assertEqual(c_ver.policy_id, ver_audit["policy_id"])
+
+            # 2. Read-back wrong policyId with matching tenant/name/definition/refs
+            def _wrong_policy(method, path, body, resp):
+                if method == "GET" and path.endswith(f"/alert-policies/{_StubApiClient().policy_id}"):
+                    resp["body"]["policyId"] = wrong_id
+                return resp
+
+            c_pid = _ResponseOverrideClient(mutator=_wrong_policy)
+            with self.assertRaises(RuntimeError) as ctx2:
+                aap.activate_policy(
+                    client=c_pid,
+                    tenant_id=tenant,
+                    policy_name=aap.DEFAULT_POLICY_NAME,
+                    replay_bundle=bundle,
+                    audit_root=str(root / "audit-pid-drift"),
+                    candidate_commit=COMMIT_A,
+                    candidate_tree=TREE_A,
+                )
+            self.assertIn("policyId drift", str(ctx2.exception))
+            pid_audit = json.loads(next((root / "audit-pid-drift").rglob("policy-activation-audit.json")).read_text())
+            self.assertEqual("FAILED", pid_audit["final_state"])
+            self.assertEqual(c_pid.policy_id, pid_audit["policy_id"])
+
+            # 3. Advance response drifting versionNo -> stops before next transition and preserves FAILED audit
+            def _advance_drift(method, path, body, resp):
+                if method == "POST" and path.endswith(":advance") and body and body.get("toState") == "BACKTEST":
+                    resp["body"]["currentVersionNo"] = 2
+                return resp
+
+            c_adv = _ResponseOverrideClient(mutator=_advance_drift)
+            with self.assertRaises(RuntimeError) as ctx3:
+                aap.activate_policy(
+                    client=c_adv,
+                    tenant_id=tenant,
+                    policy_name=aap.DEFAULT_POLICY_NAME,
+                    replay_bundle=bundle,
+                    audit_root=str(root / "audit-adv-drift"),
+                    candidate_commit=COMMIT_A,
+                    candidate_tree=TREE_A,
+                )
+            self.assertIn("currentVersionNo drift", str(ctx3.exception))
+            self.assertFalse(any(m == "POST" and body and body.get("toState") == "SHADOW" for m, _, body, _ in c_adv.calls))
+
+            # 4. Version endpoint response returning mismatched versionNo -> rejected
+            def _version_body_drift(method, path, body, resp):
+                if method == "GET" and "/versions/1" in path and resp["body"]["backtestRef"] is not None:
+                    resp["body"]["versionNo"] = 2
+                return resp
+
+            c_vbody = _ResponseOverrideClient(mutator=_version_body_drift)
+            with self.assertRaises(RuntimeError) as ctx4:
+                aap.activate_policy(
+                    client=c_vbody,
+                    tenant_id=tenant,
+                    policy_name=aap.DEFAULT_POLICY_NAME,
+                    replay_bundle=bundle,
+                    audit_root=str(root / "audit-vbody-drift"),
+                    candidate_commit=COMMIT_A,
+                    candidate_tree=TREE_A,
+                )
+            self.assertIn("version response identity/version drift", str(ctx4.exception))
+
+    def test_r465_01_archives_true_generator_output_bytes_and_recomputes_receipt_from_audit_bundle(self):
+        from contextlib import nullcontext
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            (repo / "core").mkdir()
+            (repo / "core" / "pom.xml").write_text("<project/>")
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "-qm", "init"],
+                check=True,
+            )
+            commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+            tree = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True).strip()
+            m2 = root / "m2"
+            (m2 / "repository").mkdir(parents=True)
+            real_run = subprocess.run
+
+            def _gen_with_real_archive(*, repo_root, out_dir, m2_dir):
+                def _fake_docker_run(cmd, *args, **kwargs):
+                    if cmd[0] == "docker":
+                        _write_valid_replay_bundle(out_dir, commit=commit, tree=tree)
+                        # Remove stub generator output & receipt so generate_replays_in_pinned_container writes real ones
+                        (out_dir / aap.GENERATOR_OUTPUT_FILENAME).unlink()
+                        (out_dir / "replay-execution-receipt.json").unlink()
+                        return SimpleNamespace(returncode=0, stdout=b"REAL_GEN_STDOUT\n", stderr=b"REAL_GEN_STDERR\n")
+                    return real_run(cmd, *args, **kwargs)
+
+                with patch.object(aap.subprocess, "run", side_effect=_fake_docker_run):
+                    return aap.generate_replays_in_pinned_container(
+                        repo_root=repo_root, out_dir=out_dir, m2_dir=m2_dir, lock_factory=nullcontext
+                    )
+
+            dry = aap.run_dry_run(
+                repo_root=repo,
+                audit_root=str(root / "dry-audit"),
+                tenant_id="01940000-0000-7000-8000-000000000001",
+                policy_name=aap.DEFAULT_POLICY_NAME,
+                m2_dir=m2,
+                generator=_gen_with_real_archive,
+            )
+            audit_dir = Path(dry["audit_dir"])
+            archived_bytes = (audit_dir / aap.GENERATOR_OUTPUT_FILENAME).read_bytes()
+            exec_rec = json.loads((audit_dir / "replay-execution-receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(b"REAL_GEN_STDOUT\nREAL_GEN_STDERR\n", archived_bytes)
+            self.assertEqual(hashlib.sha256(archived_bytes).hexdigest(), exec_rec["output_sha256"])
+            self.assertEqual(exec_rec["output_sha256"], dry["generator_output_sha256"])
+            out_len = exec_rec["stdout_byte_length"]
+            self.assertEqual(hashlib.sha256(archived_bytes[:out_len]).hexdigest(), exec_rec["stdout_sha256"])
+            self.assertEqual(hashlib.sha256(archived_bytes[out_len:]).hexdigest(), exec_rec["stderr_sha256"])
+            chk = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=audit_dir, capture_output=True, text=True, check=False)
+            self.assertEqual(0, chk.returncode, chk.stdout + chk.stderr)
+
+            # Tampering archived output bytes must fail verification
+            tamper_dir = root / "tamper-replay"
+            _write_valid_replay_bundle(tamper_dir, commit=commit, tree=tree)
+            (tamper_dir / aap.GENERATOR_OUTPUT_FILENAME).write_bytes(b"TAMPERED")
+            with self.assertRaises(ValueError):
+                aap.verify_generated_replay_bundle(tamper_dir, expected_commit=commit, expected_tree=tree)
 
 
 if __name__ == "__main__":

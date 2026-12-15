@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
+from dataclasses import dataclass
 import datetime
 import hashlib
 import json
@@ -54,6 +55,7 @@ MAVEN_PINNED_IMAGE = (
 )
 DEFAULT_POLICY_NAME = "default-device-availability"
 EXECUTION_ENGINE = "com.platform.core.domain.alert.ThresholdEvaluator"
+GENERATOR_OUTPUT_FILENAME = "replay-generator-output.bin"
 PROTECTED_DEV_PORTS = frozenset({23000, 25432, 26379, 28123, 28443, 28445, 29000})
 ALLOWED_CORE_ORIGINS = frozenset({
     ("https", "localhost", 38443),
@@ -61,8 +63,20 @@ ALLOWED_CORE_ORIGINS = frozenset({
     ("https", "core", 38443),
 })
 MAX_HTTP_BODY = 2 * 1024 * 1024
+MAX_GENERATOR_OUTPUT = 16 * 1024 * 1024
 HEX40_RE = re.compile(r"[0-9a-f]{40}")
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class PolicyVersionPin:
+    """Immutable target policy and version identity pinned across all promotion and read-back steps."""
+
+    tenant_id: str
+    policy_name: str
+    policy_id: str
+    version_no: int
+    canonical_definition_sha256: str
 LIMITATION_L_SHADOW = (
     "L-SHADOW: In C385 the SHADOW stage is a lifecycle label without live telemetry evaluation "
     "(Platform_22 PRD-MIA-004 gap); the POC does not claim live shadow validation and uses "
@@ -279,6 +293,7 @@ def generate_replays_in_pinned_container(
         ended = utc_now_iso()
 
     combined = proc.stdout + proc.stderr
+    _write_exclusive(out_dir / GENERATOR_OUTPUT_FILENAME, combined)
     receipt = {
         "schema_version": "1.0",
         "candidate_commit": commit_sha,
@@ -287,6 +302,11 @@ def generate_replays_in_pinned_container(
         "started_utc": started,
         "ended_utc": ended,
         "exit_code": proc.returncode,
+        "output_archive_file": GENERATOR_OUTPUT_FILENAME,
+        "stdout_byte_length": len(proc.stdout),
+        "stderr_byte_length": len(proc.stderr),
+        "stdout_sha256": sha256_bytes(proc.stdout),
+        "stderr_sha256": sha256_bytes(proc.stderr),
         "output_sha256": sha256_bytes(combined),
         "execution_engine": EXECUTION_ENGINE,
         "source_export": "git-archive",
@@ -298,33 +318,38 @@ def generate_replays_in_pinned_container(
     return receipt
 
 
-def _read_regular_file(path: Path) -> bytes:
+def _read_regular_file(path: Path, *, max_bytes: int = MAX_HTTP_BODY) -> bytes:
     info = path.lstat()
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_HTTP_BODY:
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > max_bytes:
         raise ValueError(f"Artifact must be a bounded non-symlink singly-linked regular file: {path}")
     return path.read_bytes()
 
 
-def verify_generated_replay_bundle(
-    replay_dir: Path,
+def _verify_replay_payloads(
     *,
+    exec_bytes: bytes,
+    generator_output_bytes: bytes,
+    bt_bytes: bytes,
+    sh_bytes: bytes,
+    def_bytes: bytes,
     expected_commit: str,
     expected_tree: str,
+    bt_path: str = "backtest-replay-receipt.json",
+    sh_path: str = "shadow-replay-receipt.json",
+    def_path: str = "default-policy-definition.json",
 ) -> Dict[str, Any]:
-    """Verify receipts against execution provenance, candidate identity, definition hash, engine, and scenarios."""
+    """Verify raw bytes, archived generator output digest, candidate identity, and evaluator replay rules."""
     if not HEX40_RE.fullmatch(expected_commit or "") or not HEX40_RE.fullmatch(expected_tree or ""):
         raise ValueError("Invalid expected candidate commit or tree SHA")
-
-    replay_dir = Path(replay_dir)
-    exec_path = replay_dir / "replay-execution-receipt.json"
-    bt_path = replay_dir / "backtest-replay-receipt.json"
-    sh_path = replay_dir / "shadow-replay-receipt.json"
-    def_path = replay_dir / "default-policy-definition.json"
-
-    exec_bytes = _read_regular_file(exec_path)
-    bt_bytes = _read_regular_file(bt_path)
-    sh_bytes = _read_regular_file(sh_path)
-    def_bytes = _read_regular_file(def_path)
+    for label, blob, limit in (
+        ("execution_receipt_bytes", exec_bytes, MAX_HTTP_BODY),
+        ("generator_output_bytes", generator_output_bytes, MAX_GENERATOR_OUTPUT),
+        ("backtest_bytes", bt_bytes, MAX_HTTP_BODY),
+        ("shadow_bytes", sh_bytes, MAX_HTTP_BODY),
+        ("definition_bytes", def_bytes, MAX_HTTP_BODY),
+    ):
+        if not isinstance(blob, bytes) or len(blob) > limit:
+            raise ValueError(f"Replay bundle artifact {label} must be bounded bytes")
 
     exec_rec = json.loads(exec_bytes)
     bt = json.loads(bt_bytes)
@@ -333,6 +358,22 @@ def verify_generated_replay_bundle(
 
     if exec_rec.get("exit_code") != 0 or not HEX64_RE.fullmatch(str(exec_rec.get("output_sha256", ""))):
         raise ValueError("Replay execution receipt failed or lacks output digest")
+    if exec_rec.get("output_archive_file") != GENERATOR_OUTPUT_FILENAME:
+        raise ValueError("Replay execution receipt must bind archived generator output filename")
+    actual_gen_sha = sha256_bytes(generator_output_bytes)
+    if actual_gen_sha != exec_rec.get("output_sha256"):
+        raise ValueError(
+            f"Archived generator output digest mismatch: expected {exec_rec.get('output_sha256')}, got {actual_gen_sha}"
+        )
+    if "stdout_byte_length" in exec_rec or "stderr_byte_length" in exec_rec:
+        out_len = exec_rec.get("stdout_byte_length")
+        err_len = exec_rec.get("stderr_byte_length")
+        if type(out_len) is not int or type(err_len) is not int or out_len < 0 or err_len < 0:
+            raise ValueError("Replay execution receipt stdout/stderr byte lengths must be non-negative integers")
+        if out_len + err_len != len(generator_output_bytes):
+            raise ValueError("Archived generator output length disagrees with stdout/stderr byte lengths")
+        if sha256_bytes(generator_output_bytes[:out_len]) != exec_rec.get("stdout_sha256") or sha256_bytes(generator_output_bytes[out_len:]) != exec_rec.get("stderr_sha256"):
+            raise ValueError("Archived generator output stdout/stderr digests disagree with execution receipt")
     if exec_rec.get("candidate_commit") != expected_commit or exec_rec.get("candidate_tree") != expected_tree:
         raise ValueError("Replay execution receipt candidate commit/tree mismatch")
     if exec_rec.get("source_export") != "git-archive" or exec_rec.get("m2_repo_mount") != "/m2-repo:ro":
@@ -401,18 +442,116 @@ def verify_generated_replay_bundle(
     return {
         "execution_receipt_bytes": exec_bytes,
         "execution_receipt": exec_rec,
-        "backtest_path": str(bt_path),
+        "generator_output_bytes": generator_output_bytes,
+        "generator_output_sha256": actual_gen_sha,
+        "candidate_commit": expected_commit,
+        "candidate_tree": expected_tree,
+        "backtest_path": bt_path,
         "backtest_bytes": bt_bytes,
         "backtest_sha256": bt_sha,
-        "shadow_path": str(sh_path),
+        "shadow_path": sh_path,
         "shadow_bytes": sh_bytes,
         "shadow_sha256": sh_sha,
-        "definition_path": str(def_path),
+        "definition_path": def_path,
         "definition_bytes": def_bytes,
         "definition": definition,
         "definition_sha256": def_raw_sha,
         "canonical_definition_sha256": def_canon_sha,
     }
+
+
+def verify_generated_replay_bundle(
+    replay_dir: Path,
+    *,
+    expected_commit: str,
+    expected_tree: str,
+) -> Dict[str, Any]:
+    """Verify receipts on disk against execution provenance, candidate identity, definition hash, engine, and scenarios."""
+    replay_dir = Path(replay_dir)
+    exec_path = replay_dir / "replay-execution-receipt.json"
+    gen_path = replay_dir / GENERATOR_OUTPUT_FILENAME
+    bt_path = replay_dir / "backtest-replay-receipt.json"
+    sh_path = replay_dir / "shadow-replay-receipt.json"
+    def_path = replay_dir / "default-policy-definition.json"
+
+    return _verify_replay_payloads(
+        exec_bytes=_read_regular_file(exec_path),
+        generator_output_bytes=_read_regular_file(gen_path, max_bytes=MAX_GENERATOR_OUTPUT),
+        bt_bytes=_read_regular_file(bt_path),
+        sh_bytes=_read_regular_file(sh_path),
+        def_bytes=_read_regular_file(def_path),
+        expected_commit=expected_commit,
+        expected_tree=expected_tree,
+        bt_path=str(bt_path),
+        sh_path=str(sh_path),
+        def_path=str(def_path),
+    )
+
+
+def _revalidate_bundle_for_activation(
+    replay_bundle: Any,
+    *,
+    candidate_commit: str,
+    candidate_tree: str,
+) -> Dict[str, Any]:
+    """Revalidate raw bytes, digests, and verified execution identity at activation boundary before any API call."""
+    if not isinstance(replay_bundle, dict):
+        raise ValueError("replay_bundle must be a dictionary of verified byte artifacts")
+    verified = _verify_replay_payloads(
+        exec_bytes=replay_bundle.get("execution_receipt_bytes"),
+        generator_output_bytes=replay_bundle.get("generator_output_bytes"),
+        bt_bytes=replay_bundle.get("backtest_bytes"),
+        sh_bytes=replay_bundle.get("shadow_bytes"),
+        def_bytes=replay_bundle.get("definition_bytes"),
+        expected_commit=candidate_commit,
+        expected_tree=candidate_tree,
+        bt_path=str(replay_bundle.get("backtest_path", "backtest-replay-receipt.json")),
+        sh_path=str(replay_bundle.get("shadow_path", "shadow-replay-receipt.json")),
+        def_path=str(replay_bundle.get("definition_path", "default-policy-definition.json")),
+    )
+    # Refuse if caller-supplied summary fields inside the mutable dict disagree with raw bytes.
+    for key in (
+        "candidate_commit",
+        "candidate_tree",
+        "generator_output_sha256",
+        "backtest_sha256",
+        "shadow_sha256",
+        "definition_sha256",
+        "canonical_definition_sha256",
+    ):
+        if key in replay_bundle and replay_bundle[key] != verified[key]:
+            raise ValueError(f"Mutable replay_bundle field {key} disagrees with verified raw bytes")
+    if "definition" in replay_bundle and canonical_sha256(replay_bundle["definition"]) != verified["canonical_definition_sha256"]:
+        raise ValueError("Mutable replay_bundle definition disagrees with verified definition bytes")
+    return verified
+
+
+def _extract_bundle_truth(replay_bundle: Any) -> Dict[str, Any]:
+    """Extract truthful byte digests and receipt identity from a bundle for failed-audit provenance."""
+    truth: Dict[str, Any] = {}
+    if not isinstance(replay_bundle, dict):
+        return truth
+    exec_bytes = replay_bundle.get("execution_receipt_bytes")
+    if isinstance(exec_bytes, bytes):
+        truth["execution_receipt_sha256"] = sha256_bytes(exec_bytes)
+        try:
+            er = json.loads(exec_bytes)
+            if isinstance(er, dict):
+                truth["execution_candidate_commit"] = er.get("candidate_commit")
+                truth["execution_candidate_tree"] = er.get("candidate_tree")
+                truth["execution_output_sha256"] = er.get("output_sha256")
+        except (ValueError, UnicodeDecodeError):
+            truth["execution_receipt_parse_error"] = True
+    for raw_key, out_key in (
+        ("generator_output_bytes", "generator_output_sha256"),
+        ("backtest_bytes", "backtest_receipt_sha256"),
+        ("shadow_bytes", "shadow_receipt_sha256"),
+        ("definition_bytes", "definition_sha256"),
+    ):
+        blob = replay_bundle.get(raw_key)
+        if isinstance(blob, bytes):
+            truth[out_key] = sha256_bytes(blob)
+    return truth
 
 
 def _find_policy_across_pages(client: Any, tenant_id: str, policy_name: str) -> Optional[Dict[str, Any]]:
@@ -432,26 +571,42 @@ def _find_policy_across_pages(client: Any, tenant_id: str, policy_name: str) -> 
         page += 1
 
 
+def _assert_policy_matches_pin(
+    policy: Any,
+    pin: PolicyVersionPin,
+    *,
+    expected_state: Optional[str] = None,
+    step_label: str,
+) -> None:
+    if not isinstance(policy, dict):
+        raise RuntimeError(f"{step_label}: policy payload must be a JSON object")
+    if policy.get("tenantId") != pin.tenant_id:
+        raise RuntimeError(f"{step_label}: tenantId mismatch: expected {pin.tenant_id}, got {policy.get('tenantId')}")
+    if policy.get("policyId") != pin.policy_id:
+        raise RuntimeError(f"{step_label}: policyId drift: expected {pin.policy_id}, got {policy.get('policyId')}")
+    if type(policy.get("currentVersionNo")) is not int or policy.get("currentVersionNo") != pin.version_no:
+        raise RuntimeError(
+            f"{step_label}: currentVersionNo drift: expected {pin.version_no}, got {policy.get('currentVersionNo')}"
+        )
+    if policy.get("name") != pin.policy_name:
+        raise RuntimeError(f"{step_label}: policy name mismatch: expected {pin.policy_name}, got {policy.get('name')}")
+    if expected_state is not None and policy.get("lifecycleState") != expected_state:
+        raise RuntimeError(
+            f"{step_label}: expected lifecycleState {expected_state}, got {policy.get('lifecycleState')}"
+        )
+
+
 def _verify_installed_policy_version(
     client: Any,
     *,
-    tenant_id: str,
-    policy_name: str,
     policy: Dict[str, Any],
-    replay_bundle: Dict[str, Any],
+    pin: PolicyVersionPin,
     steps: List[Dict[str, Any]],
     step_label: str,
 ) -> Dict[str, Any]:
-    policy_id = policy.get("policyId")
-    version_no = policy.get("currentVersionNo")
-    if not policy_id or type(version_no) is not int or version_no < 1:
-        raise RuntimeError(f"Installed policy identity/version invalid: {policy}")
-    if policy.get("tenantId") != tenant_id:
-        raise RuntimeError(f"Installed policy tenantId mismatch: expected {tenant_id}, got {policy.get('tenantId')}")
-    if policy.get("name") != policy_name:
-        raise RuntimeError(f"Installed policy name mismatch: expected {policy_name}, got {policy.get('name')}")
+    _assert_policy_matches_pin(policy, pin, step_label=step_label)
 
-    ver_path = f"/api/v1/tenants/{tenant_id}/alert-policies/{policy_id}/versions/{version_no}"
+    ver_path = f"/api/v1/tenants/{pin.tenant_id}/alert-policies/{pin.policy_id}/versions/{pin.version_no}"
     get_ver = client.request("GET", ver_path)
     steps.append({
         "step": step_label,
@@ -459,24 +614,35 @@ def _verify_installed_policy_version(
         "method": "GET",
         "path": ver_path,
         "status": get_ver["status"],
-        "policy_id": policy_id,
-        "version_no": version_no,
+        "policy_id": pin.policy_id,
+        "version_no": pin.version_no,
     })
     if get_ver["status"] != 200 or not isinstance(get_ver["body"], dict):
         steps[-1]["error_body"] = get_ver.get("body")
         raise RuntimeError(f"Read installed policy version failed HTTP {get_ver['status']}: {get_ver['body']}")
 
     v_body = get_ver["body"]
-    if v_body.get("policyId") != policy_id or v_body.get("versionNo") != version_no:
-        raise RuntimeError("Installed policy version response policyId/versionNo mismatch")
+    if v_body.get("policyId") != pin.policy_id or type(v_body.get("versionNo")) is not int or v_body.get("versionNo") != pin.version_no:
+        raise RuntimeError(
+            f"{step_label}: version response identity/version drift: expected ({pin.policy_id}, {pin.version_no}), "
+            f"got ({v_body.get('policyId')}, {v_body.get('versionNo')})"
+        )
+    if "tenantId" in v_body and v_body.get("tenantId") != pin.tenant_id:
+        raise RuntimeError(
+            f"{step_label}: version response tenantId drift: expected {pin.tenant_id}, got {v_body.get('tenantId')}"
+        )
+    if "name" in v_body and v_body.get("name") != pin.policy_name:
+        raise RuntimeError(
+            f"{step_label}: version response name drift: expected {pin.policy_name}, got {v_body.get('name')}"
+        )
     installed_def = v_body.get("definition")
     if not isinstance(installed_def, dict):
         raise RuntimeError("Installed policy version missing persisted definition payload (R465-02)")
     installed_sha = canonical_sha256(installed_def)
-    if installed_sha != replay_bundle["canonical_definition_sha256"]:
+    if installed_sha != pin.canonical_definition_sha256:
         raise RuntimeError(
             f"Installed policy definition drift (R465-02): expected canonical sha256 "
-            f"{replay_bundle['canonical_definition_sha256']}, got {installed_sha}"
+            f"{pin.canonical_definition_sha256}, got {installed_sha}"
         )
     return v_body
 
@@ -491,7 +657,7 @@ def activate_policy(
     candidate_commit: str,
     candidate_tree: str,
 ) -> Dict[str, Any]:
-    """Create (if absent), verify definition binding, and promote policy via REST API only; preserves failed-step bundles."""
+    """Create (if absent), revalidate identity/def pins on every mutation and read-back, and preserve failed audits."""
     safe_root = _assert_safe_audit_root(audit_root)
     stamp = utc_stamp_micros()
     audit_dir = safe_root / policy_name / stamp
@@ -500,18 +666,28 @@ def activate_policy(
 
     started_utc = utc_now_iso()
     steps: List[Dict[str, Any]] = []
-    policy_id: Optional[str] = None
-    version_no: Optional[int] = None
+    pin: Optional[PolicyVersionPin] = None
+    verified: Optional[Dict[str, Any]] = None
     final_state = "FAILED"
 
     try:
+        # R465-01: Revalidate bytes, digests, and verified execution identity against exact admitted
+        # candidate commit/tree BEFORE any API read/mutation or audit claim.
+        verified = _revalidate_bundle_for_activation(
+            replay_bundle,
+            candidate_commit=candidate_commit,
+            candidate_tree=candidate_tree,
+        )
+
+        created_policy = False
         policy = _find_policy_across_pages(client, tenant_id, policy_name)
         if policy is None:
+            created_policy = True
             create_path = f"/api/v1/tenants/{tenant_id}/alert-policies"
             create_body = {
                 "name": policy_name,
                 "scope": {"scopeKind": "TENANT"},
-                "definition": replay_bundle["definition"],
+                "definition": verified["definition"],
             }
             create_resp = client.request("POST", create_path, body=create_body)
             steps.append({
@@ -532,24 +708,37 @@ def activate_policy(
                 "lifecycle_state": policy.get("lifecycleState"),
             })
 
-        # R465-02: Verify canonical definition, version, tenant, and policy ID BEFORE any advance.
-        _verify_installed_policy_version(
-            client,
+        raw_policy_id = policy.get("policyId")
+        raw_version_no = policy.get("currentVersionNo")
+        if not isinstance(raw_policy_id, str) or not raw_policy_id.strip() or type(raw_version_no) is not int or raw_version_no < 1:
+            raise RuntimeError(f"Installed policy identity/version invalid: {policy}")
+        pin = PolicyVersionPin(
             tenant_id=tenant_id,
             policy_name=policy_name,
+            policy_id=raw_policy_id,
+            version_no=raw_version_no,
+            canonical_definition_sha256=verified["canonical_definition_sha256"],
+        )
+        if created_policy:
+            _assert_policy_matches_pin(policy, pin, expected_state="DRAFT", step_label="CREATE")
+
+        # R465-02: Verify canonical definition and immutable identity/version pins BEFORE any advance.
+        _verify_installed_policy_version(
+            client,
             policy=policy,
-            replay_bundle=replay_bundle,
+            pin=pin,
             steps=steps,
             step_label="VERIFY_PRE_ADVANCE",
         )
-
-        policy_id = policy["policyId"]
-        version_no = int(policy["currentVersionNo"])
+        if policy.get("lifecycleState") not in ("DRAFT", "BACKTEST", "SHADOW", "ACTIVE"):
+            raise RuntimeError(f"Unexpected policy lifecycleState before advance: {policy.get('lifecycleState')}")
+        if type(policy.get("version")) is not int:
+            raise RuntimeError(f"Installed policy optimistic version must be an integer: {policy.get('version')}")
 
         transitions = [
-            ("DRAFT", "BACKTEST", replay_bundle["backtest_sha256"]),
-            ("BACKTEST", "SHADOW", replay_bundle["shadow_sha256"]),
-            ("SHADOW", "ACTIVE", replay_bundle["shadow_sha256"]),
+            ("DRAFT", "BACKTEST", verified["backtest_sha256"]),
+            ("BACKTEST", "SHADOW", verified["shadow_sha256"]),
+            ("SHADOW", "ACTIVE", verified["shadow_sha256"]),
         ]
         for expected_from, to_state, evidence_ref in transitions:
             cur_state = policy["lifecycleState"]
@@ -558,9 +747,9 @@ def activate_policy(
             if cur_state != expected_from:
                 continue
             cur_ver = int(policy["version"])
-            adv_path = f"/api/v1/tenants/{tenant_id}/alert-policies/{policy_id}:advance"
+            adv_path = f"/api/v1/tenants/{pin.tenant_id}/alert-policies/{pin.policy_id}:advance"
             adv_body = {
-                "versionNo": version_no,
+                "versionNo": pin.version_no,
                 "toState": to_state,
                 "evidenceRef": evidence_ref,
                 "expectedVersion": cur_ver,
@@ -574,8 +763,8 @@ def activate_policy(
                 "method": "POST",
                 "path": adv_path,
                 "status": adv_resp["status"],
-                "policy_id": policy_id,
-                "version_no": version_no,
+                "policy_id": pin.policy_id,
+                "version_no": pin.version_no,
                 "expected_version": cur_ver,
                 "evidence_ref": evidence_ref,
             }
@@ -586,17 +775,18 @@ def activate_policy(
             policy = adv_resp["body"]
             step_entry["new_version"] = policy.get("version")
             step_entry["lifecycle_state"] = policy.get("lifecycleState")
-            if policy.get("lifecycleState") != to_state:
-                raise RuntimeError(f"Expected lifecycleState {to_state}, got {policy.get('lifecycleState')}")
+            _assert_policy_matches_pin(policy, pin, expected_state=to_state, step_label=f"ADVANCE_{to_state}")
+            if type(policy.get("version")) is not int or policy["version"] <= cur_ver:
+                raise RuntimeError(f"ADVANCE_{to_state}: optimistic version did not advance cleanly from {cur_ver}")
 
-        # Authoritative API read-back verification (R465-02 read-back identity + definition check)
-        get_policy = client.request("GET", f"/api/v1/tenants/{tenant_id}/alert-policies/{policy_id}")
+        # Authoritative API read-back verification against immutable pin
+        get_policy = client.request("GET", f"/api/v1/tenants/{pin.tenant_id}/alert-policies/{pin.policy_id}")
         if get_policy["status"] != 200 or not isinstance(get_policy["body"], dict):
             steps.append({
                 "step": "VERIFY_READBACK_POLICY",
                 "timestamp_utc": utc_now_iso(),
                 "method": "GET",
-                "path": f"/api/v1/tenants/{tenant_id}/alert-policies/{policy_id}",
+                "path": f"/api/v1/tenants/{pin.tenant_id}/alert-policies/{pin.policy_id}",
                 "status": get_policy["status"],
                 "error_body": get_policy.get("body"),
             })
@@ -604,16 +794,14 @@ def activate_policy(
         p_body = get_policy["body"]
         v_body = _verify_installed_policy_version(
             client,
-            tenant_id=tenant_id,
-            policy_name=policy_name,
             policy=p_body,
-            replay_bundle=replay_bundle,
+            pin=pin,
             steps=steps,
             step_label="VERIFY_READBACK",
         )
         if p_body.get("lifecycleState") != "ACTIVE":
             raise RuntimeError(f"Final lifecycleState is {p_body.get('lifecycleState')}, expected ACTIVE")
-        if v_body.get("backtestRef") != replay_bundle["backtest_sha256"] or v_body.get("shadowRef") != replay_bundle["shadow_sha256"]:
+        if v_body.get("backtestRef") != verified["backtest_sha256"] or v_body.get("shadowRef") != verified["shadow_sha256"]:
             raise RuntimeError("Persisted backtestRef/shadowRef mismatch against generated replay SHA-256 receipts")
 
         steps[-1]["lifecycle_state"] = p_body["lifecycleState"]
@@ -626,25 +814,28 @@ def activate_policy(
             "mode": "API_PROMOTION",
             "started_utc": started_utc,
             "completed_utc": utc_now_iso(),
-            "tenant_id": tenant_id,
-            "policy_name": policy_name,
-            "policy_id": policy_id,
-            "version_no": version_no,
+            "tenant_id": pin.tenant_id,
+            "policy_name": pin.policy_name,
+            "policy_id": pin.policy_id,
+            "version_no": pin.version_no,
             "final_state": final_state,
-            "backtest_receipt_sha256": replay_bundle["backtest_sha256"],
-            "shadow_receipt_sha256": replay_bundle["shadow_sha256"],
-            "definition_sha256": replay_bundle["definition_sha256"],
-            "canonical_definition_sha256": replay_bundle["canonical_definition_sha256"],
+            "generator_output_file": GENERATOR_OUTPUT_FILENAME,
+            "generator_output_sha256": verified["generator_output_sha256"],
+            "backtest_receipt_sha256": verified["backtest_sha256"],
+            "shadow_receipt_sha256": verified["shadow_sha256"],
+            "definition_sha256": verified["definition_sha256"],
+            "canonical_definition_sha256": verified["canonical_definition_sha256"],
             "limitation_id": "L-SHADOW",
             "limitation_note": LIMITATION_L_SHADOW,
-            "candidate_commit": candidate_commit,
-            "candidate_tree": candidate_tree,
+            "candidate_commit": verified["candidate_commit"],
+            "candidate_tree": verified["candidate_tree"],
             "steps": steps,
         }
-        _write_audit_bundle(audit_dir, replay_bundle, "policy-activation-audit.json", audit_payload)
-        return {"final_state": final_state, "policy_id": policy_id, "audit_dir": str(audit_dir)}
+        _write_audit_bundle(audit_dir, verified, "policy-activation-audit.json", audit_payload)
+        return {"final_state": final_state, "policy_id": pin.policy_id, "version_no": pin.version_no, "audit_dir": str(audit_dir)}
     except Exception as exc:
-        failure_payload = {
+        bundle_truth = _extract_bundle_truth(replay_bundle)
+        failure_payload: Dict[str, Any] = {
             "schema_version": "1.0",
             "label": "POC / NOT_CERTIFIED",
             "mode": "API_PROMOTION",
@@ -652,21 +843,29 @@ def activate_policy(
             "completed_utc": utc_now_iso(),
             "tenant_id": tenant_id,
             "policy_name": policy_name,
-            "policy_id": policy_id,
-            "version_no": version_no,
+            "policy_id": pin.policy_id if pin is not None else None,
+            "version_no": pin.version_no if pin is not None else None,
             "final_state": "FAILED",
             "error": str(exc),
-            "backtest_receipt_sha256": replay_bundle["backtest_sha256"],
-            "shadow_receipt_sha256": replay_bundle["shadow_sha256"],
-            "definition_sha256": replay_bundle["definition_sha256"],
-            "canonical_definition_sha256": replay_bundle["canonical_definition_sha256"],
             "limitation_id": "L-SHADOW",
             "limitation_note": LIMITATION_L_SHADOW,
-            "candidate_commit": candidate_commit,
-            "candidate_tree": candidate_tree,
+            "claimed_candidate_commit": candidate_commit,
+            "claimed_candidate_tree": candidate_tree,
+            "candidate_commit": verified["candidate_commit"] if verified is not None else bundle_truth.get("execution_candidate_commit"),
+            "candidate_tree": verified["candidate_tree"] if verified is not None else bundle_truth.get("execution_candidate_tree"),
+            "bundle_verified_identity": bundle_truth,
             "steps": steps,
         }
-        _write_audit_bundle(audit_dir, replay_bundle, "policy-activation-audit.json", failure_payload)
+        if verified is not None:
+            failure_payload.update({
+                "generator_output_file": GENERATOR_OUTPUT_FILENAME,
+                "generator_output_sha256": verified["generator_output_sha256"],
+                "backtest_receipt_sha256": verified["backtest_sha256"],
+                "shadow_receipt_sha256": verified["shadow_sha256"],
+                "definition_sha256": verified["definition_sha256"],
+                "canonical_definition_sha256": verified["canonical_definition_sha256"],
+            })
+        _write_audit_bundle(audit_dir, verified if verified is not None else replay_bundle, "policy-activation-audit.json", failure_payload)
         raise
 
 
@@ -711,6 +910,8 @@ def run_dry_run(
         "started_utc": utc_now_iso(),
         "tenant_id": tenant_id,
         "policy_name": policy_name,
+        "generator_output_file": GENERATOR_OUTPUT_FILENAME,
+        "generator_output_sha256": replay_bundle["generator_output_sha256"],
         "backtest_receipt_sha256": replay_bundle["backtest_sha256"],
         "shadow_receipt_sha256": replay_bundle["shadow_sha256"],
         "definition_sha256": replay_bundle["definition_sha256"],
@@ -816,17 +1017,24 @@ def run_admitted_policy_activation_case(
 
 def _write_audit_bundle(
     audit_dir: Path,
-    replay_bundle: Dict[str, Any],
+    replay_bundle: Any,
     audit_filename: str,
     audit_payload: Dict[str, Any],
 ) -> None:
-    files = {
-        "replay-execution-receipt.json": replay_bundle["execution_receipt_bytes"],
-        "backtest-replay-receipt.json": replay_bundle["backtest_bytes"],
-        "shadow-replay-receipt.json": replay_bundle["shadow_bytes"],
-        "default-policy-definition.json": replay_bundle["definition_bytes"],
+    files: Dict[str, bytes] = {
         audit_filename: (json.dumps(audit_payload, indent=2) + "\n").encode("utf-8"),
     }
+    if isinstance(replay_bundle, dict):
+        for key, filename in (
+            ("execution_receipt_bytes", "replay-execution-receipt.json"),
+            ("generator_output_bytes", GENERATOR_OUTPUT_FILENAME),
+            ("backtest_bytes", "backtest-replay-receipt.json"),
+            ("shadow_bytes", "shadow-replay-receipt.json"),
+            ("definition_bytes", "default-policy-definition.json"),
+        ):
+            blob = replay_bundle.get(key)
+            if isinstance(blob, bytes):
+                files[filename] = blob
     for name, content in files.items():
         _write_exclusive(audit_dir / name, content)
     sums = "".join(f"{sha256_bytes(files[name])}  {name}\n" for name in sorted(files))
