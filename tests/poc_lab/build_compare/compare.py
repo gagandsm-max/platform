@@ -336,6 +336,7 @@ def run_comparison(
     copy_dir: Optional[str] = None,
     intended_jar: Optional[str] = None,
     expected_from_stage: Optional[str] = None,
+    approved_container_source_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     report: Dict[str, Any] = {
         "schema": "POC_BUILD_COMPARE_REPORT_V1",
@@ -389,21 +390,30 @@ def run_comparison(
                 "detail": "--copy-dir and --intended-jar required with --dockerfile",
             })
         else:
-            findings = guard_copy_directory(
+            guard = guard_copy_directory(
                 dockerfile_text=text,
                 directory=copy_dir,
                 intended_jar_name=intended_jar,
                 expected_from_stage=expected_from_stage,
+                approved_container_source_path=approved_container_source_path,
             )
-            report["dockerfile_guard"] = findings
+            report["dockerfile_guard"] = guard
+            status = guard.get("status") or ("PASS" if not guard.get("findings") else "FAIL")
             report["checks"].append({
                 "id": "DOCKERFILE_COPY_GUARD",
-                "verdict": "PASS" if not findings else "FAIL",
-                "detail": findings or "exact/non-wildcard copy constraints satisfied",
-                "findings": findings,
+                "verdict": status,
+                "detail": (
+                    guard.get("findings")
+                    or "exact full-path/stage copy binding satisfied"
+                ),
+                "findings": guard.get("findings") or [],
+                "bindings": guard.get("bindings") or [],
             })
 
-    fails = sum(1 for c in report["checks"] if c.get("verdict") == "FAIL")
+    # NOT_VERIFIED (missing/mismatched stage or unbound approved path) never certifies
+    fails = sum(
+        1 for c in report["checks"] if c.get("verdict") in ("FAIL", "NOT_VERIFIED")
+    )
     report["fail_count"] = fails
     report["pass_count"] = sum(1 for c in report["checks"] if c.get("verdict") == "PASS")
     report["verdict"] = "PASS" if fails == 0 else "FAIL"
@@ -420,7 +430,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--dockerfile", default=None, help="Dockerfile path or literal text")
     p.add_argument("--copy-dir", default=None, help="Directory Dockerfile would COPY jars from")
     p.add_argument("--intended-jar", default=None, help="Exact intended JAR filename")
-    p.add_argument("--expected-from-stage", default=None, help="Optional required --from stage")
+    p.add_argument(
+        "--expected-from-stage",
+        default=None,
+        help="Mandatory --from stage for a certified COPY claim (absent → NOT_VERIFIED)",
+    )
+    p.add_argument(
+        "--approved-container-source-path",
+        default=None,
+        help="Explicit approved full container COPY source path mapped to --copy-dir/--intended-jar",
+    )
     p.add_argument("--out", default=None, help="Write JSON report to path")
     args = p.parse_args(argv)
 
@@ -434,6 +453,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         copy_dir=args.copy_dir,
         intended_jar=args.intended_jar,
         expected_from_stage=args.expected_from_stage,
+        approved_container_source_path=args.approved_container_source_path,
     )
     text = json.dumps(report, indent=2, sort_keys=True)
     if args.out:

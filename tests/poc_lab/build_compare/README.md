@@ -19,9 +19,12 @@ Given two release archives and two lab archives (Spring Boot fat JARs):
    rejecting known opt-in signatures and callable equivalents (BC477-01). Look-alike Java 21
    class shapes are compiled with `javac --release 21` in a pinned JDK `--network=none` container
    under `fixtures/seam_lookalikes/`.
-4. Guard Dockerfile `COPY`/`ADD` by binding the actual source basename and optional `--from` stage
-   to the intended archive; wrong exact archive, variables, stage/path mismatch, shell/JSON forms
-   and unsupported/ambiguous instructions fail closed (BC477-02). Wildcards remain forbidden.
+4. Guard Dockerfile `COPY`/`ADD` by an **explicit approved container source path** mapped to the
+   inspected local directory/file, comparing the **full normalised** source (not basename alone),
+   with **mandatory** `--from` stage binding (absent/mismatch → `NOT_VERIFIED`, never certified).
+   Rejects traversal (`..`), abs/rel ambiguity, variables, globs and unresolvable forms; records
+   bindings (`stage`, normalised source, dest, intended SHA-256) in the report (BC477-02).
+   Wrong basename, JSON and variable controls remain. Wildcards remain forbidden.
 5. Reject duplicate non-directory ZIP entry paths before indexing (BC477-03).
 6. Validate the delta-list schema/kinds and enforce supplied `sha256_release` / `sha256_lab` pins
    against real entry bytes; unsupported kinds fail closed (BC477-04).
@@ -46,6 +49,8 @@ python compare.py \
   --lab-a /path/lab1.jar --lab-b /path/lab2.jar \
   --delta /path/delta.json \
   --dockerfile /path/Dockerfile --copy-dir /path/target --intended-jar platform-core.jar \
+  --expected-from-stage builder \
+  --approved-container-source-path /build/target/platform-core.jar \
   --out /out/report.json
 ```
 

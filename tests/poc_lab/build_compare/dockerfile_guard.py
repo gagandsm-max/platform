@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Guard Dockerfile COPY lines: bind actual source/stage to the intended archive."""
+"""Guard Dockerfile COPY lines: bind full container source path + stage to inspected artifact.
+
+BC477-02: basename match alone is never enough. An explicit approved container source
+path must map to the inspected local directory/file; stage binding is mandatory for a
+COPY claim (absent/mismatch → NOT_VERIFIED, never certified).
+"""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -23,6 +29,63 @@ VAR_RE = re.compile(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*")
 def _split_shell_tokens(body: str) -> List[str]:
     parts = re.findall(r"\"([^\"]+)\"|'([^']+)'|(\S+)", body)
     return [a or b or c for a, b, c in parts]
+
+
+def _from_stage(flags: str) -> Optional[str]:
+    m = FROM_FLAG_RE.search(flags or "")
+    return m.group(1) if m else None
+
+
+def normalize_container_path(path: str) -> Tuple[Optional[str], Optional[str]]:
+    """Normalize a container path for exact compare.
+
+    Rejects: empty, variables, globs, traversal (..), unresolved forms.
+    Returns (normalized_path, None) or (None, error_detail).
+    Absolute vs relative form is preserved (leading slash).
+    """
+    if path is None:
+        return None, "path is None"
+    raw = str(path)
+    if not raw.strip():
+        return None, "empty path"
+    if VAR_RE.search(raw):
+        return None, f"variable/expansion in path is unresolvable: {raw}"
+    if any(ch in raw for ch in "*?["):
+        return None, f"glob/metacharacter in path is unresolvable: {raw}"
+    # Reject Windows drive / UNC style as unresolvable in container context
+    if re.match(r"^[A-Za-z]:", raw) or raw.startswith("//") or raw.startswith("\\\\"):
+        return None, f"unsupported path form: {raw}"
+
+    p = raw.replace("\\", "/")
+    is_abs = p.startswith("/")
+    parts: List[str] = []
+    for seg in p.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        if seg == "..":
+            return None, f"path traversal rejected: {raw}"
+        if VAR_RE.search(seg) or any(ch in seg for ch in "*?["):
+            return None, f"unresolvable path segment: {seg}"
+        parts.append(seg)
+
+    if not parts:
+        return None, f"empty after normalize: {raw}"
+
+    norm = ("/" if is_abs else "") + "/".join(parts)
+    return norm, None
+
+
+def _is_jar_path(src: str) -> bool:
+    base = src.rstrip("/").split("/")[-1]
+    return base.lower().endswith(".jar") or ".jar" in src.lower()
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def _parse_copy_line(line: str) -> Optional[Dict[str, Any]]:
@@ -115,16 +178,6 @@ def _parse_copy_line(line: str) -> Optional[Dict[str, Any]]:
     }
 
 
-def _from_stage(flags: str) -> Optional[str]:
-    m = FROM_FLAG_RE.search(flags or "")
-    return m.group(1) if m else None
-
-
-def _is_jar_path(src: str) -> bool:
-    base = src.rstrip("/").split("/")[-1]
-    return base.lower().endswith(".jar") or ".jar" in src.lower()
-
-
 def find_jar_wildcard_copies(dockerfile_text: str) -> List[Dict[str, str]]:
     findings = []
     for lineno, line in enumerate(dockerfile_text.splitlines(), start=1):
@@ -150,20 +203,66 @@ def bind_copy_to_intended(
     dockerfile_text: str,
     intended_jar_name: str,
     expected_from_stage: Optional[str] = None,
+    approved_container_source_path: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Bind each JAR-bearing COPY source to the intended archive name.
+    """Bind each JAR-bearing COPY source to the approved full container path + stage.
 
-    Fail closed on: wrong exact archive, variable expansion, stage/path mismatch,
-    multi-source shell/JSON jar copies, unsupported/ambiguous forms.
+    Fail closed on: wrong basename, full-path mismatch vs approved mapping, variable
+    expansion, traversal, abs/rel ambiguity, multi-source, unsupported forms.
+    Stage absence or mismatch yields NOT_VERIFIED-class findings (never certified).
     """
     findings: List[Dict[str, Any]] = []
     jar_copies = 0
+
+    approved_norm: Optional[str] = None
+    approved_abs: Optional[bool] = None
+    if approved_container_source_path is None:
+        findings.append({
+            "id": "DOCKERFILE_APPROVED_SOURCE_MISSING",
+            "detail": (
+                "explicit approved_container_source_path is required to map the "
+                "container COPY source to the inspected local artifact"
+            ),
+            "severity": "NOT_VERIFIED",
+        })
+    else:
+        approved_norm, approved_err = normalize_container_path(approved_container_source_path)
+        if approved_err or not approved_norm:
+            findings.append({
+                "id": "DOCKERFILE_APPROVED_SOURCE_UNRESOLVABLE",
+                "detail": approved_err or "approved path unresolvable",
+                "approved_raw": approved_container_source_path,
+            })
+            approved_norm = None
+        else:
+            approved_abs = approved_norm.startswith("/")
+            approved_base = approved_norm.rstrip("/").split("/")[-1]
+            if approved_base != intended_jar_name:
+                findings.append({
+                    "id": "DOCKERFILE_APPROVED_SOURCE_BASENAME",
+                    "detail": (
+                        f"approved container source basename {approved_base!r} does not "
+                        f"match intended {intended_jar_name!r}"
+                    ),
+                    "approved_normalized": approved_norm,
+                    "intended": intended_jar_name,
+                })
+
+    if expected_from_stage is None:
+        findings.append({
+            "id": "DOCKERFILE_COPY_STAGE_REQUIRED",
+            "detail": (
+                "stage binding is mandatory for a COPY claim; expected_from_stage was "
+                "not declared — result is NOT_VERIFIED, never certified"
+            ),
+            "severity": "NOT_VERIFIED",
+        })
+
     for lineno, line in enumerate(dockerfile_text.splitlines(), start=1):
         parsed = _parse_copy_line(line)
         if not parsed:
             continue
         if parsed.get("unsupported"):
-            # Only fail closed when the instruction looks jar-related or is wholly ambiguous
             raw = parsed.get("raw") or line
             if ".jar" in raw.lower() or parsed.get("form") in ("ambiguous", "json"):
                 findings.append({
@@ -177,7 +276,6 @@ def bind_copy_to_intended(
         sources: List[str] = list(parsed["sources"] or [])
         jar_sources = [s for s in sources if _is_jar_path(s)]
         if not jar_sources and not any(".jar" in (parsed.get("dest") or "").lower() for _ in [0]):
-            # Non-jar COPY — ignore for archive binding
             if not any(".jar" in s.lower() for s in sources):
                 continue
 
@@ -201,7 +299,7 @@ def bind_copy_to_intended(
                 "sources": sources,
             })
 
-        # Stage binding
+        # Stage binding — mandatory; absent or mismatch → NOT_VERIFIED (never certified)
         stage = parsed.get("from_stage")
         if expected_from_stage is not None:
             if stage is None:
@@ -209,16 +307,33 @@ def bind_copy_to_intended(
                     "id": "DOCKERFILE_COPY_STAGE_MISSING",
                     "line": lineno,
                     "detail": (
-                        f"expected --from={expected_from_stage} but COPY has no stage"
+                        f"expected --from={expected_from_stage} but COPY has no stage; "
+                        "NOT_VERIFIED, never certified"
                     ),
+                    "severity": "NOT_VERIFIED",
                 })
             elif stage != expected_from_stage:
                 findings.append({
                     "id": "DOCKERFILE_COPY_STAGE_MISMATCH",
                     "line": lineno,
-                    "detail": f"COPY --from={stage} does not match expected {expected_from_stage}",
+                    "detail": (
+                        f"COPY --from={stage} does not match expected {expected_from_stage}; "
+                        "NOT_VERIFIED, never certified"
+                    ),
                     "from_stage": stage,
+                    "severity": "NOT_VERIFIED",
                 })
+        elif stage is None:
+            # Declared stage also absent on the instruction
+            findings.append({
+                "id": "DOCKERFILE_COPY_STAGE_MISSING",
+                "line": lineno,
+                "detail": (
+                    "COPY has no --from stage and no expected_from_stage was declared; "
+                    "NOT_VERIFIED, never certified"
+                ),
+                "severity": "NOT_VERIFIED",
+            })
 
         for src in jar_sources or sources:
             if any(ch in src for ch in "*?["):
@@ -229,28 +344,63 @@ def bind_copy_to_intended(
                     "source": src,
                 })
                 continue
-            base = src.rstrip("/").split("/")[-1]
+
+            src_norm, src_err = normalize_container_path(src)
+            if src_err or not src_norm:
+                findings.append({
+                    "id": "DOCKERFILE_COPY_SOURCE_UNRESOLVABLE",
+                    "line": lineno,
+                    "detail": src_err or "source path unresolvable",
+                    "source": src,
+                })
+                continue
+
+            base = src_norm.rstrip("/").split("/")[-1]
             if base != intended_jar_name:
                 findings.append({
                     "id": "DOCKERFILE_COPY_WRONG_ARCHIVE",
                     "line": lineno,
                     "detail": (
                         f"COPY source archive {base!r} does not bind to intended "
-                        f"{intended_jar_name!r} (full source={src})"
+                        f"{intended_jar_name!r} (full source={src_norm})"
                     ),
                     "source": src,
+                    "source_normalized": src_norm,
                     "source_basename": base,
                     "intended": intended_jar_name,
                     "from_stage": stage,
                     "form": parsed.get("form"),
                 })
-            # Path must end with the intended name (no trailing surprise)
-            if not src.replace("\\", "/").endswith(intended_jar_name):
-                # already covered by basename mismatch unless path is weird
-                if base == intended_jar_name and "/" in src:
-                    pass  # basename matched — path OK
-                elif base == intended_jar_name:
-                    pass
+
+            # Full-path binding against explicit approved mapping (not basename)
+            if approved_norm is not None:
+                src_abs = src_norm.startswith("/")
+                if approved_abs is not None and src_abs != approved_abs:
+                    findings.append({
+                        "id": "DOCKERFILE_COPY_ABS_REL_AMBIGUITY",
+                        "line": lineno,
+                        "detail": (
+                            f"absolute-vs-relative mismatch: COPY source {src_norm!r} "
+                            f"vs approved {approved_norm!r}"
+                        ),
+                        "source_normalized": src_norm,
+                        "approved_normalized": approved_norm,
+                    })
+                elif src_norm != approved_norm:
+                    findings.append({
+                        "id": "DOCKERFILE_COPY_SOURCE_MISMATCH",
+                        "line": lineno,
+                        "detail": (
+                            f"COPY source path {src_norm!r} does not match approved "
+                            f"container source {approved_norm!r}; basename match is not "
+                            "sufficient (inspected local artifact may differ)"
+                        ),
+                        "source": src,
+                        "source_normalized": src_norm,
+                        "approved_normalized": approved_norm,
+                        "from_stage": stage,
+                        "dest": parsed.get("dest"),
+                    })
 
     if jar_copies == 0:
         findings.append({
@@ -260,17 +410,52 @@ def bind_copy_to_intended(
     return findings
 
 
+def _status_from_findings(findings: List[Dict[str, Any]]) -> str:
+    if not findings:
+        return "PASS"
+    if any(f.get("severity") == "NOT_VERIFIED" for f in findings):
+        # Stage/approved gaps never certify; other hard failures still surface as FAIL
+        hard = [
+            f for f in findings
+            if f.get("severity") != "NOT_VERIFIED"
+            and f.get("id") not in (
+                "DOCKERFILE_APPROVED_SOURCE_MISSING",
+                "DOCKERFILE_COPY_STAGE_REQUIRED",
+                "DOCKERFILE_COPY_STAGE_MISSING",
+                "DOCKERFILE_COPY_STAGE_MISMATCH",
+            )
+        ]
+        if hard:
+            return "FAIL"
+        return "NOT_VERIFIED"
+    return "FAIL"
+
+
 def guard_copy_directory(
     *,
     dockerfile_text: str,
     directory: str,
     intended_jar_name: str,
     expected_from_stage: Optional[str] = None,
-) -> List[Dict[str, Any]]:
-    """Fail when COPY does not bind the intended archive, or wildcards/stale jars exist."""
+    approved_container_source_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Fail when COPY does not bind the approved full source path + stage to the local jar.
+
+    Returns:
+      {
+        "findings": [...],
+        "bindings": [{stage, source_normalized, dest, intended_sha256, ...}],
+        "status": "PASS" | "FAIL" | "NOT_VERIFIED",
+      }
+
+    Truthiness for simple probes: prefer ``result["findings"]`` (list). Codex BC477-02
+    counterexample ``COPY --from=builder /stale/engineering/release.jar`` must yield
+    non-empty findings even when the local directory contains ``release.jar``.
+    """
     findings: List[Dict[str, Any]] = []
+    bindings: List[Dict[str, Any]] = []
+
     findings.extend(find_jar_wildcard_copies(dockerfile_text))
-    # Upgrade wildcard rows with id
     findings = [
         ({"id": "DOCKERFILE_JAR_WILDCARD", **w} if "id" not in w else w)
         for w in findings
@@ -281,43 +466,94 @@ def guard_copy_directory(
             dockerfile_text=dockerfile_text,
             intended_jar_name=intended_jar_name,
             expected_from_stage=expected_from_stage,
+            approved_container_source_path=approved_container_source_path,
         )
     )
 
     dir_path = Path(directory)
+    local_sha: Optional[str] = None
+    local_jar: Optional[Path] = None
     if not dir_path.is_dir():
         findings.append({
             "id": "DOCKERFILE_COPY_DIR_MISSING",
             "detail": f"copy directory missing: {directory}",
         })
-        return _dedupe(findings)
+    else:
+        jars = sorted([p.name for p in dir_path.iterdir() if p.is_file() and p.suffix == ".jar"])
+        if intended_jar_name not in jars:
+            findings.append({
+                "id": "DOCKERFILE_INTENDED_JAR_MISSING",
+                "detail": f"intended jar {intended_jar_name!r} not in {directory}; found={jars}",
+            })
+        else:
+            local_jar = dir_path / intended_jar_name
+            local_sha = _sha256_file(local_jar)
 
-    jars = sorted([p.name for p in dir_path.iterdir() if p.is_file() and p.suffix == ".jar"])
-    if intended_jar_name not in jars:
-        findings.append({
-            "id": "DOCKERFILE_INTENDED_JAR_MISSING",
-            "detail": f"intended jar {intended_jar_name!r} not in {directory}; found={jars}",
-        })
-    extras = [j for j in jars if j != intended_jar_name]
-    wild = [f for f in findings if f.get("id") == "DOCKERFILE_JAR_WILDCARD"]
-    if wild and extras:
-        findings.append({
-            "id": "DOCKERFILE_STALE_OR_LAB_JAR_BESIDE",
-            "detail": (
-                f"wildcard COPY present and extra jars beside intended "
-                f"{intended_jar_name!r}: {extras}"
-            ),
-            "extras": extras,
-        })
-    if wild and not extras and intended_jar_name in jars:
-        findings.append({
-            "id": "DOCKERFILE_JAR_WILDCARD_LATENT",
-            "detail": (
-                "JAR wildcard COPY is forbidden even when only one JAR currently matches; "
-                "use an exact filename allowlist"
-            ),
-        })
-    return _dedupe(findings)
+        extras = [j for j in jars if j != intended_jar_name]
+        wild = [f for f in findings if f.get("id") == "DOCKERFILE_JAR_WILDCARD"]
+        if wild and extras:
+            findings.append({
+                "id": "DOCKERFILE_STALE_OR_LAB_JAR_BESIDE",
+                "detail": (
+                    f"wildcard COPY present and extra jars beside intended "
+                    f"{intended_jar_name!r}: {extras}"
+                ),
+                "extras": extras,
+            })
+        if wild and not extras and intended_jar_name in jars:
+            findings.append({
+                "id": "DOCKERFILE_JAR_WILDCARD_LATENT",
+                "detail": (
+                    "JAR wildcard COPY is forbidden even when only one JAR currently matches; "
+                    "use an exact filename allowlist"
+                ),
+            })
+
+    # Record attempted/observed bindings from JAR COPY lines (for the report)
+    approved_norm, _ = (
+        normalize_container_path(approved_container_source_path)
+        if approved_container_source_path
+        else (None, "missing")
+    )
+    for lineno, line in enumerate(dockerfile_text.splitlines(), start=1):
+        parsed = _parse_copy_line(line)
+        if not parsed or parsed.get("unsupported"):
+            continue
+        sources = list(parsed.get("sources") or [])
+        jar_sources = [s for s in sources if _is_jar_path(s)]
+        if not jar_sources:
+            continue
+        for src in jar_sources:
+            src_norm, _err = normalize_container_path(src)
+            bindings.append({
+                "line": lineno,
+                "stage": parsed.get("from_stage"),
+                "expected_from_stage": expected_from_stage,
+                "source_raw": src,
+                "source_normalized": src_norm,
+                "approved_container_source_path": approved_norm,
+                "dest": parsed.get("dest"),
+                "intended_jar_name": intended_jar_name,
+                "local_directory": str(dir_path),
+                "local_jar": str(local_jar) if local_jar else None,
+                "intended_sha256": local_sha,
+                "path_bound": bool(
+                    src_norm
+                    and approved_norm
+                    and src_norm == approved_norm
+                    and parsed.get("from_stage") is not None
+                    and expected_from_stage is not None
+                    and parsed.get("from_stage") == expected_from_stage
+                ),
+            })
+
+    findings = _dedupe(findings)
+    status = _status_from_findings(findings)
+    return {
+        "findings": findings,
+        "bindings": bindings,
+        "status": status,
+    }
 
 
 def _dedupe(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -332,8 +568,19 @@ def _dedupe(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
-def prefer_exact_copy_ok(dockerfile_text: str, exact_name: str) -> bool:
+def prefer_exact_copy_ok(
+    dockerfile_text: str,
+    exact_name: str,
+    *,
+    expected_from_stage: Optional[str] = None,
+    approved_container_source_path: Optional[str] = None,
+) -> bool:
     if find_jar_wildcard_copies(dockerfile_text):
         return False
-    binds = bind_copy_to_intended(dockerfile_text=dockerfile_text, intended_jar_name=exact_name)
+    binds = bind_copy_to_intended(
+        dockerfile_text=dockerfile_text,
+        intended_jar_name=exact_name,
+        expected_from_stage=expected_from_stage,
+        approved_container_source_path=approved_container_source_path,
+    )
     return not binds

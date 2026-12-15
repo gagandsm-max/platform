@@ -111,6 +111,8 @@ class BuildCompareFailingFirstTest(unittest.TestCase):
                 dockerfile=str(fx["dockerfile"]),
                 copy_dir=str(fx["copy_dir"]),
                 intended_jar=str(fx["intended_jar"]),
+                expected_from_stage=fx.get("expected_from_stage"),
+                approved_container_source_path=fx.get("approved_container_source_path"),
             )
             self.assertEqual("FAIL", report["verdict"])
             guard = [c for c in report["checks"] if c["id"] == "DOCKERFILE_COPY_GUARD"][0]
@@ -147,11 +149,24 @@ class BuildCompareFailingFirstTest(unittest.TestCase):
                 dockerfile=str(fx["dockerfile"]),
                 copy_dir=str(fx["copy_dir"]),
                 intended_jar=str(fx["intended_jar"]),
+                expected_from_stage=str(fx["expected_from_stage"]),
+                approved_container_source_path=str(fx["approved_container_source_path"]),
             )
             self.assertEqual("PASS", report["verdict"], json.dumps(report["checks"], indent=2))
             self.assertEqual("NOT_RUN", report["parentOutcome"])
             self.assertEqual("OFF", report["liveMode"])
             self.assertEqual(0, report["fail_count"])
+            guard = [c for c in report["checks"] if c["id"] == "DOCKERFILE_COPY_GUARD"][0]
+            self.assertEqual("PASS", guard["verdict"])
+            self.assertTrue(guard.get("bindings"), guard)
+            binding = guard["bindings"][0]
+            self.assertEqual("builder", binding.get("stage"))
+            self.assertEqual(
+                fx["approved_container_source_path"],
+                binding.get("source_normalized"),
+            )
+            self.assertEqual(64, len(binding.get("intended_sha256") or ""))
+            self.assertTrue(binding.get("path_bound"))
 
     # --- BC477-01: package-private opt-in constructors (javac look-alikes) ---
 
@@ -208,22 +223,26 @@ class BuildCompareFailingFirstTest(unittest.TestCase):
             self.assertIn("EffectiveGrantVerifier", blob)
             self.assertIn("QualifiedWorkloadModelService", blob)
 
-    # --- BC477-02: exact COPY must bind to intended archive ---
+    # --- BC477-02: exact COPY must bind full path + stage to intended archive ---
 
     def test_09_exact_copy_of_lab_jar_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "release.jar").touch()
             (Path(d) / "lab.jar").touch()
-            findings = guard_copy_directory(
+            result = guard_copy_directory(
                 dockerfile_text="COPY --from=builder /build/target/lab.jar /app/core.jar\n",
                 directory=d,
                 intended_jar_name="release.jar",
+                expected_from_stage="builder",
+                approved_container_source_path="/build/target/release.jar",
             )
+            findings = result["findings"]
             self.assertTrue(findings, "exact COPY of lab.jar must fail when intended is release.jar")
             self.assertTrue(
                 any(f.get("id") == "DOCKERFILE_COPY_WRONG_ARCHIVE" for f in findings),
                 findings,
             )
+            self.assertEqual("FAIL", result["status"])
 
         with tempfile.TemporaryDirectory() as raw:
             fx = fixture_exact_copy_wrong_archive(Path(raw))
@@ -237,21 +256,82 @@ class BuildCompareFailingFirstTest(unittest.TestCase):
                 copy_dir=str(fx["copy_dir"]),
                 intended_jar=str(fx["intended_jar"]),
                 expected_from_stage="builder",
+                approved_container_source_path="/build/target/release.jar",
             )
             self.assertEqual("FAIL", report["verdict"])
             guard = [c for c in report["checks"] if c["id"] == "DOCKERFILE_COPY_GUARD"][0]
             self.assertEqual("FAIL", guard["verdict"])
 
+    def test_09b_codex_stale_full_path_same_basename_rejected(self):
+        """Codex BC477-02 counterexample: same basename in wrong container path must fail.
+
+        COPY --from=builder /stale/engineering/release.jar must not pass merely because
+        the inspected local directory also contains release.jar.
+        """
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "release.jar").write_bytes(b"approved archive fixture")
+            result = guard_copy_directory(
+                dockerfile_text=(
+                    "COPY --from=builder /stale/engineering/release.jar /app/core.jar\n"
+                ),
+                directory=d,
+                intended_jar_name="release.jar",
+                expected_from_stage="builder",
+                approved_container_source_path="/build/target/release.jar",
+            )
+            findings = result["findings"]
+            self.assertTrue(
+                findings,
+                "COPY source path was not bound to the directory/artifact actually checked",
+            )
+            self.assertTrue(
+                any(f.get("id") == "DOCKERFILE_COPY_SOURCE_MISMATCH" for f in findings),
+                findings,
+            )
+            self.assertEqual("FAIL", result["status"])
+            self.assertTrue(result.get("bindings"))
+            self.assertEqual(
+                "/stale/engineering/release.jar",
+                result["bindings"][0].get("source_normalized"),
+            )
+            self.assertFalse(result["bindings"][0].get("path_bound"))
+
+        # Without approved mapping, claim is NOT_VERIFIED (never certified) even if
+        # basename+stage match a local release.jar.
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "release.jar").write_bytes(b"approved archive fixture")
+            result = guard_copy_directory(
+                dockerfile_text=(
+                    "COPY --from=builder /stale/engineering/release.jar /app/core.jar\n"
+                ),
+                directory=d,
+                intended_jar_name="release.jar",
+                expected_from_stage="builder",
+            )
+            self.assertTrue(result["findings"])
+            self.assertTrue(
+                any(
+                    f.get("id") == "DOCKERFILE_APPROVED_SOURCE_MISSING"
+                    for f in result["findings"]
+                ),
+                result["findings"],
+            )
+            self.assertEqual("NOT_VERIFIED", result["status"])
+
     def test_10_copy_variable_and_json_forms_fail_closed(self):
         var_findings = bind_copy_to_intended(
             dockerfile_text="COPY ${JAR_PATH} /app/core.jar\n",
             intended_jar_name="release.jar",
+            expected_from_stage="builder",
+            approved_container_source_path="/build/target/release.jar",
         )
         self.assertTrue(any(f.get("id") == "DOCKERFILE_COPY_VARIABLE" for f in var_findings), var_findings)
 
         json_findings = bind_copy_to_intended(
             dockerfile_text='COPY ["lab.jar", "/app/core.jar"]\n',
             intended_jar_name="release.jar",
+            expected_from_stage="builder",
+            approved_container_source_path="/build/target/release.jar",
         )
         self.assertTrue(
             any(f.get("id") == "DOCKERFILE_COPY_WRONG_ARCHIVE" for f in json_findings),
@@ -262,10 +342,26 @@ class BuildCompareFailingFirstTest(unittest.TestCase):
             dockerfile_text="COPY --from=other /build/target/release.jar /app/core.jar\n",
             intended_jar_name="release.jar",
             expected_from_stage="builder",
+            approved_container_source_path="/build/target/release.jar",
         )
         self.assertTrue(
             any(f.get("id") == "DOCKERFILE_COPY_STAGE_MISMATCH" for f in stage_findings),
             stage_findings,
+        )
+        self.assertTrue(
+            any(f.get("severity") == "NOT_VERIFIED" for f in stage_findings),
+            stage_findings,
+        )
+
+        trav_findings = bind_copy_to_intended(
+            dockerfile_text="COPY --from=builder /build/../etc/release.jar /app/core.jar\n",
+            intended_jar_name="release.jar",
+            expected_from_stage="builder",
+            approved_container_source_path="/build/target/release.jar",
+        )
+        self.assertTrue(
+            any(f.get("id") == "DOCKERFILE_COPY_SOURCE_UNRESOLVABLE" for f in trav_findings),
+            trav_findings,
         )
 
     # --- BC477-03: duplicate archive entries ---

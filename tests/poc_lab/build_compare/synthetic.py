@@ -101,7 +101,8 @@ def clean_release_lab_pair(tmp: Path) -> Dict[str, Path]:
     }
     delta_path = tmp / "delta.json"
     delta_path.write_text(__import__("json").dumps(delta, indent=2), encoding="utf-8")
-    dockerfile = "COPY target/platform-core.jar /app/app.jar\n"
+    approved_src = "/build/target/platform-core.jar"
+    dockerfile = f"COPY --from=builder {approved_src} /app/app.jar\n"
     (tmp / "Dockerfile.exact").write_text(dockerfile, encoding="utf-8")
     copy_dir = tmp / "target"
     copy_dir.mkdir(parents=True, exist_ok=True)
@@ -116,6 +117,8 @@ def clean_release_lab_pair(tmp: Path) -> Dict[str, Path]:
         "dockerfile": tmp / "Dockerfile.exact",
         "copy_dir": copy_dir,
         "intended_jar": "platform-core.jar",
+        "expected_from_stage": "builder",
+        "approved_container_source_path": approved_src,
     }
 
 
