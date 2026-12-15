@@ -348,7 +348,7 @@ def verify_generated_replay_bundle(
     ):
         raise ValueError("Replay execution command mismatch against expected candidate/CLI")
 
-    if not isinstance(definition, dict) or not definition.get("rootCondition") or not definition.get("evidenceClass"):
+    if not isinstance(definition, dict) or not definition.get("root_condition") or not definition.get("evidence_class"):
         raise ValueError("Policy definition artifact is empty or invalid")
     def_raw_sha = sha256_bytes(def_bytes)
     def_canon_sha = canonical_sha256(definition)

@@ -32,25 +32,25 @@ TREE_B = "d" * 40
 
 def _sample_definition(*, required_true_count: int = 2) -> dict:
     return {
-        "schemaVersion": "1.0",
-        "subjectSelector": {
-            "scopeKind": "TENANT",
-            "scopeId": None,
-            "metricFilter": None,
-            "tagFilter": None,
-            "includeInactive": False,
+        "schema_version": "1.0",
+        "subject_selector": {
+            "scope_kind": "TENANT",
+            "scope_id": None,
+            "metric_ref": None,
+            "monitor_ref": None,
+            "include_descendants": False,
         },
-        "evidenceClass": "DEVICE_DOWN",
-        "rootCondition": {"exprId": "r", "kind": "STATIC", "inputRef": "icmp.reachability"},
-        "recoveryCondition": {
+        "evidence_class": "DEVICE_DOWN",
+        "root_condition": {"expr_id": "r", "kind": "STATIC", "input_ref": "icmp.reachability"},
+        "recovery_condition": {
             "mode": "CONSECUTIVE",
-            "requiredTrueCount": required_true_count,
-            "expr": {"exprId": "rec", "kind": "STATIC", "inputRef": "icmp.reachability"},
+            "required_true_count": required_true_count,
+            "expr": {"expr_id": "rec", "kind": "STATIC", "input_ref": "icmp.reachability"},
         },
-        "severityMapping": {"onTrue": "CRITICAL", "onFalse": "CLEAR", "onUnknown": "PRESERVE_ACTIVE"},
-        "evaluationCadence": {"mode": "FIXED_INTERVAL", "intervalSeconds": 30, "maxStalenessSeconds": 90},
-        "evidenceContractRef": "contract-device-availability-v1",
-        "annotations": {},
+        "severity_mapping": {"on_true": "CRITICAL", "on_false": "CLEAR", "on_unknown": "PRESERVE_ACTIVE"},
+        "evaluation_cadence": {"mode": "FIXED_INTERVAL", "interval_seconds": 30, "max_staleness_seconds": 90},
+        "evidence_contract_ref": "contract-device-availability-v1",
+        "metadata": {},
     }
 
 
