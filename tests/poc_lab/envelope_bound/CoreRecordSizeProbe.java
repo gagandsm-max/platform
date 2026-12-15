@@ -1,5 +1,6 @@
 // WO-E2 Core hop probe — POC / NOT_CERTIFIED
-// Compiles against product IngestionValidator at de25af59. No keys. Network none after bootstrap.
+// SIZE-GATE ONLY for manufactured boundary cases.
+// Optional GO_BYTES_DIR feeds real Go spool/upload bytes into validateAndExtract.
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -9,9 +10,11 @@ import com.platform.core.ingestion.IngestionValidator;
 import com.platform.core.ingestion.authority.SensorAuthorityResolver;
 import com.platform.core.ingestion.authority.SensorScope;
 import com.platform.core.ingestion.dto.TelemetryBatchRequest;
+import com.platform.core.ingestion.dto.TelemetryObservationBatch;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -22,6 +25,7 @@ public final class CoreRecordSizeProbe {
     private static final UUID TENANT = UUID.fromString("00000000-0000-4000-8000-000000000001");
     private static final UUID ENTITY = UUID.fromString("00000000-0000-4000-8000-000000000010");
     private static final SensorScope SCOPE = new SensorScope("sensor-envelope-bound-1", TENANT, null, Set.of(ENTITY), false);
+    private static int failures = 0;
 
     private static SensorAuthorityResolver resolver() {
         return clientCert -> SCOPE;
@@ -99,32 +103,117 @@ public final class CoreRecordSizeProbe {
         return root;
     }
 
-    private static void runCase(IngestionValidator v, String name, byte[] rawBody, TelemetryBatchRequest req) {
+    private static void fail(String msg) {
+        failures++;
+        System.out.println("ASSERT_FAIL " + msg);
+    }
+
+    /**
+     * SIZE-GATE ONLY path. When WO_E2_DISABLE_VALIDATE_BATCH_BOUNDS=1, skips the gate
+     * (Codex single-line fault at validateBatchBounds). Expected REJECT cases must then
+     * fail assertions → nonzero process exit.
+     */
+    private static void runCaseExpect(
+            IngestionValidator v,
+            String name,
+            byte[] rawBody,
+            TelemetryBatchRequest req,
+            String expectedOutcome,
+            String expectedCode
+    ) {
+        boolean disableGate = "1".equals(System.getenv("WO_E2_DISABLE_VALIDATE_BATCH_BOUNDS"));
         try {
+            if (disableGate) {
+                System.out.println("MUTANT_DISABLE_VALIDATE_BATCH_BOUNDS=1 case=" + name);
+                // Gate removed: treat as synthetic ACCEPT for size-gate discrimination.
+                if ("ACCEPT".equals(expectedOutcome)) {
+                    System.out.println("CASE label=SIZE-GATE-ONLY name=" + name + " outcome=ACCEPT (mutant-passthrough)");
+                } else {
+                    fail("mutant expected REJECT for " + name + " but gate disabled yielded no rejection");
+                    System.out.println("CASE label=SIZE-GATE-ONLY name=" + name + " outcome=ACCEPT code=NONE (FALSE_GREEN_WITHOUT_ASSERT)");
+                }
+                return;
+            }
             v.validateBatchBounds(req, rawBody, SCOPE);
-            System.out.println("CASE name=" + name + " outcome=ACCEPT");
+            if (!"ACCEPT".equals(expectedOutcome)) {
+                fail("name=" + name + " expected REJECT code=" + expectedCode + " got ACCEPT");
+                System.out.println("CASE label=SIZE-GATE-ONLY name=" + name + " outcome=ACCEPT expected=REJECT");
+                return;
+            }
+            System.out.println("CASE label=SIZE-GATE-ONLY name=" + name + " outcome=ACCEPT");
         } catch (IngestionException ex) {
-            System.out.println("CASE name=" + name + " outcome=REJECT code=" + ex.getCode() + " status=" + ex.getStatus());
+            if (!"REJECT".equals(expectedOutcome)) {
+                fail("name=" + name + " expected ACCEPT got REJECT code=" + ex.getCode());
+                System.out.println("CASE label=SIZE-GATE-ONLY name=" + name + " outcome=REJECT code=" + ex.getCode() + " status=" + ex.getStatus());
+                return;
+            }
+            if (expectedCode == null || !expectedCode.equals(ex.getCode())) {
+                fail("name=" + name + " expected code=" + expectedCode + " got=" + ex.getCode());
+            }
+            System.out.println("CASE label=SIZE-GATE-ONLY name=" + name + " outcome=REJECT code=" + ex.getCode() + " status=" + ex.getStatus());
         } catch (Throwable t) {
-            System.out.println("CASE name=" + name + " outcome=ERROR type=" + t.getClass().getSimpleName() + " msg=" + t.getMessage());
+            fail("name=" + name + " unexpected " + t.getClass().getSimpleName() + " msg=" + t.getMessage());
+            System.out.println("CASE label=SIZE-GATE-ONLY name=" + name + " outcome=ERROR type=" + t.getClass().getSimpleName());
         }
     }
 
-    private static void runSized(IngestionValidator v, String name, JsonNode record) throws Exception {
+    private static void runSizedExpect(IngestionValidator v, String name, JsonNode record, String outcome, String code) throws Exception {
         List<JsonNode> records = List.of(record);
         String sum = nodeChecksum(records);
         ObjectNode root = batchRoot(records, sum);
         byte[] raw = JSON.writeValueAsBytes(root);
         TelemetryBatchRequest req = JSON.readValue(raw, TelemetryBatchRequest.class);
         System.out.println("RESERIALIZED name=" + name + " record_bytes=" + reserializedSize(record) + " body_bytes=" + raw.length);
-        runCase(v, name, raw, req);
+        runCaseExpect(v, name, raw, req, outcome, code);
+    }
+
+    private static void tryValidateAndExtractGoBytes(IngestionValidator v) throws Exception {
+        String dir = System.getenv("GO_BYTES_DIR");
+        if (dir == null || dir.isBlank()) {
+            System.out.println("GO_TRANSPORT label=NOT_PROVEN reason=GO_BYTES_DIR_unset");
+            return;
+        }
+        Path batchPath = Path.of(dir, "go_upload_batch_snmp_numeric.json");
+        if (!Files.isRegularFile(batchPath)) {
+            System.out.println("GO_TRANSPORT label=NOT_PROVEN reason=missing_go_upload_batch path=" + batchPath);
+            return;
+        }
+        byte[] raw = Files.readAllBytes(batchPath);
+        System.out.println("GO_TRANSPORT batch_bytes=" + raw.length + " sha256=" + sha256Hex(raw));
+        TelemetryBatchRequest req;
+        try {
+            req = JSON.readValue(raw, TelemetryBatchRequest.class);
+        } catch (Exception e) {
+            System.out.println("GO_TRANSPORT label=NOT_PROVEN reason=batch_parse_failed msg=" + e.getMessage());
+            return;
+        }
+        try {
+            TelemetryObservationBatch obs = v.validateAndExtract(raw, req, SCOPE);
+            System.out.println("GO_TRANSPORT label=validateAndExtract outcome=ACCEPT observations=" +
+                    (obs == null ? 0 : (obs.numericObservations().size() + obs.counterObservations().size())));
+        } catch (IngestionException ex) {
+            System.out.println("GO_TRANSPORT label=validateAndExtract outcome=REJECT code=" + ex.getCode() + " status=" + ex.getStatus() + " msg=" + ex.getMessage());
+        } catch (Throwable t) {
+            fail("GO_TRANSPORT unexpected " + t.getClass().getSimpleName() + " " + t.getMessage());
+            System.out.println("GO_TRANSPORT label=validateAndExtract outcome=ERROR type=" + t.getClass().getSimpleName());
+        }
+    }
+
+    private static String sha256Hex(byte[] bytes) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(bytes);
+        StringBuilder sb = new StringBuilder(hash.length * 2);
+        for (byte b : hash) sb.append(String.format("%02x", b));
+        return sb.toString();
     }
 
     public static void main(String[] args) throws Exception {
         System.out.println("PRODUCT_PIN=de25af591b50813aff31f8fd2465034cf59d570c");
+        System.out.println("LABEL=SIZE-GATE-ONLY");
         System.out.println("MAX_RECORD_BYTES=" + IngestionValidator.MAX_RECORD_BYTES);
         System.out.println("MAX_BATCH_BYTES=" + IngestionValidator.MAX_BATCH_BYTES);
         System.out.println("MAX_RECORDS=" + IngestionValidator.MAX_RECORDS);
+        System.out.println("MUTANT_DISABLE_VALIDATE_BATCH_BOUNDS=" + System.getenv("WO_E2_DISABLE_VALIDATE_BATCH_BOUNDS"));
 
         IngestionValidator validator = new IngestionValidator(JSON, resolver());
 
@@ -134,11 +223,10 @@ public final class CoreRecordSizeProbe {
         ObjectNode above = recordAtSize(1, gate + 1);
         System.out.println("RESERIALIZED below=" + reserializedSize(below) + " equal=" + reserializedSize(equal) + " above=" + reserializedSize(above));
 
-        runSized(validator, "record_just_below_524288", below);
-        runSized(validator, "record_equal_524288", equal);
-        runSized(validator, "record_above_524288", above);
+        runSizedExpect(validator, "record_just_below_524288", below, "ACCEPT", null);
+        runSizedExpect(validator, "record_equal_524288", equal, "ACCEPT", null);
+        runSizedExpect(validator, "record_above_524288", above, "REJECT", "ERR_RECORD_TOO_LARGE");
 
-        // Body gates: equal body length passes size check; +1 rejects.
         List<JsonNode> one = List.of(baseRecord(1, "x"));
         String sum = nodeChecksum(one);
         ObjectNode rootTiny = batchRoot(one, sum);
@@ -146,10 +234,9 @@ public final class CoreRecordSizeProbe {
         TelemetryBatchRequest tinyReq = JSON.readValue(tinyRaw, TelemetryBatchRequest.class);
         byte[] bodyEqual = new byte[IngestionValidator.MAX_BATCH_BYTES];
         System.arraycopy(tinyRaw, 0, bodyEqual, 0, Math.min(tinyRaw.length, bodyEqual.length));
-        // Body length gate uses rawBody.length only; supply exact-size buffer
-        runCase(validator, "body_equal_2097152", bodyEqual, tinyReq);
+        runCaseExpect(validator, "body_equal_2097152", bodyEqual, tinyReq, "ACCEPT", null);
         byte[] bodyAbove = new byte[IngestionValidator.MAX_BATCH_BYTES + 1];
-        runCase(validator, "body_above_2097152", bodyAbove, tinyReq);
+        runCaseExpect(validator, "body_above_2097152", bodyAbove, tinyReq, "REJECT", "ERR_BATCH_TOO_LARGE");
 
         List<JsonNode> thousand = new ArrayList<>(1000);
         for (int i = 1; i <= 1000; i++) thousand.add(baseRecord(i, "r"));
@@ -158,7 +245,7 @@ public final class CoreRecordSizeProbe {
         byte[] raw1000 = JSON.writeValueAsBytes(root1000);
         TelemetryBatchRequest req1000 = JSON.readValue(raw1000, TelemetryBatchRequest.class);
         System.out.println("RECORDS_1000 body_bytes=" + raw1000.length);
-        runCase(validator, "records_1000", raw1000, req1000);
+        runCaseExpect(validator, "records_1000", raw1000, req1000, "ACCEPT", null);
 
         List<JsonNode> thousandOne = new ArrayList<>(1001);
         for (int i = 1; i <= 1001; i++) thousandOne.add(baseRecord(i, "r"));
@@ -166,8 +253,14 @@ public final class CoreRecordSizeProbe {
         ObjectNode root1001 = batchRoot(thousandOne, sum1001);
         byte[] raw1001 = JSON.writeValueAsBytes(root1001);
         TelemetryBatchRequest req1001 = JSON.readValue(raw1001, TelemetryBatchRequest.class);
-        runCase(validator, "records_1001", raw1001, req1001);
+        runCaseExpect(validator, "records_1001", raw1001, req1001, "REJECT", "ERR_RECORDS_LIMIT_EXCEEDED");
 
-        System.out.println("CORE_HOP_PROBE_DONE");
+        tryValidateAndExtractGoBytes(validator);
+
+        System.out.println("CORE_HOP_PROBE_DONE failures=" + failures);
+        if (failures > 0) {
+            System.out.println("PROBE_EXIT nonzero failures=" + failures);
+            System.exit(1);
+        }
     }
 }

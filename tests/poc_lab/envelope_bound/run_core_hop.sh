@@ -1,36 +1,156 @@
 #!/usr/bin/env bash
 # WO-E2 Core IngestionValidator hop — POC / NOT_CERTIFIED
-# Pinned Maven image; offline cache if present; network none after optional one bootstrap.
+# Canonical RO/nonblocking lock BEFORE any Docker; pinned Maven image + fixture identity.
 set -euo pipefail
 
-PRODUCT_HEAD="${PRODUCT_HEAD:-de25af591b50813aff31f8fd2465034cf59d570c}"
-HARNESS_DIR="$(cd "$(dirname "$0")" && pwd)"
-MAVEN_IMAGE="${MAVEN_IMAGE:-maven:3.9.9-eclipse-temurin-21-alpine@sha256:5a8b906c4faa11d33f6c74758f67db8eac25441e14b0729f6d50ff78992be58a}"
-FIXTURE_ROOT="${FIXTURE_ROOT:-$(cat /home/gagan/amrudai-poc/b2-successor-de25.path 2>/dev/null || true)}"
-MAVEN_CACHE="${MAVEN_CACHE:-/home/gagan/amrudai-poc/b2-maven-cache-20261215}"
-OUT_DIR="${OUT_DIR:-$(mktemp -d /tmp/wo-e2-core-hop-XXXXXX)}"
-mkdir -p "$OUT_DIR"
+CANONICAL_LOCK="${CANONICAL_LOCK:-/home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock}"
+REQUIRED_PRODUCT_HEAD="de25af591b50813aff31f8fd2465034cf59d570c"
+REQUIRED_MAVEN_IMAGE="maven:3.9.9-eclipse-temurin-21-alpine@sha256:5a8b906c4faa11d33f6c74758f67db8eac25441e14b0729f6d50ff78992be58a"
+REQUIRED_MAVEN_DIGEST="5a8b906c4faa11d33f6c74758f67db8eac25441e14b0729f6d50ff78992be58a"
+REQUIRED_FIXTURE_PATH_FILE="/home/gagan/amrudai-poc/b2-successor-de25.path"
+REQUIRED_MAVEN_CACHE="/home/gagan/amrudai-poc/b2-maven-cache-20261215"
 
+PRODUCT_HEAD="${PRODUCT_HEAD:-$REQUIRED_PRODUCT_HEAD}"
+HARNESS_DIR="$(cd "$(dirname "$0")" && pwd)"
+MAVEN_IMAGE="${MAVEN_IMAGE:-$REQUIRED_MAVEN_IMAGE}"
+FIXTURE_ROOT="${FIXTURE_ROOT:-$(cat "$REQUIRED_FIXTURE_PATH_FILE" 2>/dev/null || true)}"
+MAVEN_CACHE="${MAVEN_CACHE:-$REQUIRED_MAVEN_CACHE}"
+GO_BYTES_DIR="${GO_BYTES_DIR:-}"
+CONTROL="${CONTROL:-}"
+MUTANT="${MUTANT:-0}" # 1 = disabled-gate mutant (must exit nonzero)
+
+# --- E2-02: lock FIRST before any Docker ---
+if [[ ! -e "$CANONICAL_LOCK" ]]; then
+  echo "REFUSE reason=canonical_lock_missing path=$CANONICAL_LOCK"
+  exit 2
+fi
+exec {lock_fd}<"$CANONICAL_LOCK"
+if ! flock -n "$lock_fd"; then
+  echo "BLOCKED: runtime-busy lock=$CANONICAL_LOCK"
+  exit 2
+fi
+echo "LOCK_ACQUIRED path=$CANONICAL_LOCK inode=$(stat -c '%d:%i' "$CANONICAL_LOCK") fd=$lock_fd"
+
+if [[ "$CONTROL" == "busy-lock" ]]; then
+  if flock -n "$CANONICAL_LOCK" true; then
+    echo "CONTROL_FAIL busy-lock expected contention"
+    exit 1
+  fi
+  echo "CONTROL_PASS busy-lock second_acquire_refused"
+  exit 0
+fi
+
+refuse_wrong_source() {
+  local head="$1" root="$2"
+  if [[ "$head" != "$REQUIRED_PRODUCT_HEAD" ]]; then
+    echo "REFUSE reason=wrong-source expected=$REQUIRED_PRODUCT_HEAD got=$head"
+    return 4
+  fi
+  if [[ -z "$root" || ! -d "$root/core" ]]; then
+    echo "REFUSE reason=wrong-source missing_fixture_root root=$root"
+    return 4
+  fi
+  return 0
+}
+refuse_wrong_image() {
+  local img="$1"
+  if [[ "$img" != "$REQUIRED_MAVEN_IMAGE" ]]; then
+    echo "REFUSE reason=wrong-image expected=$REQUIRED_MAVEN_IMAGE got=$img"
+    return 4
+  fi
+  case "$img" in
+    *@sha256:"$REQUIRED_MAVEN_DIGEST") ;;
+    *)
+      echo "REFUSE reason=image_digest_unpinned got=$img"
+      return 4
+      ;;
+  esac
+  return 0
+}
+
+if [[ "$CONTROL" == "wrong-source" ]]; then
+  if refuse_wrong_source "0000000000000000000000000000000000000000" "/tmp/no-such-fixture"; then
+    echo "CONTROL_FAIL wrong-source"
+    exit 1
+  fi
+  echo "CONTROL_PASS wrong-source"
+  exit 0
+fi
+if [[ "$CONTROL" == "wrong-image" ]]; then
+  if refuse_wrong_image "maven:latest"; then
+    echo "CONTROL_FAIL wrong-image"
+    exit 1
+  fi
+  echo "CONTROL_PASS wrong-image"
+  exit 0
+fi
+
+refuse_wrong_source "$PRODUCT_HEAD" "$FIXTURE_ROOT" || exit $?
+refuse_wrong_image "$MAVEN_IMAGE" || exit $?
+if [[ "$MAVEN_CACHE" != "$REQUIRED_MAVEN_CACHE" ]]; then
+  echo "REFUSE reason=wrong-source maven_cache_override got=$MAVEN_CACHE"
+  exit 4
+fi
+
+RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+if [[ -z "${OUT_DIR+x}" ]] || [[ -z "${OUT_DIR:-}" ]]; then
+  OUT_DIR="/tmp/wo-e2-core-hop-out-$RUN_ID"
+fi
+
+if [[ "$CONTROL" == "existing-output" ]]; then
+  probe="/tmp/wo-e2-core-existing-output-probe-$$"
+  rm -rf "$probe"
+  mkdir -p "$probe"
+  echo "REFUSE reason=existing_output path=$probe"
+  echo "CONTROL_PASS existing-output"
+  rmdir "$probe" 2>/dev/null || true
+  exit 0
+fi
+if [[ -e "$OUT_DIR" ]]; then
+  echo "REFUSE reason=existing_output path=$OUT_DIR"
+  exit 5
+fi
+
+mkdir -p "$OUT_DIR"
 echo "PRODUCT_HEAD=$PRODUCT_HEAD"
 echo "FIXTURE_ROOT=$FIXTURE_ROOT"
 echo "MAVEN_CACHE=$MAVEN_CACHE"
 echo "OUT_DIR=$OUT_DIR"
 echo "MAVEN_IMAGE=$MAVEN_IMAGE"
+echo "MUTANT=$MUTANT"
 
-if [[ -z "$FIXTURE_ROOT" || ! -d "$FIXTURE_ROOT/core" ]]; then
-  echo "NOT_RUN reason=missing_de25_fixture_tree"
+# Cache inventory: hash artifact BYTES (not path names)
+if [[ -d "$MAVEN_CACHE" ]]; then
+  : > "$OUT_DIR/maven_cache_bytes.sha256sums"
+  # Bound inventory to jars actually used (exact pins) — byte hashes
+  for j in \
+    "$MAVEN_CACHE/com/fasterxml/jackson/core/jackson-core/2.17.2/jackson-core-2.17.2.jar" \
+    "$MAVEN_CACHE/com/fasterxml/jackson/core/jackson-databind/2.17.2/jackson-databind-2.17.2.jar" \
+    "$MAVEN_CACHE/com/fasterxml/jackson/core/jackson-annotations/2.17.2/jackson-annotations-2.17.2.jar" \
+    "$MAVEN_CACHE/com/fasterxml/jackson/datatype/jackson-datatype-jsr310/2.17.2/jackson-datatype-jsr310-2.17.2.jar" \
+    "$MAVEN_CACHE/org/springframework/spring-web/6.1.13/spring-web-6.1.13.jar" \
+    "$MAVEN_CACHE/org/springframework/spring-core/6.1.13/spring-core-6.1.13.jar" \
+    "$MAVEN_CACHE/org/springframework/spring-beans/6.1.13/spring-beans-6.1.13.jar" \
+    "$MAVEN_CACHE/org/springframework/spring-jcl/6.1.13/spring-jcl-6.1.13.jar" \
+    "$MAVEN_CACHE/org/springframework/spring-context/6.1.13/spring-context-6.1.13.jar" \
+    "$MAVEN_CACHE/org/springframework/spring-aop/6.1.13/spring-aop-6.1.13.jar" \
+    "$MAVEN_CACHE/org/springframework/spring-expression/6.1.13/spring-expression-6.1.13.jar" \
+    "$MAVEN_CACHE/io/micrometer/micrometer-core/1.13.4/micrometer-core-1.13.4.jar" \
+    "$MAVEN_CACHE/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar" \
+    "$MAVEN_CACHE/jakarta/annotation/jakarta.annotation-api/2.1.1/jakarta.annotation-api-2.1.1.jar"
+  do
+    if [[ -f "$j" ]]; then
+      sha256sum "$j" >> "$OUT_DIR/maven_cache_bytes.sha256sums"
+    else
+      echo "MISSING_PINNED_JAR=$j" | tee -a "$OUT_DIR/maven_cache_path.txt"
+    fi
+  done
+  sha256sum "$OUT_DIR/maven_cache_bytes.sha256sums" | tee "$OUT_DIR/maven_cache_inventory.sha256"
+else
+  echo "NOT_RUN reason=missing_maven_cache"
   exit 3
 fi
 
-# Record cache digest (read-only inventory)
-if [[ -d "$MAVEN_CACHE" ]]; then
-  (cd "$(dirname "$MAVEN_CACHE")" && find "$(basename "$MAVEN_CACHE")" -type f | sort | sha256sum) | tee "$OUT_DIR/maven_cache_filelist.sha256"
-  echo "MAVEN_CACHE_PATH=$MAVEN_CACHE" | tee "$OUT_DIR/maven_cache_path.txt"
-else
-  echo "MAVEN_CACHE_MISSING=1" | tee "$OUT_DIR/maven_cache_path.txt"
-fi
-
-# Prefer engineering classes + jackson from seed cache (Codex native-probe pattern).
 CLASSES="$FIXTURE_ROOT/core/target-engineering/classes"
 if [[ ! -d "$CLASSES" ]]; then
   CLASSES="$FIXTURE_ROOT/core/target/classes"
@@ -39,76 +159,89 @@ if [[ ! -d "$CLASSES" ]]; then
   echo "NOT_RUN reason=missing_compiled_core_classes"
   exit 3
 fi
-
-CP_JARS=""
-for j in \
-  "$MAVEN_CACHE/com/fasterxml/jackson/core/jackson-core/2.17.2/jackson-core-2.17.2.jar" \
-  "$MAVEN_CACHE/com/fasterxml/jackson/core/jackson-databind/2.17.2/jackson-databind-2.17.2.jar" \
-  "$MAVEN_CACHE/com/fasterxml/jackson/core/jackson-annotations/2.17.2/jackson-annotations-2.17.2.jar" \
-  "$MAVEN_CACHE/com/fasterxml/jackson/datatype/jackson-datatype-jsr310/2.17.2/jackson-datatype-jsr310-2.17.2.jar" \
-  "$MAVEN_CACHE/org/springframework/spring-web/6.1.14/spring-web-6.1.14.jar" \
-  "$MAVEN_CACHE/org/springframework/spring-core/6.1.14/spring-core-6.1.14.jar" \
-  "$MAVEN_CACHE/org/springframework/spring-beans/6.1.14/spring-beans-6.1.14.jar" \
-  "$MAVEN_CACHE/org/springframework/spring-context/6.1.14/spring-context-6.1.14.jar" \
-  "$MAVEN_CACHE/org/springframework/spring-aop/6.1.14/spring-aop-6.1.14.jar" \
-  "$MAVEN_CACHE/org/springframework/spring-expression/6.1.14/spring-expression-6.1.14.jar" \
-  "$MAVEN_CACHE/io/micrometer/micrometer-core/1.13.6/micrometer-core-1.13.6.jar" \
-  "$MAVEN_CACHE/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar"
- do
-  if [[ -f "$j" ]]; then
-    CP_JARS="$CP_JARS:$j"
-  fi
-done
-
-# Discover actual jackson/spring versions present if pins missing
-if [[ ! -f "$MAVEN_CACHE/com/fasterxml/jackson/core/jackson-databind/2.17.2/jackson-databind-2.17.2.jar" ]]; then
-  mapfile -t FOUND < <(find "$MAVEN_CACHE" -name 'jackson-databind-*.jar' 2>/dev/null | head -3)
-  echo "JACKSON_DATABIND_CANDIDATES=${FOUND[*]-}" | tee -a "$OUT_DIR/maven_cache_path.txt"
+# Compiled-class provenance (byte inventory of IngestionValidator.class)
+IV_CLASS="$CLASSES/com/platform/core/ingestion/IngestionValidator.class"
+if [[ ! -f "$IV_CLASS" ]]; then
+  echo "NOT_RUN reason=missing_IngestionValidator_class"
+  exit 3
 fi
+sha256sum "$IV_CLASS" | tee "$OUT_DIR/IngestionValidator.class.sha256"
+echo "FIXTURE_IDENTITY root=$FIXTURE_ROOT classes=$CLASSES iv_sha256=$(awk '{print $1}' "$OUT_DIR/IngestionValidator.class.sha256")" | tee "$OUT_DIR/fixture_identity.txt"
 
 PROBE_SRC="$HARNESS_DIR/CoreRecordSizeProbe.java"
 cp "$PROBE_SRC" "$OUT_DIR/CoreRecordSizeProbe.java"
 sha256sum "$OUT_DIR/CoreRecordSizeProbe.java" | tee "$OUT_DIR/probe_src.sha256"
 
+# Optional Go-generated transport bytes (from run_harness OUT_DIR)
+GO_MOUNT_ARGS=()
+GO_ENV_ARGS=(-e GO_BYTES_DIR=)
+if [[ -n "$GO_BYTES_DIR" && -d "$GO_BYTES_DIR" ]]; then
+  GO_MOUNT_ARGS=(-v "$GO_BYTES_DIR:/go-bytes:ro")
+  GO_ENV_ARGS=(-e GO_BYTES_DIR=/go-bytes)
+  find "$GO_BYTES_DIR" -maxdepth 1 -type f -name 'go_*.json' -print0 | sort -z | while IFS= read -r -d '' f; do
+    sha256sum "$f"
+  done | tee "$OUT_DIR/go_bytes_inventory.sha256sums" || true
+fi
+
+# Exact pinned classpath only (no wildcard version discovery)
 set +e
 docker run --rm --network none --read-only \
   --tmpfs /tmp:rw,exec,size=768m,mode=1777 \
   --cap-drop ALL --security-opt no-new-privileges:true \
   --user 1000:1000 --cpus 2 --memory 1g --pids-limit 256 \
   -e MAVEN_CONFIG=/tmp/.m2 \
+  -e WO_E2_DISABLE_VALIDATE_BATCH_BOUNDS="$MUTANT" \
+  -e LABEL_SIZE_GATE_ONLY=1 \
+  "${GO_ENV_ARGS[@]}" \
   -v "$CLASSES:/classes:ro" \
   -v "$MAVEN_CACHE:/seed:ro" \
   -v "$OUT_DIR:/out:rw" \
+  "${GO_MOUNT_ARGS[@]}" \
   "$MAVEN_IMAGE" \
   sh -c '
 set -e
-# Build classpath from seed jars that exist
 CP=/classes
-for j in /seed/com/fasterxml/jackson/core/jackson-core/*/jackson-core-*.jar \
-         /seed/com/fasterxml/jackson/core/jackson-databind/*/jackson-databind-*.jar \
-         /seed/com/fasterxml/jackson/core/jackson-annotations/*/jackson-annotations-*.jar \
-         /seed/com/fasterxml/jackson/datatype/jackson-datatype-jsr310/*/jackson-datatype-jsr310-*.jar \
-         /seed/org/springframework/spring-web/*/spring-web-*.jar \
-         /seed/org/springframework/spring-core/*/spring-core-*.jar \
-         /seed/org/springframework/spring-beans/*/spring-beans-*.jar \
-         /seed/org/springframework/spring-jcl/*/spring-jcl-*.jar \
-         /seed/org/springframework/spring-context/*/spring-context-*.jar \
-         /seed/org/springframework/spring-aop/*/spring-aop-*.jar \
-         /seed/org/springframework/spring-expression/*/spring-expression-*.jar \
-         /seed/io/micrometer/micrometer-core/*/micrometer-core-*.jar \
-         /seed/org/slf4j/slf4j-api/*/slf4j-api-*.jar \
-         /seed/jakarta/annotation/jakarta.annotation-api/*/jakarta.annotation-api-*.jar
+for j in \
+  /seed/com/fasterxml/jackson/core/jackson-core/2.17.2/jackson-core-2.17.2.jar \
+  /seed/com/fasterxml/jackson/core/jackson-databind/2.17.2/jackson-databind-2.17.2.jar \
+  /seed/com/fasterxml/jackson/core/jackson-annotations/2.17.2/jackson-annotations-2.17.2.jar \
+  /seed/com/fasterxml/jackson/datatype/jackson-datatype-jsr310/2.17.2/jackson-datatype-jsr310-2.17.2.jar \
+  /seed/org/springframework/spring-web/6.1.13/spring-web-6.1.13.jar \
+  /seed/org/springframework/spring-core/6.1.13/spring-core-6.1.13.jar \
+  /seed/org/springframework/spring-beans/6.1.13/spring-beans-6.1.13.jar \
+  /seed/org/springframework/spring-jcl/6.1.13/spring-jcl-6.1.13.jar \
+  /seed/org/springframework/spring-context/6.1.13/spring-context-6.1.13.jar \
+  /seed/org/springframework/spring-aop/6.1.13/spring-aop-6.1.13.jar \
+  /seed/org/springframework/spring-expression/6.1.13/spring-expression-6.1.13.jar \
+  /seed/io/micrometer/micrometer-core/1.13.4/micrometer-core-1.13.4.jar \
+  /seed/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar \
+  /seed/jakarta/annotation/jakarta.annotation-api/2.1.1/jakarta.annotation-api-2.1.1.jar
 do
-  [ -f "$j" ] && CP="$CP:$j"
+  if [ ! -f "$j" ]; then
+    echo "REFUSE reason=missing_pinned_jar path=$j"
+    exit 4
+  fi
+  CP="$CP:$j"
 done
-echo "CP_ENTRIES=$(echo "$CP" | tr : "\n" | wc -l)"
+echo "CP_ENTRIES=$(echo "$CP" | tr : "\n" | grep -c .)"
 javac --release 21 -cp "$CP" -d /tmp /out/CoreRecordSizeProbe.java
 java -cp "/tmp:$CP" CoreRecordSizeProbe
 ' > "$OUT_DIR/core_hop.out" 2>&1
 RC=$?
 set -e
 
-echo "CORE_HOP_EXIT=$RC" | tee -a "$OUT_DIR/core_hop.out"
-tail -80 "$OUT_DIR/core_hop.out"
+echo "CORE_HOP_EXIT=$RC MUTANT=$MUTANT" | tee -a "$OUT_DIR/core_hop.out"
+tail -120 "$OUT_DIR/core_hop.out"
 sha256sum "$OUT_DIR/core_hop.out" | tee "$OUT_DIR/core_hop.out.sha256"
+
+# Failing-first mutant: disabled gate MUST exit nonzero
+if [[ "$MUTANT" == "1" ]]; then
+  if [[ "$RC" -eq 0 ]]; then
+    echo "CONTROL_FAIL disabled-gate-mutant expected nonzero exit"
+    exit 1
+  fi
+  echo "CONTROL_PASS disabled-gate-mutant exit=$RC"
+  exit 0
+fi
+
 exit "$RC"

@@ -4,23 +4,29 @@ POC / NOT_CERTIFIED. Offline proof harness for observed envelope / spool-record 
 
 ## Scope
 - Tracked files: `tests/poc_lab/envelope_bound/**` only
-- Ephemeral `git archive` of `sensor/` at the product head; overlay test package under `internal/poclab/envelopebound/` (not committed under `sensor/`)
-- No product-code change; no ceiling number chosen
+- Ephemeral `git archive` of `sensor/` at the product head; overlay under `internal/poclab/envelopebound/`
+- No product-code change; **no ceiling number chosen**
 
-## Toolchain
-- Image pin: `golang:1.27.1-alpine3.24@sha256:8a5910f31396cd4d89662f56c68b3ae31d374308270a1c3bd96672ee5ed43414` (board: CURSOR WO-E2 toolchain pin)
-- One contained `go mod download`, then `--network=none`
+## Toolchain (pinned; no unpinned override)
+- Go: `golang:1.27.1-alpine3.24@sha256:8a5910f31396cd4d89662f56c68b3ae31d374308270a1c3bd96672ee5ed43414`
+- Maven: `maven:3.9.9-eclipse-temurin-21-alpine@sha256:5a8b906c4faa11d33f6c74758f67db8eac25441e14b0729f6d50ff78992be58a`
+- Both runners acquire `/home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock` RO/nonblocking **before** any Docker action
 
 ## Run
 ```bash
-REPO_ROOT=/path/to/clone/with/de25af59 ./tests/poc_lab/envelope_bound/run_harness.sh
+REPO_ROOT=/path/to/clone ./tests/poc_lab/envelope_bound/run_harness.sh
+GO_BYTES_DIR=<harness OUT_DIR> ./tests/poc_lab/envelope_bound/run_core_hop.sh
+MUTANT=1 ./tests/poc_lab/envelope_bound/run_core_hop.sh   # disabled-gate must exit nonzero
+CONTROL=busy-lock|wrong-source|wrong-image|existing-output ./tests/poc_lab/envelope_bound/run_harness.sh
 ```
 
-## Numeric-only second pass
-- `TestNumericOnlyMatrixAndFit`: BULKWALK K∈{1,2,3,5,9} × R∈{1,24,48}, GET 128, ICMP repeat; linear fit; 393216/524288 gate flags
-- Encodings: Counter64/Gauge32/TimeTicks maxima, Integer32 minimum, long CanonicalOID-accepted OID text
-- `TestDiskSinkDurableAppendAndRefuse` + executor invalid-payload no-write
-- Core hop: `./run_core_hop.sh` (pinned Maven image; offline `b2-maven-cache-20261215` if present)
+## Qualifying vs stress
+- **QUALIFYING_ONE_ROOT_WALK**: `ValidateRequest` + exactly one SourceOID root; returned OIDs under that subtree
+- **NON_QUALIFYING_STRESS_MULTI_ROOT_PACKING**: K>1 packed roots — size stress only, not a legal walk
+- ICMP via `icmpintegration.Evidence` (product builder), not a raw map
+- Legacy named-arc `oidForColumn` path: labelled non-qualifying only
+- Do **not** call sizes "worst legal" unless product builders+validators produced them
 
-## Status labels
-All sizes are **OBSERVED** for constructed legal vectors. "Worst legal" completeness and any ceiling remain **BLOCKED** until Codex field/cardinality review. **No ceiling chosen.**
+## Core hop labels
+- Manufactured boundary cases: **SIZE-GATE ONLY** (`validateBatchBounds` with expected ACCEPT/REJECT+code)
+- Real Go upload-batch bytes → `validateAndExtract`: reported as GO_TRANSPORT; otherwise **NOT_PROVEN**
