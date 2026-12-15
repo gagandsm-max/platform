@@ -13,6 +13,7 @@ import uuid
 
 from clients import Blocked, require_session
 from guard import OWNER, RUN, require_run
+from runtime import compose_profile_args
 
 IMAGE = "node@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5"
 MODES = {"ready", "initial-ready", "unhealthy", "default-passwords", "transport-ready"}
@@ -144,7 +145,7 @@ def observe(session, timeout_seconds=10):
     require_session(session)
     template = ('{"Service":{{json .Service}},"State":{{json .State}},'
                 '"Health":{{json .Health}},"ExitCode":{{json .ExitCode}}}')
-    status = subprocess.run(["docker", "compose", "-p", "poc-lab", "--profile", "dev", "-f", "-",
+    status = subprocess.run(["docker", "compose", "-p", "poc-lab", *compose_profile_args(session.config), "-f", "-",
                              "ps", "--all", "--format", template],
                             input=json.dumps(session.config).encode(), capture_output=True, timeout=timeout_seconds)
     # No command stderr is exported: it can include expanded private config.
