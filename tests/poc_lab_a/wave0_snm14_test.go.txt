@@ -1,0 +1,30 @@
+package counter
+
+import (
+    "encoding/json"
+    "testing"
+    "time"
+)
+
+// External workbook oracle, copied into a disposable candidate export only.
+func TestWave0FrozenSNM14(t *testing.T) {
+    previous := Sample{Identity: Identity{TenantID: "synthetic-tenant", SourceEntity: "D01", MetricOID: "1.3.6.1.2.1.31.1.1.1.6.1", ContextID: DefaultContextID, Width: Width64}, Value: 1000, ObservedAt: time.Unix(1000, 0).UTC()}
+    cases := []struct { name string; delta time.Duration; current uint64 }{
+        {"zero", 0, 31000}, {"negative", -time.Second, 31000},
+        {"below_one_second", 999*time.Millisecond, 31000},
+        {"duplicate_timestamp", 0, 1000}, {"normal_30_seconds", 30*time.Second, 31000},
+    }
+    for _, c := range cases {
+        t.Run(c.name, func(t *testing.T) {
+            current := previous
+            current.Value = c.current
+            current.ObservedAt = previous.ObservedAt.Add(c.delta)
+            result := Derive(previous, current, ContinuityContinuous)
+            data, err := json.Marshal(map[string]any{"case": c.name, "delta_ns": int64(c.delta),
+                "previous": result.PreviousRaw, "current": result.CurrentRaw,
+                "rate": result.RatePerSecond, "quality": string(result.Quality), "reason": result.Reason})
+            if err != nil { t.Fatal(err) }
+            t.Log("WAVE0_SNM14=" + string(data))
+        })
+    }
+}
