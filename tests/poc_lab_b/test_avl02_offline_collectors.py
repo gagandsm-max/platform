@@ -24,6 +24,7 @@ from avl02_offline_collectors import (  # noqa: E402
     validate_wire_ack,
     validate_wire_batch,
 )
+from verify_avl02_citations import check_citation_format_only  # noqa: E402
 WORKBOOK_PATH = REPO_ROOT / "project_documentation" / "poc" / "AmrudAi NMS POC Test Cases v2.2.xlsx"
 ORACLES_PATH = SCRIPT_DIR / "avl02_oracles.json"
 
@@ -201,6 +202,10 @@ class Avl02OfflineCollectorsTest(unittest.TestCase):
                 self.assertEqual("NOT_RUN", result["parentOutcome"])
                 failed_clauses = {a["clause"] for a in result["assertions"] if not a["ok"]}
                 self.assertIn(expected_clause, failed_clauses, f"{tid} {variant} got failed={failed_clauses}")
+
+    def test_all_code_citations_name_commit_and_registered_range(self) -> None:
+        count = check_citation_format_only(REPO_ROOT)
+        self.assertGreaterEqual(count, 10)
 
 
 if __name__ == "__main__":

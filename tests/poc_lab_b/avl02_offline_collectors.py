@@ -563,7 +563,7 @@ def build_avl02_fixture(test_id: str, variant: str = "positive") -> Dict[str, An
         active_batch = _make_wire_batch("batch-avl02g-active", 1, [active_rec])
         fx = {
             "wire_batch": batch,
-            "contract_clause": "Platform_17 §7.1.3 (non-terminal stale/revoked authority) + §7.1.2/7.1.4 + IngestionValidator.java:449 (ERR_ENTITY_SCOPE_UNAUTHORIZED before reserveBatch)",
+            "contract_clause": "Platform_17 §7.1.3 (non-terminal stale/revoked authority) + §7.1.2/7.1.4 + #466 6940d2a0: core/src/main/java/com/platform/core/ingestion/IngestionValidator.java:449-455 (main c73f3fb3: core/src/main/java/com/platform/core/ingestion/IngestionValidator.java:432-438, ERR_ENTITY_SCOPE_UNAUTHORIZED before reserveBatch)",
             "revoked_http_status": 403,
             "revoked_error_code": "ERR_ENTITY_SCOPE_UNAUTHORIZED",
             "disposition": "NON_TERMINAL_REJECTION",
