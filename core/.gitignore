@@ -1,0 +1,2 @@
+# Separate engineering output must never be staged as source.
+target-engineering/

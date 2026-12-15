@@ -73,8 +73,8 @@ class ProvisioningResourceBudgetIntegrationTest {
             return q;
         });
         service=new ProvisioningResourceBudgetService(pg.namedJdbc(),sensors,Duration.ofMinutes(1));
-        // Test-only engineering reader permits the explicitly synthetic calibration above.
-        // No production constructor, configuration, API, or trust bypass is added. SQL is real.
+        // Test-only simulated ordinary fixture; the service is the unmodified strict reader.
+        // No measured/runtime qualification is claimed. SQL and denial assertions remain real.
         ReflectionTestUtils.setField(service,"workload",models);
     }
 
@@ -149,7 +149,13 @@ class ProvisioningResourceBudgetIntegrationTest {
                         qualified.calibration().executionCapacity(),reference,envelopeExpiry.plusSeconds(1)))).getCode());
     }
 
-    @Test void ordinaryProductionReaderStillRejectsSyntheticCalibration(){
+    @Test void ordinaryProductionReaderStillRejectsSyntheticCalibration() throws Exception {
+        var json=new ObjectMapper().findAndRegisterModules();
+        var c=qualified.calibration();
+        var synthetic=new QualifiedWorkloadModelService.Calibration(c.modelVersion(),c.controlConfiguration(),c.executionCapacity(),c.baselineUnits(),c.activeJobUnits(),c.queuedJobUnits(),c.trackedAssignmentUnits(),c.plans(),c.validUntil(),true);
+        byte[] bytes=json.writeValueAsBytes(synthetic);
+        String sha=QualifiedWorkloadModelService.sha(bytes);
+        pg.jdbc().update("UPDATE platform.qualified_workload_model SET artifact=CAST(? AS jsonb),artifact_bytes=?,artifact_sha256=?,synthetic=true WHERE model_version=?",new String(bytes,java.nio.charset.StandardCharsets.UTF_8),bytes,sha,c.modelVersion());
         var production=new ProvisioningResourceBudgetService(pg.namedJdbc(),sensors,Duration.ofMinutes(1));
         String model=qualified.calibration().modelVersion();
         assertEquals("WORKLOAD_QUALIFICATION_INVALID",assertThrows(DomainException.class,
