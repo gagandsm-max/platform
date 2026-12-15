@@ -1,0 +1,90 @@
+{
+  "workbook": "AmrudAi NMS POC Test Cases v2.2.xlsx",
+  "workbook_sha256": "c65302cd3799c925862d655d86ca3b3665251f9c9b8b882a23185cc7307c2fc6",
+  "sheet": "Test_Cases",
+  "label": "POC / NOT_CERTIFIED",
+  "live_mode": "OFF",
+  "parent_outcome": "NOT_RUN",
+  "cases": {
+    "POC-UI-01": {
+      "row": 72,
+      "title": "Network health overview matches truth under the availability model",
+      "preconditions": "10 devices monitored. D04 powered off with corroboration enabled (DOWN). D05 SNMP stopped, ICMP ok (reachable, SNMP degraded). D06 ICMP blocked (reachable).",
+      "steps": "Open the Network Health dashboard. Read Up, Down, Unknown counts. Compare with API and the Lab scenario table.",
+      "expected_result": "Counts are right.",
+      "passing_parameter": "UI counts equal API counts equal the expected scenario: DOWN = 1 (D04 only). D05 appears as reachable with SNMP monitoring degraded and is not counted as DOWN. D06 appears reachable with ICMP unavailable and is not DOWN. All other devices UP. Total = 10. Record the exact product wording used for each state; the test asserts the DOWN count and that D05 and D06 are never DOWN.",
+      "control": "Power D04 on: counts update within P-11 (60 s).",
+      "evidence": "Screenshot, API response"
+    },
+    "POC-UI-02": {
+      "row": 73,
+      "title": "Inventory list and device detail",
+      "preconditions": "10 devices monitored.",
+      "steps": "Open inventory. Sort and filter by status. Open D01 detail and its interface list.",
+      "expected_result": "Inventory and detail work with live data.",
+      "passing_parameter": "All 10 devices listed with correct status. Filter by DOWN shows only D04. Interface table for D01 lists 24 interfaces with state and utilization.",
+      "control": "None.",
+      "evidence": "Screenshots, Playwright trace"
+    },
+    "POC-UI-03": {
+      "row": 74,
+      "title": "Historical performance graph is correct",
+      "preconditions": "D01 and D02 monitored for at least 30 minutes.",
+      "steps": "Open the utilization graph for D02 (last 1 h). Pick 5 data points and compare with ClickHouse.",
+      "expected_result": "Graph shows stored history accurately.",
+      "passing_parameter": "At least 30 points plotted for 30 minutes at P-01. The 5 sampled points equal stored values (within display rounding of 0.1). No gaps without a recorded cause.",
+      "control": "Restart stack: same 5 points reappear (see REC-01).",
+      "evidence": "Screenshot, query output"
+    },
+    "POC-UI-04": {
+      "row": 75,
+      "title": "UI shows real collected data, not mocks",
+      "preconditions": "Playwright with network capture enabled.",
+      "steps": "1) Load the dashboard and device detail while capturing requests. 2) Change D01 rate on the simulator. 3) Observe the UI value.",
+      "expected_result": "Every displayed figure comes from live API calls.",
+      "passing_parameter": "All data requests are to the Core API with HTTP 200. Static JSON fixtures or hardcoded data requests = 0. UI value follows the simulator change within P-11.",
+      "control": "Stop Core: UI shows an error or stale state, never plausible fake values.",
+      "evidence": "HAR file, before/after screenshots"
+    },
+    "POC-UI-05": {
+      "row": 76,
+      "title": "Sensor health and collection errors are visible",
+      "preconditions": "AVL-04 or SNM-03 condition active.",
+      "steps": "Open the Sensor health view.",
+      "expected_result": "Sensor status and collection errors are visible.",
+      "passing_parameter": "Sensor status, last-seen and error count shown. The injected error appears with its code within 2 cycles.",
+      "control": "None.",
+      "evidence": "Screenshot"
+    },
+    "POC-UI-06": {
+      "row": 77,
+      "title": "Alerts view and acknowledgement in the UI",
+      "preconditions": "Alert active.",
+      "steps": "Open Active alerts. Acknowledge. Filter by severity.",
+      "expected_result": "UI reflects the lifecycle.",
+      "passing_parameter": "Alert listed with device, value, severity. After acknowledge the UI state changes within 1 refresh. Cleared alert moves to history.",
+      "control": "None.",
+      "evidence": "Screenshots, Playwright trace"
+    },
+    "POC-UI-07": {
+      "row": 78,
+      "title": "No console errors and acceptable load time",
+      "preconditions": "Playwright scripted walk-through of the demo path.",
+      "steps": "Run the demo script 20 times headless, record console errors and page load times.",
+      "expected_result": "Stable, fast enough UI.",
+      "passing_parameter": "Uncaught JavaScript errors = P-23 (0). Page load p95 at most P-20 (3 s) on the lab host.",
+      "control": "None.",
+      "evidence": "Playwright report"
+    },
+    "POC-UI-08": {
+      "row": 79,
+      "title": "Provisioning forms validate input",
+      "preconditions": "Add-device form open.",
+      "steps": "Submit empty, invalid IP (999.1.1.1), negative interval, very long name, and an SQL-like string in the name.",
+      "expected_result": "Invalid input is rejected safely.",
+      "passing_parameter": "Each invalid case rejected with a clear message. No record created (count unchanged). No server error (HTTP 5xx) = 0.",
+      "control": "Valid input accepted.",
+      "evidence": "Screenshots, API status codes"
+    }
+  }
+}
