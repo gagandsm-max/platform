@@ -83,5 +83,24 @@
       "X92": "Antigravity",
       "Y92": "REQ-OSS-005"
     }
-  ]
+  ],
+  "baseline_observation": {
+    "candidate_commit": "85441a2029d3bd80bcd41c6f02151e1c74df629f",
+    "run_id": 48747329687,
+    "unit_job_id": 149854152101,
+    "unit_job_conclusion": "success",
+    "unit_log_sha256": "07f086faecabda61fe54cbf8fd178e3ff2f80443a309d9cf98f7d6cbedfa840b",
+    "executed_pass_counts_including_go_subtests": {
+      "java": 1558,
+      "sensor_go": 1763,
+      "agent_go": 1126,
+      "pipeline_go": 158,
+      "ui": 440
+    },
+    "historical_agent_test_skips": [
+      "TestNativeLiveCounter64ProductionConstructors",
+      "TestLiveDPKGSmoke"
+    ],
+    "interpretation": "baseline counts only, not a P-25 pass; current candidate must execute with zero skipped tests; no-test-file packages are not skipped test identities"
+  }
 }

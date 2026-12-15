@@ -30,11 +30,13 @@ The runner refuses a different candidate workbook.
 | GRD-03 control: “Plant a fake token in a scratch branch: scan must flag it.” | Separate private scratch Git branch with runtime-generated synthetic fake token. Default pinned scanner must flag it before candidate scanning. Neither planted token nor raw scanner match/code is posted. Missing positive or malformed report refuses. |
 | GRD-01: “Executed at least baseline (P-25). Skipped = 0.” | Actual whole Sensor/Agent Go packages + tagged cross-module pipeline, Java unit Surefire XML and UI TAP; process exits, every testcase/package completion, skips and duplicate/truncated reports checked. Java uses the repository's unit command excluding `postgres`, explicitly **not full PostgreSQL integration**. Raw XML/TAP/Go JSON are preserved privately. |
 | GRD-01: “Disabled or removed tests without an approved TEST_CHANGE = 0.” | Exact C385→candidate diff, conservatively requiring independent TEST_CHANGE adjudication of **all** changed test/runner/config paths, including changed expected values. A comment saying `TEST_CHANGE` is never a waiver. No caller-supplied PASS/summary is trusted. |
-| GRD-01 precondition baseline confirmation | Preserved C385 receipts confirm Java **1,558**, not provisional workbook 1,555; UI **440**. Exact C385 Go counts have not been recovered; never treated as zero. Missing Go baseline, independent TEST_CHANGE dispositions and PostgreSQL reports keep GRD-01 **BLOCKED**. This collector does not claim a subset meets the full-suite oracle. |
+| GRD-01 precondition baseline confirmation | Preserved C385 receipts confirm Java **1,558**, not provisional workbook 1,555; UI **440**. Exact C385 Go counts recovered from hosted run48747329687 are Sensor1763, Agent1126 and pipeline158 passed test identities (including subtests). Historical Agent skips2 are not passes. Independent TEST_CHANGE dispositions and PostgreSQL reports keep GRD-01 **BLOCKED**. This collector does not claim a subset meets the full-suite oracle. |
 
 GRD-01 is evidence preparation, **not yet a complete automatable parent oracle**:
-Go baseline recovery/recorded execution, PostgreSQL execution under separately
-admitted scope, and independent test-change adjudication remain necessary. The
+PostgreSQL execution under separately admitted scope, independent test-change
+adjudication and frozen baseline selection remain necessary. Actual suite counts
+are compared with recovered C385 counts; historical skips do not waive the
+current zero-skipped-test requirement. The
 runner always reports these missing controls. It cannot currently emit a full
 GRD-01 success; this is explicit rather than a silent gate reduction.
 
@@ -43,7 +45,21 @@ Baseline source receipts, read only:
   output SHA-256 `861ca3c8c14352b4eab9119e313d218e1a5545079725d68ce7063a72edf17895`.
 - C385 UI `BASELINE-C385-UI-CONTAINER/DEV_TEST/20261214T113604Z`, exit 0,
   output SHA-256 `cb65b3961fcf0ca5818e1557f925f20e3bd2093841163a252fa4743462894bde`.
+- C385 hosted run `48747329687`, Unit job `149854152101`, exact head
+  `85441a2029d3bd80bcd41c6f02151e1c74df629f`, success; full log SHA256
+  `07f086faecabda61fe54cbf8fd178e3ff2f80443a309d9cf98f7d6cbedfa840b`.
+  Sensor Go1763, Agent Go1126, pipeline158 PASS identities including subtests.
+  Historical Agent **2 skips**, `TestNativeLiveCounter64ProductionConstructors`
+  and `TestLiveDPKGSmoke`, are recorded, never ignored as current candidate passes.
 These establish baseline counts only; they are not candidate execution evidence.
+Current Agent run explicitly enables `PLATFORM_RUN_NATIVE_COUNTER64_LIVE=1`
+inside the isolated Go1.27.1/Debian toolchain container (its own /proc and dpkg
+inventory, no device polling, host mounts or licence admission). That executes
+rather than disables the gated native test. Debian's actual dpkg database lets
+its smoke test execute; no fabricated package inventory is supplied. Any test
+still skipped blocks the report. Go packages explicitly reporting `[no test
+files]` are counted separately, **not** as skipped test identities; a skip with
+an actual test name or an unproved skipped package always refuses.
 
 ## Invocation and evidence
 
@@ -89,7 +105,7 @@ No paid scanner, vulnerability database or hosted scan is required.
 
 `test_wave0` has malformed/summary-only report, no package completion, skip/fail,
 duplicate/absent case, wrong rate, clamped rate, missing reason, malformed scanner,
-redaction, missing/zero baseline, removed assertion/disabled test/changed runner,
+redaction, missing/zero baseline, genuine test skips versus no-test-file packages, removed assertion/disabled test/changed runner,
 pretend TEST_CHANGE and unsupported live/VERIFY/case controls. Original red
 (module absent) is a **scaffolding failure, not a product reproduction**. Mutant
 controls exercise the implemented predicates with wrong observations.
@@ -99,3 +115,8 @@ licence admission or Stage B. All 3 parents remain NOT_RUN until independent
 execution on the frozen candidate meets every frozen clause. No schema/product,
 network protocol, database migration, shipped dependency or old guard changes;
 rollback is removal of this isolated harness delta.
+
+Go uses the pre-existing official `golang:1.27.1-bookworm` image pinned by
+`sha256:648f440f42a0958804efb24df176f806f9d353b41f1c0627f666428e40310f6b`;
+Agent requires Go1.27, so the old Sensor-only Go1.26 toolchain is insufficient
+for the full-suite collector. No host toolchain is mounted or executed.

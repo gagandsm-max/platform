@@ -14,17 +14,21 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'poc_lab'))
 from guard import CanonicalLock
-from source_layout import SourceBinding, fresh, git
-from wave0_reports import Invalid, require, snm14, redact_trivy, go_counts, java_counts, ui_counts, test_changes
+from source_layout import SourceBinding, git
+from clients import Blocked
+from guard import Refused
+from wave0_reports import Invalid, require, snm14, redact_trivy, go_counts, java_counts, ui_counts, test_changes, regression
 
 NODE = 'node@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5'
 MAVEN = 'maven@sha256:5a8b906c4faa11d33f6c74758f67db8eac25441e14b0729f6d50ff78992be58a'
 TRIVY = 'ghcr.io/aquasecurity/trivy@sha256:2549d88efbca87517ad102cbd43e741624b5ecd04cb86fa17798774f5a80844c'
-GO_ROOT = Path('/home/gagan/.local/go-toolchains/go1.26.0')
-GO_SHA = '61e7455a40a2fdfcdab99e881cd30ba10e216e3d0f32ab5f8e59d10cac4ecf57'
+GOLANG = 'golang@sha256:648f440f42a0958804efb24df176f806f9d353b41f1c0627f666428e40310f6b'
 C385 = '85441a2029d3bd80bcd41c6f02151e1c74df629f'
 WORKBOOK = 'project_documentation/poc/AmrudAi NMS POC Test Cases v2.2.xlsx'
 WORKBOOK_SHA = 'c65302cd3799c925862d655d86ca3b3665251f9c9b8b882a23185cc7307c2fc6'
+# C385 CI run48747329687, job149854152101: executed PASS identities,
+# including Go subtests. Historical two skipped Agent tests are NOT passes.
+BASELINE = {'java': 1558, 'sensor_go': 1763, 'agent_go': 1126, 'pipeline_go': 158, 'ui': 440}
 
 
 def digest(raw):
@@ -116,16 +120,16 @@ def candidate_copy(run):
     return target
 
 
-def go_command(run, source, command):
-    require(digest((GO_ROOT / 'bin/go').read_bytes()) == GO_SHA, 'Go executable digest drift')
+def go_command(run, source, command, *, native_agent_control=False):
     cache = run.output / 'go-cache'
     cache.mkdir(exist_ok=True)
     modules = Path('/home/gagan/go/pkg/mod')
     require(modules.is_dir(), 'preexisting Go module cache required, no network fallback')
-    return tool(NODE, [(source, '/src', False), (GO_ROOT, '/opt/go', True), (modules, '/mod', True),
+    return tool(GOLANG, [(source, '/src', False), (modules, '/mod', True),
                        (cache, '/cache', False)], '/src/sensor',
-                ['GOROOT=/opt/go', 'GOTOOLCHAIN=local', 'GOMAXPROCS=2', 'GOMEMLIMIT=1200MiB',
-                 'GOCACHE=/cache', 'GOMODCACHE=/mod', 'GOPROXY=off', 'CGO_ENABLED=0']) + ['sh', '-c', command]
+                ['GOTOOLCHAIN=local', 'GOMAXPROCS=2', 'GOMEMLIMIT=1200MiB',
+                 'GOCACHE=/cache', 'GOMODCACHE=/mod', 'GOPROXY=off', 'CGO_ENABLED=0',
+                 *(['PLATFORM_RUN_NATIVE_COUNTER64_LIVE=1'] if native_agent_control else [])]) + ['sh', '-c', '/usr/local/go/bin/go version && ' + command]
 
 
 def collect_snm(run):
@@ -135,7 +139,7 @@ def collect_snm(run):
     oracle = HERE / 'wave0_snm14_test.go.txt'
     dest.write_bytes(oracle.read_bytes())
     folder, code = run.execute('five-cases', go_command(run, source,
-        '/opt/go/bin/go test -json -count=1 -p=1 -parallel=2 -timeout=90s ./internal/protocol/snmp/counter -run ^TestWave0FrozenSNM14$'))
+        '/usr/local/go/bin/go test -json -count=1 -p=1 -parallel=2 -timeout=90s ./internal/protocol/snmp/counter -run ^TestWave0FrozenSNM14$'))
     if code:
         return run.finish({'oracle_sha256': digest(oracle.read_bytes()), 'missing_controls': ['five-case execution failed']}, code, 'FAIL')
     events = [json.loads(line) for line in (folder / 'stdout').read_text().splitlines() if line.startswith('{')]
@@ -195,16 +199,16 @@ def collect_regression(run):
     (run.output / 'test-change.diff').write_text(diff)
     change = test_changes(diff)
     reports, failures = {}, []
-    jobs = [('sensor_go', 'cd /src/sensor && /opt/go/bin/go test -json -count=1 -p=1 -parallel=2 -timeout=180s ./...'),
-            ('agent_go', 'cd /src/agent && /opt/go/bin/go test -json -count=1 -p=1 -parallel=2 -timeout=180s ./...'),
+    jobs = [('sensor_go', 'cd /src/sensor && /usr/local/go/bin/go test -json -count=1 -p=1 -parallel=2 -timeout=180s ./...'),
+            ('agent_go', 'cd /src/agent && /usr/local/go/bin/go test -json -count=1 -p=1 -parallel=2 -timeout=180s ./...'),
             ('pipeline_go', 'cd /src/sensor && cp go.mod /tmp/pipeline.mod && cp go.sum /tmp/pipeline.sum && '
-             '/opt/go/bin/go mod edit -modfile=/tmp/pipeline.mod -require=platform/agent@v0.0.0 '
+             '/usr/local/go/bin/go mod edit -modfile=/tmp/pipeline.mod -require=platform/agent@v0.0.0 '
              '-replace=platform/agent=/src/agent && '
-             '/opt/go/bin/go mod tidy -modfile=/tmp/pipeline.mod && '
-             '/opt/go/bin/go test -modfile=/tmp/pipeline.mod -tags=pipeline -json -count=1 -p=1 -parallel=2 '
+             '/usr/local/go/bin/go mod tidy -modfile=/tmp/pipeline.mod && '
+             '/usr/local/go/bin/go test -modfile=/tmp/pipeline.mod -tags=pipeline -json -count=1 -p=1 -parallel=2 '
              '-timeout=180s ./internal/agentreceiver/')]
     for name, script in jobs:
-        folder, code = run.execute(name, go_command(run, source, script), 1800)
+        folder, code = run.execute(name, go_command(run, source, script, native_agent_control=name == 'agent_go'), 1800)
         try:
             require(code == 0, 'suite process failed')
             reports[name] = go_counts([json.loads(x) for x in (folder / 'stdout').read_text().splitlines() if x.startswith('{')])
@@ -231,14 +235,18 @@ def collect_regression(run):
         reports['ui'] = ui_counts((folder / 'stdout').read_text())
     except Invalid as error:
         failures.append('ui: ' + str(error))
-    # Prior baseline receipts confirm Java/UI, but missing full Go baseline is
-    # not invented. PostgreSQL integration and exact TEST_CHANGE adjudication
-    # remain explicit missing controls, never converted into a subset PASS.
+    count_comparison = None
+    try:
+        count_comparison = regression(BASELINE, reports)
+    except Invalid as error:
+        failures.append('baseline comparison: ' + str(error))
+    # Baseline counts recovered from exact C385 hosted log; PostgreSQL and
+    # independent TEST_CHANGE adjudication remain explicit missing controls.
     return run.finish({'observed_suite_counts': reports, 'test_changes': change, 'failures': failures,
-                       'observed_baseline_counts': {'java': 1558, 'ui': 440},
+                       'observed_baseline_counts': BASELINE, 'count_comparison': count_comparison,
+                       'historical_baseline_skips': {'agent_go': 2},
                        'baseline_commit': C385,
-                       'missing_controls': ['exact observed C385 Sensor/Agent/pipeline Go counts',
-                           'independent exact-diff TEST_CHANGE approval for every changed test/runner',
+                       'missing_controls': ['independent exact-diff TEST_CHANGE approval for every changed test/runner',
                            'full PostgreSQL integration reports (not admitted by this offline collector)',
                            'frozen baseline selection and independent frozen-candidate execution']},
                       2, 'BLOCKED')
@@ -270,10 +278,10 @@ def main():
             try:
                 return {'POC-SNM-14': collect_snm, 'POC-GRD-03': collect_secrets,
                         'POC-GRD-01': collect_regression}[args.case](run)
-            except (Invalid, ValueError, KeyError, OSError, subprocess.SubprocessError):
+            except (Invalid, ValueError, KeyError, OSError, Blocked, Refused, subprocess.SubprocessError):
                 return run.finish({'missing_controls': ['collector refused; inspect private command evidence'],
                                    'source_manifest_sha256': args.manifest_sha256}, 2, 'BLOCKED')
-    except (Invalid, ValueError, OSError):
+    except (Invalid, ValueError, OSError, Blocked, Refused):
         print('BLOCKED: source, lock or offline admission refused', file=sys.stderr)
         return 2
 

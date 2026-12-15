@@ -61,9 +61,16 @@ def redact_trivy(raw):
 
 def go_counts(events):
     started, ended, runs, passed = set(), set(), set(), set()
+    empty_outputs, empty_ended = set(), set()
     for row in events:
         action, package, test = row.get('Action'), row.get('Package'), row.get('Test')
-        require(action not in ('fail', 'skip') and 'FailedBuild' not in row, 'failed/skipped Go package or test')
+        require(action != 'fail' and 'FailedBuild' not in row, 'failed Go package or test')
+        if action == 'output' and not test and '[no test files]' in row.get('Output', ''):
+            empty_outputs.add(package)
+        if action == 'skip':
+            require(not test and package in empty_outputs and not any(p == package for p, _ in runs),
+                    'skipped test or unproved skipped package')
+            empty_ended.add(package)
         if action == 'start':
             started.add(package)
         if action == 'run' and test:
@@ -71,9 +78,10 @@ def go_counts(events):
             runs.add((package, test))
         if action == 'pass':
             (passed if test else ended).add((package, test) if test else package)
-    require(bool(started) and ended == started and bool(runs) and runs == passed,
+    require(bool(started) and ended | empty_ended == started and not ended & empty_ended
+            and bool(runs) and runs == passed,
             'empty, truncated, incomplete or summary-only Go report')
-    return {'executed': len(passed), 'skipped': 0, 'packages': len(ended)}
+    return {'executed': len(passed), 'skipped': 0, 'packages': len(ended), 'non_test_packages': len(empty_ended)}
 
 
 def java_counts(documents):

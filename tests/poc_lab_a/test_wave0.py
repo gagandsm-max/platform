@@ -53,6 +53,18 @@ class Reports(unittest.TestCase):
             with self.assertRaises(r.Invalid):
                 r.go_counts(bad)
 
+    def test_package_without_tests_is_not_a_disabled_test(self):
+        events = [{'Action': 'start', 'Package': 'p'},
+                  {'Action': 'run', 'Package': 'p', 'Test': 'T'},
+                  {'Action': 'pass', 'Package': 'p', 'Test': 'T'},
+                  {'Action': 'pass', 'Package': 'p'},
+                  {'Action': 'start', 'Package': 'empty'},
+                  {'Action': 'output', 'Package': 'empty', 'Output': '? empty [no test files]\\n'},
+                  {'Action': 'skip', 'Package': 'empty'}]
+        self.assertEqual(r.go_counts(events)['non_test_packages'], 1)
+        with self.assertRaises(r.Invalid):
+            r.go_counts([x for x in events if x.get('Action') != 'output'])
+
     def test_surefire_totals_come_from_testcases(self):
         xml = b'<testsuite tests="1" failures="0" errors="0" skipped="0"><testcase classname="C" name="t"/></testsuite>'
         self.assertEqual(r.java_counts([xml])['executed'], 1)
