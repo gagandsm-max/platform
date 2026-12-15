@@ -1,0 +1,137 @@
+{
+  "workbook": "AmrudAi NMS POC Test Cases v2.2.xlsx",
+  "workbook_sha256": "c65302cd3799c925862d655d86ca3b3665251f9c9b8b882a23185cc7307c2fc6",
+  "sheet": "Test_Cases",
+  "label": "POC / NOT_CERTIFIED",
+  "live_mode": "OFF",
+  "parent_outcome": "NOT_RUN",
+  "session_dependency": "#467 admitted_session (live path only; offline fixtures do not open compose)",
+  "cases": {
+    "POC-AVL-03": {
+      "title": "Device DOWN is declared only after qualified, corroborated failure",
+      "preconditions": "D04 is monitored (SNMP and ICMP) and UP. A corroboration source is enabled per the product validation policy (record which: TCP management port check, secondary vantage, neighbour or upstream-port evidence).",
+      "steps": "Power off D04 at time T (SNMP and ICMP both stop). Record the qualified state and the evidence list at each cycle. Run once with corroboration enabled and once with it disabled.",
+      "expected_result": "With corroboration, the state reaches DOWN only after the qualification. Without corroboration it never reaches DOWN.",
+      "passing_parameter": "Before DOWN the state is UNKNOWN or MONITORING_DEGRADED (never UP-with-stale-data and never DOWN). DOWN requires all of: at least P-04 (3) consecutive failed cycles AND SNMP failed AND ICMP failed AND at least one corroborating evidence item recorded on the alert. Three failed cycles alone are never sufficient. Corroboration disabled: DOWN alerts = 0 over 10 cycles. Down alert raised once. DOWN also requires the collector and Sensor to be healthy (not OFFLINE or DEGRADED), the vantage not suspect, and no credible contradictory evidence: any fresh GOOD-quality success from SNMP, ICMP or the corroborator withholds DOWN. Two fresh failures alone are insufficient. The shared failure domains of the sources used are recorded with the alert. If the product has no corroboration source, the result is BLOCKED and a decision goes to the Master. The failed cycles are distinct observation windows, each with a new qualified observation; re-evaluating one old failed observation three times counts once.",
+      "control": "Same device, one cycle of failure only: no state change.",
+      "evidence": "State and evidence timeline versus cycle number, alert record"
+    },
+    "POC-AVL-04": {
+      "title": "SNMP failed, ICMP ok: reachable, SNMP monitoring degraded, not DOWN",
+      "preconditions": "D05 answers ICMP; its SNMP agent is stopped.",
+      "steps": "Stop the SNMP agent on D05. Observe 6 cycles.",
+      "expected_result": "Device is shown reachable with SNMP monitoring degraded.",
+      "passing_parameter": "Over 6 cycles the device state is never DOWN. State is reachable (ICMP ok) with SNMP monitoring degraded. SNMP collection error recorded each cycle. Device-down alerts = 0. A monitoring-degraded indicator or alert is present.",
+      "control": "Also stop ICMP on D05 with no corroboration source: state becomes UNKNOWN or MONITORING_DEGRADED, still not DOWN (see AVL-10).",
+      "evidence": "State timeline, alert list"
+    },
+    "POC-AVL-05": {
+      "title": "SNMP ok, ICMP blocked: reachable, ICMP unavailable, not DOWN",
+      "preconditions": "fw-01 (D06) drops ICMP and answers SNMP.",
+      "steps": "Observe 6 cycles.",
+      "expected_result": "Device is shown reachable; ICMP is shown unavailable.",
+      "passing_parameter": "Device state never DOWN over 6 cycles. SNMP data continues. ICMP shown as unavailable or blocked (not as failure of the device). Device-down alerts = 0.",
+      "control": "None.",
+      "evidence": "State timeline"
+    },
+    "POC-AVL-06": {
+      "title": "A single missed poll does not flip state",
+      "preconditions": "D01 UP.",
+      "steps": "Drop exactly one poll response on the simulator, then restore.",
+      "expected_result": "No state change and no alert.",
+      "passing_parameter": "State unchanged for the whole period. Alerts raised = 0. A missed-sample marker or gap is recorded.",
+      "control": "Drop P-04 consecutive responses: DOWN as in AVL-03.",
+      "evidence": "State timeline"
+    },
+    "POC-AVL-07": {
+      "title": "Recovery is qualified",
+      "preconditions": "D04 is DOWN with an active alert.",
+      "steps": "Power D04 on. Record state per cycle.",
+      "expected_result": "DOWN changes to UP only after the recovery qualification.",
+      "passing_parameter": "State remains DOWN until P-05 (2) consecutive successful cycles. Then UP and the down alert is cleared with a recovery timestamp.",
+      "control": "One good then one failed cycle: stays DOWN.",
+      "evidence": "State timeline, alert record"
+    },
+    "POC-AVL-09": {
+      "title": "Local ICMP error or insufficient path evidence is not DOWN",
+      "preconditions": "A target that causes a local ICMP error (e.g. network unreachable route removed for one test target).",
+      "steps": "Poll the target for 4 cycles.",
+      "expected_result": "Error evidence is recorded; state is not DOWN from the error alone.",
+      "passing_parameter": "Error code recorded. Device-down alert from that evidence = 0 while corroboration is absent. Evidence classified as failed collection or path failure, not as corroborated target failure. 100% loss from a reachable network counts toward qualification only as defined in AVL-03 (never alone).",
+      "control": "Compare with AVL-03: only the corroborated, qualified failure reaches DOWN.",
+      "evidence": "Evidence records, state timeline"
+    },
+    "POC-AVL-10": {
+      "title": "Both SNMP and ICMP failed with unknown path: UNKNOWN, not DOWN",
+      "preconditions": "D05 monitored. Corroboration sources disabled or unavailable for the test (record how).",
+      "steps": "Stop SNMP and ICMP on D05. Observe 10 cycles (more than P-04).",
+      "expected_result": "State is UNKNOWN or MONITORING_DEGRADED, never DOWN.",
+      "passing_parameter": "Device-down alerts = 0 over 10 cycles. State is UNKNOWN or MONITORING_DEGRADED with the evidence list showing both failures and 'insufficient evidence'. No Data is not Device Down.",
+      "control": "Enable a corroborating source: state reaches DOWN per AVL-03.",
+      "evidence": "State and evidence timeline"
+    },
+    "POC-AVL-12": {
+      "title": "Five availability outcomes are distinguishable",
+      "preconditions": "D01, D04, D05 and D06 available with the scenarios of AVL-03/04/05/10.",
+      "steps": "Create each condition in turn: positive reachability, failed SNMP collection, path failure or blocked ICMP, insufficient evidence, corroborated target failure. Read the qualified state and evidence from the API.",
+      "expected_result": "Each condition yields a distinct, correctly labelled outcome.",
+      "passing_parameter": "Five distinct outcomes returned by the API with evidence lists. SNMP ok + ICMP ok = UP. SNMP failed + ICMP ok = reachable, SNMP monitoring degraded. SNMP ok + ICMP blocked = reachable, ICMP unavailable. Both failed with unknown path = UNKNOWN or monitoring degraded. DOWN only for the corroborated, qualified failure. Mislabelled outcomes = 0.",
+      "control": "None.",
+      "evidence": "API output per condition"
+    },
+    "POC-AVL-13H": {
+      "title": "Shared failure domains and reference-target confidence",
+      "preconditions": "D01 (stable reference), D04 and D05 in the lab. Corroboration mechanism chosen and recorded. Faults are injected only through the poc-lab guard. Destructive cleanup and fault injection run only against resources positively identified as the isolated POC lab (compose project name poc-lab, resource label check, host-global runtime ownership controls); the existing dev environment is never touched.",
+      "steps": "1) Fail D04 while the same-Sensor reference D01 stays reachable. 2) Fail D04 and D01 together (simulated shared-vantage fault). 3) Fail only D01. 4) Mark D01 unstable and repeat case 1.",
+      "expected_result": "DOWN is declared only where attribution is credible; uncertainty withholds DOWN and is visible.",
+      "passing_parameter": "Case 1: DOWN only when AVL-13F conditions hold. Case 2: DOWN = 0; state MONITORING_DEGRADED or UNKNOWN with the vantage or shared failure domain stated. Case 3: no device DOWN. Case 4: reference confidence recorded as low and DOWN withheld unless an independent corroborator qualifies. A single reference failure alone proves neither a vantage failure nor device DOWN. Every alert or state records the failure domains of the sources used (Sensor, network path, protocol).",
+      "control": "Return D01 to stable: normal qualification resumes.",
+      "evidence": "State and evidence timelines, failure-domain fields, guard output"
+    },
+    "POC-ALR-01": {
+      "title": "Threshold breach raises the correct alert",
+      "preconditions": "Threshold: interface utilization above 80% (P-07) sustained 2 cycles (P-08). D02 measured interface at 85%.",
+      "steps": "Enable the threshold rule. Wait.",
+      "expected_result": "Alert raised with correct context.",
+      "passing_parameter": "Alert present within P-09 (5 cycles) of breach start. Device D02, interface, value (85% +/- P-06), threshold 80% and severity are correct. Alert count for the condition = 1.",
+      "control": "None.",
+      "evidence": "Alert record, UI screenshot"
+    },
+    "POC-ALR-02": {
+      "title": "No alert below the threshold",
+      "preconditions": "A measured interface at 79.0% utilization.",
+      "steps": "Observe 10 cycles.",
+      "expected_result": "No alert.",
+      "passing_parameter": "Alerts raised = 0 over 10 cycles.",
+      "control": "Raise to 81%: alert raised.",
+      "evidence": "Alert list"
+    },
+    "POC-ALR-03": {
+      "title": "Alerts are deduplicated",
+      "preconditions": "ALR-01 alert active.",
+      "steps": "Keep the breach for 10 further cycles.",
+      "expected_result": "Still one alert.",
+      "passing_parameter": "Active alerts for the condition = 1. Occurrence count or last-seen updates.",
+      "control": "None.",
+      "evidence": "Alert list over time"
+    },
+    "POC-ALR-04": {
+      "title": "Acknowledge an alert",
+      "preconditions": "ALR-01 alert active.",
+      "steps": "Acknowledge the alert as an operator via the UI.",
+      "expected_result": "Alert becomes acknowledged with who and when.",
+      "passing_parameter": "State ACKNOWLEDGED. Acknowledging user and timestamp stored. Audit entry exists. Alert not duplicated while still breaching.",
+      "control": "Read-only user cannot acknowledge (see SEC-03).",
+      "evidence": "API record, audit log"
+    },
+    "POC-ALR-05": {
+      "title": "Alert clears after qualified recovery",
+      "preconditions": "Alert active and acknowledged.",
+      "steps": "Reduce D02 rate below 80%.",
+      "expected_result": "Alert clears after the qualification.",
+      "passing_parameter": "Alert still active until P-10 (2) consecutive cycles below threshold, then CLEARED with a cleared timestamp. History keeps the alert with its acknowledgement.",
+      "control": "One cycle below then above: stays active.",
+      "evidence": "Alert history"
+    }
+  }
+}
