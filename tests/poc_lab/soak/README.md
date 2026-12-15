@@ -10,17 +10,17 @@ Formats (for Codex review): [FORMATS.md](FORMATS.md).
 ## What it does
 
 Given an offline fixture directory (`soak_manifest.json`, hourly snapshots, scheduler
-slots, observations, docker stats, restart/OOM, error signatures), judge each SOK-01
-and SOK-02 clause separately as **PASS**, **FAIL** or **NOT_MEASURED**.
+slots, observations, docker stats, restart/OOM, error signatures, optional store/fault
+evidence), judge each SOK-01 and SOK-02 clause separately as **PASS**, **FAIL** or
+**NOT_MEASURED**.
 
 A missing input is **NOT_MEASURED**, never PASS. Fixture PASS is never parent credit.
-
-Clauses cover: manifest before t0; 24 h length (P-16); exactly one 120 s Core outage
-at hour 12; scheduled-poll completeness ≥ 99.5% eligible (P-17); 100% ACKed accounted
-(P-27); silent/unexplained loss 0 (P-28); restarts/OOM 0 outside injected fault;
-unexplained ERROR signatures 0; Core memory growth hour 2→24 ≤ 20% (P-18); peak memory
-≤ 90% of limit (P-19); CPU throttling events recorded. Unexplained Sensor outages are
-not excluded from completeness. Raw duplicate rows are not logical duplicates.
+Literal workbook row 86/87 coverage is in `coverage_map.py` — every mandatory clause is
+emitted (store metrics / frozen scope / fault-execution stay NOT_MEASURED until evidence
+exists). SOK-02 peak/throttle require complete 60 s coverage for the declared window and
+manifest containers; sparse stats cannot PASS. Fault exclusion derives from event time
+AND device/container identity against the pre-declared fault; a caller boolean is never
+proof. CLI exit 0 means only that a report was emitted — not soak PASS.
 
 Live adapters in `live_adapters.py` are interfaces only — no docker/psql/ClickHouse/network.
 

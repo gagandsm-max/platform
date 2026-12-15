@@ -195,22 +195,40 @@ def base_docker_stats(
     peak_ratio: float = 0.50,
     include_throttle: bool = True,
     containers: tuple[str, ...] = ("core", "sensor"),
+    dense_60s: bool = False,
+    skip_core_during_outage: bool = True,
 ) -> list[dict[str, Any]]:
+    """Sparse (2-tick) by default — cannot PASS full-run peak/throttle.
+
+    Set dense_60s=True for a complete 0..86400 / 60s grid (SOK-02 PASS path).
+    """
     rows: list[dict[str, Any]] = []
     limit = 1_000_000_000
     usage = int(limit * peak_ratio)
-    # two samples 60s apart
-    for i in range(2):
+    if dense_60s:
+        offsets = list(range(0, SOAK_DURATION_S + 1, 60))
+    else:
+        offsets = [0, 60]
+    outage_start = CORE_OUTAGE_OFFSET_S
+    outage_end = CORE_OUTAGE_OFFSET_S + CORE_OUTAGE_DURATION_S
+    for off in offsets:
         for c in containers:
+            if (
+                dense_60s
+                and skip_core_during_outage
+                and c == "core"
+                and outage_start <= off < outage_end
+            ):
+                continue
             row: dict[str, Any] = {
-                "captured_at": _iso(T0 + timedelta(seconds=i * 60)),
+                "captured_at": _iso(T0 + timedelta(seconds=off)),
                 "container": c,
                 "memory_usage_bytes": usage,
                 "memory_limit_bytes": limit,
             }
             if include_throttle:
+                # Canonical cumulative counter; zero is valid (no `or` fallback).
                 row["cpu_throttled_periods"] = 0
-                row["cpu_throttling_periods"] = 0
             rows.append(row)
     return rows
 
@@ -279,6 +297,8 @@ def write_bundle(
     docker_stats: list[dict[str, Any]] | None = None,
     restart_oom: dict[str, Any] | None = None,
     errors: dict[str, Any] | None = None,
+    store_metrics: dict[str, Any] | None = None,
+    fault_execution: dict[str, Any] | None = None,
     omit: set[str] | None = None,
 ) -> Path:
     root.mkdir(parents=True, exist_ok=True)
@@ -313,6 +333,10 @@ def write_bundle(
             root / "error_signatures.json",
             errors if errors is not None else base_errors(),
         )
+    if "store_metrics.json" not in omit and store_metrics is not None:
+        _write_json(root / "store_metrics.json", store_metrics)
+    if "fault_execution.json" not in omit and fault_execution is not None:
+        _write_json(root / "fault_execution.json", fault_execution)
     return root
 
 
@@ -320,13 +344,17 @@ def write_bundle(
 
 
 def fixture_green(root: Path) -> Path:
-    """All measurable clauses PASS (parents still NOT_RUN)."""
+    """Implemented arithmetic clauses PASS; missing store/scope evidence → NOT_MEASURED.
+
+    Sparse 2-tick stats intentionally cannot PASS full-run SOK-02 peak/throttle.
+    Parents remain NOT_RUN. Fixture PASS ≠ parent workbook credit.
+    """
     # 995/1000 = 99.5% exact boundary pass
     return write_bundle(
         root,
         slots=slots_for_completeness(expected=1000, completed=995),
         hourly=base_hourly(m2=1_000_000_000, m24=1_200_000_000),  # exactly 20.0%
-        docker_stats=base_docker_stats(peak_ratio=0.90),  # exactly 90.0%
+        docker_stats=base_docker_stats(peak_ratio=0.90),  # sparse — NOT_MEASURED for peaks
         restart_oom=base_restart_oom(restart_inside_fault=True),
         observations=base_observations(raw_dup_rows=3),  # raw extras, not logical
     )
@@ -351,11 +379,15 @@ def fixture_memory_growth_201_fail(root: Path) -> Path:
 
 
 def fixture_peak_90_pass(root: Path) -> Path:
-    return write_bundle(root, docker_stats=base_docker_stats(peak_ratio=0.90))
+    return write_bundle(
+        root, docker_stats=base_docker_stats(peak_ratio=0.90, dense_60s=True)
+    )
 
 
 def fixture_peak_901_fail(root: Path) -> Path:
-    return write_bundle(root, docker_stats=base_docker_stats(peak_ratio=0.901))
+    return write_bundle(
+        root, docker_stats=base_docker_stats(peak_ratio=0.901, dense_60s=True)
+    )
 
 
 def fixture_lost_acked_fail(root: Path) -> Path:

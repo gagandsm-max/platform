@@ -50,19 +50,14 @@ class SoakInputs:
     docker_stats: list[dict[str, Any]] = field(default_factory=list)
     restart_oom: dict[str, Any] | None = None
     error_signatures: dict[str, Any] | None = None
+    store_metrics: dict[str, Any] | None = None
+    fault_execution: dict[str, Any] | None = None
     missing: list[str] = field(default_factory=list)
 
     @classmethod
     def from_dir(cls, root: Path) -> "SoakInputs":
         root = Path(root)
         missing: list[str] = []
-        manifest = None
-        hourly = None
-        slots: list[dict[str, Any]] = []
-        observations: list[dict[str, Any]] = []
-        docker_stats: list[dict[str, Any]] = []
-        restart_oom = None
-        error_signatures = None
 
         def optional_json(name: str) -> dict[str, Any] | None:
             p = root / name
@@ -78,22 +73,16 @@ class SoakInputs:
                 return []
             return load_jsonl(p)
 
-        manifest = optional_json("soak_manifest.json")
-        hourly = optional_json("hourly_snapshots.json")
-        slots = optional_jsonl("scheduler_slots.jsonl")
-        observations = optional_jsonl("observations.jsonl")
-        docker_stats = optional_jsonl("docker_stats.jsonl")
-        restart_oom = optional_json("restart_oom.json")
-        error_signatures = optional_json("error_signatures.json")
-
         return cls(
             root=root,
-            manifest=manifest,
-            hourly=hourly,
-            slots=slots,
-            observations=observations,
-            docker_stats=docker_stats,
-            restart_oom=restart_oom,
-            error_signatures=error_signatures,
+            manifest=optional_json("soak_manifest.json"),
+            hourly=optional_json("hourly_snapshots.json"),
+            slots=optional_jsonl("scheduler_slots.jsonl"),
+            observations=optional_jsonl("observations.jsonl"),
+            docker_stats=optional_jsonl("docker_stats.jsonl"),
+            restart_oom=optional_json("restart_oom.json"),
+            error_signatures=optional_json("error_signatures.json"),
+            store_metrics=optional_json("store_metrics.json"),
+            fault_execution=optional_json("fault_execution.json"),
             missing=missing,
         )

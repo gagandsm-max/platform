@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Offline soak accounting analyzer for SOK-01 / SOK-02 clauses.
+"""Offline soak accounting analyzer for SOK-01 / SOK-02 clauses (S478-01..04).
 
-Each clause prints PASS, FAIL or NOT_MEASURED independently.
-Missing input → NOT_MEASURED (never PASS). Parent outcomes stay NOT_RUN.
+Each mandatory workbook clause prints PASS, FAIL or NOT_MEASURED independently.
+Missing evidence → NOT_MEASURED (never PASS, never omitted). Parent outcomes stay NOT_RUN.
+A caller boolean is never proof of fault eligibility.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from constants import (
     ACKED_ACCOUNTING_REQUIRED,
@@ -26,7 +28,11 @@ from constants import (
     VERDICT_NOT_MEASURED,
     VERDICT_PASS,
 )
+from coverage_map import COVERAGE_MAP, PLANNING_ONLY_NOTE
 from loader import SoakInputs, parse_utc
+
+STATS_INTERVAL_S = 60
+HOURLY_REQUIRED_HOURS = tuple(range(0, 25))
 
 
 def _clause(
@@ -45,183 +51,349 @@ def _clause(
     }
 
 
-def _in_fault_window(offset_s: float, faults: list[dict[str, Any]]) -> bool:
+def _not_measured(clause_id: str, parent: str, message: str, **detail: Any) -> dict[str, Any]:
+    return _clause(VERDICT_NOT_MEASURED, clause_id, parent, detail=detail or None, message=message)
+
+
+def _fail(clause_id: str, parent: str, message: str, **detail: Any) -> dict[str, Any]:
+    return _clause(VERDICT_FAIL, clause_id, parent, detail=detail or None, message=message)
+
+
+def _pass(clause_id: str, parent: str, message: str, **detail: Any) -> dict[str, Any]:
+    return _clause(VERDICT_PASS, clause_id, parent, detail=detail or None, message=message)
+
+
+def _finite_nonneg(value: Any) -> float | None:
+    try:
+        x = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(x) or x < 0:
+        return None
+    return x
+
+
+def _positive_limit(value: Any) -> float | None:
+    x = _finite_nonneg(value)
+    if x is None or x <= 0:
+        return None
+    return x
+
+
+def _fault_applies(
+    *,
+    offset_s: float,
+    resource_id: str | None,
+    faults: list[dict[str, Any]],
+) -> bool:
+    """True only when event time AND resource/device identity match a declared fault.
+
+    Caller booleans are ignored. Empty/missing ``affects`` never excludes anything
+    (unbound fault cannot prove eligibility).
+    """
+    if resource_id is None or resource_id == "":
+        return False
     for f in faults:
-        start = float(f.get("start_offset_s", -1))
-        dur = float(f.get("duration_s", 0))
-        if start <= offset_s < start + dur:
+        try:
+            start = float(f.get("start_offset_s"))
+            dur = float(f.get("duration_s"))
+        except (TypeError, ValueError):
+            continue
+        if not (start <= offset_s < start + dur):
+            continue
+        affects = f.get("affects")
+        if not isinstance(affects, list) or not affects:
+            continue
+        if resource_id in affects:
             return True
     return False
 
 
+def _core_outage_windows(faults: list[dict[str, Any]]) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for f in faults:
+        if f.get("kind") != "CORE_OUTAGE":
+            continue
+        try:
+            start = float(f.get("start_offset_s"))
+            dur = float(f.get("duration_s"))
+        except (TypeError, ValueError):
+            continue
+        out.append((start, start + dur))
+    return out
+
+
+def _in_any_window(offset_s: float, windows: Iterable[tuple[float, float]]) -> bool:
+    return any(a <= offset_s < b for a, b in windows)
+
+
+# ---------------------------------------------------------------------------
+# SOK-01 judges
+# ---------------------------------------------------------------------------
+
+
 def judge_manifest_declared_before_t0(inp: SoakInputs) -> dict[str, Any]:
     if inp.manifest is None:
-        return _clause(
-            VERDICT_NOT_MEASURED,
-            "SOK01_MANIFEST_BEFORE_T0",
-            "SOK-01",
-            message="soak_manifest.json missing",
-        )
+        return _not_measured("SOK01_MANIFEST_BEFORE_T0", "SOK-01", "soak_manifest.json missing")
     try:
         declared = parse_utc(inp.manifest["declared_at"])
         t0 = parse_utc(inp.manifest["t0"])
     except (KeyError, ValueError, TypeError) as exc:
-        return _clause(
-            VERDICT_FAIL,
-            "SOK01_MANIFEST_BEFORE_T0",
-            "SOK-01",
-            message=f"manifest timestamp parse error: {exc}",
-        )
+        return _fail("SOK01_MANIFEST_BEFORE_T0", "SOK-01", f"manifest timestamp parse error: {exc}")
     if declared >= t0:
-        return _clause(
-            VERDICT_FAIL,
+        return _fail(
             "SOK01_MANIFEST_BEFORE_T0",
             "SOK-01",
-            detail={"declared_at": declared.isoformat(), "t0": t0.isoformat()},
-            message="fault/manifest declared_at is not strictly before t0",
+            "fault/manifest declared_at is not strictly before t0",
+            declared_at=declared.isoformat(),
+            t0=t0.isoformat(),
         )
-    return _clause(
-        VERDICT_PASS,
+    return _pass(
         "SOK01_MANIFEST_BEFORE_T0",
         "SOK-01",
-        detail={"declared_at": declared.isoformat(), "t0": t0.isoformat()},
+        "manifest declared before t0",
+        declared_at=declared.isoformat(),
+        t0=t0.isoformat(),
     )
 
 
 def judge_duration_24h(inp: SoakInputs) -> dict[str, Any]:
     if inp.manifest is None:
-        return _clause(
-            VERDICT_NOT_MEASURED,
-            "SOK01_DURATION_P16",
-            "SOK-01",
-            message="soak_manifest.json missing",
-        )
+        return _not_measured("SOK01_DURATION_P16", "SOK-01", "soak_manifest.json missing")
     try:
         t0 = parse_utc(inp.manifest["t0"])
         end = parse_utc(inp.manifest["end"])
     except (KeyError, ValueError, TypeError) as exc:
-        return _clause(
-            VERDICT_FAIL,
-            "SOK01_DURATION_P16",
-            "SOK-01",
-            message=f"manifest t0/end parse error: {exc}",
-        )
+        return _fail("SOK01_DURATION_P16", "SOK-01", f"manifest t0/end parse error: {exc}")
     length = int((end - t0).total_seconds())
     if length != SOAK_DURATION_S:
-        return _clause(
-            VERDICT_FAIL,
+        return _fail(
             "SOK01_DURATION_P16",
             "SOK-01",
-            detail={"length_s": length, "required_s": SOAK_DURATION_S},
-            message="soak length is not exactly P-16 (24 h)",
+            "soak length is not exactly P-16 (24 h)",
+            length_s=length,
+            required_s=SOAK_DURATION_S,
         )
-    return _clause(
-        VERDICT_PASS,
-        "SOK01_DURATION_P16",
-        "SOK-01",
-        detail={"length_s": length},
-    )
+    return _pass("SOK01_DURATION_P16", "SOK-01", "duration is P-16", length_s=length)
 
 
 def judge_core_outage_schedule(inp: SoakInputs) -> dict[str, Any]:
     if inp.manifest is None:
-        return _clause(
-            VERDICT_NOT_MEASURED,
-            "SOK01_CORE_OUTAGE_H12",
-            "SOK-01",
-            message="soak_manifest.json missing",
-        )
+        return _not_measured("SOK01_CORE_OUTAGE_H12", "SOK-01", "soak_manifest.json missing")
     faults = list(inp.manifest.get("fault_schedule") or [])
     core = [f for f in faults if f.get("kind") == "CORE_OUTAGE"]
     if len(core) != 1:
-        return _clause(
-            VERDICT_FAIL,
+        return _fail(
             "SOK01_CORE_OUTAGE_H12",
             "SOK-01",
-            detail={"core_outage_count": len(core)},
-            message="exactly one CORE_OUTAGE required",
+            "exactly one CORE_OUTAGE required",
+            core_outage_count=len(core),
         )
     f0 = core[0]
-    offset = int(f0.get("start_offset_s", -1))
-    dur = int(f0.get("duration_s", -1))
-    if offset != CORE_OUTAGE_OFFSET_S or dur != CORE_OUTAGE_DURATION_S:
-        return _clause(
-            VERDICT_FAIL,
+    try:
+        offset = int(f0.get("start_offset_s"))
+        dur = int(f0.get("duration_s"))
+    except (TypeError, ValueError):
+        return _fail("SOK01_CORE_OUTAGE_H12", "SOK-01", "CORE_OUTAGE offsets invalid")
+    affects = f0.get("affects")
+    if not isinstance(affects, list) or "core" not in affects:
+        return _fail(
             "SOK01_CORE_OUTAGE_H12",
             "SOK-01",
-            detail={"start_offset_s": offset, "duration_s": dur},
-            message="CORE_OUTAGE must be 120 s at hour 12 (offset 43200)",
+            "CORE_OUTAGE must declare affects including 'core'",
+            affects=affects,
         )
-    return _clause(
-        VERDICT_PASS,
+    if offset != CORE_OUTAGE_OFFSET_S or dur != CORE_OUTAGE_DURATION_S:
+        return _fail(
+            "SOK01_CORE_OUTAGE_H12",
+            "SOK-01",
+            "CORE_OUTAGE must be 120 s at hour 12 (offset 43200)",
+            start_offset_s=offset,
+            duration_s=dur,
+        )
+    return _pass(
         "SOK01_CORE_OUTAGE_H12",
         "SOK-01",
-        detail={"start_offset_s": offset, "duration_s": dur},
+        "CORE_OUTAGE schedule OK",
+        start_offset_s=offset,
+        duration_s=dur,
+    )
+
+
+def judge_hourly_grid_binding(inp: SoakInputs) -> dict[str, Any]:
+    """Explicit hourly grid + metric + time binding (not only hours 2/24)."""
+    if inp.manifest is None:
+        return _not_measured(
+            "SOK01_HOURLY_GRID_BINDING", "SOK-01", "soak_manifest.json missing"
+        )
+    if inp.hourly is None:
+        return _not_measured(
+            "SOK01_HOURLY_GRID_BINDING", "SOK-01", "hourly_snapshots.json missing"
+        )
+    metric = inp.manifest.get("memory_metric")
+    if not isinstance(metric, str) or not metric.strip():
+        return _fail(
+            "SOK01_HOURLY_GRID_BINDING",
+            "SOK-01",
+            "manifest memory_metric binding missing",
+        )
+    try:
+        t0 = parse_utc(inp.manifest["t0"])
+    except (KeyError, ValueError, TypeError) as exc:
+        return _fail("SOK01_HOURLY_GRID_BINDING", "SOK-01", f"manifest t0 parse error: {exc}")
+
+    snaps = list(inp.hourly.get("snapshots") or [])
+    by_hour: dict[int, dict[str, Any]] = {}
+    for s in snaps:
+        try:
+            hour = int(s["hour"])
+        except (KeyError, TypeError, ValueError):
+            return _fail("SOK01_HOURLY_GRID_BINDING", "SOK-01", "hourly snapshot hour invalid")
+        if hour in by_hour:
+            return _fail(
+                "SOK01_HOURLY_GRID_BINDING",
+                "SOK-01",
+                f"duplicate hourly snapshot for hour {hour}",
+            )
+        by_hour[hour] = s
+
+    missing_hours = [h for h in HOURLY_REQUIRED_HOURS if h not in by_hour]
+    if missing_hours:
+        return _not_measured(
+            "SOK01_HOURLY_GRID_BINDING",
+            "SOK-01",
+            "hourly grid incomplete (all hours 0..24 required)",
+            missing_hours=missing_hours,
+            hours_present=sorted(by_hour),
+        )
+
+    for hour, s in by_hour.items():
+        try:
+            captured = parse_utc(s["captured_at"])
+        except (KeyError, ValueError, TypeError) as exc:
+            return _fail(
+                "SOK01_HOURLY_GRID_BINDING",
+                "SOK-01",
+                f"hour {hour} captured_at parse error: {exc}",
+            )
+        expected = t0.timestamp() + hour * 3600
+        if abs(captured.timestamp() - expected) > 1e-6:
+            return _fail(
+                "SOK01_HOURLY_GRID_BINDING",
+                "SOK-01",
+                f"hour {hour} captured_at not bound to t0+hour",
+                captured_at=captured.isoformat(),
+                expected_offset_s=hour * 3600,
+            )
+        if _finite_nonneg(s.get("core_memory_bytes")) is None:
+            return _fail(
+                "SOK01_HOURLY_GRID_BINDING",
+                "SOK-01",
+                f"hour {hour} core_memory_bytes not finite nonnegative",
+            )
+    return _pass(
+        "SOK01_HOURLY_GRID_BINDING",
+        "SOK-01",
+        "hourly grid/metric/time binding OK",
+        memory_metric=metric,
+        hours=len(by_hour),
     )
 
 
 def judge_completeness(inp: SoakInputs) -> dict[str, Any]:
     if inp.manifest is None:
-        return _clause(
-            VERDICT_NOT_MEASURED,
+        return _not_measured(
             "SOK01_COMPLETENESS_P17",
             "SOK-01",
-            message="soak_manifest.json missing (needed for fault windows)",
+            "soak_manifest.json missing (needed for fault windows)",
         )
-    if "scheduler_slots.jsonl" in inp.missing or not inp.slots:
-        # empty slots file that exists still measures 0/0 → FAIL vs threshold;
-        # missing file → NOT_MEASURED
-        if "scheduler_slots.jsonl" in inp.missing:
-            return _clause(
-                VERDICT_NOT_MEASURED,
-                "SOK01_COMPLETENESS_P17",
-                "SOK-01",
-                message="scheduler_slots.jsonl missing",
-            )
+    if "scheduler_slots.jsonl" in inp.missing:
+        return _not_measured(
+            "SOK01_COMPLETENESS_P17", "SOK-01", "scheduler_slots.jsonl missing"
+        )
     try:
         t0 = parse_utc(inp.manifest["t0"])
     except (KeyError, ValueError, TypeError) as exc:
-        return _clause(
-            VERDICT_FAIL,
-            "SOK01_COMPLETENESS_P17",
-            "SOK-01",
-            message=f"manifest t0 parse error: {exc}",
-        )
+        return _fail("SOK01_COMPLETENESS_P17", "SOK-01", f"manifest t0 parse error: {exc}")
+
     faults = list(inp.manifest.get("fault_schedule") or [])
     expected = 0
     completed = 0
     unexplained_sensor_outage_slots = 0
+    seen_ids: set[str] = set()
+
     for slot in inp.slots:
         try:
+            slot_id = slot.get("slot_id")
+            if not isinstance(slot_id, str) or not slot_id.strip():
+                return _fail(
+                    "SOK01_COMPLETENESS_P17",
+                    "SOK-01",
+                    "slot missing unique logical slot_id",
+                )
+            if slot_id in seen_ids:
+                return _fail(
+                    "SOK01_COMPLETENESS_P17",
+                    "SOK-01",
+                    f"duplicate slot_id {slot_id!r}",
+                )
+            seen_ids.add(slot_id)
+            device_id = slot.get("device_id")
+            if not isinstance(device_id, str) or not device_id.strip():
+                return _fail(
+                    "SOK01_COMPLETENESS_P17",
+                    "SOK-01",
+                    f"slot {slot_id!r} missing device_id",
+                )
             scheduled = parse_utc(slot["scheduled_at"])
             offset = (scheduled - t0).total_seconds()
             sensor_up = bool(slot.get("sensor_up", True))
-            exp = int(slot.get("expected", 0))
-            comp = int(slot.get("completed", 0))
+            exp = int(slot["expected"])
+            comp = int(slot["completed"])
+            attempted = int(slot.get("attempted", 0))
+            failed = int(slot.get("failed", 0))
+            missed = int(slot.get("missed", 0))
         except (KeyError, ValueError, TypeError) as exc:
-            return _clause(
-                VERDICT_FAIL,
+            return _fail("SOK01_COMPLETENESS_P17", "SOK-01", f"slot parse error: {exc}")
+
+        for name, val in (
+            ("expected", exp),
+            ("completed", comp),
+            ("attempted", attempted),
+            ("failed", failed),
+            ("missed", missed),
+        ):
+            if val < 0:
+                return _fail(
+                    "SOK01_COMPLETENESS_P17",
+                    "SOK-01",
+                    f"slot {slot_id!r} {name} must be nonnegative",
+                )
+        if comp > exp:
+            return _fail(
                 "SOK01_COMPLETENESS_P17",
                 "SOK-01",
-                message=f"slot parse error: {exc}",
+                f"slot {slot_id!r} completed ({comp}) > expected ({exp})",
+                slot_id=slot_id,
+                completed=comp,
+                expected=exp,
             )
-        in_fault = _in_fault_window(offset, faults)
-        # Eligible: poll scheduled while Sensor up and not inside documented fault.
-        # Unexplained Sensor outage is NOT excluded — those slots stay eligible.
-        if in_fault:
+
+        # Exclude ONLY when declared fault covers this device at this event time.
+        if _fault_applies(offset_s=offset, resource_id=device_id, faults=faults):
             continue
         if not sensor_up:
             unexplained_sensor_outage_slots += 1
-            # still eligible — incomplete cycles count against completeness
         expected += exp
         completed += comp
+
     if expected == 0:
-        return _clause(
-            VERDICT_NOT_MEASURED,
+        return _not_measured(
             "SOK01_COMPLETENESS_P17",
             "SOK-01",
-            detail={"expected": 0, "completed": 0},
-            message="no eligible expected samples",
+            "no eligible expected samples",
+            expected=0,
+            completed=0,
         )
     ratio = completed / expected
     verdict = VERDICT_PASS if ratio >= COMPLETENESS_MIN else VERDICT_FAIL
@@ -247,64 +419,126 @@ def judge_completeness(inp: SoakInputs) -> dict[str, Any]:
     )
 
 
+def judge_scheduler_counters(inp: SoakInputs) -> dict[str, Any]:
+    if "scheduler_slots.jsonl" in inp.missing:
+        return _not_measured(
+            "SOK01_SCHEDULER_COUNTERS", "SOK-01", "scheduler_slots.jsonl missing"
+        )
+    if not inp.slots:
+        return _not_measured(
+            "SOK01_SCHEDULER_COUNTERS", "SOK-01", "scheduler_slots.jsonl empty"
+        )
+    required = ("expected", "attempted", "completed", "failed", "missed")
+    for slot in inp.slots:
+        for key in required:
+            if key not in slot:
+                return _fail(
+                    "SOK01_SCHEDULER_COUNTERS",
+                    "SOK-01",
+                    f"slot missing scheduler counter {key}",
+                    slot_id=slot.get("slot_id"),
+                )
+            try:
+                v = int(slot[key])
+            except (TypeError, ValueError):
+                return _fail(
+                    "SOK01_SCHEDULER_COUNTERS",
+                    "SOK-01",
+                    f"slot {key} not an integer",
+                    slot_id=slot.get("slot_id"),
+                )
+            if v < 0:
+                return _fail(
+                    "SOK01_SCHEDULER_COUNTERS",
+                    "SOK-01",
+                    f"slot {key} negative",
+                    slot_id=slot.get("slot_id"),
+                )
+    return _pass(
+        "SOK01_SCHEDULER_COUNTERS",
+        "SOK-01",
+        "scheduler counters present on all slots",
+        slots=len(inp.slots),
+    )
+
+
 def judge_acked_accounting(inp: SoakInputs) -> dict[str, Any]:
     if "observations.jsonl" in inp.missing:
-        return _clause(
-            VERDICT_NOT_MEASURED,
-            "SOK01_ACKED_ACCOUNTING_P27",
-            "SOK-01",
-            message="observations.jsonl missing",
+        return _not_measured(
+            "SOK01_ACKED_ACCOUNTING_P27", "SOK-01", "observations.jsonl missing"
         )
     acked = [o for o in inp.observations if o.get("acked_for_deletion") is True]
     if not acked:
-        # present file with zero ACKed rows is measurable: 100% of empty set
-        return _clause(
-            VERDICT_PASS,
+        return _pass(
             "SOK01_ACKED_ACCOUNTING_P27",
             "SOK-01",
-            detail={"acked": 0, "accounted": 0, "ratio": 1.0},
-            message="no deletion-ACKed observations in fixture",
+            "no deletion-ACKed observations in fixture",
+            acked=0,
+            accounted=0,
+            ratio=1.0,
         )
-    accounted = sum(1 for o in acked if o.get("accounted") is True)
+    bad_ids: list[Any] = []
+    accounted = 0
+    for o in acked:
+        oid = o.get("obs_id")
+        if not isinstance(oid, str) or not oid.strip():
+            bad_ids.append(None)
+            continue
+        if o.get("accounted") is True:
+            accounted += 1
+        else:
+            bad_ids.append(oid)
+    if bad_ids:
+        return _fail(
+            "SOK01_ACKED_ACCOUNTING_P27",
+            "SOK-01",
+            "ACKed observation missing valid accounted identity",
+            acked=len(acked),
+            accounted=accounted,
+            lost_obs_ids=bad_ids,
+        )
     ratio = accounted / len(acked)
-    lost = [o.get("obs_id") for o in acked if o.get("accounted") is not True]
-    verdict = VERDICT_PASS if ratio >= ACKED_ACCOUNTING_REQUIRED and not lost else VERDICT_FAIL
+    verdict = VERDICT_PASS if ratio >= ACKED_ACCOUNTING_REQUIRED else VERDICT_FAIL
     return _clause(
         verdict,
         "SOK01_ACKED_ACCOUNTING_P27",
         "SOK-01",
-        detail={
-            "acked": len(acked),
-            "accounted": accounted,
-            "ratio": ratio,
-            "lost_obs_ids": lost,
-        },
+        detail={"acked": len(acked), "accounted": accounted, "ratio": ratio},
         message=f"ACKed accounted {accounted}/{len(acked)}",
     )
 
 
 def judge_silent_loss(inp: SoakInputs) -> dict[str, Any]:
     if "observations.jsonl" in inp.missing:
-        return _clause(
-            VERDICT_NOT_MEASURED,
+        return _not_measured("SOK01_SILENT_LOSS_P28", "SOK-01", "observations.jsonl missing")
+
+    lost_ids: list[str] = []
+    invalid_identity = 0
+    for o in inp.observations:
+        accepted_loss = o.get("state") == "accepted" and o.get("accounted") is not True
+        acked_loss = (
+            o.get("acked_for_deletion") is True and o.get("accounted") is not True
+        )
+        if not (accepted_loss or acked_loss):
+            continue
+        oid = o.get("obs_id")
+        if not isinstance(oid, str) or not oid.strip():
+            # Known loss with missing/invalid identity must not disappear as count 0.
+            invalid_identity += 1
+            continue
+        lost_ids.append(oid)
+
+    if invalid_identity:
+        return _fail(
             "SOK01_SILENT_LOSS_P28",
             "SOK-01",
-            message="observations.jsonl missing",
+            "accepted/ACKed loss with missing/invalid obs_id cannot be erased",
+            silent_loss_count=len(lost_ids) + invalid_identity,
+            invalid_identity_rows=invalid_identity,
+            lost_obs_ids=sorted(set(lost_ids)),
         )
-    # Accepted observations that are not accounted = silent/unexplained loss.
-    # 99.5% never permits losing an accepted observation.
-    lost = [
-        o.get("obs_id")
-        for o in inp.observations
-        if o.get("state") == "accepted" and o.get("accounted") is not True
-    ]
-    # Also treat unrecoverable loss of deletion-ACKed as silent loss signal.
-    acked_lost = [
-        o.get("obs_id")
-        for o in inp.observations
-        if o.get("acked_for_deletion") is True and o.get("accounted") is not True
-    ]
-    all_lost = sorted({x for x in lost + acked_lost if x is not None})
+
+    all_lost = sorted(set(lost_ids))
     count = len(all_lost)
     verdict = VERDICT_PASS if count <= SILENT_LOSS_MAX else VERDICT_FAIL
     return _clause(
@@ -316,99 +550,183 @@ def judge_silent_loss(inp: SoakInputs) -> dict[str, Any]:
     )
 
 
-def judge_logical_duplicates(inp: SoakInputs) -> dict[str, Any]:
-    """Report-only integrity: raw_row_count > 1 must not invent logical duplicates."""
+def judge_obs_state_reconciliation(inp: SoakInputs) -> dict[str, Any]:
     if "observations.jsonl" in inp.missing:
-        return _clause(
-            VERDICT_NOT_MEASURED,
-            "SOK01_LOGICAL_DUPLICATE_RULE",
-            "SOK-01",
-            message="observations.jsonl missing",
+        return _not_measured(
+            "SOK01_OBS_STATE_RECONCILIATION", "SOK-01", "observations.jsonl missing"
+        )
+    if not inp.observations:
+        return _not_measured(
+            "SOK01_OBS_STATE_RECONCILIATION", "SOK-01", "observations.jsonl empty"
+        )
+    allowed = {"accepted", "pending", "persisted", "duplicate"}
+    seen: set[str] = set()
+    counts = {k: 0 for k in allowed}
+    for o in inp.observations:
+        oid = o.get("obs_id")
+        if not isinstance(oid, str) or not oid.strip():
+            return _fail(
+                "SOK01_OBS_STATE_RECONCILIATION",
+                "SOK-01",
+                "observation missing unique logical obs_id",
+            )
+        if oid in seen:
+            return _fail(
+                "SOK01_OBS_STATE_RECONCILIATION",
+                "SOK-01",
+                f"duplicate obs_id {oid!r}",
+            )
+        seen.add(oid)
+        state = o.get("state")
+        if state not in allowed:
+            return _fail(
+                "SOK01_OBS_STATE_RECONCILIATION",
+                "SOK-01",
+                f"observation {oid!r} has invalid state {state!r}",
+            )
+        counts[str(state)] += 1
+        try:
+            raw = int(o.get("raw_row_count") or 1)
+        except (TypeError, ValueError):
+            return _fail(
+                "SOK01_OBS_STATE_RECONCILIATION",
+                "SOK-01",
+                f"observation {oid!r} raw_row_count invalid",
+            )
+        if raw < 1:
+            return _fail(
+                "SOK01_OBS_STATE_RECONCILIATION",
+                "SOK-01",
+                f"observation {oid!r} raw_row_count < 1",
+            )
+    return _pass(
+        "SOK01_OBS_STATE_RECONCILIATION",
+        "SOK-01",
+        "logical observation states reconciled",
+        **counts,
+        unique_ids=len(seen),
+    )
+
+
+def judge_logical_duplicates(inp: SoakInputs) -> dict[str, Any]:
+    if "observations.jsonl" in inp.missing:
+        return _not_measured(
+            "SOK01_LOGICAL_DUPLICATE_RULE", "SOK-01", "observations.jsonl missing"
         )
     false_logical = []
     raw_extras = 0
     logical_dupes = 0
     for o in inp.observations:
-        raw = int(o.get("raw_row_count") or 1)
+        try:
+            raw = int(o.get("raw_row_count") or 1)
+        except (TypeError, ValueError):
+            return _fail(
+                "SOK01_LOGICAL_DUPLICATE_RULE",
+                "SOK-01",
+                "raw_row_count invalid",
+                obs_id=o.get("obs_id"),
+            )
         if raw > 1:
             raw_extras += raw - 1
         if o.get("state") == "duplicate":
             logical_dupes += 1
-        # Mis-marked: raw extras labelled as logical duplicate without state=duplicate
-        # is fine; the anti-pattern is counting raw extras AS logical duplicates in
-        # accounting. Analyzer records both and PASSes when no accepted identity was
-        # collapsed solely because raw_row_count > 1 without state=duplicate.
-        if raw > 1 and o.get("state") != "duplicate" and o.get("counted_as_logical_duplicate") is True:
+        if (
+            raw > 1
+            and o.get("state") != "duplicate"
+            and o.get("counted_as_logical_duplicate") is True
+        ):
             false_logical.append(o.get("obs_id"))
     if false_logical:
-        return _clause(
-            VERDICT_FAIL,
+        return _fail(
             "SOK01_LOGICAL_DUPLICATE_RULE",
             "SOK-01",
-            detail={
-                "false_logical_duplicate_ids": false_logical,
-                "raw_extra_rows": raw_extras,
-                "logical_duplicates": logical_dupes,
-            },
-            message="raw duplicate rows counted as logical duplicates",
+            "raw duplicate rows counted as logical duplicates",
+            false_logical_duplicate_ids=false_logical,
+            raw_extra_rows=raw_extras,
+            logical_duplicates=logical_dupes,
         )
-    return _clause(
-        VERDICT_PASS,
+    return _pass(
         "SOK01_LOGICAL_DUPLICATE_RULE",
         "SOK-01",
-        detail={
-            "raw_extra_rows": raw_extras,
-            "logical_duplicates": logical_dupes,
-            "false_logical_duplicate_ids": [],
-        },
-        message="raw duplicate rows are not logical duplicates",
+        "raw duplicate rows are not logical duplicates",
+        raw_extra_rows=raw_extras,
+        logical_duplicates=logical_dupes,
+        false_logical_duplicate_ids=[],
     )
 
 
 def judge_restarts_oom(inp: SoakInputs) -> dict[str, Any]:
     if inp.restart_oom is None:
-        return _clause(
-            VERDICT_NOT_MEASURED,
+        return _not_measured("SOK01_RESTART_OOM", "SOK-01", "restart_oom.json missing")
+    if inp.manifest is None:
+        return _not_measured(
             "SOK01_RESTART_OOM",
             "SOK-01",
-            message="restart_oom.json missing",
+            "soak_manifest.json missing (needed to bind fault time/identity)",
         )
-    bad_restarts = [
-        e
-        for e in (inp.restart_oom.get("restarts") or [])
-        if e.get("inside_declared_fault") is not True and int(e.get("count") or 0) > 0
-    ]
-    bad_oom = [
-        e
-        for e in (inp.restart_oom.get("oom_kills") or [])
-        if e.get("inside_declared_fault") is not True and int(e.get("count") or 0) > 0
-    ]
+    try:
+        t0 = parse_utc(inp.manifest["t0"])
+    except (KeyError, ValueError, TypeError) as exc:
+        return _fail("SOK01_RESTART_OOM", "SOK-01", f"manifest t0 parse error: {exc}")
+    faults = list(inp.manifest.get("fault_schedule") or [])
+
+    def _bad_events(rows: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
+        bad: list[dict[str, Any]] = []
+        for e in rows:
+            try:
+                count = int(e.get("count") or 0)
+            except (TypeError, ValueError):
+                bad.append({**e, "_reason": f"{label} count invalid"})
+                continue
+            if count <= 0:
+                continue
+            container = e.get("container")
+            if not isinstance(container, str) or not container.strip():
+                bad.append({**e, "_reason": f"{label} missing container identity"})
+                continue
+            try:
+                at = parse_utc(e["at"])
+            except (KeyError, ValueError, TypeError):
+                bad.append({**e, "_reason": f"{label} missing/invalid event time"})
+                continue
+            offset = (at - t0).total_seconds()
+            # Derive eligibility from declared fault only — ignore caller boolean.
+            if not _fault_applies(offset_s=offset, resource_id=container, faults=faults):
+                bad.append(
+                    {
+                        **e,
+                        "_reason": (
+                            f"{label} outside declared fault for container/time "
+                            f"(inside_declared_fault={e.get('inside_declared_fault')!r} ignored)"
+                        ),
+                        "_offset_s": offset,
+                    }
+                )
+        return bad
+
+    bad_restarts = _bad_events(list(inp.restart_oom.get("restarts") or []), "restart")
+    bad_oom = _bad_events(list(inp.restart_oom.get("oom_kills") or []), "oom")
     if bad_restarts or bad_oom:
-        return _clause(
-            VERDICT_FAIL,
+        return _fail(
             "SOK01_RESTART_OOM",
             "SOK-01",
-            detail={"bad_restarts": bad_restarts, "bad_oom": bad_oom},
-            message="restart or OOM outside injected fault window",
+            "restart or OOM outside injected fault window/identity",
+            bad_restarts=bad_restarts,
+            bad_oom=bad_oom,
         )
-    return _clause(
-        VERDICT_PASS,
+    return _pass(
         "SOK01_RESTART_OOM",
         "SOK-01",
-        detail={
-            "restarts": inp.restart_oom.get("restarts") or [],
-            "oom_kills": inp.restart_oom.get("oom_kills") or [],
-        },
+        "restarts/OOM bound to declared fault time+identity",
+        restarts=inp.restart_oom.get("restarts") or [],
+        oom_kills=inp.restart_oom.get("oom_kills") or [],
     )
 
 
 def judge_error_signatures(inp: SoakInputs) -> dict[str, Any]:
     if inp.error_signatures is None:
-        return _clause(
-            VERDICT_NOT_MEASURED,
-            "SOK01_ERROR_SIGNATURES",
-            "SOK-01",
-            message="error_signatures.json missing",
+        return _not_measured(
+            "SOK01_ERROR_SIGNATURES", "SOK-01", "error_signatures.json missing"
         )
     unexplained = [
         s
@@ -416,54 +734,46 @@ def judge_error_signatures(inp: SoakInputs) -> dict[str, Any]:
         if s.get("explained") is not True
     ]
     if unexplained:
-        return _clause(
-            VERDICT_FAIL,
+        return _fail(
             "SOK01_ERROR_SIGNATURES",
             "SOK-01",
-            detail={"unexplained": unexplained},
-            message=f"unexplained ERROR signatures={len(unexplained)}",
+            f"unexplained ERROR signatures={len(unexplained)}",
+            unexplained=unexplained,
         )
-    return _clause(
-        VERDICT_PASS,
+    return _pass(
         "SOK01_ERROR_SIGNATURES",
         "SOK-01",
-        detail={"unexplained_count": 0},
+        "no unexplained ERROR signatures",
+        unexplained_count=0,
     )
 
 
 def judge_memory_growth(inp: SoakInputs) -> dict[str, Any]:
     if inp.hourly is None:
-        return _clause(
-            VERDICT_NOT_MEASURED,
-            "SOK01_MEMORY_GROWTH_P18",
-            "SOK-01",
-            message="hourly_snapshots.json missing",
+        return _not_measured(
+            "SOK01_MEMORY_GROWTH_P18", "SOK-01", "hourly_snapshots.json missing"
         )
     snaps = {int(s["hour"]): s for s in (inp.hourly.get("snapshots") or []) if "hour" in s}
     if 2 not in snaps or 24 not in snaps:
-        return _clause(
-            VERDICT_NOT_MEASURED,
+        return _not_measured(
             "SOK01_MEMORY_GROWTH_P18",
             "SOK-01",
-            detail={"hours_present": sorted(snaps)},
-            message="hour 2 or hour 24 snapshot missing",
+            "hour 2 or hour 24 snapshot missing",
+            hours_present=sorted(snaps),
         )
-    try:
-        m2 = float(snaps[2]["core_memory_bytes"])
-        m24 = float(snaps[24]["core_memory_bytes"])
-    except (KeyError, TypeError, ValueError) as exc:
-        return _clause(
-            VERDICT_NOT_MEASURED,
+    m2 = _finite_nonneg(snaps[2].get("core_memory_bytes"))
+    m24 = _finite_nonneg(snaps[24].get("core_memory_bytes"))
+    if m2 is None or m24 is None:
+        return _not_measured(
             "SOK01_MEMORY_GROWTH_P18",
             "SOK-01",
-            message=f"core_memory_bytes missing/invalid: {exc}",
+            "core_memory_bytes missing/invalid at hour 2 or 24",
         )
     if m2 <= 0:
-        return _clause(
-            VERDICT_NOT_MEASURED,
+        return _not_measured(
             "SOK01_MEMORY_GROWTH_P18",
             "SOK-01",
-            message="hour-2 core_memory_bytes must be > 0",
+            "hour-2 core_memory_bytes must be > 0",
         )
     growth = (m24 - m2) / m2
     verdict = VERDICT_PASS if growth <= MEMORY_GROWTH_MAX else VERDICT_FAIL
@@ -476,56 +786,330 @@ def judge_memory_growth(inp: SoakInputs) -> dict[str, Any]:
     )
 
 
-def judge_peak_memory(inp: SoakInputs) -> dict[str, Any]:
+def _store_metrics_or_nm(inp: SoakInputs, clause_id: str, field: str, message: str) -> dict[str, Any]:
+    if inp.store_metrics is None:
+        return _not_measured(clause_id, "SOK-01", "store_metrics.json missing")
+    block = inp.store_metrics.get(field)
+    if block is None:
+        return _not_measured(clause_id, "SOK-01", message)
+    return _pass(clause_id, "SOK-01", f"{field} evidence present", **{field: block})
+
+
+def judge_physical_fs_usage(inp: SoakInputs) -> dict[str, Any]:
+    return _store_metrics_or_nm(
+        inp,
+        "SOK01_PHYSICAL_FS_USAGE",
+        "physical_filesystems",
+        "physical_filesystems evidence missing (per-backing-FS, no double count)",
+    )
+
+
+def judge_storage_headroom_abort(inp: SoakInputs) -> dict[str, Any]:
+    return _store_metrics_or_nm(
+        inp,
+        "SOK01_STORAGE_HEADROOM_ABORT",
+        "storage_headroom_abort",
+        "capacity headroom / abort-before-80% evidence missing",
+    )
+
+
+def judge_clickhouse_growth(inp: SoakInputs) -> dict[str, Any]:
+    return _store_metrics_or_nm(
+        inp,
+        "SOK01_CLICKHOUSE_GROWTH",
+        "clickhouse",
+        "ClickHouse raw/canonical growth evidence missing",
+    )
+
+
+def judge_kafka_growth(inp: SoakInputs) -> dict[str, Any]:
+    return _store_metrics_or_nm(
+        inp,
+        "SOK01_KAFKA_GROWTH",
+        "kafka",
+        "Kafka growth/lag/retention evidence missing",
+    )
+
+
+def judge_postgres_wal_growth(inp: SoakInputs) -> dict[str, Any]:
+    return _store_metrics_or_nm(
+        inp,
+        "SOK01_POSTGRES_WAL_GROWTH",
+        "postgres",
+        "PostgreSQL DB/WAL growth evidence missing",
+    )
+
+
+def judge_spool_watermark(inp: SoakInputs) -> dict[str, Any]:
+    return _store_metrics_or_nm(
+        inp,
+        "SOK01_SPOOL_WATERMARK",
+        "spool",
+        "Sensor spool pending/bytes/age/ACK watermark evidence missing",
+    )
+
+
+def judge_log_rotation_disk(inp: SoakInputs) -> dict[str, Any]:
+    return _store_metrics_or_nm(
+        inp,
+        "SOK01_LOG_ROTATION_DISK",
+        "container_logs",
+        "container log rotation/disk evidence missing",
+    )
+
+
+def judge_frozen_scope(inp: SoakInputs) -> dict[str, Any]:
+    if inp.manifest is None:
+        return _not_measured("SOK01_FROZEN_SCOPE", "SOK-01", "soak_manifest.json missing")
+    frozen = inp.manifest.get("frozen_candidate_sha")
+    devices = inp.manifest.get("devices_in_scope")
+    scenario = inp.manifest.get("scenario_id")
+    missing = []
+    if not isinstance(frozen, str) or len(frozen) != 40:
+        missing.append("frozen_candidate_sha")
+    if not isinstance(devices, list) or len(devices) != 10:
+        missing.append("devices_in_scope(10)")
+    if not isinstance(scenario, str) or not scenario.strip():
+        missing.append("scenario_id")
+    if missing:
+        return _not_measured(
+            "SOK01_FROZEN_SCOPE",
+            "SOK-01",
+            "frozen SHA / 10-device / scenario coverage not established",
+            missing_fields=missing,
+        )
+    return _pass(
+        "SOK01_FROZEN_SCOPE",
+        "SOK-01",
+        "frozen scope declared",
+        frozen_candidate_sha=frozen,
+        devices=len(devices),
+        scenario_id=scenario,
+    )
+
+
+def judge_fault_execution_evidence(inp: SoakInputs) -> dict[str, Any]:
+    if inp.manifest is None:
+        return _not_measured(
+            "SOK01_FAULT_EXECUTION_EVIDENCE", "SOK-01", "soak_manifest.json missing"
+        )
+    if inp.fault_execution is None:
+        return _not_measured(
+            "SOK01_FAULT_EXECUTION_EVIDENCE",
+            "SOK-01",
+            "fault_execution.json missing (actual fault execution vs declared schedule)",
+        )
+    declared = {f.get("id") for f in (inp.manifest.get("fault_schedule") or [])}
+    executed = inp.fault_execution.get("executed") or []
+    if not isinstance(executed, list) or not executed:
+        return _not_measured(
+            "SOK01_FAULT_EXECUTION_EVIDENCE",
+            "SOK-01",
+            "fault_execution.executed empty",
+        )
+    for ev in executed:
+        if ev.get("fault_id") not in declared:
+            return _fail(
+                "SOK01_FAULT_EXECUTION_EVIDENCE",
+                "SOK-01",
+                "executed fault_id not in declared schedule",
+                fault_id=ev.get("fault_id"),
+            )
+    return _pass(
+        "SOK01_FAULT_EXECUTION_EVIDENCE",
+        "SOK-01",
+        "fault execution evidence bound to declared schedule",
+        executed_count=len(executed),
+    )
+
+
+# ---------------------------------------------------------------------------
+# SOK-02 judges — 60s coverage mandatory before peak/throttle can PASS
+# ---------------------------------------------------------------------------
+
+
+def _stats_coverage_state(inp: SoakInputs) -> dict[str, Any]:
+    """Shared 60s / window / manifest-container coverage assessment."""
+    if inp.manifest is None:
+        return {"ok": False, "verdict": VERDICT_NOT_MEASURED, "message": "soak_manifest.json missing"}
     if "docker_stats.jsonl" in inp.missing:
-        return _clause(
-            VERDICT_NOT_MEASURED,
-            "SOK02_PEAK_MEMORY_P19",
-            "SOK-02",
-            message="docker_stats.jsonl missing",
-        )
+        return {"ok": False, "verdict": VERDICT_NOT_MEASURED, "message": "docker_stats.jsonl missing"}
     if not inp.docker_stats:
+        return {"ok": False, "verdict": VERDICT_NOT_MEASURED, "message": "docker_stats.jsonl empty"}
+
+    containers = inp.manifest.get("containers_in_scope")
+    if not isinstance(containers, list) or not containers or not all(
+        isinstance(c, str) and c for c in containers
+    ):
+        return {
+            "ok": False,
+            "verdict": VERDICT_FAIL,
+            "message": "manifest containers_in_scope missing/invalid",
+        }
+    containers = list(containers)
+
+    try:
+        t0 = parse_utc(inp.manifest["t0"])
+        end = parse_utc(inp.manifest["end"])
+    except (KeyError, ValueError, TypeError) as exc:
+        return {"ok": False, "verdict": VERDICT_FAIL, "message": f"manifest t0/end parse error: {exc}"}
+
+    length = int((end - t0).total_seconds())
+    if length != SOAK_DURATION_S:
+        return {
+            "ok": False,
+            "verdict": VERDICT_FAIL,
+            "message": "stats coverage requires declared P-16 window",
+            "length_s": length,
+        }
+
+    faults = list(inp.manifest.get("fault_schedule") or [])
+    core_windows = _core_outage_windows(faults)
+    # Expected tick offsets: 0,60,...,86400 inclusive → 1441 ticks
+    expected_offsets = list(range(0, SOAK_DURATION_S + 1, STATS_INTERVAL_S))
+
+    # Map (container, offset) → row
+    by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    parse_errors: list[str] = []
+    for i, row in enumerate(inp.docker_stats):
+        c = row.get("container")
+        if not isinstance(c, str) or not c:
+            parse_errors.append(f"row {i}: missing container")
+            continue
+        try:
+            captured = parse_utc(row["captured_at"])
+        except (KeyError, ValueError, TypeError):
+            parse_errors.append(f"row {i}: bad captured_at")
+            continue
+        offset = int(round((captured - t0).total_seconds()))
+        if offset < 0 or offset > SOAK_DURATION_S:
+            parse_errors.append(f"row {i}: captured_at outside declared window")
+            continue
+        if offset % STATS_INTERVAL_S != 0:
+            parse_errors.append(f"row {i}: offset {offset} not on 60s grid")
+            continue
+        key = (c, offset)
+        if key in by_key:
+            parse_errors.append(f"row {i}: duplicate sample {c}@{offset}")
+            continue
+        by_key[key] = row
+
+    if parse_errors:
+        return {
+            "ok": False,
+            "verdict": VERDICT_FAIL,
+            "message": "docker_stats schema/time binding errors",
+            "errors": parse_errors[:40],
+        }
+
+    missing: list[str] = []
+    for c in containers:
+        for off in expected_offsets:
+            if (c, off) in by_key:
+                continue
+            # Planned stopped-Core interval: core samples may be absent only inside CORE_OUTAGE.
+            if c == "core" and _in_any_window(float(off), core_windows):
+                continue
+            missing.append(f"{c}@{off}")
+
+    if missing:
+        return {
+            "ok": False,
+            "verdict": VERDICT_NOT_MEASURED,
+            "message": (
+                "incomplete 60s stats coverage for declared window/manifest containers "
+                f"(missing {len(missing)} samples; two-tick files cannot measure 24h)"
+            ),
+            "missing_sample_count": len(missing),
+            "missing_samples_head": missing[:20],
+            "containers_in_scope": containers,
+            "expected_ticks_per_container": len(expected_offsets),
+        }
+
+    # Validate usage/limit on every present sample for in-scope containers.
+    bad_limits: list[str] = []
+    for c in containers:
+        for off in expected_offsets:
+            row = by_key.get((c, off))
+            if row is None:
+                continue  # planned core outage gap
+            usage = _finite_nonneg(row.get("memory_usage_bytes"))
+            limit = _positive_limit(row.get("memory_limit_bytes"))
+            if usage is None:
+                bad_limits.append(f"{c}@{off}: usage not finite nonnegative")
+            if limit is None:
+                bad_limits.append(f"{c}@{off}: limit not finite positive")
+    if bad_limits:
+        return {
+            "ok": False,
+            "verdict": VERDICT_FAIL,
+            "message": "in-scope container stats have invalid usage/limit",
+            "bad": bad_limits[:40],
+        }
+
+    return {
+        "ok": True,
+        "verdict": VERDICT_PASS,
+        "message": "60s coverage complete for declared window and containers",
+        "containers_in_scope": containers,
+        "ticks": len(expected_offsets),
+        "by_key": by_key,
+        "t0": t0,
+        "core_windows": core_windows,
+    }
+
+
+def judge_stats_coverage_60s(inp: SoakInputs) -> dict[str, Any]:
+    state = _stats_coverage_state(inp)
+    detail = {k: v for k, v in state.items() if k not in ("by_key", "t0", "ok")}
+    return _clause(
+        state["verdict"],
+        "SOK02_STATS_COVERAGE_60S",
+        "SOK-02",
+        detail=detail,
+        message=state["message"],
+    )
+
+
+def judge_peak_memory(inp: SoakInputs) -> dict[str, Any]:
+    state = _stats_coverage_state(inp)
+    if not state.get("ok"):
+        # Incomplete coverage cannot assert a full-run peak.
         return _clause(
-            VERDICT_NOT_MEASURED,
+            state["verdict"],
             "SOK02_PEAK_MEMORY_P19",
             "SOK-02",
-            message="docker_stats.jsonl empty",
+            detail={k: v for k, v in state.items() if k not in ("by_key", "t0", "ok")},
+            message=f"peak clause blocked: {state['message']}",
         )
+    by_key: dict[tuple[str, int], dict[str, Any]] = state["by_key"]
+    containers: list[str] = state["containers_in_scope"]
     peaks: dict[str, float] = {}
-    missing_limit: list[str] = []
-    for row in inp.docker_stats:
-        c = str(row.get("container", ""))
-        try:
+    for c in containers:
+        peak = 0.0
+        any_sample = False
+        for (cc, _off), row in by_key.items():
+            if cc != c:
+                continue
+            any_sample = True
             usage = float(row["memory_usage_bytes"])
             limit = float(row["memory_limit_bytes"])
-        except (KeyError, TypeError, ValueError):
-            missing_limit.append(c or "?")
-            continue
-        if limit <= 0:
-            missing_limit.append(c or "?")
-            continue
-        ratio = usage / limit
-        peaks[c] = max(peaks.get(c, 0.0), ratio)
-    if missing_limit and not peaks:
-        return _clause(
-            VERDICT_NOT_MEASURED,
-            "SOK02_PEAK_MEMORY_P19",
-            "SOK-02",
-            detail={"missing_limit_samples": missing_limit},
-            message="no usable memory_limit_bytes samples",
-        )
+            peak = max(peak, usage / limit)
+        if not any_sample:
+            # Only possible for core if entire window is outage — still fail closed.
+            return _fail(
+                "SOK02_PEAK_MEMORY_P19",
+                "SOK-02",
+                f"no memory samples for in-scope container {c}",
+            )
+        peaks[c] = peak
     offenders = {c: r for c, r in peaks.items() if r > PEAK_MEMORY_MAX}
     verdict = VERDICT_PASS if not offenders else VERDICT_FAIL
     return _clause(
         verdict,
         "SOK02_PEAK_MEMORY_P19",
         "SOK-02",
-        detail={
-            "peaks": peaks,
-            "threshold": PEAK_MEMORY_MAX,
-            "offenders": offenders,
-            "missing_limit_samples": missing_limit,
-        },
+        detail={"peaks": peaks, "threshold": PEAK_MEMORY_MAX, "offenders": offenders},
         message=(
             "all container peaks ≤ P-19"
             if not offenders
@@ -535,43 +1119,70 @@ def judge_peak_memory(inp: SoakInputs) -> dict[str, Any]:
 
 
 def judge_cpu_throttling_recorded(inp: SoakInputs) -> dict[str, Any]:
-    if "docker_stats.jsonl" in inp.missing:
+    state = _stats_coverage_state(inp)
+    if not state.get("ok"):
         return _clause(
-            VERDICT_NOT_MEASURED,
+            state["verdict"],
             "SOK02_CPU_THROTTLING_RECORDED",
             "SOK-02",
-            message="docker_stats.jsonl missing",
+            detail={k: v for k, v in state.items() if k not in ("by_key", "t0", "ok")},
+            message=f"throttle clause blocked: {state['message']}",
         )
-    if not inp.docker_stats:
-        return _clause(
-            VERDICT_NOT_MEASURED,
+    by_key: dict[tuple[str, int], dict[str, Any]] = state["by_key"]
+    # Prefer explicit throttled counter; do not `or` with a different field as fallback
+    # that would invent values. Require one canonical field present; zero is valid.
+    missing: list[str] = []
+    total_throttled = 0
+    prev_by_container: dict[str, int] = {}
+    reset_events = 0
+    for (c, off) in sorted(by_key.keys(), key=lambda x: (x[0], x[1])):
+        row = by_key[(c, off)]
+        if "cpu_throttled_periods" not in row:
+            missing.append(f"{c}@{off}")
+            continue
+        try:
+            # Zero is valid; do not use `or` fallback that replaces 0.
+            val = int(row["cpu_throttled_periods"])
+        except (TypeError, ValueError):
+            return _fail(
+                "SOK02_CPU_THROTTLING_RECORDED",
+                "SOK-02",
+                "cpu_throttled_periods not an integer",
+                container=c,
+                offset_s=off,
+            )
+        if val < 0:
+            return _fail(
+                "SOK02_CPU_THROTTLING_RECORDED",
+                "SOK-02",
+                "cpu_throttled_periods negative",
+                container=c,
+                offset_s=off,
+            )
+        # Distinguish cumulative counter resets from totals.
+        prev = prev_by_container.get(c)
+        if prev is not None and val < prev:
+            reset_events += 1
+            delta = val  # treat post-reset reading as new cumulative base contribution
+        else:
+            delta = val if prev is None else val - prev
+        prev_by_container[c] = val
+        total_throttled += max(delta, 0)
+
+    if missing:
+        return _not_measured(
             "SOK02_CPU_THROTTLING_RECORDED",
             "SOK-02",
-            message="docker_stats.jsonl empty",
+            "cpu_throttled_periods absent on some covered samples",
+            rows_missing_throttle_field=missing[:20],
         )
-    missing_field = [
-        i
-        for i, row in enumerate(inp.docker_stats)
-        if "cpu_throttled_periods" not in row and "cpu_throttling_periods" not in row
-    ]
-    if missing_field:
-        return _clause(
-            VERDICT_NOT_MEASURED,
-            "SOK02_CPU_THROTTLING_RECORDED",
-            "SOK-02",
-            detail={"rows_missing_throttle_field": missing_field[:20]},
-            message="cpu throttling field absent on some samples",
-        )
-    # Presence is enough; zero is a valid recorded value.
-    total = 0
-    for row in inp.docker_stats:
-        total += int(row.get("cpu_throttled_periods") or row.get("cpu_throttling_periods") or 0)
-    return _clause(
-        VERDICT_PASS,
+    return _pass(
         "SOK02_CPU_THROTTLING_RECORDED",
         "SOK-02",
-        detail={"throttle_events_sum": total, "samples": len(inp.docker_stats)},
-        message="CPU throttling events recorded",
+        "CPU throttling events recorded (zero valid; cumulative deltas distinguished)",
+        throttle_events_delta_sum=total_throttled,
+        cumulative_reset_events=reset_events,
+        samples=len(by_key),
     )
 
 
@@ -579,13 +1190,26 @@ CLAUSE_JUDGES = [
     judge_manifest_declared_before_t0,
     judge_duration_24h,
     judge_core_outage_schedule,
+    judge_hourly_grid_binding,
     judge_completeness,
+    judge_scheduler_counters,
     judge_acked_accounting,
     judge_silent_loss,
+    judge_obs_state_reconciliation,
     judge_logical_duplicates,
     judge_restarts_oom,
     judge_error_signatures,
     judge_memory_growth,
+    judge_physical_fs_usage,
+    judge_storage_headroom_abort,
+    judge_clickhouse_growth,
+    judge_kafka_growth,
+    judge_postgres_wal_growth,
+    judge_spool_watermark,
+    judge_log_rotation_disk,
+    judge_frozen_scope,
+    judge_fault_execution_evidence,
+    judge_stats_coverage_60s,
     judge_peak_memory,
     judge_cpu_throttling_recorded,
 ]
@@ -594,6 +1218,18 @@ CLAUSE_JUDGES = [
 def analyze(root: Path) -> dict[str, Any]:
     inp = SoakInputs.from_dir(Path(root))
     clauses = [fn(inp) for fn in CLAUSE_JUDGES]
+    # Ensure every coverage-map judge id appears exactly once.
+    present = {c["id"] for c in clauses}
+    expected = {row["judge"] for row in COVERAGE_MAP}
+    for missing_id in sorted(expected - present):
+        clauses.append(
+            _not_measured(
+                missing_id,
+                "SOK-01" if missing_id.startswith("SOK01_") else "SOK-02",
+                f"coverage-map judge {missing_id} not implemented",
+            )
+        )
+
     by_parent: dict[str, list[dict[str, Any]]] = {"SOK-01": [], "SOK-02": []}
     for c in clauses:
         by_parent.setdefault(c["parent"], []).append(c)
@@ -619,6 +1255,8 @@ def analyze(root: Path) -> dict[str, Any]:
         "root": str(root),
         "missing_inputs": list(inp.missing),
         "live": "OFF",
+        "planning_only_note": PLANNING_ONLY_NOTE,
+        "coverage_map": COVERAGE_MAP,
         "parent_outcomes": {"SOK-01": "NOT_RUN", "SOK-02": "NOT_RUN"},
         "SOK-01": summarize("SOK-01"),
         "SOK-02": summarize("SOK-02"),
@@ -651,7 +1289,7 @@ def main(argv: list[str] | None = None) -> int:
     print_human(report)
     if args.json_out:
         args.json_out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    # Exit 0 always for tooling; tests assert clause verdicts. Non-zero only on crash.
+    # Exit 0 means report emitted only — NOT a soak assertion PASS (Codex S478).
     return 0
 
 
