@@ -8,7 +8,8 @@ import stat
 import subprocess
 from clients import Blocked
 
-COMPONENTS = {"470": "77bf1a2f2f106022c99e317f7df617cf14d8faa5",
+COMPONENTS = {"471": "1d905072f037fd469319f215b2964313658c096a",
+              "470": "77bf1a2f2f106022c99e317f7df617cf14d8faa5",
               "468": "fc99c1ca1e90276dc1e1bb9c272adb9bf5ada48f",
               "467": "7d634bbba28dd4ab49703b0763f32e818bef1e11",
               "448": "7a2cf8018b5bce5985b81f0bd2de551e1dd38377",

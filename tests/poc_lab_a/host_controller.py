@@ -16,7 +16,7 @@ from guard import OWNER, RUN, require_run
 from runtime import compose_profile_args
 
 IMAGE = "node@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5"
-MODES = {"ready", "initial-ready", "unhealthy", "default-passwords", "transport-ready", "wave1-config", "wave1-ports", "wave1-tls", "wave1-deploy", "identity-api", "product-ready", "product-unhealthy"}
+MODES = {"ready", "initial-ready", "unhealthy", "default-passwords", "transport-ready", "wave1-config", "wave1-ports", "wave1-tls", "wave1-deploy", "identity-api", "product-ready", "product-unhealthy", "ingress-case"}
 REPO = Path(__file__).resolve().parents[2]
 SUPPORTED = {"POC-DEP-02", "POC-SEC-05"}
 
@@ -84,7 +84,7 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
             command[command.index(IMAGE):command.index(IMAGE)]=['--volume',str(helper)+':/poc/product-compose-readiness.sh:ro']
         if mode in {"wave1-config", "wave1-ports", "wave1-deploy"}:
             command[-1] = "wave1_assertions.py"
-        if mode in {"transport-ready", "wave1-tls", "identity-api"}:
+        if mode in {"transport-ready", "wave1-tls", "identity-api", "ingress-case"}:
             # This path is only for the first-session composition with an exact
             # bound source and an already admitted, live canonical guard lease.
             if binding is None or transport_ca is None:
@@ -108,6 +108,19 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
             command[command.index("--network") + 1] = network
             command[command.index(IMAGE):command.index(IMAGE)] = ["--volume", str(ca) + ":/poc/ca.crt:ro"]
             command[-1] = "container_capture.py"
+            if mode=='ingress-case':
+                from ingress_contract import CASES
+                if not isinstance(payload,dict) or set(payload)!={'case'} or payload['case'] not in CASES:raise Blocked('fixed ingress case required')
+                stem,negative=CASES[payload['case']]
+                mounts=[('certs/sensor-net.crt','positive.crt'),('certs/sensor-net.key','positive.key'),
+                        ('certs/'+negative+'.crt','negative.crt'),('certs/'+negative+'.key','negative.key'),
+                        ('ingress/'+stem+'-positive.json','positive.json'),('ingress/'+stem+'-negative.json','negative.json')]
+                for relative,target in mounts:
+                    path=session.private_root/relative
+                    private_file(path)
+                    if path.resolve()!=path or not 0<path.stat().st_size<=256*1024:raise Blocked('ingress input escaped root or size bound')
+                    command[command.index(IMAGE):command.index(IMAGE)]=['--volume',str(path)+':/poc/'+target+':ro']
+                command[-1]='ingress_capture.py'
             if mode=='identity-api':
                 logins=session.private_root/'identity/logins.json'
                 private_file(logins)
@@ -139,6 +152,11 @@ def assert_in_container(session, mode, payload, *, transport_ca=None, timeout_se
             raise ValueError()
         # No arbitrary output, raw private values or child stderr reaches receipts.
         actual = parsed.get("actual", {})
+        if mode=='ingress-case':
+            from ingress_contract import validate_actual
+            if result.returncode==0:return 0,validate_actual(actual)
+            if actual:raise ValueError()
+            return result.returncode,{}
         if mode=='identity-api':
             from api_contract import validate_actual
             if result.returncode==0:return 0,validate_actual(actual)

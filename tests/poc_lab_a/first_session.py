@@ -24,7 +24,8 @@ def validate_cases(case_ids):
     if case_ids:
         from wave1_host import CASES
         from api_wave import CASES as API_CASES
-        if not isinstance(case_ids,(tuple,list)) or len(set(case_ids))!=len(case_ids) or set(case_ids)-(CASES|API_CASES):
+        from ingress_contract import CASES as INGRESS_CASES
+        if not isinstance(case_ids,(tuple,list)) or len(set(case_ids))!=len(case_ids) or set(case_ids)-(CASES|API_CASES|set(INGRESS_CASES)):
             raise Blocked("unknown or duplicate collector ID; no session entered")
 
 
@@ -58,9 +59,12 @@ def prepared_session(binding, run, config, private_root, approval_comment, case_
             from wave1_host import collect_wave
             from wave1_host import CASES
             from api_wave import collect_api_wave
+            from api_wave import CASES as API_CASES
+            from ingress_wave import collect_ingress_wave
             for case in case_ids:
                 observations.extend(collect_wave(session,private_root,(case,)) if case in CASES
-                                    else collect_api_wave(session,private_root,(case,)))
+                                    else collect_api_wave(session,private_root,(case,)) if case in API_CASES
+                                    else collect_ingress_wave(session,private_root,(case,)))
         binding.verify()
         result = {"readiness": ready, "transport": transport, "case_observations": observations, "parent_case_outcome": "NOT_RUN",
                   "scope": "session preconditions only; no parent receipt", "source_manifest_sha256": binding.expected_sha256}

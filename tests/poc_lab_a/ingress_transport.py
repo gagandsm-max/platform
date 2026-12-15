@@ -8,6 +8,7 @@ Returned body bytes stay private for the capture layer; this code prints nothing
 from http.client import HTTPSConnection, HTTPException
 import socket
 import ssl
+import re
 from clients import Blocked, private_file
 
 MAX_UPLOAD = 256 * 1024
@@ -36,9 +37,14 @@ class SensorHTTPSConnection(HTTPSConnection):
             raise
 
 
-def upload(body, ca_file, certificate_file, private_key_file):
+def upload(body, ca_file, certificate_file, private_key_file, *, idempotency_key=None):
     if not isinstance(body, bytes) or not 0 < len(body) <= MAX_UPLOAD:
         raise Blocked("bounded nonempty actual synthetic telemetry bytes required")
+    headers={"Content-Type": "application/json", "Accept": "application/json"}
+    if idempotency_key is not None:
+        if not isinstance(idempotency_key,str) or not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}',idempotency_key):
+            raise Blocked('bounded actual batch id required')
+        headers['Idempotency-Key']=idempotency_key
     try:
         # All inputs are private singly linked regular files; no reusable key
         # material or path/SSL error details are printed or returned.
@@ -52,7 +58,7 @@ def upload(body, ca_file, certificate_file, private_key_file):
     connection = SensorHTTPSConnection(context=context, timeout=5)
     try:
         connection.request("POST", "/api/v1/telemetry", body=body,
-                           headers={"Content-Type": "application/json", "Accept": "application/json"})
+                           headers=headers)
         response = connection.getresponse()
         data = response.read(MAX_REPLY + 1)
         if len(data) > MAX_REPLY:
