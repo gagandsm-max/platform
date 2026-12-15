@@ -9,7 +9,7 @@ Product head: `de25af591b50813aff31f8fd2465034cf59d570c`. POC / NOT_CERTIFIED.
 3. **Depth** — root depth 1; every nested value (scalars included) adds one; max 16; vectors at 15/16/17.
 4. **Decimals** — no trailing fractional zeros, no trailing point, no negative zero (stricter reject retained).
 5. **Size** — 262144 bytes on the artifact object only; vectors at 262143/262144/262145.
-6. **plan_sha256** — recomputed from `QualifiedWorkloadModelService.planSha256` (`:72-76`) shape; prints `PLAN_HASH_UNVERIFIED_AGAINST_JAVA` until Codex Java goldens exist.
+6. **plan_sha256** — recomputed from `QualifiedWorkloadModelService.planSha256` (`:72-76`) shape; Java golden equality + claimed-hash negatives pass (fixture SHA-256 e954009cc98b6350be60751c460a54e38af0b54318c555721fe1bd4d32e62b6f); marker cleared. run_id remains OPEN.
 7. **storage_resource_id** — `MonitoringProfileService.text` `:110` only.
 
 ## Three result states

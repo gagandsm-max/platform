@@ -23,8 +23,10 @@ from monitor_contract import (
     PRODUCT_HEAD,
     ContractReject,
     ID_VALIDATORS,
+    java_plan_hash_controls_pass,
     open_id_items,
     reference_plan_sha256,
+    reject_wrong_claimed_plan_hash,
     validate_complete_monitor_template,
     validate_direction,
     validate_monitor_templates_complete,
@@ -78,6 +80,37 @@ COEFF_DIMENSIONS = frozenset(
         "execution_capacity_provisional_work_units",
     }
 )
+# Formula role: demand/cost dimensions conserve by UP; supply/capacity by DOWN.
+COST_ROLE_DIMENSIONS = frozenset(
+    {
+        "provisional_work_units",
+        "provisional_work_units_per_active_job",
+        "provisional_work_units_per_queued_job",
+        "provisional_work_units_per_assignment",
+        "core_bytes_per_retained_sample",
+        "sensor_bytes_per_spooled_sample",
+    }
+)
+SUPPLY_ROLE_DIMENSIONS = frozenset({"execution_capacity_provisional_work_units"})
+
+
+def validate_direction_role(dimension: str, direction: str) -> None:
+    """Deny directions inconsistent with dimension/formula role (CODEX #482).
+
+    Cost/demand dimensions must conserve UP; supply/capacity must conserve DOWN.
+    cost DOWN or supply UP cannot pass as conservative.
+    """
+    if dimension in COST_ROLE_DIMENSIONS and direction != "UP":
+        raise ContractReject(
+            "conservative_direction_role",
+            f"cost/demand dimension {dimension!r} requires conservative_direction UP; got {direction!r}",
+        )
+    if dimension in SUPPLY_ROLE_DIMENSIONS and direction != "DOWN":
+        raise ContractReject(
+            "conservative_direction_role",
+            f"supply/capacity dimension {dimension!r} requires conservative_direction DOWN; got {direction!r}",
+        )
+
 
 ARTIFACT_KEYS = (
     "schema",
@@ -685,6 +718,7 @@ def validate_artifact_object(artifact: Mapping[str, Any]) -> None:
         try:
             validate_direction(c["conservative_direction"])
             validate_sensitivity(c["sensitivity"])
+            validate_direction_role(c["dimension"], c["conservative_direction"])
         except ContractReject as exc:
             _reject(exc.rule, exc.message)
     if coeff_ids != sorted(coeff_ids) or len(set(coeff_ids)) != len(coeff_ids):
@@ -708,11 +742,15 @@ def validate_artifact_object(artifact: Mapping[str, Any]) -> None:
             )
         except ContractReject as exc:
             _reject(exc.rule, exc.message)
-        # Reference plan hash computed for assess_contract; Java goldens pending.
-        # Mismatch vs Python reference does not REJECT encoding (NOTE 21 / PLAN_HASH_UNVERIFIED).
-        reference_plan_sha256(
+        ref_hash, unverified = reference_plan_sha256(
             monitors, p["core_resource_id"], p["sensor_storage_resource_id"]
         )
+        # Once Java golden equality + claimed-hash negatives pass, wrong claims REJECT.
+        if unverified is None and reject_wrong_claimed_plan_hash(ref_hash, ph):
+            _reject(
+                "plan_sha256_mismatch",
+                "claimed plan_sha256 does not match reference plan-hash INPUT bytes",
+            )
         _require_hex("plan.desired_control_checksum", p["desired_control_checksum"], 64)
         _require_hex("plan.desired_recurring_checksum", p["desired_recurring_checksum"], 64)
         demand = p["demand"]
@@ -872,7 +910,11 @@ def assess_contract(artifact: Mapping[str, Any]) -> dict[str, Any]:
 
     # Encoding succeeded. Unresolved items force ENCODING_ONLY.
     unresolved = list(open_items)
-    unresolved.append(PLAN_HASH_UNVERIFIED)
+    java_ok = java_plan_hash_controls_pass()
+    if not java_ok:
+        unresolved.append(PLAN_HASH_UNVERIFIED)
+    # run_id stays OPEN — no product validator; do not invent one (NOTE 21/23).
+    notes.append("run_id validator OPEN — no product validator at de25af59")
     plan_refs = []
     for p in art.get("plans") or []:
         ref_hash, flag = reference_plan_sha256(
@@ -888,13 +930,17 @@ def assess_contract(artifact: Mapping[str, Any]) -> dict[str, Any]:
                 "matches_python_ref": p.get("plan_sha256") == ref_hash,
             }
         )
-    # Until Codex Java golden vectors exist, never elevate to CONTRACT_VALID.
-    return {
+    # OPEN run_id (and any other unresolved item) forces ENCODING_ONLY; never CONTRACT_VALID here.
+    out: dict[str, Any] = {
         "status": STATUS_ENCODING_ONLY,
         "artifact_sha256": digest,
         "unresolved": unresolved,
         "plan_hash_refs": plan_refs,
         "notes": notes,
-        "PLAN_HASH_UNVERIFIED_AGAINST_JAVA": PLAN_HASH_UNVERIFIED,
+        "java_plan_hash_controls_pass": java_ok,
     }
-
+    if not java_ok:
+        out["PLAN_HASH_UNVERIFIED_AGAINST_JAVA"] = PLAN_HASH_UNVERIFIED
+    # STATUS_CONTRACT_VALID reserved; unreachable while run_id remains OPEN.
+    _ = STATUS_CONTRACT_VALID
+    return out

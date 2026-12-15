@@ -9,17 +9,22 @@ Source pins (file:line at de25af591b50813aff31f8fd2465034cf59d570c):
 - IcmpParams bounds: IcmpParams.java:8-22
 - AgentControlService.requireSensorId: AgentControlService.java:616-622
 
-POC / NOT_CERTIFIED. Until Codex supplies Java golden vectors, plan hash prints
-PLAN_HASH_UNVERIFIED_AGAINST_JAVA and cannot elevate to CONTRACT_VALID.
+POC / NOT_CERTIFIED. Plan-hash INPUT serialization matches Jackson
+ORDER_MAP_ENTRIES_BY_KEYS for Maps and declaration order for Records
+(MonitorTemplate / SnmpTemplate / IcmpTemplate / SnmpLimits). C4 artifact
+canonical key ordering is a different contract and is unchanged.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 PRODUCT_HEAD = "de25af591b50813aff31f8fd2465034cf59d570c"
+JAVA_GOLDEN_PATH = Path(__file__).resolve().parent / "fixtures" / "C4_JAVA_GOLDEN.json"
+JAVA_GOLDEN_SHA256 = "e954009cc98b6350be60751c460a54e38af0b54318c555721fe1bd4d32e62b6f"
 
 # Closed literals — Lead NOTE 21 §3.1
 DIRECTIONS = frozenset({"UP", "DOWN"})
@@ -320,29 +325,165 @@ def validate_monitor_templates_complete(templates: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _snmp_limits_record(limits: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: limits[k] for k in SNMP_LIMIT_KEYS}
+
+
+def _snmp_record(snmp: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if snmp is None:
+        return None
+    return {
+        "port": snmp["port"],
+        "version": snmp["version"],
+        "operation": snmp["operation"],
+        "oids": list(snmp["oids"]),
+        "timeoutMs": snmp["timeoutMs"],
+        "limits": _snmp_limits_record(snmp["limits"]),
+    }
+
+
+def _icmp_record(icmp: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if icmp is None:
+        return None
+    return {k: icmp[k] for k in ICMP_KEYS}
+
+
+def _monitor_record(monitor: Mapping[str, Any]) -> dict[str, Any]:
+    """MonitorTemplate record fields in Java declaration order (not map-sorted)."""
+    return {
+        "monitorDefinitionId": monitor["monitorDefinitionId"],
+        "schedulingClass": monitor["schedulingClass"],
+        "executionClass": monitor["executionClass"],
+        "cadenceMs": monitor["cadenceMs"],
+        "freshnessMs": monitor["freshnessMs"],
+        "phaseVersion": monitor["phaseVersion"],
+        "executionTimeoutMs": monitor["executionTimeoutMs"],
+        "protocol": monitor["protocol"],
+        "snmp": _snmp_record(monitor.get("snmp")),
+        "icmp": _icmp_record(monitor.get("icmp")),
+    }
+
+
+def serialize_plan_hash_input(
+    monitors: Sequence[Mapping[str, Any]],
+    core_resource_id: str,
+    sensor_storage_resource_id: str,
+) -> bytes:
+    """Exact plan-hash INPUT bytes for QualifiedWorkloadModelService.planSha256.
+
+    Top-level object is a Map → keys sorted (Jackson ORDER_MAP_ENTRIES_BY_KEYS).
+    Nested MonitorTemplate / SnmpTemplate / IcmpTemplate / limits are Records →
+    declaration order only. Do not use recursive sort_keys.
+    """
+    # Map.of payload: sort map entries by key; leave record bodies declaration-ordered.
+    payload = {
+        "coreResourceId": core_resource_id,
+        "monitors": [_monitor_record(m) for m in monitors],
+        "schema": 1,
+        "sensorStorageResourceId": sensor_storage_resource_id,
+    }
+    ordered_map = {k: payload[k] for k in sorted(payload.keys())}
+    return json.dumps(
+        ordered_map, ensure_ascii=False, separators=(",", ":"), sort_keys=False
+    ).encode("utf-8")
+
+
 def reference_plan_sha256(
     monitors: Sequence[Mapping[str, Any]],
     core_resource_id: str,
     sensor_storage_resource_id: str,
-) -> tuple[str, str]:
-    """Best-effort plan hash matching QualifiedWorkloadModelService.planSha256 :72-76.
+) -> tuple[str, str | None]:
+    """SHA-256 of plan-hash INPUT matching QualifiedWorkloadModelService.planSha256 :72-76.
 
-    Jackson ORDER_MAP_ENTRIES_BY_KEYS sorts map keys; record fields use declaration order.
-    Returns (hex_digest, PLAN_HASH_UNVERIFIED_AGAINST_JAVA) until Java goldens exist.
+    Second return is PLAN_HASH_UNVERIFIED_AGAINST_JAVA until Java golden equality
+    and wrong-claimed-hash negatives both pass; otherwise None.
     """
-    payload = {
-        "coreResourceId": core_resource_id,
-        "monitors": list(monitors),
-        "schema": 1,
-        "sensorStorageResourceId": sensor_storage_resource_id,
-    }
-    # Compact UTF-8 JSON with sorted top-level keys; nested objects preserve insertion order
-    # matching MONITOR_TEMPLATE_KEYS / ICMP_KEYS / SNMP_KEYS declaration order.
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode(
-        "utf-8"
-    )
+    raw = serialize_plan_hash_input(monitors, core_resource_id, sensor_storage_resource_id)
     digest = hashlib.sha256(raw).hexdigest()
-    return digest, PLAN_HASH_UNVERIFIED
+    flag = None if java_plan_hash_controls_pass() else PLAN_HASH_UNVERIFIED
+    return digest, flag
+
+
+def load_java_golden() -> dict[str, Any]:
+    raw = JAVA_GOLDEN_PATH.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != JAVA_GOLDEN_SHA256:
+        raise ContractReject(
+            "java_golden_digest",
+            f"C4_JAVA_GOLDEN.json SHA-256 {digest} != pinned {JAVA_GOLDEN_SHA256}",
+        )
+    if len(digest) != 64:
+        raise ContractReject("java_golden_digest", "digest length must be 64 hex")
+    return json.loads(raw.decode("utf-8"))
+
+
+def java_plan_hash_equality_ok() -> bool:
+    """True iff every pinned golden case's exact UTF-8 bytes and SHA match reference."""
+    try:
+        data = load_java_golden()
+    except (OSError, ContractReject, json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    cases = data.get("cases")
+    if not isinstance(cases, list) or len(cases) != 6:
+        return False
+    for case in cases:
+        monitors = case["monitor_templates"]
+        raw = serialize_plan_hash_input(
+            monitors, case["core_resource_id"], case["sensor_storage_resource_id"]
+        )
+        java_raw = case["java_plan_hash_input_utf8"].encode("utf-8")
+        if raw != java_raw:
+            return False
+        digest = hashlib.sha256(raw).hexdigest()
+        if digest != case["plan_sha256"] or len(digest) != 64:
+            return False
+    return True
+
+
+def reject_wrong_claimed_plan_hash(computed: str, claimed: str) -> bool:
+    """Return True when a claimed hash must be rejected (mismatch)."""
+    if (
+        not isinstance(computed, str)
+        or not isinstance(claimed, str)
+        or len(computed) != 64
+        or len(claimed) != 64
+        or any(c not in "0123456789abcdef" for c in computed + claimed)
+    ):
+        return True
+    return computed != claimed
+
+
+def java_claimed_hash_negatives_ok() -> bool:
+    """Wrong claimed hashes must be rejected; matching claim must not be rejected."""
+    if not java_plan_hash_equality_ok():
+        return False
+    data = load_java_golden()
+    for case in data["cases"]:
+        raw = serialize_plan_hash_input(
+            case["monitor_templates"],
+            case["core_resource_id"],
+            case["sensor_storage_resource_id"],
+        )
+        digest = hashlib.sha256(raw).hexdigest()
+        wrong = "0" * 64
+        flipped = ("0" if digest[0] == "f" else "f") + digest[1:]
+        if not reject_wrong_claimed_plan_hash(digest, wrong):
+            return False
+        if not reject_wrong_claimed_plan_hash(digest, flipped):
+            return False
+        if reject_wrong_claimed_plan_hash(digest, digest):
+            return False
+    return True
+
+
+_JAVA_CONTROLS_CACHE: bool | None = None
+
+
+def java_plan_hash_controls_pass() -> bool:
+    global _JAVA_CONTROLS_CACHE
+    if _JAVA_CONTROLS_CACHE is None:
+        _JAVA_CONTROLS_CACHE = java_plan_hash_equality_ok() and java_claimed_hash_negatives_ok()
+    return _JAVA_CONTROLS_CACHE
 
 
 def open_id_items() -> list[str]:

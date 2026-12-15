@@ -2,6 +2,8 @@
 """Failing-first then ENCODING_ONLY / REJECT controls for WO-C4 (NOTE 21 / CODEX #482)."""
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import unittest
 from pathlib import Path
@@ -17,11 +19,16 @@ from canonical import (
 )
 from fixtures import complete_icmp_template, minimal_artifact
 from monitor_contract import (
+    JAVA_GOLDEN_SHA256,
     PLAN_HASH_UNVERIFIED,
     STATUS_ENCODING_ONLY,
     STATUS_REJECT,
+    java_plan_hash_controls_pass,
+    load_java_golden,
     open_id_items,
     reference_plan_sha256,
+    reject_wrong_claimed_plan_hash,
+    serialize_plan_hash_input,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -120,13 +127,15 @@ class C4EncodingTests(unittest.TestCase):
             encode_envelope(art, APPROVAL)
         self.assertEqual(ctx.exception.rule, "conservative_direction")
 
-    def test_07_assess_prints_plan_hash_unverified(self) -> None:
+    def test_07_assess_run_id_open_forces_encoding_only(self) -> None:
         art = minimal_artifact()
         result = assess_contract(art)
         self.assertEqual(STATUS_ENCODING_ONLY, result["status"])
-        self.assertEqual(PLAN_HASH_UNVERIFIED, result["PLAN_HASH_UNVERIFIED_AGAINST_JAVA"])
         self.assertIn("run_id", open_id_items())
-        print(PLAN_HASH_UNVERIFIED)  # required visible marker until Java goldens exist
+        self.assertTrue(result["java_plan_hash_controls_pass"])
+        # Marker must not remain once equality + claimed-hash negatives pass.
+        self.assertNotIn("PLAN_HASH_UNVERIFIED_AGAINST_JAVA", result)
+        self.assertNotIn(PLAN_HASH_UNVERIFIED, result.get("unresolved", []))
 
     def test_08_depth_15_16_not_depth_exceeded_17_is(self) -> None:
         for case in self.vectors.get("depth_boundary", []):
@@ -163,9 +172,83 @@ class C4EncodingTests(unittest.TestCase):
             art["plans"][0]["sensor_storage_resource_id"],
         )
         self.assertEqual(64, len(digest))
-        self.assertEqual(PLAN_HASH_UNVERIFIED, flag)
+        self.assertIsNone(flag)
         self.assertEqual(digest, art["plans"][0]["plan_sha256"])
         self.assertLessEqual(_depth_of(art, 1), MAX_DEPTH)
+
+    def test_11_java_golden_equality_and_negatives(self) -> None:
+        golden = load_java_golden()
+        self.assertEqual(
+            JAVA_GOLDEN_SHA256,
+            hashlib.sha256(
+                (HERE / "fixtures" / "C4_JAVA_GOLDEN.json").read_bytes()
+            ).hexdigest(),
+        )
+        self.assertEqual(64, len(JAVA_GOLDEN_SHA256))
+        self.assertEqual(6, len(golden["cases"]))
+        for case in golden["cases"]:
+            with self.subTest(case["id"]):
+                raw = serialize_plan_hash_input(
+                    case["monitor_templates"],
+                    case["core_resource_id"],
+                    case["sensor_storage_resource_id"],
+                )
+                self.assertEqual(case["java_plan_hash_input_utf8"].encode("utf-8"), raw)
+                digest, flag = reference_plan_sha256(
+                    case["monitor_templates"],
+                    case["core_resource_id"],
+                    case["sensor_storage_resource_id"],
+                )
+                self.assertEqual(case["plan_sha256"], digest)
+                self.assertIsNone(flag)
+                self.assertTrue(reject_wrong_claimed_plan_hash(digest, "0" * 64))
+                self.assertFalse(reject_wrong_claimed_plan_hash(digest, digest))
+        self.assertTrue(java_plan_hash_controls_pass())
+
+    def test_12_wrong_claimed_plan_hash_rejects_encode(self) -> None:
+        art = minimal_artifact()
+        art["plans"][0]["plan_sha256"] = "0" * 64
+        with self.assertRaises(C4Error) as ctx:
+            encode_envelope(art, APPROVAL)
+        self.assertEqual("plan_sha256_mismatch", ctx.exception.rule)
+
+    def test_13_role_cost_down_denied(self) -> None:
+        art = minimal_artifact()
+        art["coefficients"][0]["conservative_direction"] = "DOWN"  # cost must be UP
+        with self.assertRaises(C4Error) as ctx:
+            encode_envelope(art, APPROVAL)
+        self.assertEqual("conservative_direction_role", ctx.exception.rule)
+
+    def test_14_role_supply_up_denied(self) -> None:
+        art = minimal_artifact()
+        art["coefficients"] = [
+            {
+                "id": "c1",
+                "dimension": "execution_capacity_provisional_work_units",
+                "value": "1.5",
+                "assumption_id": "a1",
+                "conservative_direction": "UP",  # supply must be DOWN
+                "sensitivity": "LOW",
+            }
+        ]
+        with self.assertRaises(C4Error) as ctx:
+            encode_envelope(art, APPROVAL)
+        self.assertEqual("conservative_direction_role", ctx.exception.rule)
+
+    def test_15_role_supply_down_accepted_for_encoding(self) -> None:
+        art = minimal_artifact()
+        art["coefficients"] = [
+            {
+                "id": "c1",
+                "dimension": "execution_capacity_provisional_work_units",
+                "value": "1.5",
+                "assumption_id": "a1",
+                "conservative_direction": "DOWN",
+                "sensitivity": "LOW",
+            }
+        ]
+        env, _, _ = encode_envelope(art, APPROVAL)
+        self.assertTrue(env.startswith(b"{"))
 
 
 if __name__ == "__main__":

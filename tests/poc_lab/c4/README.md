@@ -8,7 +8,7 @@
 - `vectors.json` ENCODING_ONLY / REJECT (former ACCEPT relabelled; each reject names the broken rule)
 - Complete `MonitorTemplate` + `plan_sha256` reference from product head `de25af59` (`monitor_contract.py`)
 - Three states: `CONTRACT_VALID` / `ENCODING_ONLY_NOT_VALIDATED` / `REJECT` (`assess_contract`)
-- Prints `PLAN_HASH_UNVERIFIED_AGAINST_JAVA` until Codex Java goldens exist
+- Java golden fixture `fixtures/C4_JAVA_GOLDEN.json` SHA-256 `e954009cc98b6350be60751c460a54e38af0b54318c555721fe1bd4d32e62b6f`; marker cleared after equality + claimed-hash negatives; `run_id` stays OPEN
 - No Core code, keys, signing, secrets, or concrete capacity coefficients beyond fixture placeholders
 
 ## Layout

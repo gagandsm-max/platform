@@ -1,0 +1,164 @@
+{
+  "cases" : [ {
+    "core_resource_id" : "fixture-core",
+    "expected_template_validation" : "ACCEPT",
+    "id" : "LEGAL_ICMP4",
+    "java_plan_hash_input_utf8" : "{\"coreResourceId\":\"fixture-core\",\"monitors\":[{\"monitorDefinitionId\":\"fixture-icmp\",\"schedulingClass\":\"LIVENESS\",\"executionClass\":\"NETWORK_POLL\",\"cadenceMs\":30000,\"freshnessMs\":60000,\"phaseVersion\":1,\"executionTimeoutMs\":1000,\"protocol\":\"ICMP\",\"snmp\":null,\"icmp\":{\"ipVersion\":4,\"samples\":1,\"timeoutMs\":500}}],\"schema\":1,\"sensorStorageResourceId\":\"fixture-spool\"}",
+    "monitor_templates" : [ {
+      "monitorDefinitionId" : "fixture-icmp",
+      "schedulingClass" : "LIVENESS",
+      "executionClass" : "NETWORK_POLL",
+      "cadenceMs" : 30000,
+      "freshnessMs" : 60000,
+      "phaseVersion" : 1,
+      "executionTimeoutMs" : 1000,
+      "protocol" : "ICMP",
+      "snmp" : null,
+      "icmp" : {
+        "ipVersion" : 4,
+        "samples" : 1,
+        "timeoutMs" : 500
+      }
+    } ],
+    "plan_sha256" : "5ebf920f2c79d1f8b1c270cd90d6f80f131ccab6c74cd51ee6ec73d0320ca29e",
+    "sensor_storage_resource_id" : "fixture-spool"
+  }, {
+    "core_resource_id" : "fixture-core",
+    "expected_template_validation" : "ACCEPT",
+    "id" : "LEGAL_ICMP6",
+    "java_plan_hash_input_utf8" : "{\"coreResourceId\":\"fixture-core\",\"monitors\":[{\"monitorDefinitionId\":\"fixture-icmp\",\"schedulingClass\":\"LIVENESS\",\"executionClass\":\"NETWORK_POLL\",\"cadenceMs\":30000,\"freshnessMs\":60000,\"phaseVersion\":1,\"executionTimeoutMs\":1000,\"protocol\":\"ICMP\",\"snmp\":null,\"icmp\":{\"ipVersion\":6,\"samples\":2,\"timeoutMs\":500}}],\"schema\":1,\"sensorStorageResourceId\":\"fixture-spool\"}",
+    "monitor_templates" : [ {
+      "monitorDefinitionId" : "fixture-icmp",
+      "schedulingClass" : "LIVENESS",
+      "executionClass" : "NETWORK_POLL",
+      "cadenceMs" : 30000,
+      "freshnessMs" : 60000,
+      "phaseVersion" : 1,
+      "executionTimeoutMs" : 1000,
+      "protocol" : "ICMP",
+      "snmp" : null,
+      "icmp" : {
+        "ipVersion" : 6,
+        "samples" : 2,
+        "timeoutMs" : 500
+      }
+    } ],
+    "plan_sha256" : "43c2bd0475618477cdf385d685b656cf3e675e19a1364b19eb96eb4ef7202a3f",
+    "sensor_storage_resource_id" : "fixture-spool"
+  }, {
+    "core_resource_id" : "fixture-core",
+    "expected_template_validation" : "ACCEPT",
+    "id" : "LEGAL_SNMP2_GET",
+    "java_plan_hash_input_utf8" : "{\"coreResourceId\":\"fixture-core\",\"monitors\":[{\"monitorDefinitionId\":\"fixture-snmp\",\"schedulingClass\":\"OPERATIONAL_DETAIL\",\"executionClass\":\"NETWORK_POLL\",\"cadenceMs\":30000,\"freshnessMs\":60000,\"phaseVersion\":1,\"executionTimeoutMs\":1000,\"protocol\":\"SNMP\",\"snmp\":{\"port\":161,\"version\":\"2c\",\"operation\":\"GET\",\"oids\":[\"1.3.6.1.2.1.1.3.0\"],\"timeoutMs\":500,\"limits\":{\"maxOids\":16,\"maxWalkEntries\":100,\"maxBulkRepetitions\":8,\"maxResults\":100,\"maxResultBytes\":4096}},\"icmp\":null}],\"schema\":1,\"sensorStorageResourceId\":\"fixture-spool\"}",
+    "monitor_templates" : [ {
+      "monitorDefinitionId" : "fixture-snmp",
+      "schedulingClass" : "OPERATIONAL_DETAIL",
+      "executionClass" : "NETWORK_POLL",
+      "cadenceMs" : 30000,
+      "freshnessMs" : 60000,
+      "phaseVersion" : 1,
+      "executionTimeoutMs" : 1000,
+      "protocol" : "SNMP",
+      "snmp" : {
+        "port" : 161,
+        "version" : "2c",
+        "operation" : "GET",
+        "oids" : [ "1.3.6.1.2.1.1.3.0" ],
+        "timeoutMs" : 500,
+        "limits" : {
+          "maxOids" : 16,
+          "maxWalkEntries" : 100,
+          "maxBulkRepetitions" : 8,
+          "maxResults" : 100,
+          "maxResultBytes" : 4096
+        }
+      },
+      "icmp" : null
+    } ],
+    "plan_sha256" : "99dbe31bb80548e1fc8e13f8610e34f315fe00e0339fddeebead8eb27cefa41a",
+    "sensor_storage_resource_id" : "fixture-spool"
+  }, {
+    "core_resource_id" : "fixture-core",
+    "expected_error_code" : "VALIDATION_FAILED",
+    "expected_template_validation" : "REJECT",
+    "id" : "NEAR_MISS_EXECUTION_BUDGET",
+    "java_plan_hash_input_utf8" : "{\"coreResourceId\":\"fixture-core\",\"monitors\":[{\"monitorDefinitionId\":\"fixture-icmp\",\"schedulingClass\":\"LIVENESS\",\"executionClass\":\"NETWORK_POLL\",\"cadenceMs\":30000,\"freshnessMs\":60000,\"phaseVersion\":1,\"executionTimeoutMs\":1000,\"protocol\":\"ICMP\",\"snmp\":null,\"icmp\":{\"ipVersion\":4,\"samples\":3,\"timeoutMs\":500}}],\"schema\":1,\"sensorStorageResourceId\":\"fixture-spool\"}",
+    "monitor_templates" : [ {
+      "monitorDefinitionId" : "fixture-icmp",
+      "schedulingClass" : "LIVENESS",
+      "executionClass" : "NETWORK_POLL",
+      "cadenceMs" : 30000,
+      "freshnessMs" : 60000,
+      "phaseVersion" : 1,
+      "executionTimeoutMs" : 1000,
+      "protocol" : "ICMP",
+      "snmp" : null,
+      "icmp" : {
+        "ipVersion" : 4,
+        "samples" : 3,
+        "timeoutMs" : 500
+      }
+    } ],
+    "plan_sha256" : "7a2e0539d07a2ddb8c351116af226eac2b7a1bcdaddcddf250d1e40c50a0c188",
+    "sensor_storage_resource_id" : "fixture-spool"
+  }, {
+    "core_resource_id" : "fixture-core",
+    "expected_error_code" : "VALIDATION_FAILED",
+    "expected_template_validation" : "REJECT",
+    "id" : "NEAR_MISS_IP_VERSION",
+    "java_plan_hash_input_utf8" : "{\"coreResourceId\":\"fixture-core\",\"monitors\":[{\"monitorDefinitionId\":\"fixture-icmp\",\"schedulingClass\":\"LIVENESS\",\"executionClass\":\"NETWORK_POLL\",\"cadenceMs\":30000,\"freshnessMs\":60000,\"phaseVersion\":1,\"executionTimeoutMs\":1000,\"protocol\":\"ICMP\",\"snmp\":null,\"icmp\":{\"ipVersion\":5,\"samples\":1,\"timeoutMs\":500}}],\"schema\":1,\"sensorStorageResourceId\":\"fixture-spool\"}",
+    "monitor_templates" : [ {
+      "monitorDefinitionId" : "fixture-icmp",
+      "schedulingClass" : "LIVENESS",
+      "executionClass" : "NETWORK_POLL",
+      "cadenceMs" : 30000,
+      "freshnessMs" : 60000,
+      "phaseVersion" : 1,
+      "executionTimeoutMs" : 1000,
+      "protocol" : "ICMP",
+      "snmp" : null,
+      "icmp" : {
+        "ipVersion" : 5,
+        "samples" : 1,
+        "timeoutMs" : 500
+      }
+    } ],
+    "plan_sha256" : "e7db4ca193d603e994ae7f1a7e01e778d0410ce178e95be8ef7af57d13c9f45a",
+    "sensor_storage_resource_id" : "fixture-spool"
+  }, {
+    "core_resource_id" : "fixture-core",
+    "expected_error_code" : "VALIDATION_FAILED",
+    "expected_template_validation" : "REJECT",
+    "id" : "NEAR_MISS_PROTOCOL_BRANCH",
+    "java_plan_hash_input_utf8" : "{\"coreResourceId\":\"fixture-core\",\"monitors\":[{\"monitorDefinitionId\":\"fixture-snmp\",\"schedulingClass\":\"OPERATIONAL_DETAIL\",\"executionClass\":\"NETWORK_POLL\",\"cadenceMs\":30000,\"freshnessMs\":60000,\"phaseVersion\":1,\"executionTimeoutMs\":1000,\"protocol\":\"ICMP\",\"snmp\":{\"port\":161,\"version\":\"2c\",\"operation\":\"GET\",\"oids\":[\"1.3.6.1.2.1.1.3.0\"],\"timeoutMs\":500,\"limits\":{\"maxOids\":16,\"maxWalkEntries\":100,\"maxBulkRepetitions\":8,\"maxResults\":100,\"maxResultBytes\":4096}},\"icmp\":null}],\"schema\":1,\"sensorStorageResourceId\":\"fixture-spool\"}",
+    "monitor_templates" : [ {
+      "monitorDefinitionId" : "fixture-snmp",
+      "schedulingClass" : "OPERATIONAL_DETAIL",
+      "executionClass" : "NETWORK_POLL",
+      "cadenceMs" : 30000,
+      "freshnessMs" : 60000,
+      "phaseVersion" : 1,
+      "executionTimeoutMs" : 1000,
+      "protocol" : "ICMP",
+      "snmp" : {
+        "port" : 161,
+        "version" : "2c",
+        "operation" : "GET",
+        "oids" : [ "1.3.6.1.2.1.1.3.0" ],
+        "timeoutMs" : 500,
+        "limits" : {
+          "maxOids" : 16,
+          "maxWalkEntries" : 100,
+          "maxBulkRepetitions" : 8,
+          "maxResults" : 100,
+          "maxResultBytes" : 4096
+        }
+      },
+      "icmp" : null
+    } ],
+    "plan_sha256" : "9b18775183e42d7f896b90bbaa53479782e48f97b07a4e35cbc5422cd692e6c4",
+    "sensor_storage_resource_id" : "fixture-spool"
+  } ],
+  "label" : "FIXTURE_ONLY_NOT_CALIBRATION",
+  "source_commit" : "de25af591b50813aff31f8fd2465034cf59d570c"
+}
