@@ -19,10 +19,11 @@ public class ProvisioningCapacityService {
     private record Budget(String key,String kind,BigDecimal capacity,BigDecimal used,Instant until) {}
     private record Requested(String key,BigDecimal demand) {}
     private final NamedParameterJdbcTemplate jdbc;
-    private final QualifiedWorkloadModelService workload;
+    private final WorkloadCapacityAuthority workload;
+    public ProvisioningCapacityService(NamedParameterJdbcTemplate jdbc){this(jdbc,new MeasuredWorkloadCapacityAdapter(new QualifiedWorkloadModelService(jdbc,new com.fasterxml.jackson.databind.ObjectMapper())));}
+    ProvisioningCapacityService(NamedParameterJdbcTemplate jdbc,QualifiedWorkloadModelService workload){this(jdbc,new MeasuredWorkloadCapacityAdapter(workload));}
     @org.springframework.beans.factory.annotation.Autowired
-    public ProvisioningCapacityService(NamedParameterJdbcTemplate jdbc){this(jdbc,new QualifiedWorkloadModelService(jdbc,new com.fasterxml.jackson.databind.ObjectMapper()));}
-    ProvisioningCapacityService(NamedParameterJdbcTemplate jdbc,QualifiedWorkloadModelService workload){this.jdbc=jdbc;this.workload=workload;}
+    public ProvisioningCapacityService(NamedParameterJdbcTemplate jdbc,WorkloadCapacityAuthority workload){this.jdbc=jdbc;this.workload=workload;}
 
     /** Called after parent tenant/candidate and Sensor locks, before any assignment installation.
      * ALL budget rows lock in lexical order; a shared Core volume serializes admission across tenants.
@@ -55,7 +56,7 @@ public class ProvisioningCapacityService {
         }
         workload.requireCurrentCapacityBinding(tenant,sensor,qualified);
         Instant until=budgets.stream().map(Budget::until).min(Comparator.naturalOrder()).orElseThrow();
-        if(qualified.calibration().validUntil().isBefore(until))until=qualified.calibration().validUntil();
+        if(qualified.authorityUntil().isBefore(until))until=qualified.authorityUntil();
         // A profile change/reassignment must release its old reservations through the governed deactivation path.
         var identity=new MapSqlParameterSource("tenant",tenant).addValue("entity",entity).addValue("sensor",sensor).addValue("profile",profile.profileId()).addValue("version",profile.version()).addValue("digest",profile.digest());
         Integer incompatible=jdbc.queryForObject("SELECT count(*) FROM platform.provisioning_capacity_reservation WHERE tenant_id=:tenant AND entity_id=:entity AND state<>'RELEASED' AND (sensor_id<>:sensor OR profile_id<>:profile OR profile_version<>:version OR profile_sha256<>:digest)",identity,Integer.class);

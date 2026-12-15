@@ -75,7 +75,7 @@ class ProvisioningResourceBudgetIntegrationTest {
         service=new ProvisioningResourceBudgetService(pg.namedJdbc(),sensors,Duration.ofMinutes(1));
         // Test-only simulated ordinary fixture; the service is the unmodified strict reader.
         // No measured/runtime qualification is claimed. SQL and denial assertions remain real.
-        ReflectionTestUtils.setField(service,"workload",models);
+        ReflectionTestUtils.setField(service,"workload",new MeasuredWorkloadCapacityAdapter(models));
     }
 
     @Test void coreStorageRoundTripsUtcTimesAndRejectsNonAdvancingObservation(){

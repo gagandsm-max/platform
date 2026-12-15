@@ -44,10 +44,11 @@ public class MonitoringProfileService {
     }
     private final NamedParameterJdbcTemplate jdbc;
     private final ObjectMapper json;
-    private final QualifiedWorkloadModelService workload;
+    private final WorkloadCapacityAuthority workload;
+    public MonitoringProfileService(NamedParameterJdbcTemplate jdbc,ObjectMapper json){this(jdbc,json,new MeasuredWorkloadCapacityAdapter(new QualifiedWorkloadModelService(jdbc,json)));}
+    MonitoringProfileService(NamedParameterJdbcTemplate jdbc,ObjectMapper json,QualifiedWorkloadModelService workload){this(jdbc,json,new MeasuredWorkloadCapacityAdapter(workload));}
     @org.springframework.beans.factory.annotation.Autowired
-    public MonitoringProfileService(NamedParameterJdbcTemplate jdbc,ObjectMapper json){this(jdbc,json,new QualifiedWorkloadModelService(jdbc,json));}
-    MonitoringProfileService(NamedParameterJdbcTemplate jdbc,ObjectMapper json,QualifiedWorkloadModelService workload){this.jdbc=jdbc;this.json=json.copy().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);this.workload=workload;}
+    public MonitoringProfileService(NamedParameterJdbcTemplate jdbc,ObjectMapper json,WorkloadCapacityAuthority workload){this.jdbc=jdbc;this.json=json.copy().enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);this.workload=workload;}
 
     /** Caller enforces existing profile-management authorization; immutable duplicate content is idempotent. */
     @Transactional(value="transactionManager",propagation=Propagation.MANDATORY)
