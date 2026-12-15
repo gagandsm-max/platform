@@ -167,6 +167,8 @@ class Controller(unittest.TestCase):
             self.assertEqual('NOT_RUN',receipt['parent_case_outcome'])
             import sys
             self.assertEqual(sys.orig_argv,receipt['command'])
+            self.assertNotEqual('POC-SNM-14',receipt['test_or_job_id'])
+            self.assertEqual('POC-SNM-14',receipt['parent_test_or_job_id'])
 
     def test_zero_child_execution_cannot_claim_component_pass(self):
         import contextlib

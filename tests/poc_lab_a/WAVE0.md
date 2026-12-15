@@ -150,3 +150,9 @@ Older raw author rehearsals used child aggregation in the primary output field;
 their primary receipts are marked nonqualifying by custody errata. Original
 per-child execution records/counts remain source-bound observations, not parent
 credit. No historical receipt is overwritten or silently repaired.
+
+Primary job IDs are explicitly `WAVE0-COMPONENT-<POC-ID>` with separate
+`parent_test_or_job_id` and `parent_case_outcome=NOT_RUN`. A successful
+component receipt must never masquerade as a parent POC success row merely
+because a consumer ignores extra fields. Parent promotion is outside this
+collector and requires independent frozen-case adjudication.
