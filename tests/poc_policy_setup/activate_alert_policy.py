@@ -252,6 +252,7 @@ def generate_replays_in_pinned_container(
             check=True,
             capture_output=True,
         )
+        core_tar.chmod(0o600)
         inner_cmd = (
             "mkdir -p /tmp/build && tar -xf /src-archive/core.tar -C /tmp/build && "
             "cp -r /m2-repo /tmp/m2-repo && cd /tmp/build/core && "
@@ -263,7 +264,9 @@ def generate_replays_in_pinned_container(
         )
         argv = [
             "docker", "run", "--rm", "--network=none", "--cap-drop=ALL",
-            "--security-opt=no-new-privileges:true", "--cpus=2", "--memory=2g",
+            "--security-opt=no-new-privileges:true",
+            "--user", f"{os.getuid()}:{os.getgid()}",
+            "--cpus=2", "--memory=2g",
             "-v", f"{archive_dir}:/src-archive:ro",
             "-v", f"{m2_repo}:/m2-repo:ro",
             "-v", f"{out_dir}:/out:rw",
