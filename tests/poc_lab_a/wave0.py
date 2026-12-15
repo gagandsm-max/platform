@@ -116,7 +116,7 @@ class Run:
         receipt = {'receipt_id': self.output.name, 'test_or_job_id': self.test_id,
                    'candidate_commit': self.meta['candidate_commit'], 'candidate_tree': self.meta['candidate_tree'],
                    'harness_commit': self.meta['harness_commit'], 'harness_tree': self.meta['harness_tree'],
-                   'command': [sys.executable, *sys.argv], 'cwd': str(Path.cwd()), 'started_utc': self.started, 'ended_utc': now(),
+                   'command': list(sys.orig_argv), 'interpreter_path': sys.executable, 'cwd': str(Path.cwd()), 'started_utc': self.started, 'ended_utc': now(),
                    'exit_code': code, 'product_outcome': outcome, 'parent_case_outcome': 'NOT_RUN',
                    'expected_outcome': 'complete workbook evidence; separate independent executor/freeze adjudication required',
                    'output_sha256': digest(b''), 'combined_child_output_sha256': digest(combined),

@@ -165,6 +165,8 @@ class Controller(unittest.TestCase):
             self.assertEqual(hashlib.sha256(output.getvalue().encode()).hexdigest(),receipt['output_sha256'])
             self.assertEqual(output.getvalue(),(root/'evidence/stdout.txt').read_text())
             self.assertEqual('NOT_RUN',receipt['parent_case_outcome'])
+            import sys
+            self.assertEqual(sys.orig_argv,receipt['command'])
 
     def test_zero_child_execution_cannot_claim_component_pass(self):
         import contextlib

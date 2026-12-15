@@ -136,8 +136,9 @@ fixed unit container uses the ordinary bridge as explicitly recorded above.
 No product assertion/gate was deleted, suppressed, filtered or redefined.
 
 Receipt closure: the host controller is quiet. Its primary `output_sha256`
-binds its actual empty stdout then stderr; `[python_executable, script, ...]`
-is the exact command. Child commands each bind their own true exit and
+binds its actual empty stdout then stderr; `sys.orig_argv`
+preserves the exact interpreter flags (including `-B`); its resolved interpreter
+path is recorded separately. Child commands each bind their own true exit and
 stdout-then-stderr digest. The explicitly named `combined_child_output_sha256`
 is aggregation only, never mislabelled controller output. Record external
 process exit/output with the existing capture wrapper as well; a receipt never
