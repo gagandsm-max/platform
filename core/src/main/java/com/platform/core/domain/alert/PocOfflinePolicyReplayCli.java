@@ -29,6 +29,7 @@ public final class PocOfflinePolicyReplayCli {
 
     private static final UUID REPLAY_TENANT = UUID.fromString("01940000-0000-7000-8000-0000000000a1");
     private static final UUID REPLAY_ENTITY = UUID.fromString("01940000-0000-7000-8000-0000000000d4");
+    private static final java.util.regex.Pattern HEX40 = java.util.regex.Pattern.compile("[0-9a-f]{40}");
     private static final Instant T0 = Instant.parse("2026-12-14T12:00:00Z");
     private static final ObjectMapper JSON = new ObjectMapper()
             .findAndRegisterModules()
@@ -51,8 +52,8 @@ public final class PocOfflinePolicyReplayCli {
     public static void main(String[] args) throws Exception {
         Path outDir = null;
         Path policyFile = null;
-        String candidateCommit = "unknown";
-        String candidateTree = "unknown";
+        String candidateCommit = null;
+        String candidateTree = null;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--out-dir" -> outDir = Path.of(requireArg(args, ++i, "--out-dir"));
@@ -65,6 +66,8 @@ public final class PocOfflinePolicyReplayCli {
         if (outDir == null) {
             throw new IllegalArgumentException("--out-dir is required");
         }
+        requireHex40(candidateCommit, "--candidate-commit");
+        requireHex40(candidateTree, "--candidate-tree");
         ReplayBundleResult res = policyFile != null
                 ? generateReplaysFromPolicyFile(policyFile, outDir, candidateCommit, candidateTree)
                 : generateDefaultPolicyReplays(outDir, candidateCommit, candidateTree);
@@ -106,6 +109,8 @@ public final class PocOfflinePolicyReplayCli {
             String candidateCommit,
             String candidateTree
     ) throws Exception {
+        requireHex40(candidateCommit, "candidateCommit");
+        requireHex40(candidateTree, "candidateTree");
         AlertPolicyValidator.validateOrThrow(REPLAY_TENANT, def);
         Files.createDirectories(outDir);
 
@@ -210,6 +215,7 @@ public final class PocOfflinePolicyReplayCli {
         receipt.put("replay_passed", true);
         receipt.put("alerts_fired", 1);
         receipt.put("alerts_recovered", 1);
+        receipt.put("tick_count", ticks.size());
         receipt.put("ticks", ticks);
         return receipt;
     }
@@ -234,30 +240,36 @@ public final class PocOfflinePolicyReplayCli {
             state = dec.nextState();
         }
 
-        // Tick 4: SNMP failure only while ICMP remains UP -> must NOT become DOWN
-        Instant t4 = T0.plusSeconds(90);
-        EvaluationDecision snmpOnly = evaluateTick(def, t4, 0.0, 1, 1.0, 1, null, state);
-        ticks.add(recordTick(4, t4, t4, 0.0, 1.0, 1, 1, snmpOnly));
-        if (snmpOnly.outcome() == TriState.TRUE || "DOWN".equals(snmpOnly.semanticState())) {
-            throw new IllegalStateException("SNMP-only failure must never report DOWN");
+        // Ticks 4..7: SNMP failure ONLY across 4 consecutive cycles (>= P-04 3-cycle debounce)
+        // while ICMP corroborates UP -> must NEVER falsely fire or report DOWN
+        for (int i = 0; i < 4; i++) {
+            Instant ts = T0.plusSeconds(90L + 30L * i);
+            EvaluationDecision snmpOnly = evaluateTick(def, ts, 0.0, 1, 1.0, 1, null, state);
+            ticks.add(recordTick(4 + i, ts, ts, 0.0, 1.0, 1, 1, snmpOnly));
+            if (snmpOnly.outcome() == TriState.TRUE || "DOWN".equals(snmpOnly.semanticState())) {
+                throw new IllegalStateException("SNMP-only failure across debounce must never report DOWN");
+            }
+            state = snmpOnly.nextState();
         }
-        state = snmpOnly.nextState();
 
-        // Tick 5: healthy restored -> UP
-        Instant t5 = T0.plusSeconds(120);
-        EvaluationDecision backUp = evaluateTick(def, t5, 1.0, 1, 1.0, 1, null, state);
-        ticks.add(recordTick(5, t5, t5, 1.0, 1.0, 1, 1, backUp));
+        // Tick 8: healthy restored -> UP
+        Instant t8 = T0.plusSeconds(210);
+        EvaluationDecision backUp = evaluateTick(def, t8, 1.0, 1, 1.0, 1, null, state);
+        ticks.add(recordTick(8, t8, t8, 1.0, 1.0, 1, 1, backUp));
         if (backUp.outcome() == TriState.TRUE || "DOWN".equals(backUp.semanticState())) {
             throw new IllegalStateException("Restored healthy tick must stay non-firing");
         }
         state = backUp.nextState();
 
-        // Tick 6: degraded telemetry quality (2) -> UNKNOWN/not DOWN
-        Instant t6 = T0.plusSeconds(150);
-        EvaluationDecision degraded = evaluateTick(def, t6, 1.0, 2, 1.0, 1, null, state);
-        ticks.add(recordTick(6, t6, t6, 1.0, 1.0, 2, 1, degraded));
-        if (degraded.outcome() == TriState.TRUE || "DOWN".equals(degraded.semanticState())) {
-            throw new IllegalStateException("Degraded sample must never assert DOWN");
+        // Ticks 9..11: degraded telemetry quality (2) across P-04 debounce -> must NEVER assert DOWN
+        for (int i = 0; i < 3; i++) {
+            Instant ts = T0.plusSeconds(240L + 30L * i);
+            EvaluationDecision degraded = evaluateTick(def, ts, 1.0, 2, 1.0, 1, null, state);
+            ticks.add(recordTick(9 + i, ts, ts, 1.0, 1.0, 2, 1, degraded));
+            if (degraded.outcome() == TriState.TRUE || "DOWN".equals(degraded.semanticState())) {
+                throw new IllegalStateException("Degraded sample across debounce must never assert DOWN");
+            }
+            state = degraded.nextState();
         }
 
         Map<String, Object> receipt = new LinkedHashMap<>();
@@ -279,6 +291,7 @@ public final class PocOfflinePolicyReplayCli {
         receipt.put("policy_definition_sha256", defSha);
         receipt.put("replay_passed", true);
         receipt.put("alerts_fired", 0);
+        receipt.put("tick_count", ticks.size());
         receipt.put("ticks", ticks);
         return receipt;
     }
@@ -353,6 +366,13 @@ public final class PocOfflinePolicyReplayCli {
 
     private static String sha256Hex(byte[] data) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(data));
+    }
+
+    private static String requireHex40(String value, String label) {
+        if (value == null || !HEX40.matcher(value).matches()) {
+            throw new IllegalArgumentException(label + " must be a 40-character lowercase hex SHA");
+        }
+        return value;
     }
 
     private static String requireArg(String[] args, int idx, String flag) {
