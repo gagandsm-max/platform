@@ -55,8 +55,8 @@ def main():
                 "--data-dir=" + str(data), "--cache-dir=" + str(cache),
                 "--variation-modules-dir=" + str(variation_dir), "--logging-method=null"]
         # Do not expose a default simulator USM user even on a v2-only device.
-        argv += ["--v3-user=" + credentials["username"], "--v3-auth-proto=SHA",
-                 "--v3-auth-key=" + credentials["auth_key"], "--v3-priv-proto=AES",
+        argv += ["--v3-user=" + credentials["username"], "--v3-auth-proto=SHA256",
+                 "--v3-auth-key=" + credentials["auth_key"], "--v3-priv-proto=AES128",
                  "--v3-priv-key=" + credentials["privacy_key"]]
         if device.snmp == "v3authPriv":
             argv += ["--v3-only"]

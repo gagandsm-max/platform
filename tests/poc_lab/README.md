@@ -126,9 +126,9 @@ Wheel SHA-256: `c52998be6c72270ba510b30dd9d425fba3af9db80249a9c28c27df0db0831ca5
 `simulator/Dockerfile` supplies a test-only engine definition using an official
 Python 3.12 image pinned by digest (the inspected runtime is 3.12.15). The exact
 Python dependency closure is in `simulator/requirements.txt`; compatible PySNMP
-7.1.22 supplies SHA/AES support. The simulator image has not been built.
+7.1.22 supplies SHA-256 / AES-128 support. The simulator image has not been built.
 Private per-device credentials enter through bind files; engine logging is
-disabled to avoid community/USM disclosure. V3 profiles use SHA/AES and context
+disabled to avoid community/USM disclosure. V3 profiles use authPriv with SHA-256 / AES-128 and context
 `lab`; D06 ignores ICMP in its own network namespace; D10 opens no SNMP listener.
 The selected private subnet is checked for overlap with existing Docker networks
 and host routes at runtime admission.
@@ -138,6 +138,17 @@ Stage A toolchain container. It checks v2c and v3 exchanges, exact Counter64
 values above 2^53 at independently specified virtual times, and bounded name,
 interface and rate controls. Those component checks do not qualify Sensor/Core
 integration, ICMP fault behaviour, the simulator image or any full workbook case.
+The wire control now requires `--wheelhouse /wheels` and installs only from that
+prepared official-source cache (`--no-index`); it runs with `--network=none`.
+The `/deps` tmpfs must permit native extension loading (`rw,exec`); a direct
+cryptography import fails setup explicitly if it cannot load. No host install is
+used. Credentials are generated only in container tmpfs and are not printed or
+retained. The test observes outgoing datagrams in memory: auth+privacy flags,
+24-byte SHA-256 authentication and encrypted PDU, then rejects a SHA-1 client and
+requires another successful SHA-256 response. No packet bytes or secrets are
+written to the receipt. Before the server flags changed, that SHA-256 client
+failed against the old SHA-1 fixture with `Wrong SNMP PDU digest`.
+
 Full transitive licence/CVE review remains outstanding; these dependencies are
 test-only, never shipped. Per-run PKI checks cover distinct keys/chains and
 unknown-CA/expired negative fixtures, without exercising actual TLS endpoints.

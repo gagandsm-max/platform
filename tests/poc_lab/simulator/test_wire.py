@@ -2,6 +2,7 @@
 
 No host ports, product/lab stack, named volumes or protected paths are used.
 """
+import argparse
 import asyncio
 import importlib.metadata
 import json
@@ -14,8 +15,13 @@ import time
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--wheelhouse", required=True, type=Path,
+                        help="prepared official-source wheels; wire execution is offline")
+    args = parser.parse_args()
     install = subprocess.run([sys.executable, "-m", "pip", "install", "--target", "/deps",
-                              "--no-cache-dir", "--disable-pip-version-check", "--index-url", "https://pypi.org/simple",
+                              "--no-cache-dir", "--disable-pip-version-check", "--no-index",
+                              "--find-links", str(args.wheelhouse),
                               "-r", "/app/simulator/requirements.txt"], capture_output=True)
     if install.returncode:
         print(install.stdout.decode() + install.stderr.decode())  # Public package metadata only.
@@ -24,12 +30,37 @@ def main():
     # PYTHONPATH names this directory before pip creates it. Discard Python's
     # negative importer cache before loading the freshly installed packages.
     importlib.invalidate_caches()
+    from cryptography.hazmat.backends import default_backend
+    default_backend()  # Fail setup explicitly if the native crypto dependency cannot load.
     print("Python", sys.version.split()[0])
     print("test-only packages", json.dumps({d.metadata["Name"]: d.version
         for d in importlib.metadata.distributions(path=["/deps"])}, sort_keys=True))
     from pysnmp.hlapi.v3arch.asyncio import (SnmpEngine, CommunityData, UsmUserData,
         UdpTransportTarget, ContextData, ObjectType, ObjectIdentity, get_cmd,
-        usmHMACSHAAuthProtocol, usmAesCfb128Protocol)
+        usmHMAC192SHA256AuthProtocol, usmHMACSHAAuthProtocol, usmAesCfb128Protocol)
+
+    # Observe actual client datagrams in memory only. No credential, auth digest or payload bytes are printed.
+    from pyasn1.codec.ber import decoder
+    from pysnmp.proto.mpmod.rfc3412 import SNMPv3Message
+    from pysnmp.proto.secmod.rfc3414.service import UsmSecurityParameters
+    from pysnmp.carrier.asyncio.dgram.base import DgramAsyncioProtocol
+    wire_receipts = []
+    original_send = DgramAsyncioProtocol.send_message
+
+    def observed_send(transport, message, address):
+        try:
+            decoded, remaining = decoder.decode(message, asn1Spec=SNMPv3Message())
+            if int(decoded["msgVersion"]) == 3 and not remaining:
+                flags = decoded["msgGlobalData"]["msgFlags"].asOctets()[0]
+                usm, trailing = decoder.decode(decoded["msgSecurityParameters"].asOctets(), asn1Spec=UsmSecurityParameters())
+                if flags & 3 == 3 and not trailing:
+                    wire_receipts.append((flags & 3, len(usm["msgAuthenticationParameters"].asOctets()),
+                                          decoded["msgData"].getName()))
+        except Exception:
+            pass  # v2c/discovery datagrams are not the positive authPriv receipt.
+        return original_send(transport, message, address)
+
+    DgramAsyncioProtocol.send_message = observed_send
 
     async def query(device, port, field, authentication, context_name=""):
         engine = SnmpEngine()
@@ -75,7 +106,9 @@ def main():
             v2 = CommunityData(credentials["D01"]["community"], mpModel=1)
             c = credentials["D03"]
             v3 = UsmUserData(c["username"], c["auth_key"], c["privacy_key"],
-                             authProtocol=usmHMACSHAAuthProtocol, privProtocol=usmAesCfb128Protocol)
+                             authProtocol=usmHMAC192SHA256AuthProtocol, privProtocol=usmAesCfb128Protocol)
+            if v3.security_level != "authPriv":
+                raise RuntimeError("client security level is not authPriv")
             deadline = time.monotonic() + 15
             while True:
                 if any(p.poll() is not None for p in processes):
@@ -101,7 +134,21 @@ def main():
             model_counter = int(asyncio.run(query("D02", 1163, "1.3.6.1.2.1.31.1.1.1.6.5", v2_model)))
             if name != "poc-renamed-D02" or count != 5 or model_counter != 37_500_000:
                 raise RuntimeError("bounded sysName/interface/rate fixture controls failed")
-            print("PASS: v2c/v3 SHA-AES sysName; exact Counter64 9007199254753337 then 9007199267253337; component only, not POC parent acceptance.")
+            if not any(receipt == (3, 24, "encryptedPDU") for receipt in wire_receipts):
+                raise RuntimeError("no actual SHA-256 authPriv encrypted datagram receipt")
+            # Healthy SHA-256 service must refuse the old SHA-1 client, then still answer SHA-256.
+            old = UsmUserData(c["username"], c["auth_key"], c["privacy_key"],
+                              authProtocol=usmHMACSHAAuthProtocol, privProtocol=usmAesCfb128Protocol)
+            try:
+                asyncio.run(query("D03", 1162, "1.3.6.1.2.1.1.5.0", old, "lab"))
+            except RuntimeError:
+                pass
+            else:
+                raise RuntimeError("old SHA-1 client was accepted by the SHA-256 fixture")
+            if str(asyncio.run(query("D03", 1162, "1.3.6.1.2.1.1.5.0", v3, "lab"))) != "dist-sw-01":
+                raise RuntimeError("SHA-256 positive control failed after SHA-1 refusal")
+            print("PASS: authPriv on-wire flags=3, authentication length=24, encryptedPDU; old SHA-1 refused; SHA-256 positive retained.")
+            print("PASS: v2c/v3 SHA-256-AES-128 sysName; exact Counter64 9007199254753337 then 9007199267253337; component only, not POC parent acceptance.")
             print("PASS: configured sysName, added interface 5 and 10% D02 rate (37,500,000 octets / 30s).")
         except BaseException:
             for log in logs:
@@ -114,6 +161,7 @@ def main():
                 print(text)
             raise
         finally:
+            DgramAsyncioProtocol.send_message = original_send
             # Fixture process cleanup only, never Docker stop/fault injection.
             for p in processes:
                 if p.poll() is None:
