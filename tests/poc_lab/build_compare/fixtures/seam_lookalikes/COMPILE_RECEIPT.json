@@ -1,0 +1,14 @@
+{
+  "schema": "POC_SEAM_LOOKALIKE_COMPILE_V1",
+  "label": "POC / NOT_CERTIFIED",
+  "image": "eclipse-temurin:21-jdk",
+  "image_id": "sha256:8ad118b146aa92da815b576441acd6b42b38236797ad0b6edc8c200b85bb0734",
+  "command": "docker run --rm --network=none \u2026 javac --release 21 -d /out <four sources>",
+  "network": "none",
+  "classes": {
+    "com/fasterxml/jackson/databind/ObjectMapper.class": "577e49d04bb4ad2f19e17d352d6a30330465beafbceb3d5aa06050b6313b3b5d",
+    "com/platform/core/domain/licensing/EffectiveGrantVerifier.class": "a9ef65023b9f42ef6e9769bf6f2aaa9f3eccfb4985d81ded4a24f26db89ec4a5",
+    "com/platform/core/domain/provisioningprofile/QualifiedWorkloadModelService.class": "2d14b0000ae6468819bd88b8c2f7c0819c014acc1fa1e477b88bed730221236a",
+    "org/springframework/jdbc/core/namedparam/NamedParameterJdbcTemplate.class": "61c101d6946419be96b9fe76a149436f52631df0c0e3bf5ab1cbf70485c41a12"
+  }
+}
