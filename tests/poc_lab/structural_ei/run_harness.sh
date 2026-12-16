@@ -57,21 +57,30 @@ echo "DEPENDENCY_485_HEAD=$REQUIRED_485_HEAD" | tee "$OUT_DIR/deps.txt"
 echo "PRODUCT_HEAD=$PRODUCT_HEAD" | tee -a "$OUT_DIR/deps.txt"
 sha256sum "$HARNESS_DIR/bound_table.json" | tee "$OUT_DIR/bound_table.sha256"
 
+# Overlay M_batch probe into uploader package (unexported makeBatch).
+if [[ -f "$HARNESS_DIR/harness_mbatch_uploader.go.txt" ]]; then
+  cp "$HARNESS_DIR/harness_mbatch_uploader.go.txt" "$SCRATCH/sensor/internal/uploader/poc_mbatch_probe_test.go"
+fi
+
 set +e
+# AG #489 finding 1: unprivileged go test needs HOME/GOCACHE/GOPATH under /tmp.
 docker run --rm --pull=never --network none \
   --tmpfs /tmp:rw,exec,size=512m,mode=1777 \
   --cap-drop ALL --security-opt no-new-privileges:true \
   --user 1000:1000 --cpus 1 --memory 1g --pids-limit 256 \
+  -e HOME=/tmp \
+  -e GOCACHE=/tmp/gocache \
+  -e GOPATH=/tmp/gopath \
   -e STRUCTURAL_EI_OUT=/out \
   -v "$SCRATCH/sensor:/src/sensor:ro" \
   -v "$OUT_DIR:/out:rw" \
   -w /src/sensor \
   "$GO_IMAGE" \
-  sh -c 'set -e; go test ./internal/poclab/structuralei/ -count=1 -v' \
+  sh -c 'set -e; go test ./internal/poclab/structuralei/ ./internal/uploader/ -count=1 -v -run "TestMRecord|TestAppendRefusal|TestMBatch"' \
   >"$OUT_DIR/harness.out" 2>&1
 RC=$?
 set -e
-tail -80 "$OUT_DIR/harness.out" || true
+tail -120 "$OUT_DIR/harness.out" || true
 sha256sum "$OUT_DIR/harness.out" | tee "$OUT_DIR/harness.out.sha256"
 if ! grep -q 'STRUCTURAL_EI_PROBE_DONE' "$OUT_DIR/harness.out"; then
   if grep -qiE 'Cannot connect to the Docker daemon|docker: .*[Dd]aemon' "$OUT_DIR/harness.out"; then

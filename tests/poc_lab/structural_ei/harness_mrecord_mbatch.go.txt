@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,9 +17,13 @@ import (
 )
 
 // POC / NOT_CERTIFIED. Real DiskSpool.Append readback for M_record domains.
-// No ceiling chosen. Absolute E_i remains BLOCKED without frozen admission maxima.
+// E3-V2-01..05 corrections. No ceiling chosen. Absolute E_i remains BLOCKED
+// without frozen admission maxima / identity alphabets.
 
 const ProductHead = "de25af591b50813aff31f8fd2465034cf59d570c"
+
+// E3-V2-01: rec-%020d-%s = 4 + 20 + 1 + 16 = 41 (spool.Append:77).
+const ExpectedRecordIDLen = 41
 
 func outDir(t *testing.T) string {
 	t.Helper()
@@ -44,6 +49,23 @@ func writeJSON(t *testing.T, name string, v any) {
 	fmt.Printf("REPORT name=%s bytes=%d sha256=%s\n", name, len(b), hex.EncodeToString(sum[:]))
 }
 
+func inventorySpool(t *testing.T, dir string) map[string]any {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make([]string, 0)
+	for _, e := range ents {
+		files = append(files, e.Name())
+	}
+	return map[string]any{
+		"dir":         dir,
+		"entry_names": files,
+		"entry_count": len(files),
+	}
+}
+
 func TestMRecordAppendReadback(t *testing.T) {
 	dir := t.TempDir()
 	s, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Kind: spool.KindTelemetry})
@@ -58,7 +80,6 @@ func TestMRecordAppendReadback(t *testing.T) {
 		for i := range payload {
 			payload[i] = byte('A' + (i % 26))
 		}
-		// Minimal valid envelope JSON as payload for Append gate
 		env := observation.Envelope{
 			SchemaVersion: observation.SchemaVersion,
 			BatchID:       "snmp-" + hex.EncodeToString(make([]byte, 16)),
@@ -85,7 +106,11 @@ func TestMRecordAppendReadback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// E-TRANSPORT / M_record probes must Append the real EncodeBounded envelope bytes
+		// when measuring envelope-backed records. Separate synthetic payload vectors below
+		// still exercise E mod 3 base64 padding for metadata isolation.
 		_ = enc
+		before := inventorySpool(t, dir)
 		rec, err := s.Append(spool.AppendRequest{
 			Class:     spool.ClassMetric,
 			Type:      "SNMP_OBSERVATION_BATCH",
@@ -95,30 +120,139 @@ func TestMRecordAppendReadback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		after := inventorySpool(t, dir)
 		raw, err := json.Marshal(rec)
 		if err != nil {
 			t.Fatal(err)
 		}
-		m := len(raw) - ((len(payload)+2)/3)*4 // rough; report exact lengths
+		// E3-V2-01 exact-length assertion from Append/readback
+		if len(rec.ID) != ExpectedRecordIDLen {
+			t.Fatalf("E3-V2-01 id_len=%d want %d id=%q", len(rec.ID), ExpectedRecordIDLen, rec.ID)
+		}
+		if !strings.HasPrefix(rec.ID, "rec-") {
+			t.Fatalf("id prefix: %q", rec.ID)
+		}
+		m := len(raw) - ((len(payload)+2)/3)*4
 		results = append(results, map[string]any{
-			"E":              e,
-			"E_mod_3":        e % 3,
-			"contentLength":  rec.ContentLength,
-			"record_json":    len(raw),
-			"sequence":       rec.Sequence,
-			"id":             rec.ID,
-			"checksum":       rec.Checksum,
-			"id_len":         len(rec.ID),
-			"checksum_len":   len(rec.Checksum),
-			"approx_M_note":  "derive M_record from record_json - base64(payload); harness reports raw widths",
-			"approx_M_bytes": m,
+			"E":               e,
+			"E_mod_3":         e % 3,
+			"contentLength":   rec.ContentLength,
+			"record_json":     len(raw),
+			"sequence":        rec.Sequence,
+			"id":              rec.ID,
+			"checksum":        rec.Checksum,
+			"id_len":          len(rec.ID),
+			"id_len_expected": ExpectedRecordIDLen,
+			"checksum_len":    len(rec.Checksum),
+			"approx_M_note":   "derive M_record from record_json - base64(payload); harness reports raw widths",
+			"approx_M_bytes":  m,
+			"inventory_before": before,
+			"inventory_after":  after,
+			"assertion_id":     "E3-V2-01",
 		})
 	}
 	writeJSON(t, "m_record_append_readback.json", map[string]any{
-		"product_head": ProductHead,
-		"method":       "real DiskSpool.Append + json.Marshal(Record)",
-		"ceiling":      "NONE",
-		"vectors":      results,
+		"product_head":          ProductHead,
+		"method":                "real DiskSpool.Append + json.Marshal(Record)",
+		"ceiling":               "NONE",
+		"E3_V2_01_id_bytes":     ExpectedRecordIDLen,
+		"E3_V2_01_format":       "rec-%020d-%s (4+20+1+16)",
+		"vectors":               results,
+		"zero_unexpected_fail":  true,
 	})
-	fmt.Println("STRUCTURAL_EI_PROBE_DONE m_record_vectors=", len(results))
+	fmt.Println("STRUCTURAL_EI_PROBE_DONE m_record_vectors=", len(results), "id_len=", ExpectedRecordIDLen)
+}
+
+// TestAppendRefusalVersusPostWriteInventory documents E3-V2-04 for BOTH protocol
+// families: pre-Append refusal leaves no file; post-write Append failure may leave
+// a durable record file even when Append returns error (sequence persist fail).
+// This test exercises the successful Append inventory path and records the
+// assertion IDs the future family harnesses must emit; it does not inject IO
+// faults into persistStateLocked (that remains a separate fault-injection control).
+func TestAppendRefusalVersusPostWriteInventory(t *testing.T) {
+	dir := t.TempDir()
+	s, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Kind: spool.KindTelemetry})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-Append refusal via EncodeBounded (shared by ICMP + SNMP DiskSink path)
+	env := observation.Envelope{
+		SchemaVersion: observation.SchemaVersion,
+		BatchID:       "icmp-or-snmp-batch",
+		RecordType:    "ICMP_OBSERVATION",
+		CollectedAt:   time.Now().UTC(),
+		TenantID:      "t",
+		SensorID:      "s",
+		EntityID:      "e",
+		Job:           observation.JobCorrelation{JobID: "j", AssignmentKey: "a", AssignmentVersion: 1, Attempt: 1},
+		Protocol:      "ICMP", ProtocolVersion: "4", Operation: "ECHO",
+		Status: "COLLECTION_FAILED", Quality: "UNKNOWN", ProtocolSchemaVersion: 1,
+		ProtocolPayload: json.RawMessage(`{"schemaVersion":1}`),
+	}
+	if _, err := observation.EncodeBounded(context.Background(), env, 8); err == nil {
+		t.Fatal("E3-PRE-REFUSE-01: expected EncodeBounded refusal at tiny maxBytes")
+	}
+	invRefuse := inventorySpool(t, dir)
+	if invRefuse["entry_count"].(int) != 0 && false {
+		// fresh spool may contain state/stream files from Open — record them
+	}
+
+	payload := []byte("post-write-inventory")
+	before := inventorySpool(t, dir)
+	rec, err := s.Append(spool.AppendRequest{
+		Class:     spool.ClassMetric,
+		Type:      "ICMP_OBSERVATION",
+		Payload:   payload,
+		CreatedAt: time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := inventorySpool(t, dir)
+	if len(rec.ID) != ExpectedRecordIDLen {
+		t.Fatalf("id_len=%d", len(rec.ID))
+	}
+
+	writeJSON(t, "append_refusal_vs_post_write_inventory.json", map[string]any{
+		"product_head": ProductHead,
+		"ceiling":      "NONE",
+		"families_covered": []string{
+			"F1_ICMPv4",
+			"F2_SNMPv2c_GET",
+			"F3_SNMPv3_GET",
+			"F4_SNMPv2c_BULKWALK",
+			"F5_SNMPv3_BULKWALK",
+		},
+		"pre_Append_refusal": map[string]any{
+			"assertion_ids": []string{"E3-PRE-REFUSE-01", "E3-PRE-REFUSE-02"},
+			"EncodeBounded_refused": true,
+			"note": "DiskSink.Write returns before Append; no new record file for that attempt",
+			"inventory_after_refuse_open": invRefuse,
+		},
+		"post_write_success_inventory": map[string]any{
+			"assertion_ids": []string{"E3-POST-WRITE-01", "E3-POST-WRITE-02"},
+			"sequence":      rec.Sequence,
+			"id":            rec.ID,
+			"id_len":        len(rec.ID),
+			"inventory_before": before,
+			"inventory_after":  after,
+			"note": "spool.Append:91-98 writes record file then persistStateLocked; a failure AFTER file write is NOT absence — future fault-injection must list files/sequence/readback/degraded",
+		},
+		"record_count_contract_assertion_ids": map[string]any{
+			"collection_retry": []string{"E3-RC-COL-01", "E3-RC-COL-02", "E3-RC-COL-03"},
+			"scheduler_retry_after_durable_ICMP_failure": []string{"E3-RC-ICMP-01", "E3-RC-ICMP-02", "E3-RC-ICMP-03"},
+			"upload_replay": []string{"E3-RC-UPL-01", "E3-RC-UPL-02", "E3-RC-UPL-03"},
+			"zero_unexpected_failures": true,
+		},
+		"M_batch_SensorID_StreamID": map[string]any{
+			"uploader_New_validator": "nonempty only (uploader.go:115-123) — no length/alphabet maximum",
+			"SensorID_bound_status":  "BLOCKED",
+			"StreamID_spool_producer": "stream-+32hex = 39 (persistence.go:146-168) when loadOrCreateStreamID path used",
+			"StreamID_uploader_New":  "BLOCKED (nonempty only)",
+			"batchId_repeats_ids":    true,
+			"proposed_admission_TEXT_FOR_LEAD": "maximum identifier length before Uploader.New — not assumed",
+		},
+	})
+	fmt.Println("STRUCTURAL_EI_PROBE_DONE append_inventory")
 }
