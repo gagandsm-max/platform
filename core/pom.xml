@@ -23,6 +23,10 @@
         <maven.compiler.target>21</maven.compiler.target>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <logstash.version>7.4</logstash.version>
+        <!-- Fixed archive time; no wall-clock metadata enters either flavour. -->
+        <project.build.outputTimestamp>2026-12-15T00:00:00Z</project.build.outputTimestamp>
+        <core.release.selected>false</core.release.selected>
+        <core.engineering.selected>false</core.engineering.selected>
     </properties>
 
     <dependencies>
@@ -79,6 +83,15 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-oauth2-resource-server</artifactId>
         </dependency>
+        <!--
+          OSS-001 Spring Security OAuth2 client, version managed by spring-boot-starter-parent 3.3.4.
+          Apache-2.0. Required for the browser authorization-code + PKCE login. Tokens stay server-side.
+          This does not add a Keycloak adapter or replace the resource-server bearer chain.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-oauth2-client</artifactId>
+        </dependency>
 
         <!-- Test -->
         <dependency>
@@ -98,8 +111,54 @@
         </dependency>
     </dependencies>
 
+    <profiles>
+        <profile>
+            <id>release</id>
+            <activation><activeByDefault>true</activeByDefault></activation>
+            <properties>
+                <core.variant>release</core.variant>
+                <core.release.selected>true</core.release.selected>
+                <core.output.directory>${project.basedir}/target</core.output.directory>
+            </properties>
+        </profile>
+        <profile>
+            <id>engineering</id>
+            <properties>
+                <core.variant>engineering</core.variant>
+                <core.engineering.selected>true</core.engineering.selected>
+                <core.output.directory>${project.basedir}/target-engineering</core.output.directory>
+            </properties>
+        </profile>
+    </profiles>
+
     <build>
+        <!-- One source root, exact includes: javac cannot discover the opposite variant. -->
+        <sourceDirectory>${project.basedir}/src</sourceDirectory>
+        <directory>${core.output.directory}</directory>
+        <finalName>platform-core-${core.variant}</finalName>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.1.0</version>
+                <executions><execution><id>exactly-one-core-variant</id><phase>validate</phase><goals><goal>run</goal></goals>
+                    <configuration><target>
+                        <condition property="core.variant.valid"><or>
+                            <and><equals arg1="${core.variant}" arg2="release"/><equals arg1="${core.release.selected}" arg2="true"/><equals arg1="${core.engineering.selected}" arg2="false"/></and>
+                            <and><equals arg1="${core.variant}" arg2="engineering"/><equals arg1="${core.release.selected}" arg2="false"/><equals arg1="${core.engineering.selected}" arg2="true"/></and>
+                        </or></condition>
+                        <fail unless="core.variant.valid" message="Exactly one Core build variant required: release OR engineering; no unknown/mixed variant."/>
+                    </target></configuration>
+                </execution></executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId>
+                <configuration><includes><include>main/java/**/*.java</include><include>${core.variant}/java/**/*.java</include></includes></configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId>
+                <configuration><archive><manifestEntries><Platform-Build-Variant>${core.variant}</Platform-Build-Variant></manifestEntries></archive></configuration>
+            </plugin>
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
