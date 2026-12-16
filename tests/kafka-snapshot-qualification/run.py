@@ -160,10 +160,15 @@ class Runner:
         if not self.active['id']: fail('ambiguous acquisition: preserve for review')
         service = self.active['service']; c = self.inspect(service, teardown=True)
         self.cmd(['docker', 'stop', '--time', '20', c['Id']], timeout=25, teardown=True)
-        self.logs()
+        shutdown = self.logs()
         stopped = self.inspect(service, teardown=True)
-        if c['State']['Status'] == 'running' and self.active['operation'] in ['seed-broker', 'broker'] and stopped['State']['ExitCode'] != 0:
-            fail('broker did not stop gracefully; fixture cannot earn recovery acceptance')
+        if c['State']['Status'] == 'running' and self.active['operation'] in ['seed-broker', 'broker']:
+            diagnostic = shutdown.stdout + shutdown.stderr
+            # JVM SIGTERM may exit143 after its shutdown hooks. A signal exit alone is NOT success.
+            # Kafka3.8.0 BrokerServer emits this marker only after its controlled shutdown sequence.
+            if stopped['State']['ExitCode'] not in [0, 143] or stopped['State']['OOMKilled'] or \
+               'shut down completed' not in diagnostic or re.search(r'Fatal error during .*shutdown', diagnostic, re.I):
+                fail('broker lacks verified orderly shutdown; fixture cannot earn recovery acceptance')
         self.cmd(['docker', 'rm', c['Id']], teardown=True)
         r = self.cmd(['docker', 'ps', '-aq', '--filter', 'name=^/' + self.active['name'] + '$'], teardown=True)
         if r.stdout.strip(): fail('owned container residue')

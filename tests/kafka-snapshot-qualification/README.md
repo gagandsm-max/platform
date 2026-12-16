@@ -92,6 +92,8 @@ Each acquisition records intent, exact name/ID/owner/project/service; cleanup re
 before stop/removal and proves zero owned containers/networks/volumes. No global prune/down-v/volume
 deletion/foreign process termination. Fixtures remain on the ephemeral runner until its disposal.
 Unknown acquisition, cleanup failure, deadline/resource breach or missing expected IDs yields HOLD.
+An orderly seed/positive stop requires Kafka3.8.0 BrokerServer's "shut down completed" diagnostic,
+no OOM/fatal shutdown evidence and exit0 or the JVM SIGTERM exit143.143 alone is not accepted.
 The always-step cancellation fallback uses only the recorded immutable ID. Environment markers are
 defensive checks within an approved hosted job, not cryptographic runtime authority.
 
