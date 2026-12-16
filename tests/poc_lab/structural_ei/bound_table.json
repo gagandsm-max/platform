@@ -1704,8 +1704,8 @@
       "domain_method": "closed enum from integration/icmp/executor.go:134-142: COLLECTED (default success); COLLECTED_WITH_LOSS+quality PARTIAL when Received<Sent; PARTIAL+quality UNKNOWN on ICMP_UNREACHABLE sample; COLLECTION_FAILED+UNKNOWN on failure path",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 18,
-      "notes": "R489-21-02: prior table omitted COLLECTED_WITH_LOSS and PARTIAL. Longest status token COLLECTED_WITH_EXCEPTIONS=26 if that literal is reachable; product path above uses COLLECTED_WITH_LOSS=18 and PARTIAL=7. Absolute enum set for F1 is the executor.go list, not the three-value SNMP-shaped list."
+      "E_or_M_bytes": 19,
+      "notes": "R26-489-01: reachable executor.go literals COLLECTED=9, COLLECTION_FAILED=17, PARTIAL=7, COLLECTED_WITH_LOSS=19 (ASCII content; JSON quotes are separate framing). Max content width=19. COLLECTED_WITH_EXCEPTIONS=26 is SNMP-shaped and not emitted on this F1 path. Absolute enum set for F1 is the executor.go list."
     },
     {
       "family_id": "F1_ICMPv4",
@@ -2204,5 +2204,9 @@
     "R489-21-01 collection_retry MaxAttempts success-loop is NOT product executeWithRetry contract; distinguish internal attempts / first nil-error return / append-then-transient; harness assertions planned NOT_RUN",
     "R489-21-02 F1 status includes COLLECTED_WITH_LOSS and PARTIAL; RecordType=icmp_observation_v1; add missing Evidence field inventory rows",
     "R489-21-03 post-write/retry harness coverage is planned NOT_RUN (no persistStateLocked fault injection); split startedAt/completedAt success UTC claim from BLOCKED nested offset row"
+  ],
+  "codex_r26_489_review": "POC-CODEX-REVIEW-26",
+  "codex_r26_489_findings_folded": [
+    "R26-489-01 F1 status E_or_M_bytes understated COLLECTED_WITH_LOSS as 18; corrected to max reachable content width 19; assert_bound_table compares declared bound to all reachable executor literals"
   ]
 }

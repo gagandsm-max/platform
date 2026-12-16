@@ -44,6 +44,28 @@ assert "7766465267" in str(tbl.get("codex_r489_21_review", ""))
 f1_status = next(r for r in tbl["rows"] if r["family_id"] == "F1_ICMPv4" and r["field"] == "status")
 assert "COLLECTED_WITH_LOSS" in f1_status["domain_method"]
 assert "PARTIAL" in f1_status["domain_method"]
+# R26-489-01: declared status content width must cover every reachable F1 executor literal.
+# Content bytes only; JSON quote framing is charged separately and must not shrink this bound.
+_F1_STATUS_LITERALS = (
+    "COLLECTED",
+    "COLLECTED_WITH_LOSS",
+    "PARTIAL",
+    "COLLECTION_FAILED",
+)
+_f1_status_widths = {s: len(s.encode("ascii")) for s in _F1_STATUS_LITERALS}
+assert _f1_status_widths == {
+    "COLLECTED": 9,
+    "COLLECTED_WITH_LOSS": 19,
+    "PARTIAL": 7,
+    "COLLECTION_FAILED": 17,
+}, _f1_status_widths
+_f1_status_max = max(_f1_status_widths.values())
+assert _f1_status_max == 19
+assert f1_status["E_or_M_bytes"] == _f1_status_max, (
+    f1_status["E_or_M_bytes"],
+    _f1_status_max,
+    _f1_status_widths,
+)
 f1_rt = next(r for r in tbl["rows"] if r["family_id"] == "F1_ICMPv4" and r["field"] == "recordType")
 assert "icmp_observation_v1" in f1_rt["domain_method"]
 assert any(r["field"] == "evidence.target" for r in tbl["rows"])
