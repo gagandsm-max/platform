@@ -77,8 +77,33 @@ def encode_nested(value: Any, *, depth: int = 0, max_depth: int = 16, receipt_mo
     raise Report1Error(f"unsupported type {type(value).__name__}")
 
 
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """object_pairs_hook: refuse duplicate object keys (AG #490 finding 2)."""
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise Report1Error(f"duplicate object key {k!r}")
+        out[k] = v
+    return out
+
+
+def json_loads_strict(raw: bytes) -> Any:
+    import json
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise Report1Error(f"utf-8 decode failed: {e}") from e
+    try:
+        return json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+    except Report1Error:
+        raise
+    except json.JSONDecodeError as e:
+        raise Report1Error(f"JSON decode failed: {e}") from e
+
+
 def assert_canonical_roundtrip(value: Any, *, receipt_mode: bool = False) -> bytes:
-    """Encode then re-parse under REPORT-1 rules; refuse non-canonical forms (#488 Note 2)."""
+    """Encode then re-parse under REPORT-1 rules from raw bytes; refuse non-canonical forms."""
     encoded = encode_nested(value, receipt_mode=receipt_mode)
     try:
         decoded = json_loads_strict(encoded)
@@ -92,17 +117,14 @@ def assert_canonical_roundtrip(value: Any, *, receipt_mode: bool = False) -> byt
     return encoded
 
 
-def json_loads_strict(raw: bytes) -> Any:
-    import json
-
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as e:
-        raise Report1Error(f"utf-8 decode failed: {e}") from e
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError as e:
-        raise Report1Error(f"JSON decode failed: {e}") from e
+def assert_canonical_roundtrip_raw(raw: bytes, *, receipt_mode: bool = False) -> bytes:
+    """Canonical round trip starting from raw bytes (AG #490 finding 2)."""
+    decoded = json_loads_strict(raw)
+    again = encode_nested(decoded, receipt_mode=receipt_mode)
+    if again != raw:
+        raise Report1Error("raw-bytes canonical roundtrip mismatch")
+    # Second pass via decoded object must also be stable.
+    return assert_canonical_roundtrip(decoded, receipt_mode=receipt_mode)
 
 
 HAS_NESTED_ROUNDTRIP = True

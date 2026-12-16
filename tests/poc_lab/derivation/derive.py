@@ -4,18 +4,35 @@
 Reads POC_PROVISIONAL_FORMULA_BASIS_V1; writes derivation_ledger.json,
 c4_artifact.json, c4_envelope.json, POC_TOOL_EXECUTION_RECEIPT_V1.
 Stdlib only. Missing/unpinned inputs → BLOCKED (never zero-fill).
+
+TEST_ONLY dry-run (--test-only): computes catalogue §§3–7 + U-STRICT-1 exact
+rationals, stamps every output "NOT ADMISSIBLE / TEST_ONLY", never writes a
+governed C4 artifact. Governed mode (default) stays exit 3 BLOCKED until the
+structural E_i proof is reviewed (Lead Note 38 §3.4).
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import sys
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Mapping
 
-from nested_encode import encode_nested
+from catalogue_math import (
+    STAMP,
+    b_core_i,
+    c7_fixture_verdict,
+    ceil9_str,
+    codex_capacity_vectors,
+    core_bytes_equal_bindings,
+    n_i,
+    p_min_ms,
+    projected_u_strict1,
+    route0_fs_compare,
+)
+from nested_encode import encode_nested, format_rational_exact, json_loads_strict
 from vendor_report1.report1 import Report1Error
 
 SCHEMA_RECEIPT = "POC_TOOL_EXECUTION_RECEIPT_V1.schema.json"
@@ -54,7 +71,6 @@ def require_nonneg_decimal_string(value: Any, name: str) -> None:
         raise Blocked(f"{name} must be exact decimal string")
     if value == "":
         raise Blocked(f"{name} empty")
-    # nonnegative decimal: 0 | [1-9][0-9]* (optional fraction without trailing zeros required by REPORT-1 elsewhere)
     import re
 
     if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", value):
@@ -138,19 +154,15 @@ def validate_basis_pins(basis: Mapping[str, Any]) -> None:
 
 
 def load_basis_json(path: Path) -> tuple[bytes, dict[str, Any]]:
-    """Decode basis bytes; wrap decode errors as Report1Error (#488 Note 2)."""
+    """Decode basis bytes; wrap decode / duplicate-key errors as Report1Error."""
     try:
         raw = path.read_bytes()
     except OSError as e:
         raise Report1Error(f"basis read failed: {e}") from e
     try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as e:
-        raise Report1Error(f"basis not utf-8: {e}") from e
-    try:
-        basis = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise Report1Error(f"basis JSON decode failed: {e}") from e
+        basis = json_loads_strict(raw)
+    except Report1Error as e:
+        raise Report1Error(f"basis decode failed: {e}") from e
     if not isinstance(basis, dict):
         raise Blocked("basis root must be object")
     return raw, basis
@@ -192,6 +204,159 @@ def build_receipt(
     }
 
 
+def _s(v: Any) -> str:
+    """REPORT-1 non-receipt mode requires string quantities."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return str(v)
+
+
+def run_test_only_arithmetic() -> dict[str, Any]:
+    """Exact-rational §§3–7 + U-STRICT-1 dry-run (NOT ADMISSIBLE / TEST_ONLY)."""
+    vectors = codex_capacity_vectors()
+    if not all(v["match"] for v in vectors):
+        raise Blocked("TEST_ONLY vector mismatch against Codex 7764884234")
+
+    # §3 cadence fixtures
+    pm = p_min_ms(30000)
+    n_core = n_i(604800000, pm)
+    n_spool = n_i(240000, pm)
+    n_w = n_i(30000, pm)
+
+    # §5 ceil9 fixture
+    ceil9_one_third = ceil9_str(Fraction(1, 3))
+
+    # U-STRICT-1 fixtures (amendment 7736851861 §4): used10/reserve5/bindingMax3
+    # binding1.5/global1.2 => projected23; approved global1.5 =>28
+    u12 = projected_u_strict1(
+        used=10,
+        reserve=5,
+        binding_core_max=[3],
+        binding_sensor_max=[0],
+        u_used=Fraction(6, 5),
+        u_reserve=Fraction(6, 5),
+        u_bindings=[Fraction(3, 2)],
+    )
+    u15 = projected_u_strict1(
+        used=10,
+        reserve=5,
+        binding_core_max=[3],
+        binding_sensor_max=[0],
+        u_used=Fraction(3, 2),
+        u_reserve=Fraction(3, 2),
+        u_bindings=[Fraction(3, 2)],
+    )
+
+    # §7 C7 fixtures
+    c7 = {
+        "799": c7_fixture_verdict(1000, 799),
+        "800": c7_fixture_verdict(1000, 800),
+        "801": c7_fixture_verdict(1000, 801),
+    }
+
+    # Illustrative single-envelope B_core for E=limit+347 at L=65536
+    sample = core_bytes_equal_bindings(e_bytes=65883, binding_count=108)
+    route0 = route0_fs_compare(capacity_bytes=1000, projected_bytes=799)
+
+    return {
+        "schema": "POC_DERIVATION_TEST_ONLY_V1",
+        "stamp": STAMP,
+        "admissible": "false",
+        "measurement_status": "UNMEASURED",
+        "inventory": INVENTORY,
+        "dependencies": {"pr_488": DEP_488, "pr_482": DEP_482},
+        "section3": {
+            "p_min_ms": _s(pm),
+            "n_core_7d": _s(n_core),
+            "n_spool": _s(n_spool),
+            "n_w": _s(n_w),
+            "format_rational_1_2": format_rational_exact(6, 5),
+        },
+        "section4_5": {
+            "ceil9_1_over_3": ceil9_one_third,
+            "note": "CPU/memory coefficients remain UNMEASURED; no admission",
+        },
+        "section6": {
+            "b_core_E65883": _s(b_core_i(65883)),
+            "codex_capacity_vectors": [
+                {
+                    "case": _s(v["case"]),
+                    "e_bytes": _s(v["e_bytes"]),
+                    "b_core_bytes": _s(v["b_core_bytes"]),
+                    "per_binding_charge_bytes": _s(v["per_binding_charge_bytes"]),
+                    "core_bytes_total": _s(v["core_bytes_total"]),
+                    "expected_core_bytes": _s(v["expected_core_bytes"]),
+                    "match": "true" if v["match"] else "false",
+                }
+                for v in vectors
+            ],
+            "sample_total": _s(sample["core_bytes_total"]),
+        },
+        "u_strict_1": {
+            "binding_1_5_global_1_2_projected": _s(u12["projected_bytes"]),
+            "binding_1_5_global_1_5_projected": _s(u15["projected_bytes"]),
+            "used_uncertainty_multiplier_1_2": _s(u12["used_uncertainty_multiplier"]),
+            "used_uncertainty_multiplier_1_5": _s(u15["used_uncertainty_multiplier"]),
+        },
+        "section7_c7": c7,
+        "route0_example": {
+            "stamp": STAMP,
+            "capacity_bytes": _s(route0["capacity_bytes"]),
+            "projected_bytes": _s(route0["projected_bytes"]),
+            "comparison_left_bytes": _s(route0["comparison_left_bytes"]),
+            "comparison_right_bytes": _s(route0["comparison_right_bytes"]),
+            "result": _s(route0["result"]),
+        },
+        "governed_promotion": "BLOCKED_UNTIL_STRUCTURAL_EI_REVIEWED",
+    }
+
+
+def _write_test_only(
+    out: Path,
+    ledger: dict[str, Any],
+    args: argparse.Namespace,
+    command: list[str],
+    started: str,
+    ended: str,
+) -> int:
+    """Write TEST_ONLY dry-run outputs; never emit a governed C4 artifact."""
+    ledger_bytes = encode_nested(ledger, receipt_mode=False)
+    (out / "derivation_ledger.json").write_bytes(ledger_bytes)
+    # Explicit non-governed marker files (not admissible C4).
+    marker = encode_nested(
+        {
+            "status": "TEST_ONLY",
+            "stamp": STAMP,
+            "note": "dry-run only; no governed C4 artifact written",
+        },
+        receipt_mode=False,
+    )
+    (out / "test_only_marker.json").write_bytes(marker)
+    # Refuse governed artifact names for TEST_ONLY success path.
+    if (out / "c4_artifact.json").exists() or (out / "c4_envelope.json").exists():
+        print("TOOL_ERROR governed C4 path present in TEST_ONLY", file=sys.stderr)
+        return 1
+    out_digest = hashlib.sha256(ledger_bytes).hexdigest()
+    receipt = build_receipt(
+        candidate_commit=args.candidate_commit,
+        candidate_tree=args.candidate_tree,
+        command=command,
+        cwd=str(Path.cwd()),
+        started=started,
+        ended=ended,
+        exit_code=0,
+        product_outcome="PASS",
+        expected_outcome="TEST_ONLY_DRY_RUN_NOT_ADMISSIBLE",
+        output_sha256=out_digest,
+        executor_family=args.executor_family,
+        code_author_family=args.code_author_family,
+    )
+    receipt_bytes = encode_nested(receipt, receipt_mode=True)
+    (out / "POC_TOOL_EXECUTION_RECEIPT_V1.json").write_bytes(receipt_bytes)
+    print(f"TEST_ONLY ok stamp={STAMP} ledger_sha256={out_digest}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="POC offline derivation tool")
     ap.add_argument("--basis", required=True, type=Path)
@@ -200,6 +365,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--candidate-tree", required=True)
     ap.add_argument("--executor-family", default="cursor")
     ap.add_argument("--code-author-family", default="cursor")
+    ap.add_argument(
+        "--test-only",
+        action="store_true",
+        help="TEST_ONLY dry-run: compute §§3–7 + U-STRICT-1; stamp NOT ADMISSIBLE; no governed C4",
+    )
     args = ap.parse_args(argv)
 
     started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -222,6 +392,8 @@ def main(argv: list[str] | None = None) -> int:
         "--code-author-family",
         args.code_author_family,
     ]
+    if args.test_only:
+        command.append("--test-only")
 
     schema_path = Path(__file__).with_name(SCHEMA_RECEIPT)
     if sha256_file(schema_path) != REQUIRED_RECEIPT_SCHEMA_SHA256 or schema_path.stat().st_size != REQUIRED_RECEIPT_SCHEMA_BYTES:
@@ -245,16 +417,29 @@ def main(argv: list[str] | None = None) -> int:
         # Probe vendor_c4 import path (must not ModuleNotFoundError on monitor_contract).
         try:
             from vendor_c4 import canonical as _c4  # noqa: F401
+            from nested_encode import format_rational_exact as _fre
+
+            _ = _fre(6, 5)  # prove exact-rational path wired
+            _ = getattr(_c4, "STATUS_REJECT", None)
         except Exception as ie:  # noqa: BLE001
             raise Blocked(f"vendor_c4 import failed: {type(ie).__name__}: {ie}") from ie
 
-        # Without reviewed E_i / coefficients / native C4 proof, refuse admissible C4.
+        if args.test_only:
+            arith = run_test_only_arithmetic()
+            arith["basis_sha256"] = hashlib.sha256(raw).hexdigest()
+            arith["catalogue_revision"] = basis.get("catalogue_revision")
+            arith["plans"] = [b.get("plan_sha256") for b in basis["plan_bindings"]]
+            ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            return _write_test_only(out, arith, args, command, started, ended)
+
+        # Governed mode: refuse admissible C4 until structural E_i / coefficients reviewed.
         ledger_meta.update(
             {
                 "reason": "structural E_i / coefficient / native admission not reviewed - no admissible C4",
                 "basis_sha256": hashlib.sha256(raw).hexdigest(),
                 "catalogue_revision": basis.get("catalogue_revision"),
                 "plans": [b.get("plan_sha256") for b in basis["plan_bindings"]],
+                "note": "use --test-only for NOT ADMISSIBLE dry-run arithmetic",
             }
         )
         raise Blocked(ledger_meta["reason"])
@@ -266,7 +451,6 @@ def main(argv: list[str] | None = None) -> int:
     except Blocked as e:
         ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         ledger = {**ledger_meta, "reason": e.reason}
-        # Preserve basis_sha256 / catalogue_revision / plans when already computed.
         return _write_blocked(out, ledger, args, command, started, ended)
     except Exception as ex:  # noqa: BLE001 — tool boundary
         print(f"TOOL_ERROR {type(ex).__name__}: {ex}", file=sys.stderr)

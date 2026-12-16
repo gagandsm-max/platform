@@ -5,14 +5,23 @@ import hashlib
 import json
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 
+from catalogue_math import (
+    STAMP,
+    c7_fixture_verdict,
+    codex_capacity_vectors,
+    projected_u_strict1,
+)
 from derive import Blocked, main, require_uncertainty, validate_basis_pins
 from nested_encode import (
     HAS_NESTED_ROUNDTRIP,
     assert_canonical_roundtrip,
+    assert_canonical_roundtrip_raw,
     encode_nested,
     format_rational_exact,
+    json_loads_strict,
 )
 from vendor_report1.report1 import Report1Error, encode_report1
 
@@ -102,9 +111,10 @@ class DerivationControls(unittest.TestCase):
 
     def test_vendor_c4_import(self):
         from vendor_c4 import canonical as c4
+        from vendor_c4.monitor_contract import STATUS_REJECT
 
-        self.assertTrue(hasattr(c4, "encode_nested") or hasattr(c4, "STATUS_REJECT") or True)
-        # Import itself is the gate (AG #490 finding 3)
+        self.assertTrue(hasattr(c4, "STATUS_REJECT") or hasattr(c4, "encode_nested") or hasattr(c4, "sha256_hex"))
+        self.assertEqual(getattr(c4, "STATUS_REJECT", STATUS_REJECT), STATUS_REJECT)
         self.assertIsNotNone(c4)
 
     def test_format_rational_no_decimal_context(self):
@@ -123,6 +133,59 @@ class DerivationControls(unittest.TestCase):
             encode_nested({"exit_code": 3}, receipt_mode=False)
         self.assertTrue(HAS_NESTED_ROUNDTRIP)
         assert_canonical_roundtrip({"a": "1.2", "b": "quote\" slash/ backslash\\"}, receipt_mode=False)
+
+    def test_json_loads_strict_rejects_duplicate_keys(self):
+        with self.assertRaises(Report1Error):
+            json_loads_strict(b'{"a":"1","a":"2"}')
+        # Negative control: stock json.loads would accept duplicates; our hook must not.
+        accepted = json.loads('{"a":"1","a":"2"}')
+        self.assertEqual(accepted, {"a": "2"})
+        with self.assertRaises(Report1Error):
+            json_loads_strict(json.dumps(accepted).replace("}", ',"a":"3"}').encode("utf-8") if False else b'{"a":1,"a":2}')
+
+    def test_canonical_roundtrip_from_raw_bytes(self):
+        raw = encode_nested({"a": "1.2", "b": "quote\" slash/ backslash\\", "c": "bytes"}, receipt_mode=False)
+        again = assert_canonical_roundtrip_raw(raw, receipt_mode=False)
+        self.assertEqual(again, raw)
+
+    def test_codex_capacity_vectors_exact_bytes(self):
+        rows = codex_capacity_vectors()
+        want = {
+            "L=65536": 796_722_639_732,
+            "L=32768": 416_198_393_856,
+            "L=16384": 225_936_270_972,
+            "sample_27_5_KiB": 356_741_480_448,
+        }
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            self.assertTrue(row["match"], msg=row)
+            self.assertEqual(row["core_bytes_total"], want[row["case"]])  # type: ignore[index]
+            self.assertEqual(row["stamp"], STAMP)
+
+    def test_u_strict1_and_c7_fixtures(self):
+        u12 = projected_u_strict1(
+            used=10,
+            reserve=5,
+            binding_core_max=[3],
+            binding_sensor_max=[0],
+            u_used=Fraction(6, 5),
+            u_reserve=Fraction(6, 5),
+            u_bindings=[Fraction(3, 2)],
+        )
+        self.assertEqual(u12["projected_bytes"], 23)
+        u15 = projected_u_strict1(
+            used=10,
+            reserve=5,
+            binding_core_max=[3],
+            binding_sensor_max=[0],
+            u_used=Fraction(3, 2),
+            u_reserve=Fraction(3, 2),
+            u_bindings=[Fraction(3, 2)],
+        )
+        self.assertEqual(u15["projected_bytes"], 28)
+        self.assertEqual(c7_fixture_verdict(1000, 799), "PASS")
+        self.assertEqual(c7_fixture_verdict(1000, 800), "DENY")
+        self.assertEqual(c7_fixture_verdict(1000, 801), "DENY")
 
     def test_main_blocked_without_admissible_ei(self):
         with tempfile.TemporaryDirectory() as td:
@@ -157,6 +220,40 @@ class DerivationControls(unittest.TestCase):
             self.assertIn("--candidate-commit", receipt["command"])
             self.assertIn("0" * 40, receipt["command"])
             self.assertIn("--candidate-tree", receipt["command"])
+
+    def test_main_test_only_dry_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            basis_path = Path(td) / "basis.json"
+            basis_path.write_text(json.dumps(_basis()), encoding="utf-8")
+            out = Path(td) / "out"
+            rc = main(
+                [
+                    "--basis",
+                    str(basis_path),
+                    "--out-dir",
+                    str(out),
+                    "--candidate-commit",
+                    "0" * 40,
+                    "--candidate-tree",
+                    "1" * 40,
+                    "--test-only",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            ledger = json.loads((out / "derivation_ledger.json").read_text())
+            self.assertEqual(ledger["stamp"], STAMP)
+            self.assertEqual(ledger["admissible"], "false")
+            self.assertFalse((out / "c4_artifact.json").exists())
+            self.assertFalse((out / "c4_envelope.json").exists())
+            self.assertTrue((out / "test_only_marker.json").is_file())
+            vectors = ledger["section6"]["codex_capacity_vectors"]
+            self.assertEqual(len(vectors), 4)
+            self.assertTrue(all(v["match"] == "true" for v in vectors))
+            self.assertEqual(ledger["u_strict_1"]["binding_1_5_global_1_2_projected"], "23")
+            self.assertEqual(ledger["section7_c7"]["799"], "PASS")
+            receipt = json.loads((out / "POC_TOOL_EXECUTION_RECEIPT_V1.json").read_text())
+            self.assertEqual(receipt["exit_code"], 0)
+            self.assertIn("--test-only", receipt["command"])
 
 
 if __name__ == "__main__":
