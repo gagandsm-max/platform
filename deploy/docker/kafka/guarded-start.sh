@@ -50,11 +50,24 @@ check_mount() {
 # Bash [[ -e ]]/[[ -L ]] are false for both ENOENT and parent-dir EACCES, so apparent
 # absence is accepted only after a traversable ancestor confirms the next component is gone.
 # Present-but-unreadable paths, symlinks (-L), and inaccessible parents remain fail-closed.
+# Kafka 3.8.0 freezes KRaft snapshots read-only. Rename/unlink requires
+# write+search on the containing directory, not write access to the file.
+# This is a path/access classification; Kafka still validates snapshot contents.
+immutable_metadata_snapshot() {
+    local p=$1 name=${1##*/} parent=${1%/*}
+    [[ $parent == "$LOGS/__cluster_metadata-0" ]] || return 1
+    [[ -d $parent && ! -L $parent && -r $parent && -w $parent && -x $parent ]] || return 1
+    [[ -f $p && ! -L $p && -O $p && -r $p ]] || return 1
+    # Completed and deletion-marked snapshots; interrupted freeze may leave
+    # a read-only createTempFile artifact before its final atomic rename.
+    [[ $name =~ ^[0-9]{20}-[0-9]{10}([.]checkpoint([.]deleted)?|-[A-Za-z0-9_-]+[.]checkpoint[.]part)$ ]]
+}
+
 log_path_accessible() {
     local p=$1 read_only=${2:-0} cur parent depth
     # -r/-w follow symlinks; reject link substitution before any access probe.
     [[ ! -L $p ]] || return 1
-    if [[ -r $p ]] && { [[ $read_only == 1 ]] || [[ -w $p ]]; } && { [[ ! -d $p ]] || [[ -x $p ]]; }; then
+    if [[ -r $p ]] && { [[ $read_only == 1 ]] || [[ -w $p ]] || immutable_metadata_snapshot "$p"; } && { [[ ! -d $p ]] || [[ -x $p ]]; }; then
         return 0
     fi
     if [[ -e $p ]]; then
