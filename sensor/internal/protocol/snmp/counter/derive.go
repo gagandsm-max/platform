@@ -52,8 +52,8 @@ func CompatibleIdentity(a, b Identity) bool {
 //   - Counter64 arithmetic stays in exact uint64 until after a valid delta;
 //   - a decrease is never treated as wrap unless ContinuityContinuous;
 //   - incomplete identity never yields a delta or rate;
-//   - rate requires a valid exact delta and a representable strictly increasing
-//     observation interval (no silently saturating time.Time.Sub).
+//   - rate requires a valid exact delta and a representable observation interval
+//     of at least one second (no silently saturating time.Time.Sub).
 func Derive(previous, current Sample, continuity Continuity) Result {
 	out := Result{
 		PreviousRaw: previous.Value,

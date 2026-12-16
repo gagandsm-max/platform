@@ -149,6 +149,7 @@ set -u
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "${ROOT_DIR}/tests/helpers/compose-readiness.sh"
 cd "${ROOT_DIR}"
 
 source .env 2>/dev/null || true
@@ -296,8 +297,7 @@ ELAPSED=0
 ALL_HEALTHY=false
 
 while [ $ELAPSED -lt $START_TIMEOUT ]; do
-    UNHEALTHY=$(docker compose ps --format '{{.Service}}:{{.Health}}' | grep -v 'healthy' || true)
-    if [ -z "${UNHEALTHY}" ]; then
+    if platform_compose_readiness; then
         ALL_HEALTHY=true
         break
     fi
@@ -308,7 +308,7 @@ done
 if [ "${ALL_HEALTHY}" = "true" ]; then
     pass ${TEST_NUM} "${TEST_DESC} (Converged in ${ELAPSED}s)"
 else
-    fail ${TEST_NUM} "${TEST_DESC}" "Unhealthy services remaining: ${UNHEALTHY}"
+    fail ${TEST_NUM} "${TEST_DESC}" "Required services not exactly healthy, status command failed, or migration incomplete"
 fi
 
 # ------------------------------------------------------------------------------
@@ -771,9 +771,10 @@ bash deploy/docker/kafka/deployment-preflight.sh down > /dev/null 2>&1 || exit 1
 bash deploy/docker/kafka/deployment-preflight.sh up > /dev/null 2>&1 || exit 1
 
 # Wait for healthy
+RESTART_ALL_HEALTHY=false
 for i in $(seq 1 45); do
-    UNHEALTHY=$(docker compose ps --format '{{.Service}}:{{.Health}}' 2>/dev/null | grep -v 'healthy' || true)
-    if [ -z "${UNHEALTHY}" ]; then
+    if platform_compose_readiness; then
+        RESTART_ALL_HEALTHY=true
         break
     fi
     sleep 2
@@ -1067,10 +1068,10 @@ if [ "${PG_RESTART_VAL}" = "1" ] && [ "${VALKEY_RESTART_VAL}" = "preserved_acros
 fi
 
 trap - EXIT
-if [ "${PERSIST_OK}" = "true" ] && [ "${LOGS_OK}" = "true" ] && [ "${FOREIGN_OK}" = "true" ] && [ "${HOST_ISOLATION_OK}" = "true" ]; then
+if [ "${RESTART_ALL_HEALTHY}" = "true" ] && [ "${PERSIST_OK}" = "true" ] && [ "${LOGS_OK}" = "true" ] && [ "${FOREIGN_OK}" = "true" ] && [ "${HOST_ISOLATION_OK}" = "true" ]; then
     pass ${TEST_NUM} "${TEST_DESC} (Persistence verified, JSON logs valid, ${FOREIGN_COUNT} foreign container(s) intact, ${ISOLATION_DETAIL})"
 else
-    fail ${TEST_NUM} "${TEST_DESC}" "Persistence: ${PERSIST_OK}, Logs: ${LOGS_OK}, Foreign: ${FOREIGN_OK}, ForeignDetail: ${FOREIGN_DETAIL:-none}, Isolation: ${HOST_ISOLATION_OK} (Pollution: ${HOST_POLLUTION}, SyntheticOK: ${SYNTHETIC_TEST_OK})"
+    fail ${TEST_NUM} "${TEST_DESC}" "Readiness: ${RESTART_ALL_HEALTHY}, Persistence: ${PERSIST_OK}, Logs: ${LOGS_OK}, Foreign: ${FOREIGN_OK}, ForeignDetail: ${FOREIGN_DETAIL:-none}, Isolation: ${HOST_ISOLATION_OK} (Pollution: ${HOST_POLLUTION}, SyntheticOK: ${SYNTHETIC_TEST_OK})"
 fi
 
 echo "========================================================================"
