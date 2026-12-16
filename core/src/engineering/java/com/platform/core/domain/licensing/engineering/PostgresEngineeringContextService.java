@@ -1416,12 +1416,25 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
 
     private Map<String, QualifiedWorkloadModelService.PlanCalibration> parseC4Plans(byte[] c4Bytes) {
         try {
-            QualifiedWorkloadModelService.Calibration cal = json.readValue(c4Bytes, QualifiedWorkloadModelService.Calibration.class);
+            JsonNode root = json.readTree(c4Bytes);
+            if (!(root instanceof com.fasterxml.jackson.databind.node.ObjectNode obj)) {
+                throw new DomainException("ENG_EXPORT_INVALID", "Captured c4_artifact must be a JSON object");
+            }
+            var normalized = obj.deepCopy();
+            if (normalized.has("valid_until") && !normalized.has("validUntil")) {
+                normalized.set("validUntil", normalized.remove("valid_until"));
+            }
+            normalized.remove("resource_observation_valid_until");
+            normalized.remove("resourceObservationValidUntil");
+            QualifiedWorkloadModelService.Calibration cal =
+                    json.treeToValue(normalized, QualifiedWorkloadModelService.Calibration.class);
             Map<String, QualifiedWorkloadModelService.PlanCalibration> map = new LinkedHashMap<>();
             for (var p : cal.plans()) {
                 map.put(p.planSha256(), p);
             }
             return map;
+        } catch (DomainException ex) {
+            throw ex;
         } catch (Exception ex) {
             throw new DomainException("ENG_EXPORT_INVALID", "Captured c4_artifact is not valid Calibration JSON: " + ex.getMessage());
         }

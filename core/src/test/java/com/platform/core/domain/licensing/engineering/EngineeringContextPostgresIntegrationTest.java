@@ -22,14 +22,17 @@ import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.spec.ECGenParameterSpec;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -77,7 +80,9 @@ class EngineeringContextPostgresIntegrationTest {
     private String digestRev1;
     private String digestRev2;
     private String digestRev3;
+    private Instant trustValidFrom;
     private FixtureBundle fixtureRev1;
+    private final Set<Integer> executedEngineeringOrders = ConcurrentHashMap.newKeySet();
 
     private static boolean isEngineeringBuild() {
         return EffectiveGrantVerifier.TYPE.equals("application/vnd.amrudai.licence.engineering.grant.v2+jws");
@@ -106,6 +111,7 @@ class EngineeringContextPostgresIntegrationTest {
         profileId = UUID.randomUUID();
         credProfileId = UUID.randomUUID();
         sensorId = "sensor-pg-" + tenantId.toString().substring(0, 8);
+        trustValidFrom = Instant.now().truncatedTo(ChronoUnit.SECONDS).minusSeconds(3600);
         spki = p256Spki();
         spkiSha = sha256(spki);
         proofSha = sha256("pg-proof".getBytes(StandardCharsets.UTF_8));
@@ -119,28 +125,36 @@ class EngineeringContextPostgresIntegrationTest {
 
     @AfterAll
     void teardown() {
-        if (pg != null) {
-            try {
-                pg.jdbc().execute("DROP TRIGGER IF EXISTS trg_eng_require_grant_context ON platform.sensor_poll_grant");
-                pg.jdbc().execute("""
-                        DROP TABLE IF EXISTS
-                            platform.eng_lab_poll_lease_context,
-                            platform.eng_lab_poll_grant_binding_context,
-                            platform.eng_lab_poll_grant_context,
-                            platform.eng_lab_context_revocation,
-                            platform.eng_lab_context_artifact,
-                            platform.eng_lab_context_alternative_group,
-                            platform.eng_lab_context_plan_binding,
-                            platform.eng_lab_context_entity,
-                            platform.eng_lab_context_head,
-                            platform.eng_lab_context_revision
-                        CASCADE
-                        """);
-                pg.jdbc().update("UPDATE platform.licence_deployment SET active = FALSE WHERE deployment_id = ?", depId);
-            } catch (Exception ignored) {
-                // ignore if ephemeral container already stopping
+        try {
+            if (isEngineeringBuild()) {
+                assertEquals(6, executedEngineeringOrders.size(),
+                        "All 6 engineering PostgreSQL test methods must execute, observed=" + executedEngineeringOrders);
+                System.out.println("ENGINEERING_POSTGRES_EXECUTION_VERIFIED methods=" + executedEngineeringOrders.size());
             }
-            pg.stop();
+        } finally {
+            if (pg != null) {
+                try {
+                    pg.jdbc().execute("DROP TRIGGER IF EXISTS trg_eng_require_grant_context ON platform.sensor_poll_grant");
+                    pg.jdbc().execute("""
+                            DROP TABLE IF EXISTS
+                                platform.eng_lab_poll_lease_context,
+                                platform.eng_lab_poll_grant_binding_context,
+                                platform.eng_lab_poll_grant_context,
+                                platform.eng_lab_context_revocation,
+                                platform.eng_lab_context_artifact,
+                                platform.eng_lab_context_alternative_group,
+                                platform.eng_lab_context_plan_binding,
+                                platform.eng_lab_context_entity,
+                                platform.eng_lab_context_head,
+                                platform.eng_lab_context_revision
+                            CASCADE
+                            """);
+                    pg.jdbc().update("UPDATE platform.licence_deployment SET active = FALSE WHERE deployment_id = ?", depId);
+                } catch (Exception ignored) {
+                    // ignore if ephemeral container already stopping
+                }
+                pg.stop();
+            }
         }
     }
 
@@ -158,7 +172,7 @@ class EngineeringContextPostgresIntegrationTest {
                 boolean.class, boolean.class, String.class, Map.class, metaCls);
         Method lookupMut = svcCls.getMethod("currentContextForActiveDeploymentForMutation", UUID.class);
 
-        Instant now = Instant.now();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
         Instant c4ValidUntil = now.plusSeconds(86_400);
         // R484-19-01: missing required evidence (only c4_artifact) MUST fail BEFORE any JDBC mutation
         FixtureBundle valid = createFixture("r1", 1L, now, now.plusSeconds(4 * 86_400),
@@ -253,6 +267,7 @@ class EngineeringContextPostgresIntegrationTest {
         Object loaded = tx.execute(st -> invokeUnchecked(lookupMut, svc, tenantId));
         Object loadedBounds = loaded.getClass().getMethod("clockBounds").invoke(loaded);
         assertNull(loadedBounds.getClass().getMethod("resourceObservationValidUntil").invoke(loadedBounds));
+        executedEngineeringOrders.add(1);
     }
 
     @Test
@@ -312,8 +327,21 @@ class EngineeringContextPostgresIntegrationTest {
                 invokeUnchecked(recLease, svc, handleRev1Ro, leaseR1, grantR1)));
         assertEquals("ENG_CONTEXT_READONLY_HANDLE", roLease.getCode());
 
-        // R484-19-03: genuine CHANGED approval supersedes active rev 1 -> rev 2
-        Instant now = Instant.now();
+        // R484-19-03 & R484-21-01: changing trust key valid_from on supersession MUST fail LICENCE_TRUST_KEY_CONFLICT (identity preserved)
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        FixtureBundle badTrustValidFromFx = createFixture("r2-bad-vf", 2L, now, now.plusSeconds(5 * 86_400),
+                now.plusSeconds(2 * 86_400), now.plusSeconds(36_000), now.plusSeconds(18_000),
+                false, C4Mode.NORMAL, trustValidFrom.plusSeconds(60));
+        DomainException badVfEx = assertThrows(DomainException.class, () -> tx.execute(st -> invokeUnchecked(
+                install, svc, badTrustValidFromFx.ctx(), Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha, badTrustValidFromFx.captured(),
+                newMeta(UUID.randomUUID(), 1L, 1L, sha256("desired-bad-vf".getBytes(StandardCharsets.UTF_8)), null, null, false))));
+        assertEquals("LICENCE_TRUST_KEY_CONFLICT", badVfEx.getCode());
+        assertEquals(digestRev1, jdbc.queryForObject(
+                "SELECT authority_evidence FROM platform.licence_deployment WHERE deployment_id=:d",
+                Map.of("d", depId), String.class));
+
+        // R484-19-03: genuine CHANGED approval with preserved frozen trust valid_from supersedes active rev 1 -> rev 2
         FixtureBundle fxRev2 = createFixture("r2-changed", 2L, now, now.plusSeconds(5 * 86_400),
                 now.plusSeconds(2 * 86_400), now.plusSeconds(36_000), now.plusSeconds(18_000), false, C4Mode.NORMAL);
         cidRev2 = UUID.randomUUID();
@@ -386,6 +414,7 @@ class EngineeringContextPostgresIntegrationTest {
         assertEquals(1, jdbc.queryForObject(
                 "SELECT count(*) FROM platform.eng_lab_context_revocation WHERE context_uuid=:cid",
                 Map.of("cid", cidRev2), Integer.class));
+        executedEngineeringOrders.add(2);
     }
 
     @Test
@@ -449,6 +478,7 @@ class EngineeringContextPostgresIntegrationTest {
                     binding_id, assignment_id, assignment_generation, plan_checksum
                 ) VALUES (:gid, :t, :s, :dep, :cid, 3, 'bind-e2-01', 'assign-e1-b', 12, :chk)
                 """, Map.of("gid", grantB, "t", tenantId, "s", sensorId, "dep", depId, "cid", cidRev3, "chk", realPlanSha)));
+        executedEngineeringOrders.add(3);
     }
 
     @Test
@@ -470,6 +500,7 @@ class EngineeringContextPostgresIntegrationTest {
         assertEquals(credProfileId.toString(), b.getClass().getMethod("credentialProfileRef").invoke(b));
         Object snmp = b.getClass().getMethod("snmp").invoke(b);
         assertEquals(List.of(".1.3.6.1.2.1.2.2.1.10"), snmp.getClass().getMethod("oids").invoke(snmp));
+        executedEngineeringOrders.add(4);
     }
 
     @Test
@@ -485,16 +516,20 @@ class EngineeringContextPostgresIntegrationTest {
         Method install = svcCls.getMethod("installOrSupersede", ctxCls, Map.class, Collection.class,
                 boolean.class, boolean.class, String.class, Map.class, metaCls);
 
-        Instant now = Instant.now();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+        Instant shortC4ValidUntil = now.plusSeconds(2);
         FixtureBundle shortFx = createFixture("r4-short-exp", 4L, now, now.plusSeconds(86_400),
-                now.plusSeconds(86_400), now.plusMillis(300), null, false, C4Mode.NORMAL);
+                now.plusSeconds(86_400), shortC4ValidUntil, null, false, C4Mode.NORMAL);
         UUID shortCid = UUID.randomUUID();
         DomainException expCommit = assertThrows(DomainException.class, () -> tx.execute(st -> {
             invokeUnchecked(install, svc, shortFx.ctx(), Map.of("lab-key-01", spki),
                     List.of("dev", "identity", "poc-engineering"), true, false, proofSha, shortFx.captured(),
                     newMeta(shortCid, 3L, 3L, sha256("desired-short".getBytes(StandardCharsets.UTF_8)), null, null, false));
             try {
-                Thread.sleep(450);
+                Instant target = shortC4ValidUntil.plusMillis(200);
+                while (Instant.now().isBefore(target)) {
+                    Thread.sleep(50);
+                }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
             }
@@ -507,6 +542,7 @@ class EngineeringContextPostgresIntegrationTest {
         assertEquals(digestRev3, jdbc.queryForObject(
                 "SELECT authority_evidence FROM platform.licence_deployment WHERE deployment_id=:d",
                 Map.of("d", depId), String.class));
+        executedEngineeringOrders.add(5);
     }
 
     @Test
@@ -524,7 +560,7 @@ class EngineeringContextPostgresIntegrationTest {
         Method lookupMut = svcCls.getMethod("currentContextForActiveDeploymentForMutation", UUID.class);
         Method revoke = svcCls.getMethod("revokeContext", UUID.class, UUID.class, long.class, String.class, String.class);
 
-        Instant now = Instant.now();
+        Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
         FixtureBundle fxRev4 = createFixture("r4-o1", 4L, now, now.plusSeconds(6 * 86_400),
                 now.plusSeconds(4 * 86_400), now.plusSeconds(90_000), null, false, C4Mode.NORMAL);
         UUID cid4 = UUID.randomUUID();
@@ -591,6 +627,7 @@ class EngineeringContextPostgresIntegrationTest {
         assertEquals("ACTIVE", jdbc.queryForObject(
                 "SELECT head_state FROM platform.eng_lab_context_head WHERE deployment_id=:d AND tenant_id=:t",
                 Map.of("d", depId, "t", tenantId), String.class));
+        executedEngineeringOrders.add(6);
     }
 
     private void assertNoDeploymentOrContextRowsWritten() {
@@ -667,11 +704,26 @@ class EngineeringContextPostgresIntegrationTest {
 
     private record FixtureBundle(Object ctx, Map<String, Object> captured, String digest) {}
 
+    private FixtureBundle createFixture(
+            String suffix, long trustRev, Instant nowInput, Instant expiresInput, Instant clockVerifiedInput,
+            Instant c4ValidInput, Instant obsValidInput, boolean includeEntity2, C4Mode c4Mode
+    ) throws Exception {
+        return createFixture(suffix, trustRev, nowInput, expiresInput, clockVerifiedInput,
+                c4ValidInput, obsValidInput, includeEntity2, c4Mode, trustValidFrom);
+    }
+
     @SuppressWarnings("unchecked")
     private FixtureBundle createFixture(
-            String suffix, long trustRev, Instant now, Instant expiresUtc, Instant clockVerifiedUntil,
-            Instant c4ValidUntil, Instant obsValidUntil, boolean includeEntity2, C4Mode c4Mode
+            String suffix, long trustRev, Instant nowInput, Instant expiresInput, Instant clockVerifiedInput,
+            Instant c4ValidInput, Instant obsValidInput, boolean includeEntity2, C4Mode c4Mode,
+            Instant keyValidFromInput
     ) throws Exception {
+        Instant now = nowInput.truncatedTo(ChronoUnit.SECONDS);
+        Instant expiresUtc = expiresInput.truncatedTo(ChronoUnit.SECONDS);
+        Instant clockVerifiedUntil = clockVerifiedInput.truncatedTo(ChronoUnit.SECONDS);
+        Instant c4ValidUntil = c4ValidInput.truncatedTo(ChronoUnit.SECONDS);
+        Instant obsValidUntil = obsValidInput == null ? null : obsValidInput.truncatedTo(ChronoUnit.SECONDS);
+        Instant keyValidFrom = keyValidFromInput.truncatedTo(ChronoUnit.SECONDS);
         var om = new com.fasterxml.jackson.databind.ObjectMapper()
                 .findAndRegisterModules()
                 .enable(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
@@ -679,16 +731,7 @@ class EngineeringContextPostgresIntegrationTest {
 
         Map<String, Object> c4Map = new TreeMap<>();
         c4Map.put("modelVersion", "v1");
-        c4Map.put("controlConfiguration", Map.of(
-                "schemaVersion", 1,
-                "sensorId", sensorId,
-                "bootEpoch", "b1",
-                "scheduler", Map.of(
-                        "maxTrackedAssignments", 128,
-                        "maxTrackedJobs", 256,
-                        "pools", Map.of("NETWORK_POLL", Map.of("workers", 2, "queueDepth", 16))
-                )
-        ));
+        c4Map.put("controlConfiguration", com.platform.core.domain.provisioningprofile.QualifiedWorkloadFixtures.control());
         c4Map.put("executionCapacity", 100);
         c4Map.put("baselineUnits", 1);
         c4Map.put("activeJobUnits", 1);
@@ -746,7 +789,7 @@ class EngineeringContextPostgresIntegrationTest {
                 "spki_sha256", spkiSha,
                 "trust_revision", trustRev,
                 "synthetic", true,
-                "valid_from", now.minusSeconds(3600).toString(),
+                "valid_from", keyValidFrom.toString(),
                 "valid_until", expiresUtc.plusSeconds(86_400).toString()
         )));
         m.put("catalogue_bindings", List.of(Map.of(

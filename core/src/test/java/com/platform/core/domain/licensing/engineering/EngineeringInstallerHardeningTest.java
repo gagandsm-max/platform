@@ -614,4 +614,161 @@ class EngineeringInstallerHardeningTest {
         assertEquals("LICENCE_APPROVAL_INVALID", tamperEx.getCode());
         verifyNoInteractions(jdbc);
     }
+
+    @SuppressWarnings("unchecked")
+    @Test
+    void installForSupersessionPreservesTrustValidFromIdentityAndParseC4AcceptsObservationBound() throws Exception {
+        if (!isEngineeringBuild()) {
+            return;
+        }
+        Class<?> ctxClass = Class.forName(PREFIX + "LabApprovalContext");
+        Class<?> installerClass = Class.forName(PREFIX + "GovernedEngineeringInstaller");
+        Class<?> svcClass = Class.forName(PREFIX + "PostgresEngineeringContextService");
+
+        byte[] spki = p256Spki();
+        String spkiSha = sha256(spki);
+        String proofSha = hex("proof-r484-21-01");
+        var mGood = fixtureWithSpki(proofSha, spkiSha);
+        mGood.put("trust_revision", 2L);
+        mGood.put("approval_id", "lead-note-r2");
+        mGood.put("catalogue_bindings", List.of(Map.of(
+                "module_id", "mod-net",
+                "meter_key", "devices",
+                "unit", "COUNT",
+                "accounting_basis", "CANONICAL_ENTITY_COUNT",
+                "revision", 1L,
+                "approval_reference", "lead-note-r2"
+        )));
+        mGood.put("trust_keys", List.of(Map.of(
+                "kid", "lab-key-01",
+                "issuer_id", "lab-issuer",
+                "purpose", "issuer.grant",
+                "spki_sha256", spkiSha,
+                "trust_revision", 2L,
+                "synthetic", true,
+                "valid_from", "2026-12-15T00:00:00Z",
+                "valid_until", "2026-12-29T00:00:00Z"
+        )));
+        Object ctxGood = parse(mGood, true, true);
+
+        var mBadVf = fixtureWithSpki(proofSha, spkiSha);
+        mBadVf.put("trust_revision", 2L);
+        mBadVf.put("approval_id", "lead-note-r2-badvf");
+        mBadVf.put("catalogue_bindings", List.of(Map.of(
+                "module_id", "mod-net",
+                "meter_key", "devices",
+                "unit", "COUNT",
+                "accounting_basis", "CANONICAL_ENTITY_COUNT",
+                "revision", 1L,
+                "approval_reference", "lead-note-r2-badvf"
+        )));
+        mBadVf.put("trust_keys", List.of(Map.of(
+                "kid", "lab-key-01",
+                "issuer_id", "lab-issuer",
+                "purpose", "issuer.grant",
+                "spki_sha256", spkiSha,
+                "trust_revision", 2L,
+                "synthetic", true,
+                "valid_from", "2026-12-15T00:01:00Z",
+                "valid_until", "2026-12-29T00:00:00Z"
+        )));
+        Object ctxBadVf = parse(mBadVf, true, true);
+
+        Map<String, Object> existingDep = Map.of(
+                "deployment_id", UUID.fromString("01940000-0000-7000-8000-000000000010"),
+                "epoch", 1L,
+                "proof_key_sha256", proofSha,
+                "product_version", "1.0.0",
+                "wire_profile", "amrudai.licence.wire.v0.1.0-s1-candidate",
+                "trust_revision", 1L,
+                "clock_verified_until", Instant.parse("2026-12-20T00:00:00Z"),
+                "authority_evidence", hex("old-digest")
+        );
+        Map<String, Object> existingKey = new HashMap<>();
+        existingKey.put("issuer_id", "lab-issuer");
+        existingKey.put("purpose", "issuer.grant");
+        existingKey.put("spki", spki);
+        existingKey.put("rev", 1L);
+        existingKey.put("syn", true);
+        existingKey.put("valid_from", Instant.parse("2026-12-15T00:00:00Z"));
+        existingKey.put("valid_until", Instant.parse("2026-12-28T00:00:00Z"));
+        existingKey.put("revoked", false);
+        existingKey.put("qref", "lead-note-7733454234");
+
+        NamedParameterJdbcTemplate jdbc = mock(NamedParameterJdbcTemplate.class);
+        when(jdbc.queryForObject(eq("SELECT clock_timestamp()"), eq(Map.of()), eq(Timestamp.class)))
+                .thenReturn(Timestamp.from(NOW));
+        when(jdbc.query(contains("FROM platform.licence_deployment"), anyMap(), any(RowMapper.class)))
+                .thenReturn(List.of(existingDep));
+        when(jdbc.query(contains("FROM platform.licence_trust_key"), any(MapSqlParameterSource.class), any(RowMapper.class)))
+                .thenReturn(List.of(existingKey));
+        when(jdbc.query(contains("FROM platform.tenant"), anyMap(), any(RowMapper.class)))
+                .thenReturn(List.of(UUID.fromString("018f0e0a-0000-7000-8000-000000000001")));
+
+        Object installer = installerClass.getConstructor(NamedParameterJdbcTemplate.class).newInstance(jdbc);
+        Method supersede = installerClass.getDeclaredMethod("installForSupersession",
+                ctxClass, Map.class, Collection.class, boolean.class, boolean.class, String.class);
+        supersede.setAccessible(true);
+
+        DomainException conflictEx = expectRefusal(() -> supersede.invoke(
+                installer, ctxBadVf, Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha));
+        assertEquals("LICENCE_TRUST_KEY_CONFLICT", conflictEx.getCode());
+        verify(jdbc, never()).update(contains("UPDATE platform.licence_trust_key"), any(MapSqlParameterSource.class));
+
+        Instant supersededUntil = (Instant) supersede.invoke(
+                installer, ctxGood, Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha);
+        assertEquals(Instant.parse("2026-12-20T00:00:00Z"), supersededUntil);
+        verify(jdbc, times(2)).update(contains("UPDATE platform.licence_deployment"), any(MapSqlParameterSource.class));
+        verify(jdbc, times(1)).update(contains("UPDATE platform.licence_trust_key"), any(MapSqlParameterSource.class));
+
+        Object svc = svcClass.getConstructor(NamedParameterJdbcTemplate.class).newInstance(mock(NamedParameterJdbcTemplate.class));
+        Method parseC4 = svcClass.getDeclaredMethod("parseC4Plans", byte[].class);
+        parseC4.setAccessible(true);
+        String c4WithObs = """
+                {
+                  "modelVersion": "v1",
+                  "controlConfiguration": {
+                    "logLevel": "INFO",
+                    "scheduler": {
+                      "maxWorkers": 4,
+                      "maxQueueDepth": 16,
+                      "maxTrackedAssignments": 32,
+                      "maxTrackedJobs": 64,
+                      "maxPayloadBytes": 1048576,
+                      "defaultExecutionTimeoutMs": 5000,
+                      "shutdownGracePeriodMs": 10000,
+                      "retryMaxAttempts": 3,
+                      "retryInitialBackoffMs": 100,
+                      "retryMaxBackoffMs": 1000,
+                      "retryJitterBasisPoints": 500,
+                      "pools": {"NETWORK_POLL": {"workers": 2, "queueDepth": 8}}
+                    },
+                    "transport": {
+                      "requestTimeoutMs": 10000,
+                      "maxRequestBytes": 1048576,
+                      "maxResponseBytes": 1048576,
+                      "uploadBatchRecords": 100,
+                      "uploadBatchBytes": 524288
+                    }
+                  },
+                  "executionCapacity": 100,
+                  "baselineUnits": 1,
+                  "activeJobUnits": 1,
+                  "queuedJobUnits": 1,
+                  "trackedAssignmentUnits": 1,
+                  "plans": [],
+                  "valid_until": "2026-12-22T00:00:00Z",
+                  "resourceObservationValidUntil": "2026-12-21T00:00:00Z",
+                  "synthetic": true
+                }
+                """;
+        Map<?, ?> plans = (Map<?, ?>) parseC4.invoke(svc, c4WithObs.getBytes(StandardCharsets.UTF_8));
+        assertTrue(plans.isEmpty());
+
+        String c4Unknown = c4WithObs.replace("\"synthetic\": true", "\"synthetic\": true, \"rogue\": 1");
+        DomainException badC4 = expectRefusal(() -> parseC4.invoke(svc, c4Unknown.getBytes(StandardCharsets.UTF_8)));
+        assertEquals("ENG_EXPORT_INVALID", badC4.getCode());
+    }
 }
