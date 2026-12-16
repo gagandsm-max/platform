@@ -158,7 +158,9 @@ func TestMRecordAppendReadback(t *testing.T) {
 		"E3_V2_01_id_bytes":     ExpectedRecordIDLen,
 		"E3_V2_01_format":       "rec-%020d-%s (4+20+1+16)",
 		"vectors":               results,
-		"zero_unexpected_fail":  true,
+		"zero_unexpected_fail":  false,
+		"control_coverage":      "NOT_RUN",
+		"note":                   "R489-21-03: literal false until measured; vectors exercise Append readback only",
 	})
 	fmt.Println("STRUCTURAL_EI_PROBE_DONE m_record_vectors=", len(results), "id_len=", ExpectedRecordIDLen)
 }
@@ -180,7 +182,7 @@ func TestAppendRefusalVersusPostWriteInventory(t *testing.T) {
 	env := observation.Envelope{
 		SchemaVersion: observation.SchemaVersion,
 		BatchID:       "icmp-or-snmp-batch",
-		RecordType:    "ICMP_OBSERVATION",
+		RecordType:    "icmp_observation_v1",
 		CollectedAt:   time.Now().UTC(),
 		TenantID:      "t",
 		SensorID:      "s",
@@ -194,15 +196,15 @@ func TestAppendRefusalVersusPostWriteInventory(t *testing.T) {
 		t.Fatal("E3-PRE-REFUSE-01: expected EncodeBounded refusal at tiny maxBytes")
 	}
 	invRefuse := inventorySpool(t, dir)
-	if invRefuse["entry_count"].(int) != 0 && false {
-		// fresh spool may contain state/stream files from Open — record them
-	}
+	// Fresh spool may contain state/stream files from Open — record them; do not
+	// treat entry_count!=0 as a failing control (R489-21-03: no vacuous && false).
+	_ = invRefuse["entry_count"]
 
 	payload := []byte("post-write-inventory")
 	before := inventorySpool(t, dir)
 	rec, err := s.Append(spool.AppendRequest{
 		Class:     spool.ClassMetric,
-		Type:      "ICMP_OBSERVATION",
+		Type:      "icmp_observation_v1",
 		Payload:   payload,
 		CreatedAt: time.Now().UTC(),
 	})
@@ -217,6 +219,8 @@ func TestAppendRefusalVersusPostWriteInventory(t *testing.T) {
 	writeJSON(t, "append_refusal_vs_post_write_inventory.json", map[string]any{
 		"product_head": ProductHead,
 		"ceiling":      "NONE",
+		"control_coverage": "NOT_RUN",
+		"note": "R489-21-03: this test records planned assertion IDs and a successful Append inventory; it does NOT inject persistStateLocked failure, does NOT execute per-family retry/sequence/readback controls, and must not be read as measured post-write-failure or retry proof.",
 		"families_covered": []string{
 			"F1_ICMPv4",
 			"F2_SNMPv2c_GET",
@@ -227,23 +231,28 @@ func TestAppendRefusalVersusPostWriteInventory(t *testing.T) {
 		"pre_Append_refusal": map[string]any{
 			"assertion_ids": []string{"E3-PRE-REFUSE-01", "E3-PRE-REFUSE-02"},
 			"EncodeBounded_refused": true,
+			"control_coverage": "PARTIAL_SOURCE_CONFIRMED",
 			"note": "DiskSink.Write returns before Append; no new record file for that attempt",
 			"inventory_after_refuse_open": invRefuse,
 		},
 		"post_write_success_inventory": map[string]any{
-			"assertion_ids": []string{"E3-POST-WRITE-01", "E3-POST-WRITE-02"},
+			"assertion_ids_planned": []string{"E3-POST-WRITE-01", "E3-POST-WRITE-02"},
+			"control_coverage": "NOT_RUN",
 			"sequence":      rec.Sequence,
 			"id":            rec.ID,
 			"id_len":        len(rec.ID),
 			"inventory_before": before,
 			"inventory_after":  after,
-			"note": "spool.Append:91-98 writes record file then persistStateLocked; a failure AFTER file write is NOT absence — future fault-injection must list files/sequence/readback/degraded",
+			"note": "spool.Append:91-98 writes record file then persistStateLocked; a failure AFTER file write is NOT absence — fault-injection control remains NOT_RUN",
 		},
 		"record_count_contract_assertion_ids": map[string]any{
 			"collection_retry": []string{"E3-RC-COL-01", "E3-RC-COL-02", "E3-RC-COL-03"},
 			"scheduler_retry_after_durable_ICMP_failure": []string{"E3-RC-ICMP-01", "E3-RC-ICMP-02", "E3-RC-ICMP-03"},
 			"upload_replay": []string{"E3-RC-UPL-01", "E3-RC-UPL-02", "E3-RC-UPL-03"},
-			"zero_unexpected_failures": true,
+			"product_contract_executeWithRetry": "returns after first nil-error Execute; MaxAttempts success-loop is NOT the product (R489-21-01)",
+			"control_coverage": "NOT_RUN",
+			"zero_unexpected_failures": false,
+			"zero_unexpected_failures_note": "literal false until a harness actually measures unexpected failures (R489-21-03)",
 		},
 		"M_batch_SensorID_StreamID": map[string]any{
 			"uploader_New_validator": "nonempty only (uploader.go:115-123) — no length/alphabet maximum",

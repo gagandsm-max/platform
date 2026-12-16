@@ -36,7 +36,21 @@ assert any(
 rc = tbl["record_count_contract_assertion_ids"]
 for k in ("collection_retry", "scheduler_retry_after_durable_ICMP_failure", "upload_replay"):
     assert len(rc[k]) == 3
-assert rc["zero_unexpected_failures"] is True
+# R489-21-03: harness literal is not measured proof
+assert rc["zero_unexpected_failures"] is False
+assert rc.get("control_coverage") == "NOT_RUN"
+assert "7766465267" in str(tbl.get("codex_r489_21_review", ""))
+# R489-21-02 product literals
+f1_status = next(r for r in tbl["rows"] if r["family_id"] == "F1_ICMPv4" and r["field"] == "status")
+assert "COLLECTED_WITH_LOSS" in f1_status["domain_method"]
+assert "PARTIAL" in f1_status["domain_method"]
+f1_rt = next(r for r in tbl["rows"] if r["family_id"] == "F1_ICMPv4" and r["field"] == "recordType")
+assert "icmp_observation_v1" in f1_rt["domain_method"]
+assert any(r["field"] == "evidence.target" for r in tbl["rows"])
+assert any(r["field"] == "evidence.samples[].rttMicros" for r in tbl["rows"])
+retry = next(r for r in tbl["rows"] if r["field"] == "record_count.collection_retry")
+assert retry.get("control_coverage") == "NOT_RUN"
+assert "first nil-error" in retry["domain_method"] or "first_nil_error" in retry.get("asserted_product_contract", "")
 assert any(r["field"].startswith("value.kind=") for r in tbl["rows"])
 assert any(r["field"] == "packetLossPct float lexical" for r in tbl["rows"])
 assert any(r["field"] == "protocol" for r in tbl["rows"])
