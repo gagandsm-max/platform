@@ -27,11 +27,16 @@ from catalogue_math import (
     ceil9_str,
     codex_capacity_vectors,
     core_bytes_equal_bindings,
+    cpu_i,
+    floor9_str,
     n_i,
     p_min_ms,
     parse_uncertainty_factor,
+    plan_pwu,
     projected_u_strict1,
+    q_i,
     route0_fs_compare,
+    u_pair,
 )
 from nested_encode import encode_nested, format_rational_exact, json_loads_strict
 from vendor_report1.report1 import Report1Error
@@ -237,8 +242,31 @@ def run_test_only_arithmetic() -> dict[str, Any]:
     n_spool = n_i(240000, pm)
     n_w = n_i(30000, pm)
 
-    # §5 ceil9 fixture
+    # §4/§5 symbolic TEST_ONLY coefficients (explicitly UNMEASURED; not admission).
+    # Catalogue C5 complementary pair + A-once + ceil9/floor9 boundaries.
+    k_req = Fraction(1, 1)
+    k_byte = Fraction(1, 1)
+    k_result = Fraction(1, 1)
+    q_icmp = q_i(r_i=5, kind="ICMP")
+    q_get = q_i(o_i=10, kind="GET")
+    q_walk = q_i(o_i=2, w_i=4, kind="WALK")
+    # A=2 once: CPU = A*(Q*k_req + E*k_byte + r*k_result); must not multiply A again.
+    cpu_a_once = cpu_i(a=2, q=q_walk, e_i=100, r_i=5, k_req=k_req, k_byte=k_byte, k_result=k_result)
+    b_cpu = Fraction(10, 1)
+    b_mem = Fraction(10, 1)
+    # Complementary monitors (.9,.1)+(.1,.9) => joint plan U=1 (not scalar 1.8).
+    c_comp = Fraction(9, 1) + Fraction(1, 1)
+    m_comp = Fraction(1, 1) + Fraction(9, 1)
+    u_joint = u_pair(c_comp, m_comp, b_cpu, b_mem)
+    pwu_joint = plan_pwu(c_comp, m_comp, b_cpu, b_mem)
+    u_plan_a = u_pair(Fraction(9, 1), Fraction(1, 1), b_cpu, b_mem)
+    u_plan_b = u_pair(Fraction(1, 1), Fraction(9, 1), b_cpu, b_mem)
+    pwu_a = plan_pwu(Fraction(9, 1), Fraction(1, 1), b_cpu, b_mem)
+    pwu_b = plan_pwu(Fraction(1, 1), Fraction(9, 1), b_cpu, b_mem)
+    separate_plan_scalar_sum = pwu_a + pwu_b
     ceil9_one_third = ceil9_str(Fraction(1, 3))
+    floor9_nine_tenths = floor9_str(Fraction(9, 10))
+    ceil9_nine_tenths = ceil9_str(Fraction(9, 10))
 
     # U-STRICT-1 fixtures (amendment 7736851861 §4): used10/reserve5/bindingMax3
     # binding1.5/global1.2 => projected23; approved global1.5 =>28
@@ -272,6 +300,20 @@ def run_test_only_arithmetic() -> dict[str, Any]:
     sample = core_bytes_equal_bindings(e_bytes=65883, binding_count=108)
     route0 = route0_fs_compare(capacity_bytes=1000, projected_bytes=799)
 
+    # Independent expected intermediates (failing-first: mismatch => Blocked).
+    if q_icmp != 5 or q_get != 10 or q_walk != 10:
+        raise Blocked("TEST_ONLY Q_i mismatch against catalogue §4")
+    if cpu_a_once != Fraction(230, 1):
+        raise Blocked("TEST_ONLY CPU_i A-once mismatch against catalogue §4")
+    if u_joint != Fraction(1, 1) or pwu_joint != Fraction(1, 1):
+        raise Blocked("TEST_ONLY joint complementary U/plan_PWU mismatch (want 1)")
+    if separate_plan_scalar_sum != Fraction(18, 10) and separate_plan_scalar_sum != Fraction(9, 5):
+        raise Blocked("TEST_ONLY separate-plan scalar sum mismatch (want 1.8)")
+    if c7 != {"799": "PASS", "800": "DENY", "801": "DENY"}:
+        raise Blocked("TEST_ONLY C7 fixture mismatch")
+    if u12["projected_bytes"] != 23 or u15["projected_bytes"] != 28:
+        raise Blocked("TEST_ONLY U-STRICT-1 projected mismatch")
+
     return {
         "schema": "POC_DERIVATION_TEST_ONLY_V1",
         "stamp": STAMP,
@@ -287,8 +329,25 @@ def run_test_only_arithmetic() -> dict[str, Any]:
             "format_rational_1_2": format_rational_exact(6, 5),
         },
         "section4_5": {
+            "symbolic_coefficients": "TEST_ONLY_UNMEASURED",
+            "q_icmp_r5": _s(q_icmp),
+            "q_get_o10": _s(q_get),
+            "q_walk_o2_w4": _s(q_walk),
+            "cpu_a2_walk_e100_r5": format_rational_exact(cpu_a_once.numerator, cpu_a_once.denominator),
+            "a_once_note": "A applied once inside CPU_i; not multiplied again",
+            "b_cpu": format_rational_exact(b_cpu.numerator, b_cpu.denominator),
+            "b_mem": format_rational_exact(b_mem.numerator, b_mem.denominator),
+            "u_plan_a_0_9": format_rational_exact(u_plan_a.numerator, u_plan_a.denominator),
+            "u_plan_b_0_9": format_rational_exact(u_plan_b.numerator, u_plan_b.denominator),
+            "u_joint_complementary": format_rational_exact(u_joint.numerator, u_joint.denominator),
+            "plan_pwu_joint": format_rational_exact(pwu_joint.numerator, pwu_joint.denominator),
+            "plan_pwu_separate_sum": format_rational_exact(
+                separate_plan_scalar_sum.numerator, separate_plan_scalar_sum.denominator
+            ),
             "ceil9_1_over_3": ceil9_one_third,
-            "note": "CPU/memory coefficients remain UNMEASURED; no admission",
+            "ceil9_9_over_10": ceil9_nine_tenths,
+            "floor9_9_over_10": floor9_nine_tenths,
+            "note": "symbolic TEST_ONLY Q/CPU/U/plan_PWU via shared helpers; coefficients UNMEASURED; no admission",
         },
         "section6": {
             "b_core_E65883": _s(b_core_i(65883)),
