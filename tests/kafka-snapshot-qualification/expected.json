@@ -1,0 +1,21 @@
+{
+  "profile": "synthetic-pinned-kafka-3.8.0",
+  "product_commit": "ea4f80353bf329fb0f817bf381dd8f8d62adc08e",
+  "product_tree": "696ef67a384194b117e87e49e6be64936e02090e",
+  "guard_sha256": "d825e51660b9ea2d6d766fae7e440de66bf9f64170e64375f293ac101d6b6932",
+  "parents": ["S05", "G05", "VENDOR_RECOVERY"],
+  "cases": [
+    {"id":"VR-01","parent":"VENDOR_RECOVERY","expected":"real broker-generated nonzero metadata snapshot contains synthetic topic; valid CRC; exactly two acknowledged records; topic ID captured"},
+    {"id":"S05-01","parent":"S05","expected":"actual JDK/vendor-generated read-only partial and vendor-marked deleted snapshot; sole completed valid snapshot; full baseline --check rejects KAFKA_STORAGE_INACCESSIBLE"},
+    {"id":"S05-02","parent":"S05","expected":"full unmodified candidate main --check READ_ONLY=0 succeeds on real sealed mount, preserving exact full fixture inventory"},
+    {"id":"VR-02","parent":"VENDOR_RECOVERY","expected":"empty vendor log end0 and sole newer snapshot force snapshot recovery; exact topic ID, records and end offset2 preserved; immutable identities unchanged"},
+    {"id":"VR-03","parent":"VENDOR_RECOVERY","expected":"actual vendor recovery deletes partial/deleted artifacts while retaining valid completed snapshot"},
+    {"id":"G05-01","parent":"G05","expected":"sole required snapshot has stored CRC flipped; full candidate --check still succeeds; real Kafka reader exits42 with typed CorruptRecordException CRC evidence"},
+    {"id":"G05-02","parent":"G05","expected":"real guarded broker exits nonzero with CRC corruption evidence; no unrelated timeout/configuration failure accepted"},
+    {"id":"G05-03","parent":"G05","expected":"snapshot mode000 is rejected by full candidate --check with KAFKA_STORAGE_INACCESSIBLE"},
+    {"id":"G05-04","parent":"G05","expected":"real storage-info rejects deliberately invalid fixture quorum config with KAFKA_METADATA_INVALID and configuration diagnostic"}
+  ],
+  "evidence_limits":{"file_bytes":524288,"total_bytes":1048576},
+  "timing":{"job_seconds":3000,"work_seconds":2640,"teardown_reserve_seconds":360,"broker_ready_seconds":120,"negative_exit_seconds":120},
+  "not_credited":["formal product stages","live recovery","actual cold backup","prior 20 helper/stub cases as new executions"]
+}
