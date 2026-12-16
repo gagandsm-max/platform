@@ -61,7 +61,10 @@ def _basis(**overrides):
                 "cadence_ms": 30000,
             }
         ],
-        "uncertainty": {"global": {"used": "0", "reserve": "0"}, "plan": {"d" * 64: {"used": "0"}}},
+        "uncertainty": {
+            "global": {"used": "1.2", "reserve": "1.2"},
+            "plan": {"d" * 64: {"used": "1.2"}},
+        },
     }
     base.update(overrides)
     return base
@@ -105,9 +108,57 @@ class DerivationControls(unittest.TestCase):
 
     def test_uncertainty_plan_must_cover_bindings(self):
         b = _basis()
-        b["uncertainty"]["plan"] = {"e" * 64: {"used": "0"}}
+        b["uncertainty"]["plan"] = {"e" * 64: {"used": "1.2"}}
         with self.assertRaises(Blocked):
             validate_basis_pins(b)
+
+    def test_uncertainty_below_minimum_blocked(self):
+        """#490-21-02: U-STRICT-1 floor 1.2 must reject global used < 1.2."""
+        b = _basis()
+        b["uncertainty"]["global"]["used"] = "1.1"
+        with self.assertRaises(Blocked):
+            validate_basis_pins(b)
+        b2 = _basis()
+        b2["uncertainty"]["global"]["reserve"] = "1.19"
+        with self.assertRaises(Blocked):
+            validate_basis_pins(b2)
+        b3 = _basis()
+        b3["uncertainty"]["plan"]["d" * 64]["used"] = "1.1"
+        with self.assertRaises(Blocked):
+            validate_basis_pins(b3)
+
+    def test_main_coefficient_blocked_exit_3(self):
+        """#490-21-01: coefficient via main() must BLOCKED exit=3 with ledger+receipt (ASCII reason)."""
+        with tempfile.TemporaryDirectory() as td:
+            b = _basis()
+            b["plan_bindings"][0]["coefficient"] = "1.2"
+            basis_path = Path(td) / "basis.json"
+            basis_path.write_text(json.dumps(b), encoding="utf-8")
+            out = Path(td) / "out"
+            rc = main(
+                [
+                    "--basis",
+                    str(basis_path),
+                    "--out-dir",
+                    str(out),
+                    "--candidate-commit",
+                    "0" * 40,
+                    "--candidate-tree",
+                    "1" * 40,
+                ]
+            )
+            self.assertEqual(rc, 3)
+            ledger_path = out / "derivation_ledger.json"
+            receipt_path = out / "POC_TOOL_EXECUTION_RECEIPT_V1.json"
+            self.assertTrue(ledger_path.is_file())
+            self.assertTrue(receipt_path.is_file())
+            ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+            self.assertEqual(ledger["status"], "BLOCKED")
+            self.assertIn("coefficient", ledger["reason"])
+            self.assertTrue(all(ord(c) < 128 for c in ledger["reason"]))
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertEqual(receipt["exit_code"], 3)
+            self.assertEqual(receipt["product_outcome"], "BLOCKED")
 
     def test_vendor_c4_import(self):
         from vendor_c4 import canonical as c4
