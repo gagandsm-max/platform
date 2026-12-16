@@ -29,6 +29,7 @@ from catalogue_math import (
     core_bytes_equal_bindings,
     n_i,
     p_min_ms,
+    parse_uncertainty_factor,
     projected_u_strict1,
     route0_fs_compare,
 )
@@ -77,6 +78,15 @@ def require_nonneg_decimal_string(value: Any, name: str) -> None:
         raise Blocked(f"{name} not a nonnegative decimal string: {value!r}")
 
 
+def _require_uncertainty_factor(value: Any, name: str) -> None:
+    """U-STRICT-1: pinned uncertainty multipliers must be exact decimal >= 1.2."""
+    require_nonneg_decimal_string(value, name)
+    try:
+        parse_uncertainty_factor(value)
+    except Report1Error as e:
+        raise Blocked(f"{name} below approved minimum 1.2: {e}") from e
+
+
 def require_uncertainty(basis: Mapping[str, Any], plan_shas: set[str]) -> None:
     u = basis.get("uncertainty")
     if not isinstance(u, Mapping):
@@ -87,7 +97,7 @@ def require_uncertainty(basis: Mapping[str, Any], plan_shas: set[str]) -> None:
     for k in ("used", "reserve"):
         if k not in g:
             raise Blocked(f"missing uncertainty.global.{k}")
-        require_nonneg_decimal_string(g[k], f"uncertainty.global.{k}")
+        _require_uncertainty_factor(g[k], f"uncertainty.global.{k}")
     plans = u.get("plan")
     if not isinstance(plans, Mapping) or not plans:
         raise Blocked("missing uncertainty.plan map")
@@ -95,6 +105,10 @@ def require_uncertainty(basis: Mapping[str, Any], plan_shas: set[str]) -> None:
         require_hex(plan_sha, 64, "uncertainty.plan key")
         if not isinstance(row, Mapping):
             raise Blocked(f"uncertainty.plan.{plan_sha} not object")
+        # Per-plan multipliers when present must also meet the 1.2 floor.
+        for k in ("used", "reserve", "u_e", "uncertainty_multiplier"):
+            if k in row:
+                _require_uncertainty_factor(row[k], f"uncertainty.plan.{plan_sha}.{k}")
     missing = plan_shas - set(plans.keys())
     if missing:
         raise Blocked(f"uncertainty.plan missing bindings: {sorted(missing)[:3]}")
@@ -149,7 +163,7 @@ def validate_basis_pins(basis: Mapping[str, Any]) -> None:
         if b["cadence_ms"] not in (30000, "30000"):
             raise Blocked("cadence outside closed set {30000}")
         if "coefficient" in b:
-            raise Blocked("coefficient present without reviewed admission — refuse")
+            raise Blocked("coefficient present without reviewed admission - refuse")
     require_uncertainty(basis, plan_shas)
 
 
