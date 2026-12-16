@@ -655,12 +655,12 @@ public final class LabApprovalContext {
             throw denied("LICENCE_APPROVAL_INVALID", "Alternative groups must be a bounded JSON array");
         }
         Map<String, PlanBinding> byId = new HashMap<>();
-        Set<String> declaredGroupNames = new HashSet<>();
+        Map<String, Set<String>> declaredMembersByGroup = new TreeMap<>();
         for (PlanBinding b : bindings) {
             byId.put(b.bindingId(), b);
             String g = exclusive ? b.exclusivityGroup() : b.coexistenceGroup();
             if (!"NONE".equals(g)) {
-                declaredGroupNames.add(g);
+                declaredMembersByGroup.computeIfAbsent(g, ignored -> new LinkedHashSet<>()).add(b.bindingId());
             }
         }
 
@@ -710,10 +710,15 @@ public final class LabApprovalContext {
                 }
                 memberIds.add(bid);
             }
+            Set<String> declaredMembers = declaredMembersByGroup.getOrDefault(group, Set.of());
+            if (!Set.copyOf(memberIds).equals(declaredMembers)) {
+                throw denied("LICENCE_APPROVAL_INVALID",
+                        "Alternative group " + group + " members must equal exact declared plan_bindings member set");
+            }
             out.add(new AlternativeGroup(group, List.copyOf(memberIds)));
         }
 
-        if (!seenGroups.equals(declaredGroupNames)) {
+        if (!seenGroups.equals(declaredMembersByGroup.keySet())) {
             throw denied("LICENCE_APPROVAL_INVALID",
                     "Every non-NONE group on plan_bindings must match an alternative group rule");
         }

@@ -82,7 +82,7 @@ public class GovernedEngineeringInstaller {
                 ? context.clockEvidence().clockVerifiedUntil()
                 : context.expiresUtc();
 
-        // Global lock order §1: lock active platform.licence_deployment BEFORE platform.tenant.
+        // Global lock order §1: lock active platform.licence_deployment FOR UPDATE BEFORE trust keys and tenant.
         var activeRows = jdbc.query(
                 "SELECT deployment_id, epoch, proof_key_sha256, product_version, wire_profile, trust_revision, clock_verified_until, authority_evidence FROM platform.licence_deployment WHERE active FOR UPDATE",
                 Map.of(),
@@ -100,12 +100,6 @@ public class GovernedEngineeringInstaller {
                     return m;
                 }
         );
-
-        // Global lock order §2: verify/share-lock target tenant after deployment lock.
-        if (jdbc.query("SELECT tenant_id FROM platform.tenant WHERE tenant_id=:tenant FOR SHARE",
-                Map.of("tenant", context.tenantId()), (rs, n) -> rs.getObject(1)).size() != 1) {
-            throw new DomainException("LICENCE_APPROVAL_INVALID", "Target tenant missing in platform.tenant");
-        }
 
         if (!activeRows.isEmpty()) {
             var row = activeRows.get(0);
@@ -143,8 +137,11 @@ public class GovernedEngineeringInstaller {
             recordHistory(context, "DEPLOYMENT_BOUND", "INSTALLED", dbNow);
         }
 
-        // Step 4: bind platform.licence_trust_key (synthetic=TRUE, bounded <= context.expiresUtc).
-        for (var tk : context.trustKeys()) {
+        // Global lock order §2: bind platform.licence_trust_key sorted ascending by (deployment_id, kid) FOR UPDATE.
+        var sortedTrustKeys = context.trustKeys().stream()
+                .sorted(Comparator.comparing(LabApprovalContext.TrustKeyBinding::kid))
+                .toList();
+        for (var tk : sortedTrustKeys) {
             Instant keyUntil = tk.validUntil().isBefore(context.expiresUtc()) ? tk.validUntil() : context.expiresUtc();
             byte[] spkiDer = trustSpkiByKid.get(tk.kid());
             var kp = new MapSqlParameterSource("dep", context.deploymentId()).addValue("kid", tk.kid());
@@ -206,6 +203,12 @@ public class GovernedEngineeringInstaller {
                         """, kp);
                 recordHistory(context, "TRUST_KEY_INSTALLED", tk.kid(), dbNow);
             }
+        }
+
+        // Global lock order §3: lock target tenant FOR UPDATE (never SHARE->UPDATE upgrade in mutating paths).
+        if (jdbc.query("SELECT tenant_id FROM platform.tenant WHERE tenant_id=:tenant FOR UPDATE",
+                Map.of("tenant", context.tenantId()), (rs, n) -> rs.getObject(1)).size() != 1) {
+            throw new DomainException("LICENCE_APPROVAL_INVALID", "Target tenant missing in platform.tenant");
         }
 
         // Step 5: bind catalogue and profile mappings.

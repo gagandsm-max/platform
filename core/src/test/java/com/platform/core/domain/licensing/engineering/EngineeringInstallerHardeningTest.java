@@ -261,7 +261,8 @@ class EngineeringInstallerHardeningTest {
         matchingKey.put("revoked", false);
         matchingKey.put("qref", "lead-note-7733454234");
 
-        // 1. Positive matching existing binding succeeds and locks deployment BEFORE tenant
+        // 1. Positive matching existing binding succeeds and follows R3 single lock order:
+        //    licence_deployment FOR UPDATE -> licence_trust_key FOR UPDATE (sorted by kid) -> tenant FOR UPDATE
         NamedParameterJdbcTemplate okJdbc = mockJdbc(matchingDeployment, matchingKey);
         Object okInstaller = installerClass.getConstructor(NamedParameterJdbcTemplate.class).newInstance(okJdbc);
         Instant effective = (Instant) install.invoke(
@@ -270,7 +271,36 @@ class EngineeringInstallerHardeningTest {
         assertEquals(Instant.parse("2026-12-20T00:00:00Z"), effective);
         InOrder lockOrder = inOrder(okJdbc);
         lockOrder.verify(okJdbc).query(contains("FROM platform.licence_deployment WHERE active FOR UPDATE"), anyMap(), any(RowMapper.class));
-        lockOrder.verify(okJdbc).query(contains("FROM platform.tenant WHERE tenant_id=:tenant FOR SHARE"), anyMap(), any(RowMapper.class));
+        lockOrder.verify(okJdbc).query(contains("FROM platform.licence_trust_key WHERE deployment_id=:dep AND kid=:kid FOR UPDATE"), any(MapSqlParameterSource.class), any(RowMapper.class));
+        lockOrder.verify(okJdbc).query(contains("FROM platform.tenant WHERE tenant_id=:tenant FOR UPDATE"), anyMap(), any(RowMapper.class));
+
+        // 1b. Multiple trust keys lock in ascending kid order regardless of input list order
+        byte[] spki2 = p256Spki();
+        var multiMap = fixtureWithSpki(proofSha, spkiSha);
+        multiMap.put("trust_keys", List.of(
+                Map.of("kid", "lab-key-z", "issuer_id", "lab-issuer", "purpose", "issuer.grant",
+                        "spki_sha256", sha256(spki2), "trust_revision", 1L, "synthetic", true,
+                        "valid_from", "2026-12-15T00:00:00Z", "valid_until", "2026-12-28T00:00:00Z"),
+                Map.of("kid", "lab-key-a", "issuer_id", "lab-issuer", "purpose", "issuer.grant",
+                        "spki_sha256", spkiSha, "trust_revision", 1L, "synthetic", true,
+                        "valid_from", "2026-12-15T00:00:00Z", "valid_until", "2026-12-28T00:00:00Z")
+        ));
+        Object multiCtx = parse(multiMap, true, true);
+        Map<String, Object> multiDep = new HashMap<>(matchingDeployment);
+        multiDep.put("authority_evidence", ctxClass.getMethod("approvalDigestSha256").invoke(multiCtx));
+        NamedParameterJdbcTemplate multiJdbc = mockJdbc(multiDep, matchingKey);
+        when(multiJdbc.query(contains("FROM platform.licence_trust_key"), any(MapSqlParameterSource.class), any(RowMapper.class)))
+                .thenReturn(List.of());
+        Object multiInstaller = installerClass.getConstructor(NamedParameterJdbcTemplate.class).newInstance(multiJdbc);
+        install.invoke(multiInstaller, multiCtx, Map.of("lab-key-a", spki, "lab-key-z", spki2),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha);
+        InOrder multiOrder = inOrder(multiJdbc);
+        multiOrder.verify(multiJdbc).query(contains("FROM platform.licence_deployment WHERE active FOR UPDATE"), anyMap(), any(RowMapper.class));
+        multiOrder.verify(multiJdbc).query(contains("FROM platform.licence_trust_key"),
+                argThat((MapSqlParameterSource p) -> "lab-key-a".equals(p.getValue("kid"))), any(RowMapper.class));
+        multiOrder.verify(multiJdbc).query(contains("FROM platform.licence_trust_key"),
+                argThat((MapSqlParameterSource p) -> "lab-key-z".equals(p.getValue("kid"))), any(RowMapper.class));
+        multiOrder.verify(multiJdbc).query(contains("FROM platform.tenant WHERE tenant_id=:tenant FOR UPDATE"), anyMap(), any(RowMapper.class));
 
         // 2. Looser or mismatched existing deployment (product_version / clock_verified_until / authority_evidence) refuses
         for (var overrideEntry : List.of(
@@ -414,6 +444,73 @@ class EngineeringInstallerHardeningTest {
         be.put("exclusivity_group", "ex-missing");
         mMissingEx.put("plan_bindings", List.of(be));
         expectRefusal(() -> parse(mMissingEx, true, true));
+
+        // R484-05: Exact per-group member-set equality for BOTH exclusive and coexisting groups
+        // (positive 3-member groups + missing-first, missing-middle, missing-last negatives)
+        var completeGroups = buildSixBindingGroupFixture();
+        assertNotNull(parse(completeGroups, true, true));
+
+        for (List<String> partialMembers : List.of(
+                List.of("gbind-02", "gbind-03"), // missing-first
+                List.of("gbind-01", "gbind-03"), // missing-middle
+                List.of("gbind-01", "gbind-02")  // missing-last
+        )) {
+            var badEx = buildSixBindingGroupFixture();
+            badEx.put("exclusive_alternatives", List.of(Map.of(
+                    "group", "ex-three",
+                    "exactly_one_of_binding_ids", partialMembers
+            )));
+            DomainException ex = expectRefusal(() -> parse(badEx, true, true));
+            assertEquals("LICENCE_APPROVAL_INVALID", ex.getCode());
+        }
+        for (List<String> partialMembers : List.of(
+                List.of("gbind-05", "gbind-06"), // missing-first
+                List.of("gbind-04", "gbind-06"), // missing-middle
+                List.of("gbind-04", "gbind-05")  // missing-last
+        )) {
+            var badCo = buildSixBindingGroupFixture();
+            badCo.put("coexisting_alternatives", List.of(Map.of(
+                    "group", "co-three",
+                    "all_of_binding_ids", partialMembers
+            )));
+            DomainException ex = expectRefusal(() -> parse(badCo, true, true));
+            assertEquals("LICENCE_APPROVAL_INVALID", ex.getCode());
+        }
+    }
+
+    private static Map<String, Object> buildSixBindingGroupFixture() throws Exception {
+        var m = fixture();
+        List<String> eids = new ArrayList<>();
+        List<Map<String, Object>> bindings = new ArrayList<>();
+        for (int i = 1; i <= 6; i++) {
+            String eid = String.format("01940000-0000-7000-8000-0000000002%02d", i);
+            eids.add(eid);
+            var b = new TreeMap<String, Object>();
+            b.put("binding_id", String.format("gbind-%02d", i));
+            b.put("entity_id", eid);
+            b.put("sensor_id", "sensor-lab-01");
+            b.put("profile_id", "01940000-0000-7000-8000-000000000040");
+            b.put("profile_version", 1L);
+            b.put("profile_digest_sha256", hex("gprof-" + i));
+            b.put("plan_sha256", hex("gplan-" + i));
+            b.put("desired_control_checksum", hex("gctrl-" + i));
+            b.put("desired_recurring_checksum", hex("grec-" + i));
+            b.put("multiplicity", 1);
+            b.put("exclusivity_group", i <= 3 ? "ex-three" : "NONE");
+            b.put("coexistence_group", i >= 4 ? "co-three" : "NONE");
+            bindings.add(b);
+        }
+        m.put("entity_ids", eids);
+        m.put("plan_bindings", bindings);
+        m.put("exclusive_alternatives", List.of(Map.of(
+                "group", "ex-three",
+                "exactly_one_of_binding_ids", List.of("gbind-01", "gbind-02", "gbind-03")
+        )));
+        m.put("coexisting_alternatives", List.of(Map.of(
+                "group", "co-three",
+                "all_of_binding_ids", List.of("gbind-04", "gbind-05", "gbind-06")
+        )));
+        return m;
     }
 
     // Push 1: Bounded single-read capture (valid, symlink, traversal, oversize, changed bytes/size)
@@ -437,8 +534,13 @@ class EngineeringInstallerHardeningTest {
         Files.write(artDir.resolve("c4_artifact.json"), c4Bytes);
         Files.write(artDir.resolve("aggregate_fit_report.json"), aggBytes);
 
-        // Positive capture through capturePinnedSet + installWithEvidenceCapture expiry guard
-        var m = fixture();
+        // Capture-then-tamper refusal: capturePinnedSet succeeds on un-tampered pinned files,
+        // and modified evidence then causes installWithEvidenceCapture to refuse before reaching JDBC
+        // (does not claim an end-to-end DB install under capture; see positive capture install check below).
+        byte[] spki = p256Spki();
+        String spkiSha = sha256(spki);
+        String proofSha = hex("proof-capture-positive");
+        var m = fixtureWithSpki(proofSha, spkiSha);
         m.put("evidence_refs", List.of(
                 Map.of("filename", "formula_basis.json", "byte_size", basisBytes.length, "sha256", sha256(basisBytes), "artifact_kind", "formula_basis"),
                 Map.of("filename", "c4_artifact.json", "byte_size", c4Bytes.length, "sha256", sha256(c4Bytes), "artifact_kind", "c4_artifact"),
@@ -451,6 +553,20 @@ class EngineeringInstallerHardeningTest {
         Map<?, ?> captured = (Map<?, ?>) captureSet.invoke(null, artDir, refs,
                 Set.of("formula_basis", "c4_artifact", "aggregate_fit_report"), 262_144L);
         assertEquals(3, captured.size());
+
+        // True un-tampered capture proceeds cleanly into installWithEvidenceCapture DB path
+        NamedParameterJdbcTemplate okCapJdbc = mock(NamedParameterJdbcTemplate.class);
+        when(okCapJdbc.queryForObject(eq("SELECT clock_timestamp()"), eq(Map.of()), eq(Timestamp.class)))
+                .thenReturn(Timestamp.from(NOW));
+        when(okCapJdbc.query(contains("FROM platform.tenant"), anyMap(), any(RowMapper.class)))
+                .thenReturn(List.of(UUID.fromString("018f0e0a-0000-7000-8000-000000000001")));
+        Object okCapInstaller = installerClass.getConstructor(NamedParameterJdbcTemplate.class).newInstance(okCapJdbc);
+        Method installWithEv = installerClass.getMethod("installWithEvidenceCapture",
+                ctxClass, Map.class, Collection.class, boolean.class, boolean.class, String.class, Path.class);
+        Instant capEffective = (Instant) installWithEv.invoke(okCapInstaller, ctx, Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha, artDir);
+        assertEquals(Instant.parse("2026-12-20T00:00:00Z"), capEffective);
+        verify(okCapJdbc, atLeastOnce()).update(anyString(), any(MapSqlParameterSource.class));
 
         // Traversal & backslash refuse
         Method captureOnce = readerClass.getMethod("captureOnce", Path.class, refClass, long.class);
@@ -492,11 +608,9 @@ class EngineeringInstallerHardeningTest {
         // installWithEvidenceCapture refuses modified evidence before reaching DB clock
         NamedParameterJdbcTemplate jdbc = mock(NamedParameterJdbcTemplate.class);
         Object installer = installerClass.getConstructor(NamedParameterJdbcTemplate.class).newInstance(jdbc);
-        Method installWithEv = installerClass.getMethod("installWithEvidenceCapture",
-                ctxClass, Map.class, Collection.class, boolean.class, boolean.class, String.class, Path.class);
         DomainException tamperEx = expectRefusal(() -> installWithEv.invoke(
                 installer, ctx, Map.of(), List.of("dev", "identity", "poc-engineering"),
-                true, false, hex("proof"), artDir));
+                true, false, proofSha, artDir));
         assertEquals("LICENCE_APPROVAL_INVALID", tamperEx.getCode());
         verifyNoInteractions(jdbc);
     }
