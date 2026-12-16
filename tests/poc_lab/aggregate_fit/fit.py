@@ -10,7 +10,7 @@ Exit 0 only for fully derived PASS. DENY=2, BLOCKED=3, invalid inputs=4.
 Process exit alone never upgrades a result.
 
 Consumes #490 modules (catalogue_math / nested_encode / vendor_report1) —
-no vendored copies. dependency #490 head 162e8d38f82b8c50c51f39d76df95cb1daaa5d7a.
+no vendored copies. dependency #490 head cd3e4de310d95e77a2170dff5243a082bc1d9382.
 
 TEST_ONLY dry-run (--test-only): C7 fixtures + finite-set equality; stamps
 NOT ADMISSIBLE / TEST_ONLY. Governed mode stays BLOCKED until structural E_i
@@ -45,8 +45,8 @@ from vendor_report1.report1 import Report1Error  # noqa: E402
 SCHEMA_RECEIPT = "POC_TOOL_EXECUTION_RECEIPT_V1.schema.json"
 REQUIRED_RECEIPT_SCHEMA_SHA256 = "46c01f3787e4add3ef0c10f9b210ddffb1b5a15ac6cae3b93f52dc825960bc7a"
 REQUIRED_RECEIPT_SCHEMA_BYTES = 1905
-DEP_490 = "162e8d38f82b8c50c51f39d76df95cb1daaa5d7a"
-DEP_490_PRIOR = "5d0b080869410ceb5d928562073ff4403718764b"
+DEP_490 = "cd3e4de310d95e77a2170dff5243a082bc1d9382"
+DEP_490_PRIOR = "162e8d38f82b8c50c51f39d76df95cb1daaa5d7a"
 DEP_488 = "45f50efda3438cc1bd42e9ee0202a72444f0781a"
 HEX = set("0123456789abcdef")
 UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
@@ -322,7 +322,7 @@ def main(argv: list[str] | None = None) -> int:
         # Governed mode: keep BLOCKED until structural E_i admission.
         raise ToolError(
             EXIT_BLOCKED,
-            "aggregate-fit governed mode BLOCKED until structural E_i proof reviewed — use --test-only for dry-run",
+            "aggregate-fit governed mode BLOCKED until structural E_i proof reviewed - use --test-only for dry-run",
         )
     except Report1Error as re:
         ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

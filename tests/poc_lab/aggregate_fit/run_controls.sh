@@ -57,6 +57,47 @@ if [[ "$RC" -ne 3 ]]; then
 fi
 echo "CONTROL_PASS blocked_ei_proof"
 
+# 1b) #491-21-01: governed mode with pins_ok + fresh snapshot must BLOCKED exit=3
+#     (em-dash-safe reason; emit report + receipt + SHA256SUMS — not crash exit=1)
+set +e
+run_fit governed_pins_ok.out \
+  --c4-artifact /src/aggregate_fit/TEST_ONLY/c4.json \
+  --formula-basis /src/aggregate_fit/TEST_ONLY/basis.json \
+  --finite-set /src/aggregate_fit/TEST_ONLY/finite_set.json \
+  --resource-snapshot /src/aggregate_fit/TEST_ONLY/snapshot_fresh.json \
+  --control /src/aggregate_fit/TEST_ONLY/control.json \
+  --structural-proof-pins /src/aggregate_fit/TEST_ONLY/pins_ok.json \
+  --out-dir /tmp/out-governed-pins-ok \
+  --candidate-commit "$COMMIT" --candidate-tree "$TREE" \
+  --executor-family cursor --code-author-family cursor
+RC=$?
+set -e
+if [[ "$RC" -ne 3 ]]; then
+  echo "CONTROL_FAIL expected governed pins_ok BLOCKED exit=3 got=$RC"
+  exit 1
+fi
+if ! grep -q 'BLOCKED' "$EV/governed_pins_ok.out"; then
+  echo "CONTROL_FAIL governed pins_ok missing BLOCKED on stdout"
+  exit 1
+fi
+set +e
+docker run --rm --pull=never --network none --read-only \
+  --tmpfs /tmp:rw,size=64m,mode=1777 \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  --user 1000:1000 --cpus 1 --memory 256m --pids-limit 64 \
+  -v "$POC_LAB:/src:ro" -w /src/aggregate_fit \
+  "$REQUIRED_PY_IMAGE" \
+  python /src/aggregate_fit/assert_governed_pins_ok.py \
+  >"$EV/governed_pins_ok_schema.out" 2>&1
+RC=$?
+set -e
+cat "$EV/governed_pins_ok_schema.out"
+if [[ "$RC" -ne 0 ]]; then
+  echo "CONTROL_FAIL governed_pins_ok_schema exit=$RC"
+  exit 1
+fi
+echo "CONTROL_PASS governed_pins_ok_blocked"
+
 # 2) DENY: pins_ok but snapshot older than control → exit 2
 set +e
 run_fit deny.out \
