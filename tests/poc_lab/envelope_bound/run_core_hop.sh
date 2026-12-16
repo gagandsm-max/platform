@@ -203,20 +203,7 @@ else
   exit 3
 fi
 
-CLASSES="$FIXTURE_ROOT/core/target-engineering/classes"
-if [[ ! -d "$CLASSES" ]]; then
-  CLASSES="$FIXTURE_ROOT/core/target/classes"
-fi
-if [[ ! -d "$CLASSES" ]]; then
-  echo "NOT_RUN reason=missing_compiled_core_classes"
-  exit 3
-fi
-# Compiled-class provenance: must match frozen digest from exact-source PRODUCT_HEAD compile
-IV_CLASS="$CLASSES/com/platform/core/ingestion/IngestionValidator.class"
-refuse_class_identity "$IV_CLASS" || exit $?
-sha256sum "$IV_CLASS" | tee "$OUT_DIR/IngestionValidator.class.sha256"
 sha256sum "$FIXTURE_ROOT/source.tar" | tee "$OUT_DIR/source.tar.sha256"
-echo "FIXTURE_IDENTITY product_head=$REQUIRED_PRODUCT_HEAD root=$FIXTURE_ROOT classes=$CLASSES source_tar_sha256=$REQUIRED_SOURCE_TAR_SHA256 iv_sha256=$REQUIRED_IV_CLASS_SHA256" | tee "$OUT_DIR/fixture_identity.txt"
 
 PROBE_SRC="$HARNESS_DIR/CoreRecordSizeProbe.java"
 cp "$PROBE_SRC" "$OUT_DIR/CoreRecordSizeProbe.java"
@@ -236,7 +223,108 @@ elif [[ "$GO_TRANSPORT_REQUIRED" == "1" ]]; then
   exit 4
 fi
 
-# Exact pinned classpath only (no wildcard version discovery)
+# Canonical product-class producer: compile IngestionValidator (+transitive) from source.tar
+# with -g -parameters (Lead Note 34 §3.1 / R485-18-01). Probe javac is separate and must not
+# be implied as the validator producer.
+PRODUCT_CLASSES="$OUT_DIR/product-classes"
+mkdir -p "$PRODUCT_CLASSES" "$OUT_DIR/product-src-extract"
+set +e
+docker run --rm --pull=never --network none --read-only \
+  --tmpfs /tmp:rw,exec,size=768m,mode=1777 \
+  --cap-drop ALL --security-opt no-new-privileges:true \
+  --user 1000:1000 --cpus 1 --memory 1g --pids-limit 256 \
+  -e MAVEN_CONFIG=/tmp/.m2 \
+  -e REQUIRED_IV_CLASS_SHA256="$REQUIRED_IV_CLASS_SHA256" \
+  -v "$FIXTURE_ROOT/source.tar:/fixture/source.tar:ro" \
+  -v "$MAVEN_CACHE:/seed:ro" \
+  -v "$OUT_DIR:/out:rw" \
+  "$MAVEN_IMAGE" \
+  sh -c '
+set -euo pipefail
+javac -version > /out/javac.version.txt 2>&1
+java -version > /out/java.version.txt 2>&1
+mkdir -p /tmp/src-extract /out/product-classes
+tar -xf /fixture/source.tar -C /tmp/src-extract
+SRC=/tmp/src-extract/core/src/main/java
+test -f "$SRC/com/platform/core/ingestion/IngestionValidator.java"
+CP=""
+: > /out/compile_dep_jars.sha256sums
+for j in \
+  /seed/com/fasterxml/jackson/core/jackson-core/2.17.2/jackson-core-2.17.2.jar \
+  /seed/com/fasterxml/jackson/core/jackson-databind/2.17.2/jackson-databind-2.17.2.jar \
+  /seed/com/fasterxml/jackson/core/jackson-annotations/2.17.2/jackson-annotations-2.17.2.jar \
+  /seed/com/fasterxml/jackson/datatype/jackson-datatype-jsr310/2.17.2/jackson-datatype-jsr310-2.17.2.jar \
+  /seed/org/springframework/spring-web/6.1.13/spring-web-6.1.13.jar \
+  /seed/org/springframework/spring-core/6.1.13/spring-core-6.1.13.jar \
+  /seed/org/springframework/spring-beans/6.1.13/spring-beans-6.1.13.jar \
+  /seed/org/springframework/spring-jcl/6.1.13/spring-jcl-6.1.13.jar \
+  /seed/org/springframework/spring-context/6.1.13/spring-context-6.1.13.jar \
+  /seed/org/springframework/spring-aop/6.1.13/spring-aop-6.1.13.jar \
+  /seed/org/springframework/spring-expression/6.1.13/spring-expression-6.1.13.jar \
+  /seed/io/micrometer/micrometer-core/1.13.4/micrometer-core-1.13.4.jar \
+  /seed/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar \
+  /seed/jakarta/annotation/jakarta.annotation-api/2.1.1/jakarta.annotation-api-2.1.1.jar
+do
+  if [ ! -f "$j" ]; then
+    echo "REFUSE reason=missing_pinned_jar path=$j"
+    exit 4
+  fi
+  sha256sum "$j" >> /out/compile_dep_jars.sha256sums
+  if [ -z "$CP" ]; then CP="$j"; else CP="$CP:$j"; fi
+done
+# Exact canonical argv (R485-18-01): -g -parameters --release 21, sourcepath from source.tar
+COMPILE_ARGV="javac -J-Xmx512m -g -parameters --release 21 -cp <14-pinned-jars> -sourcepath $SRC -d /out/product-classes $SRC/com/platform/core/ingestion/IngestionValidator.java"
+printf "%s\n" "$COMPILE_ARGV" > /out/compile_argv.txt
+javac -J-Xmx512m -g -parameters --release 21 -cp "$CP" -sourcepath "$SRC" -d /out/product-classes \
+  "$SRC/com/platform/core/ingestion/IngestionValidator.java"
+find /out/product-classes -type f -name "*.class" -print0 | sort -z | while IFS= read -r -d "" f; do
+  sha256sum "$f"
+done > /out/product_class_inventory.sha256sums
+IV=/out/product-classes/com/platform/core/ingestion/IngestionValidator.class
+test -f "$IV"
+GOT=$(sha256sum "$IV" | awk "{print \$1}")
+echo "COMPILED_IV_SHA256=$GOT" | tee /out/IngestionValidator.class.sha256
+if [ "$GOT" != "$REQUIRED_IV_CLASS_SHA256" ]; then
+  echo "REFUSE reason=class_digest_mismatch expected=$REQUIRED_IV_CLASS_SHA256 got=$GOT"
+  exit 4
+fi
+{
+  echo "{"
+  echo "  \"schema\": \"POC_WO_E2_PRODUCT_CLASS_COMPILE_RECEIPT_V1\","
+  echo "  \"product_head\": \"de25af591b50813aff31f8fd2465034cf59d570c\","
+  echo "  \"source_tar_sha256\": \"3225b796c9e24c4beb24077ade6b0981c7091f4372504ac8bce5072527a1bdfe\","
+  printf "  \"javac_argv\": \"%s\",\n" "$(tr "\n" " " < /out/compile_argv.txt | sed "s/\"/\\\\\"/g")"
+  printf "  \"javac_version\": \"%s\",\n" "$(tr "\n" " " < /out/javac.version.txt | sed "s/\"/\\\\\"/g")"
+  printf "  \"java_version\": \"%s\",\n" "$(tr "\n" " " < /out/java.version.txt | sed "s/\"/\\\\\"/g")"
+  echo "  \"flags\": [\"-J-Xmx512m\", \"-g\", \"-parameters\", \"--release 21\"],"
+  echo "  \"ingestion_validator_class_sha256\": \"$GOT\","
+  echo "  \"probe_compile_separate\": true,"
+  echo "  \"dependency_jar_sha256sums_file\": \"compile_dep_jars.sha256sums\","
+  echo "  \"class_inventory_sha256sums_file\": \"product_class_inventory.sha256sums\","
+  echo "  \"note\": \"Probe javac compiles only CoreRecordSizeProbe.java and does not produce IngestionValidator.class\""
+  echo "}"
+} > /out/product_compile_receipt.json
+echo "COMPILE_RECEIPT_BYTES=$(wc -c < /out/product_compile_receipt.json)"
+echo "PRODUCT_COMPILE_OK classes=$(find /out/product-classes -name "*.class" | wc -l)"
+' > "$OUT_DIR/product_compile.out" 2>&1
+COMPILE_RC=$?
+set -e
+cat "$OUT_DIR/product_compile.out"
+sha256sum "$OUT_DIR/product_compile.out" | tee "$OUT_DIR/product_compile.out.sha256" || true
+if [[ "$COMPILE_RC" -ne 0 ]]; then
+  if grep -qiE 'Cannot connect to the Docker daemon|docker: .*[Dd]aemon' "$OUT_DIR/product_compile.out"; then
+    echo "NOT_RUN reason=docker_daemon_during_product_compile exit=$COMPILE_RC"
+    exit 3
+  fi
+  echo "REFUSE reason=product_class_compile_failed exit=$COMPILE_RC"
+  exit 4
+fi
+CLASSES="$PRODUCT_CLASSES"
+IV_CLASS="$CLASSES/com/platform/core/ingestion/IngestionValidator.class"
+refuse_class_identity "$IV_CLASS" || exit $?
+echo "FIXTURE_IDENTITY product_head=$REQUIRED_PRODUCT_HEAD root=$FIXTURE_ROOT classes=$CLASSES source_tar_sha256=$REQUIRED_SOURCE_TAR_SHA256 iv_sha256=$REQUIRED_IV_CLASS_SHA256 producer=source.tar+-g+-parameters" | tee "$OUT_DIR/fixture_identity.txt"
+
+# Exact pinned classpath only (no wildcard version discovery). Probe compile is SEPARATE from product compile.
 set +e
 docker run --rm --pull=never --network none --read-only \
   --tmpfs /tmp:rw,exec,size=768m,mode=1777 \
@@ -277,6 +365,7 @@ do
   CP="$CP:$j"
 done
 echo "CP_ENTRIES=$(echo "$CP" | tr : "\n" | grep -c .)"
+echo "PROBE_COMPILE_ARGV=javac --release 21 -cp <product-classes+14-jars> -d /tmp /out/CoreRecordSizeProbe.java"
 javac --release 21 -cp "$CP" -d /tmp /out/CoreRecordSizeProbe.java
 java -cp "/tmp:$CP" CoreRecordSizeProbe
 ' > "$OUT_DIR/core_hop.out" 2>&1
@@ -295,25 +384,38 @@ if ! grep -q 'CORE_HOP_PROBE_DONE' "$OUT_DIR/core_hop.out"; then
   fi
 fi
 
-# Failing-first mutant: disabled gate MUST produce discriminating ASSERT_FAIL for REJECT cases
+# Failing-first mutant: exact intended discrimination only (R485-18-02)
+EXPECTED_MUTANT_ASSERT_COUNT=3
 if [[ "$MUTANT" == "1" ]]; then
-  if [[ "$RC" -eq 0 ]]; then
-    echo "CONTROL_FAIL disabled-gate-mutant expected nonzero exit"
-    exit 1
-  fi
   if ! grep -q 'CORE_HOP_PROBE_DONE' "$OUT_DIR/core_hop.out"; then
     echo "NOT_RUN reason=mutant_without_probe_completion exit=$RC"
     exit 3
   fi
-  if ! grep -q 'ASSERT_FAIL mutant expected REJECT' "$OUT_DIR/core_hop.out"; then
-    echo "CONTROL_FAIL disabled-gate-mutant missing discriminating ASSERT_FAIL for expected REJECT cases"
-    exit 1
-  fi
   if ! grep -q 'PROBE_EXIT nonzero' "$OUT_DIR/core_hop.out"; then
-    echo "CONTROL_FAIL disabled-gate-mutant missing PROBE_EXIT marker"
+    echo "NOT_RUN reason=mutant_missing_PROBE_EXIT_marker exit=$RC"
+    exit 3
+  fi
+  INTENDED_COUNT="$(grep -c 'ASSERT_FAIL mutant expected REJECT for' "$OUT_DIR/core_hop.out" || true)"
+  OTHER_ASSERT_COUNT="$(grep 'ASSERT_FAIL' "$OUT_DIR/core_hop.out" | grep -c -v 'ASSERT_FAIL mutant expected REJECT for' || true)"
+  for need in record_above_524288 body_above_2097152 records_1001; do
+    if ! grep -q "ASSERT_FAIL mutant expected REJECT for ${need}" "$OUT_DIR/core_hop.out"; then
+      echo "NOT_RUN reason=mutant_missing_intended_assert id=$need"
+      exit 3
+    fi
+  done
+  if [[ "$INTENDED_COUNT" -ne "$EXPECTED_MUTANT_ASSERT_COUNT" ]]; then
+    echo "CONTROL_FAIL disabled-gate-mutant intended_assert_count=$INTENDED_COUNT expected=$EXPECTED_MUTANT_ASSERT_COUNT"
     exit 1
   fi
-  echo "CONTROL_PASS disabled-gate-mutant exit=$RC discriminating_ASSERT_FAIL=present"
+  if [[ "$OTHER_ASSERT_COUNT" -ne 0 ]]; then
+    echo "CONTROL_FAIL disabled-gate-mutant unexpected_ASSERT_FAIL_count=$OTHER_ASSERT_COUNT (transport/setup must not mask)"
+    exit 1
+  fi
+  if [[ "$RC" -eq 0 ]]; then
+    echo "CONTROL_FAIL disabled-gate-mutant expected nonzero exit"
+    exit 1
+  fi
+  echo "CONTROL_PASS disabled-gate-mutant exit=$RC intended_assert_count=$INTENDED_COUNT unexpected_assert_count=0"
   exit 0
 fi
 

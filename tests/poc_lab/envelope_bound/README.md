@@ -30,7 +30,8 @@ CONTROL=busy-lock|wrong-source|wrong-image|existing-output|mismatched-class ./te
 
 ## Core hop labels / identity
 - Manufactured boundary cases: **SIZE-GATE ONLY** (`validateBatchBounds` with expected ACCEPT/REJECT+code)
-- Fixture identity: `source.tar` SHA-256 must equal the frozen git-archive of product head `de25af59…`; `IngestionValidator.class` must equal frozen digest `fc2c17eb…` (mismatch → REFUSE). `CONTROL=mismatched-class` exercises that refusal.
-- `GO_TRANSPORT_REQUIRED=1`: pinned Go batch digest `c1e7cebe…` / 1698 bytes must ACCEPT with nonzero observations; malformed/tampered/authority negatives must REJECT. Soft `NOT_PROVEN` remains only when the required flag is off.
+- **Canonical product-class producer (R485-18-01):** harness extracts `source.tar` and compiles `IngestionValidator.java` with `javac -J-Xmx512m -g -parameters --release 21` inside the pinned Maven image; receipt records argv, `javac`/`java` versions, dependency-jar digests and class inventory. Frozen IV digest `fc2c17eb…`. Probe `javac` compiles **only** `CoreRecordSizeProbe.java` and is not the validator producer. `CONTROL=mismatched-class` still exercises digest refusal.
+- `GO_TRANSPORT_REQUIRED=1`: pinned Go batch digest `c1e7cebe…` / 1698 bytes must ACCEPT with nonzero observations; negatives are labelled **PARSER_ONLY** (`ERR_SENSOR_ID_REQUIRED`), **CHECKSUM_ONLY** (`ERR_CHECKSUM_MISMATCH` on valid JSON with checksum field alone changed), **AUTHORITY_ONLY** (`ERR_ENTITY_SCOPE_UNAUTHORIZED`). Soft `NOT_PROVEN` remains only when the required flag is off.
+- Mutant (`MUTANT=1`): requires exactly the three intended `ASSERT_FAIL mutant expected REJECT for {record_above_524288,body_above_2097152,records_1001}` markers, zero other `ASSERT_FAIL`, completed probe, nonzero exit; missing intended marker → **NOT_RUN** (R485-18-02).
 - `makeUploadBatchBytes` is a separately authored map-based mirror of `uploader.makeBatch` (uploader.go:251–279) — component evidence only; it does **not** execute the real uploader, MaxRequestBytes branch, or ACK path.
 - Docker daemon restart / compile setup failure → **NOT_RUN**, never mutant CONTROL_PASS.

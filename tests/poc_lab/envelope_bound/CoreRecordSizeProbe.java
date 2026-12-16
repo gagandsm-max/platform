@@ -241,42 +241,57 @@ public final class CoreRecordSizeProbe {
             return;
         }
 
-        // Negatives that must fail the positive oracle path when required.
-        byte[] malformed = new byte[]{0x7b, 0x00}; // truncated / invalid JSON
+        // PARSER_ONLY control: incomplete DTO / non-body parse path. Honest label — not a checksum proof.
         try {
-            TelemetryBatchRequest badReq = JSON.readValue("{\"schemaVersion\":1}", TelemetryBatchRequest.class);
-            v.validateAndExtract(malformed, badReq, SCOPE);
-            fail("GO_TRANSPORT malformed body expected REJECT but ACCEPT");
+            TelemetryBatchRequest incompleteReq = JSON.readValue("{\"schemaVersion\":1}", TelemetryBatchRequest.class);
+            v.validateAndExtract(raw, incompleteReq, SCOPE);
+            fail("GO_TRANSPORT_NEG parser_only incomplete DTO expected REJECT but ACCEPT");
         } catch (IngestionException ex) {
-            System.out.println("GO_TRANSPORT_NEG malformed outcome=REJECT code=" + ex.getCode());
+            if (!"ERR_SENSOR_ID_REQUIRED".equals(ex.getCode())) {
+                fail("GO_TRANSPORT_NEG parser_only expected code=ERR_SENSOR_ID_REQUIRED got=" + ex.getCode());
+            }
+            System.out.println("GO_TRANSPORT_NEG label=PARSER_ONLY outcome=REJECT code=" + ex.getCode());
         } catch (Exception e) {
-            System.out.println("GO_TRANSPORT_NEG malformed outcome=PARSE_OR_REJECT type=" + e.getClass().getSimpleName());
+            fail("GO_TRANSPORT_NEG parser_only unexpected " + e.getClass().getSimpleName() + " " + e.getMessage());
         }
 
-        // Checksum / authority negatives: flip last byte of pinned batch and require REJECT.
-        byte[] tampered = raw.clone();
-        tampered[tampered.length - 1] ^= 0x01;
+        // CHECKSUM_ONLY: valid JSON whose checksum field alone differs → ERR_CHECKSUM_MISMATCH.
+        ObjectNode checksumOnlyRoot = (ObjectNode) JSON.readTree(raw);
+        String goodChecksum = checksumOnlyRoot.path("checksum").asText();
+        String badChecksum = "0000000000000000000000000000000000000000000000000000000000000000";
+        if (badChecksum.equals(goodChecksum)) {
+            badChecksum = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        }
+        checksumOnlyRoot.put("checksum", badChecksum);
+        byte[] checksumOnlyRaw = JSON.writeValueAsBytes(checksumOnlyRoot);
+        TelemetryBatchRequest checksumOnlyReq = JSON.readValue(checksumOnlyRaw, TelemetryBatchRequest.class);
         try {
-            TelemetryBatchRequest tamperedReq = JSON.readValue(tampered, TelemetryBatchRequest.class);
-            TelemetryObservationBatch obs = v.validateAndExtract(tampered, tamperedReq, SCOPE);
+            TelemetryObservationBatch obs = v.validateAndExtract(checksumOnlyRaw, checksumOnlyReq, SCOPE);
             int n = obs == null ? 0 : (obs.numericObservations().size() + obs.counterObservations().size());
-            fail("GO_TRANSPORT tampered checksum expected REJECT got ACCEPT observations=" + n);
+            fail("GO_TRANSPORT_NEG checksum_only expected REJECT got ACCEPT observations=" + n);
         } catch (IngestionException ex) {
-            System.out.println("GO_TRANSPORT_NEG tampered outcome=REJECT code=" + ex.getCode());
+            if (!"ERR_CHECKSUM_MISMATCH".equals(ex.getCode())) {
+                fail("GO_TRANSPORT_NEG checksum_only expected code=ERR_CHECKSUM_MISMATCH got=" + ex.getCode());
+            }
+            System.out.println("GO_TRANSPORT_NEG label=CHECKSUM_ONLY outcome=REJECT code=" + ex.getCode());
         } catch (Exception e) {
-            System.out.println("GO_TRANSPORT_NEG tampered outcome=PARSE_OR_REJECT type=" + e.getClass().getSimpleName());
+            fail("GO_TRANSPORT_NEG checksum_only unexpected " + e.getClass().getSimpleName() + " " + e.getMessage());
         }
 
+        // AUTHORITY_ONLY: valid checksum bytes, foreign entity scope → ERR_ENTITY_SCOPE_UNAUTHORIZED.
         SensorScope foreign = new SensorScope("sensor-envelope-bound-1", TENANT, null, Set.of(), false);
         IngestionValidator foreignValidator = new IngestionValidator(JSON, clientCert -> foreign);
         try {
             TelemetryObservationBatch obs = foreignValidator.validateAndExtract(raw, req, foreign);
             int n = obs == null ? 0 : (obs.numericObservations().size() + obs.counterObservations().size());
-            fail("GO_TRANSPORT foreign authority expected REJECT got ACCEPT observations=" + n);
+            fail("GO_TRANSPORT_NEG authority_only expected REJECT got ACCEPT observations=" + n);
         } catch (IngestionException ex) {
-            System.out.println("GO_TRANSPORT_NEG authority outcome=REJECT code=" + ex.getCode());
+            if (!"ERR_ENTITY_SCOPE_UNAUTHORIZED".equals(ex.getCode())) {
+                fail("GO_TRANSPORT_NEG authority_only expected code=ERR_ENTITY_SCOPE_UNAUTHORIZED got=" + ex.getCode());
+            }
+            System.out.println("GO_TRANSPORT_NEG label=AUTHORITY_ONLY outcome=REJECT code=" + ex.getCode());
         } catch (Exception e) {
-            System.out.println("GO_TRANSPORT_NEG authority outcome=PARSE_OR_REJECT type=" + e.getClass().getSimpleName());
+            fail("GO_TRANSPORT_NEG authority_only unexpected " + e.getClass().getSimpleName() + " " + e.getMessage());
         }
     }
 
