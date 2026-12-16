@@ -13,7 +13,7 @@ import unicodedata
 from dataclasses import dataclass
 from typing import Any, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-from monitor_contract import (
+from .monitor_contract import (  # relative: package import from tests/poc_lab/derivation
     DIRECTIONS,
     SENSITIVITIES,
     STATUS_CONTRACT_VALID,

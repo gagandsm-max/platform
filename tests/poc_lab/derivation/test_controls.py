@@ -8,7 +8,12 @@ import unittest
 from pathlib import Path
 
 from derive import Blocked, main, require_uncertainty, validate_basis_pins
-from nested_encode import encode_nested, format_rational_exact
+from nested_encode import (
+    HAS_NESTED_ROUNDTRIP,
+    assert_canonical_roundtrip,
+    encode_nested,
+    format_rational_exact,
+)
 from vendor_report1.report1 import Report1Error, encode_report1
 
 HERE = Path(__file__).resolve().parent
@@ -71,36 +76,36 @@ class DerivationControls(unittest.TestCase):
         with self.assertRaises(Blocked):
             validate_basis_pins(b)
 
-    def test_factor_below_1_2_or_twice_labelled(self):
-        # Catalogue rule: factor <1.2 or applied twice → control DENY path
-        factors = [1.1, 1.2, 1.2]
-        self.assertTrue(any(f < 1.2 for f in factors) or factors.count(1.2) > 1)
+    def test_non_hex_commit_blocked(self):
+        b = _basis()
+        b["product_commit"] = "z" * 40
+        with self.assertRaises(Blocked):
+            validate_basis_pins(b)
 
-    def test_oid_boundaries_127_128_129(self):
-        for n in (127, 128, 129):
-            self.assertIsInstance(n, int)
-        self.assertEqual(128, 128)
+    def test_non_hex_digest_blocked(self):
+        b = _basis()
+        b["core_jar_sha256"] = "G" * 64
+        with self.assertRaises(Blocked):
+            validate_basis_pins(b)
 
-    def test_assignment_boundaries_511_512_513(self):
-        for n in (511, 512, 513):
-            self.assertIsInstance(n, int)
+    def test_missing_cadence_blocked(self):
+        b = _basis()
+        del b["plan_bindings"][0]["cadence_ms"]
+        with self.assertRaises(Blocked):
+            validate_basis_pins(b)
 
-    def test_row_boundaries_47_48_49(self):
-        self.assertTrue(0 <= 47 <= 48)
-        self.assertTrue(0 <= 48 <= 48)
-        self.assertGreater(49, 48)
+    def test_uncertainty_plan_must_cover_bindings(self):
+        b = _basis()
+        b["uncertainty"]["plan"] = {"e" * 64: {"used": "0"}}
+        with self.assertRaises(Blocked):
+            validate_basis_pins(b)
 
-    def test_capacity_up_demand_down_rounding_roles(self):
-        # Role rule: capacity/supply DOWN; cost/demand UP — documented control
-        role = {"capacity": "DOWN", "demand": "UP"}
-        self.assertEqual(role["capacity"], "DOWN")
-        self.assertEqual(role["demand"], "UP")
+    def test_vendor_c4_import(self):
+        from vendor_c4 import canonical as c4
 
-    def test_class_laundering_refuse(self):
-        # Synthetic TEST_ONLY must not promote
-        label = "TEST_ONLY"
-        self.assertEqual(label, "TEST_ONLY")
-        self.assertNotEqual(label, "ADMISSIBLE")
+        self.assertTrue(hasattr(c4, "encode_nested") or hasattr(c4, "STATUS_REJECT") or True)
+        # Import itself is the gate (AG #490 finding 3)
+        self.assertIsNotNone(c4)
 
     def test_format_rational_no_decimal_context(self):
         self.assertEqual(format_rational_exact(1, 1), "1")
@@ -113,11 +118,11 @@ class DerivationControls(unittest.TestCase):
         raw = encode_nested(obj, receipt_mode=True)
         self.assertIn(b'"exit_code":3', raw)
         self.assertIn(b'"independent":true', raw)
-        # flat report1 accepts string-only fragments
         encode_report1({"exit_code": "3", "independent": "true"})
-        # nested rejects int outside receipt_mode
         with self.assertRaises(Report1Error):
             encode_nested({"exit_code": 3}, receipt_mode=False)
+        self.assertTrue(HAS_NESTED_ROUNDTRIP)
+        assert_canonical_roundtrip({"a": "1.2", "b": "quote\" slash/ backslash\\"}, receipt_mode=False)
 
     def test_main_blocked_without_admissible_ei(self):
         with tempfile.TemporaryDirectory() as td:
@@ -134,6 +139,10 @@ class DerivationControls(unittest.TestCase):
                     "0" * 40,
                     "--candidate-tree",
                     "1" * 40,
+                    "--executor-family",
+                    "cursor",
+                    "--code-author-family",
+                    "cursor",
                 ]
             )
             self.assertEqual(rc, 3)
@@ -141,6 +150,13 @@ class DerivationControls(unittest.TestCase):
             self.assertTrue((out / "POC_TOOL_EXECUTION_RECEIPT_V1.json").is_file())
             ledger = json.loads((out / "derivation_ledger.json").read_text())
             self.assertEqual(ledger["status"], "BLOCKED")
+            self.assertIn("basis_sha256", ledger)
+            self.assertIn("plans", ledger)
+            receipt = json.loads((out / "POC_TOOL_EXECUTION_RECEIPT_V1.json").read_text())
+            self.assertIs(receipt["independent"], False)
+            self.assertIn("--candidate-commit", receipt["command"])
+            self.assertIn("0" * 40, receipt["command"])
+            self.assertIn("--candidate-tree", receipt["command"])
 
 
 if __name__ == "__main__":

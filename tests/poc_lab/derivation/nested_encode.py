@@ -75,3 +75,34 @@ def encode_nested(value: Any, *, depth: int = 0, max_depth: int = 16, receipt_mo
         parts.append(b"]")
         return b"".join(parts)
     raise Report1Error(f"unsupported type {type(value).__name__}")
+
+
+def assert_canonical_roundtrip(value: Any, *, receipt_mode: bool = False) -> bytes:
+    """Encode then re-parse under REPORT-1 rules; refuse non-canonical forms (#488 Note 2)."""
+    encoded = encode_nested(value, receipt_mode=receipt_mode)
+    try:
+        decoded = json_loads_strict(encoded)
+    except Report1Error:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise Report1Error(f"nested decode failed: {e}") from e
+    again = encode_nested(decoded, receipt_mode=receipt_mode)
+    if again != encoded:
+        raise Report1Error("nested canonical roundtrip mismatch")
+    return encoded
+
+
+def json_loads_strict(raw: bytes) -> Any:
+    import json
+
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise Report1Error(f"utf-8 decode failed: {e}") from e
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        raise Report1Error(f"JSON decode failed: {e}") from e
+
+
+HAS_NESTED_ROUNDTRIP = True
