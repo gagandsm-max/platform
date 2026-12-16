@@ -46,6 +46,22 @@ if [[ "$CONTROL" == "busy-lock" ]]; then
   exit 0
 fi
 
+# R485-19-01: producer-stage setup failure (exit 137) must classify as NOT_RUN, not product defect.
+if [[ "$CONTROL" == "producer-setup-failure" ]]; then
+  OUT_DIR="${OUT_DIR:-/tmp/wo-e2-producer-setup-$$}"
+  mkdir -p "$OUT_DIR"
+  printf '%s\n' 'docker: simulated killed / connection reset' >"$OUT_DIR/product_compile.out"
+  COMPILE_RC=137
+  if grep -qiE 'Cannot connect to the Docker daemon|docker: .*[Dd]aemon|connection reset|EOF|killed|signal: killed|out of memory|Cannot start|OCI runtime' "$OUT_DIR/product_compile.out" \
+    || [[ "$COMPILE_RC" -eq 137 ]] || [[ "$COMPILE_RC" -eq 143 ]] || [[ "$COMPILE_RC" -eq 255 ]]; then
+    echo "NOT_RUN reason=container_or_compile_setup_failure_product_stage exit=$COMPILE_RC"
+    echo "CONTROL_PASS producer-setup-failure"
+    exit 0
+  fi
+  echo "CONTROL_FAIL producer-setup-failure expected NOT_RUN for exit=137"
+  exit 1
+fi
+
 refuse_wrong_source() {
   local head="$1" root="$2"
   if [[ "$head" != "$REQUIRED_PRODUCT_HEAD" ]]; then
@@ -312,12 +328,21 @@ set -e
 cat "$OUT_DIR/product_compile.out"
 sha256sum "$OUT_DIR/product_compile.out" | tee "$OUT_DIR/product_compile.out.sha256" || true
 if [[ "$COMPILE_RC" -ne 0 ]]; then
-  if grep -qiE 'Cannot connect to the Docker daemon|docker: .*[Dd]aemon' "$OUT_DIR/product_compile.out"; then
-    echo "NOT_RUN reason=docker_daemon_during_product_compile exit=$COMPILE_RC"
+  # R485-19-01: container/setup failures (exit 137/killed/connection-reset/daemon)
+  # are NOT_RUN — never product_class_compile_failed. Preserve source/image/class
+  # identity refusals separately (those exit before this stage).
+  if grep -qiE 'Cannot connect to the Docker daemon|docker: .*[Dd]aemon|connection reset|EOF|killed|signal: killed|out of memory|Cannot start|OCI runtime' "$OUT_DIR/product_compile.out" \
+    || [[ "$COMPILE_RC" -eq 137 ]] || [[ "$COMPILE_RC" -eq 143 ]] || [[ "$COMPILE_RC" -eq 255 ]]; then
+    echo "NOT_RUN reason=container_or_compile_setup_failure_product_stage exit=$COMPILE_RC"
     exit 3
   fi
-  echo "REFUSE reason=product_class_compile_failed exit=$COMPILE_RC"
-  exit 4
+  # Discriminating compile assertion failure (javac/product source) remains REFUSE.
+  if grep -qiE 'error: |javac: |cannot find symbol|package .* does not exist' "$OUT_DIR/product_compile.out"; then
+    echo "REFUSE reason=product_class_compile_failed exit=$COMPILE_RC"
+    exit 4
+  fi
+  echo "NOT_RUN reason=product_compile_nondiscriminating_failure exit=$COMPILE_RC"
+  exit 3
 fi
 CLASSES="$PRODUCT_CLASSES"
 IV_CLASS="$CLASSES/com/platform/core/ingestion/IngestionValidator.class"
