@@ -117,4 +117,16 @@ public class MembershipRepository {
         );
         return count == null ? 0L : count;
     }
+
+    public List<UUID> listEntityIdsInGroup(UUID tenantId, UUID groupId) {
+        return jdbc.queryForList(
+                """
+                SELECT entity_id FROM platform.entity_group_membership
+                 WHERE tenant_id = :tenantId AND group_id = :groupId
+                 ORDER BY entity_id ASC
+                """,
+                Map.of("tenantId", tenantId, "groupId", groupId),
+                UUID.class
+        );
+    }
 }
