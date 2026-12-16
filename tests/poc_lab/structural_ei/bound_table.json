@@ -1,0 +1,741 @@
+{
+  "schema": "POC_STRUCTURAL_EI_BOUND_TABLE_V1",
+  "product_head": "de25af591b50813aff31f8fd2465034cf59d570c",
+  "dependency_485_head": "42075413c1e7b5255ad359c7d165a38ce1318591",
+  "plan_v2_comment": "7763848778",
+  "ceiling_chosen": "NONE",
+  "coefficient_chosen": "NONE",
+  "families": [
+    "F1_ICMPv4",
+    "F2_SNMPv2c_GET",
+    "F3_SNMPv3_GET",
+    "F4_SNMPv2c_BULKWALK",
+    "F5_SNMPv3_BULKWALK"
+  ],
+  "parameters": {
+    "F2_F3_GET_OID_LIST_LENGTHS": [
+      2,
+      8
+    ],
+    "F4_F5_COLUMN_ROOTS": [
+      {
+        "name": "ifIndex",
+        "oid": ".1.3.6.1.2.1.2.2.1.1",
+        "width": 20
+      },
+      {
+        "name": "ifSpeed",
+        "oid": ".1.3.6.1.2.1.2.2.1.5",
+        "width": 20
+      },
+      {
+        "name": "ifAdminStatus",
+        "oid": ".1.3.6.1.2.1.2.2.1.7",
+        "width": 20
+      },
+      {
+        "name": "ifOperStatus",
+        "oid": ".1.3.6.1.2.1.2.2.1.8",
+        "width": 20
+      },
+      {
+        "name": "ifInOctets",
+        "oid": ".1.3.6.1.2.1.2.2.1.10",
+        "width": 21
+      },
+      {
+        "name": "ifOutOctets",
+        "oid": ".1.3.6.1.2.1.2.2.1.16",
+        "width": 21
+      },
+      {
+        "name": "ifHCInOctets",
+        "oid": ".1.3.6.1.2.1.31.1.1.1.6",
+        "width": 23
+      },
+      {
+        "name": "ifHCOutOctets",
+        "oid": ".1.3.6.1.2.1.31.1.1.1.10",
+        "width": 24
+      },
+      {
+        "name": "ifHighSpeed",
+        "oid": ".1.3.6.1.2.1.31.1.1.1.15",
+        "width": 24
+      },
+      {
+        "name": "ifCounterDiscontinuityTime",
+        "oid": ".1.3.6.1.2.1.31.1.1.1.19",
+        "width": 24
+      }
+    ],
+    "MaxWalkEntries_WO_P": 48,
+    "OID_text_counted_in_MaxResultBytes": true
+  },
+  "unreviewed_assumptions": [
+    "Identity field alphabets not restricted by Envelope.Validate \u2014 HTML escape charged until tighter control named",
+    "Absolute MaxEnvelopeBytes/MaxResultBytes numeric values remain assignment/admission parameters \u2014 not chosen here"
+  ],
+  "rows": [
+    {
+      "family_id": "F1_ICMPv4",
+      "field": "batchId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "79-80",
+      "domain_method": "Validate 1..128 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "absolute E_i needs frozen identity alphabet or escape charge"
+    },
+    {
+      "family_id": "F1_ICMPv4",
+      "field": "tenantId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "88-89",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F1_ICMPv4",
+      "field": "sensorId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "91-92",
+      "domain_method": "Validate <=256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F1_ICMPv4",
+      "field": "entityId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "91-92",
+      "domain_method": "Validate <=256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F1_ICMPv4",
+      "field": "job.jobId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "94-95",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F1_ICMPv4",
+      "field": "job.assignmentKey",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "94-95",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F1_ICMPv4",
+      "field": "job.assignmentVersion",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "52",
+      "domain_method": "uint64 decimal",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "validator encodes uint64"
+    },
+    {
+      "family_id": "F1_ICMPv4",
+      "field": "job.attempt",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "53",
+      "domain_method": "uint32 decimal",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "validator encodes uint32"
+    },
+    {
+      "family_id": "F1_ICMPv4",
+      "field": "collectedAt",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "85-86",
+      "domain_method": "RFC3339Nano 0..9 frac",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "Go JSON time"
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "batchId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "79-80",
+      "domain_method": "Validate 1..128 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "absolute E_i needs frozen identity alphabet or escape charge"
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "tenantId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "88-89",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "sensorId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "91-92",
+      "domain_method": "Validate <=256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "entityId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "91-92",
+      "domain_method": "Validate <=256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "job.jobId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "94-95",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "job.assignmentKey",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "94-95",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "job.assignmentVersion",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "52",
+      "domain_method": "uint64 decimal",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "validator encodes uint64"
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "job.attempt",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "53",
+      "domain_method": "uint32 decimal",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "validator encodes uint32"
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "collectedAt",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "85-86",
+      "domain_method": "RFC3339Nano 0..9 frac",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "Go JSON time"
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "batchId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "79-80",
+      "domain_method": "Validate 1..128 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "absolute E_i needs frozen identity alphabet or escape charge"
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "tenantId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "88-89",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "sensorId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "91-92",
+      "domain_method": "Validate <=256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "entityId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "91-92",
+      "domain_method": "Validate <=256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "job.jobId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "94-95",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "job.assignmentKey",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "94-95",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "job.assignmentVersion",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "52",
+      "domain_method": "uint64 decimal",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "validator encodes uint64"
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "job.attempt",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "53",
+      "domain_method": "uint32 decimal",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "validator encodes uint32"
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "collectedAt",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "85-86",
+      "domain_method": "RFC3339Nano 0..9 frac",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "Go JSON time"
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "batchId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "79-80",
+      "domain_method": "Validate 1..128 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "absolute E_i needs frozen identity alphabet or escape charge"
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "tenantId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "88-89",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "sensorId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "91-92",
+      "domain_method": "Validate <=256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "entityId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "91-92",
+      "domain_method": "Validate <=256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "job.jobId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "94-95",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "job.assignmentKey",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "94-95",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "job.assignmentVersion",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "52",
+      "domain_method": "uint64 decimal",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "validator encodes uint64"
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "job.attempt",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "53",
+      "domain_method": "uint32 decimal",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "validator encodes uint32"
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "collectedAt",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "85-86",
+      "domain_method": "RFC3339Nano 0..9 frac",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "Go JSON time"
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "batchId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "79-80",
+      "domain_method": "Validate 1..128 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "absolute E_i needs frozen identity alphabet or escape charge"
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "tenantId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "88-89",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "sensorId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "91-92",
+      "domain_method": "Validate <=256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "entityId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "91-92",
+      "domain_method": "Validate <=256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "job.jobId",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "94-95",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "job.assignmentKey",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "94-95",
+      "domain_method": "Validate 1..256 B",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "length-only validator"
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "job.assignmentVersion",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "52",
+      "domain_method": "uint64 decimal",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "validator encodes uint64"
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "job.attempt",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "53",
+      "domain_method": "uint32 decimal",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "validator encodes uint32"
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "collectedAt",
+      "source_file": "sensor/internal/observation/envelope.go",
+      "source_lines": "85-86",
+      "domain_method": "RFC3339Nano 0..9 frac",
+      "write_branch": "EncodeBounded->DiskSink->Append",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "Go JSON time"
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "observation.oid+sourceOid via MaxResultBytes",
+      "source_file": "sensor/internal/protocol/snmp/client.go",
+      "source_lines": "209-293",
+      "domain_method": "json.Marshal(observation) charged into MaxResultBytes; MaxResults/MaxWalkEntries count",
+      "write_branch": "appendBounded; partial cap => NO_WRITE discard",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "OID text IS counted (Lead 34 \u00a74d). Absolute E_i still parameterized by frozen Limits."
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "value.integer signed width",
+      "source_file": "sensor/internal/protocol/snmp/normalize.go",
+      "source_lines": "34",
+      "domain_method": "int64 signed decimal unless MIB restriction proved",
+      "write_branch": "normalizePDU->CollectionResult->buildEnvelope",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "20 chars worst case; no tighter decoder proved"
+    },
+    {
+      "family_id": "F2_SNMPv2c_GET",
+      "field": "EXCEPTION/non-numeric varbind durable before Core reject",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "297-326;527+;608+",
+      "domain_method": "normalize preserves EXCEPTION/OCTETS/etc; buildEnvelope COLLECTED_WITH_EXCEPTIONS",
+      "write_branch": "PERSISTED_SENSOR; Core may REJECT later",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "Must bound or prove unreachable under numeric-only admission"
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "observation.oid+sourceOid via MaxResultBytes",
+      "source_file": "sensor/internal/protocol/snmp/client.go",
+      "source_lines": "209-293",
+      "domain_method": "json.Marshal(observation) charged into MaxResultBytes; MaxResults/MaxWalkEntries count",
+      "write_branch": "appendBounded; partial cap => NO_WRITE discard",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "OID text IS counted (Lead 34 \u00a74d). Absolute E_i still parameterized by frozen Limits."
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "value.integer signed width",
+      "source_file": "sensor/internal/protocol/snmp/normalize.go",
+      "source_lines": "34",
+      "domain_method": "int64 signed decimal unless MIB restriction proved",
+      "write_branch": "normalizePDU->CollectionResult->buildEnvelope",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "20 chars worst case; no tighter decoder proved"
+    },
+    {
+      "family_id": "F3_SNMPv3_GET",
+      "field": "EXCEPTION/non-numeric varbind durable before Core reject",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "297-326;527+;608+",
+      "domain_method": "normalize preserves EXCEPTION/OCTETS/etc; buildEnvelope COLLECTED_WITH_EXCEPTIONS",
+      "write_branch": "PERSISTED_SENSOR; Core may REJECT later",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "Must bound or prove unreachable under numeric-only admission"
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "observation.oid+sourceOid via MaxResultBytes",
+      "source_file": "sensor/internal/protocol/snmp/client.go",
+      "source_lines": "209-293",
+      "domain_method": "json.Marshal(observation) charged into MaxResultBytes; MaxResults/MaxWalkEntries count",
+      "write_branch": "appendBounded; partial cap => NO_WRITE discard",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "OID text IS counted (Lead 34 \u00a74d). Absolute E_i still parameterized by frozen Limits."
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "value.integer signed width",
+      "source_file": "sensor/internal/protocol/snmp/normalize.go",
+      "source_lines": "34",
+      "domain_method": "int64 signed decimal unless MIB restriction proved",
+      "write_branch": "normalizePDU->CollectionResult->buildEnvelope",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "20 chars worst case; no tighter decoder proved"
+    },
+    {
+      "family_id": "F4_SNMPv2c_BULKWALK",
+      "field": "EXCEPTION/non-numeric varbind durable before Core reject",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "297-326;527+;608+",
+      "domain_method": "normalize preserves EXCEPTION/OCTETS/etc; buildEnvelope COLLECTED_WITH_EXCEPTIONS",
+      "write_branch": "PERSISTED_SENSOR; Core may REJECT later",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "Must bound or prove unreachable under numeric-only admission"
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "observation.oid+sourceOid via MaxResultBytes",
+      "source_file": "sensor/internal/protocol/snmp/client.go",
+      "source_lines": "209-293",
+      "domain_method": "json.Marshal(observation) charged into MaxResultBytes; MaxResults/MaxWalkEntries count",
+      "write_branch": "appendBounded; partial cap => NO_WRITE discard",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "OID text IS counted (Lead 34 \u00a74d). Absolute E_i still parameterized by frozen Limits."
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "value.integer signed width",
+      "source_file": "sensor/internal/protocol/snmp/normalize.go",
+      "source_lines": "34",
+      "domain_method": "int64 signed decimal unless MIB restriction proved",
+      "write_branch": "normalizePDU->CollectionResult->buildEnvelope",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "20 chars worst case; no tighter decoder proved"
+    },
+    {
+      "family_id": "F5_SNMPv3_BULKWALK",
+      "field": "EXCEPTION/non-numeric varbind durable before Core reject",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "297-326;527+;608+",
+      "domain_method": "normalize preserves EXCEPTION/OCTETS/etc; buildEnvelope COLLECTED_WITH_EXCEPTIONS",
+      "write_branch": "PERSISTED_SENSOR; Core may REJECT later",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "Must bound or prove unreachable under numeric-only admission"
+    },
+    {
+      "family_id": "F1_ICMPv4",
+      "field": "COLLECTION_FAILED durable before error return",
+      "source_file": "sensor/internal/integration/icmp/executor.go",
+      "source_lines": "108-169",
+      "domain_method": "sink.Write then return sourceErr; scheduler retries amplify count",
+      "write_branch": "PERSISTED then error",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": null,
+      "notes": "Count premise separate from single E_i"
+    },
+    {
+      "family_id": "ALL",
+      "field": "M_record",
+      "source_file": "sensor/internal/spool/spool.go",
+      "source_lines": "Append + types.go Record 99-109",
+      "domain_method": "real Append/readback across sequence/id/class/type/createdAt/contentLength/checksum/base64 remainder",
+      "write_branch": "DiskSpool.Append",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "Harness must fill from real Append; not fixture subtraction"
+    },
+    {
+      "family_id": "ALL",
+      "field": "M_batch",
+      "source_file": "sensor/internal/uploader/uploader.go",
+      "source_lines": "251-281",
+      "domain_method": "real makeBatch + coreclient.Batch marshal; ReadOrReserveOutboundBatch replay",
+      "write_branch": "ReadOrReserveOutboundBatch->makeBatch",
+      "bound_status": "BLOCKED",
+      "E_or_M_bytes": null,
+      "notes": "Harness must fill from real makeBatch"
+    }
+  ]
+}
