@@ -1,1 +1,4 @@
-{"binding_ids": ["b1"]}
+{
+  "binding_ids": ["b1"],
+  "expected_binding_ids": ["b1"]
+}
