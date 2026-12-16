@@ -167,35 +167,116 @@ public final class CoreRecordSizeProbe {
         runCaseExpect(v, name, raw, req, outcome, code);
     }
 
+    private static boolean goTransportRequired() {
+        return "1".equals(System.getenv("GO_TRANSPORT_REQUIRED"));
+    }
+
     private static void tryValidateAndExtractGoBytes(IngestionValidator v) throws Exception {
+        boolean required = goTransportRequired();
         String dir = System.getenv("GO_BYTES_DIR");
         if (dir == null || dir.isBlank()) {
-            System.out.println("GO_TRANSPORT label=NOT_PROVEN reason=GO_BYTES_DIR_unset");
+            if (required) {
+                fail("GO_TRANSPORT required but GO_BYTES_DIR unset");
+            } else {
+                System.out.println("GO_TRANSPORT label=NOT_PROVEN reason=GO_BYTES_DIR_unset");
+            }
             return;
         }
         Path batchPath = Path.of(dir, "go_upload_batch_snmp_numeric.json");
         if (!Files.isRegularFile(batchPath)) {
-            System.out.println("GO_TRANSPORT label=NOT_PROVEN reason=missing_go_upload_batch path=" + batchPath);
+            if (required) {
+                fail("GO_TRANSPORT required but missing_go_upload_batch path=" + batchPath);
+            } else {
+                System.out.println("GO_TRANSPORT label=NOT_PROVEN reason=missing_go_upload_batch path=" + batchPath);
+            }
             return;
         }
         byte[] raw = Files.readAllBytes(batchPath);
-        System.out.println("GO_TRANSPORT batch_bytes=" + raw.length + " sha256=" + sha256Hex(raw));
+        String digest = sha256Hex(raw);
+        System.out.println("GO_TRANSPORT batch_bytes=" + raw.length + " sha256=" + digest);
+
+        if (required) {
+            String expectDigest = System.getenv("REQUIRED_GO_BATCH_SHA256");
+            String expectBytesEnv = System.getenv("REQUIRED_GO_BATCH_BYTES");
+            int expectBytes = expectBytesEnv == null || expectBytesEnv.isBlank() ? -1 : Integer.parseInt(expectBytesEnv);
+            if (expectDigest == null || !expectDigest.equals(digest)) {
+                fail("GO_TRANSPORT digest mismatch expected=" + expectDigest + " got=" + digest);
+            }
+            if (expectBytes >= 0 && raw.length != expectBytes) {
+                fail("GO_TRANSPORT length mismatch expected=" + expectBytes + " got=" + raw.length);
+            }
+        }
+
         TelemetryBatchRequest req;
         try {
             req = JSON.readValue(raw, TelemetryBatchRequest.class);
         } catch (Exception e) {
-            System.out.println("GO_TRANSPORT label=NOT_PROVEN reason=batch_parse_failed msg=" + e.getMessage());
+            if (required) {
+                fail("GO_TRANSPORT batch_parse_failed msg=" + e.getMessage());
+            } else {
+                System.out.println("GO_TRANSPORT label=NOT_PROVEN reason=batch_parse_failed msg=" + e.getMessage());
+            }
             return;
         }
+
+        // Positive oracle: ACCEPT + nonzero observations when required.
         try {
             TelemetryObservationBatch obs = v.validateAndExtract(raw, req, SCOPE);
-            System.out.println("GO_TRANSPORT label=validateAndExtract outcome=ACCEPT observations=" +
-                    (obs == null ? 0 : (obs.numericObservations().size() + obs.counterObservations().size())));
+            int n = obs == null ? 0 : (obs.numericObservations().size() + obs.counterObservations().size());
+            System.out.println("GO_TRANSPORT label=validateAndExtract outcome=ACCEPT observations=" + n);
+            if (required && n <= 0) {
+                fail("GO_TRANSPORT ACCEPT with zero extracted observations");
+            }
         } catch (IngestionException ex) {
             System.out.println("GO_TRANSPORT label=validateAndExtract outcome=REJECT code=" + ex.getCode() + " status=" + ex.getStatus() + " msg=" + ex.getMessage());
+            if (required) {
+                fail("GO_TRANSPORT expected ACCEPT got REJECT code=" + ex.getCode());
+            }
         } catch (Throwable t) {
             fail("GO_TRANSPORT unexpected " + t.getClass().getSimpleName() + " " + t.getMessage());
             System.out.println("GO_TRANSPORT label=validateAndExtract outcome=ERROR type=" + t.getClass().getSimpleName());
+        }
+
+        if (!required) {
+            return;
+        }
+
+        // Negatives that must fail the positive oracle path when required.
+        byte[] malformed = new byte[]{0x7b, 0x00}; // truncated / invalid JSON
+        try {
+            TelemetryBatchRequest badReq = JSON.readValue("{\"schemaVersion\":1}", TelemetryBatchRequest.class);
+            v.validateAndExtract(malformed, badReq, SCOPE);
+            fail("GO_TRANSPORT malformed body expected REJECT but ACCEPT");
+        } catch (IngestionException ex) {
+            System.out.println("GO_TRANSPORT_NEG malformed outcome=REJECT code=" + ex.getCode());
+        } catch (Exception e) {
+            System.out.println("GO_TRANSPORT_NEG malformed outcome=PARSE_OR_REJECT type=" + e.getClass().getSimpleName());
+        }
+
+        // Checksum / authority negatives: flip last byte of pinned batch and require REJECT.
+        byte[] tampered = raw.clone();
+        tampered[tampered.length - 1] ^= 0x01;
+        try {
+            TelemetryBatchRequest tamperedReq = JSON.readValue(tampered, TelemetryBatchRequest.class);
+            TelemetryObservationBatch obs = v.validateAndExtract(tampered, tamperedReq, SCOPE);
+            int n = obs == null ? 0 : (obs.numericObservations().size() + obs.counterObservations().size());
+            fail("GO_TRANSPORT tampered checksum expected REJECT got ACCEPT observations=" + n);
+        } catch (IngestionException ex) {
+            System.out.println("GO_TRANSPORT_NEG tampered outcome=REJECT code=" + ex.getCode());
+        } catch (Exception e) {
+            System.out.println("GO_TRANSPORT_NEG tampered outcome=PARSE_OR_REJECT type=" + e.getClass().getSimpleName());
+        }
+
+        SensorScope foreign = new SensorScope("sensor-envelope-bound-1", TENANT, null, Set.of(), false);
+        IngestionValidator foreignValidator = new IngestionValidator(JSON, clientCert -> foreign);
+        try {
+            TelemetryObservationBatch obs = foreignValidator.validateAndExtract(raw, req, foreign);
+            int n = obs == null ? 0 : (obs.numericObservations().size() + obs.counterObservations().size());
+            fail("GO_TRANSPORT foreign authority expected REJECT got ACCEPT observations=" + n);
+        } catch (IngestionException ex) {
+            System.out.println("GO_TRANSPORT_NEG authority outcome=REJECT code=" + ex.getCode());
+        } catch (Exception e) {
+            System.out.println("GO_TRANSPORT_NEG authority outcome=PARSE_OR_REJECT type=" + e.getClass().getSimpleName());
         }
     }
 

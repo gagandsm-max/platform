@@ -16,8 +16,9 @@ POC / NOT_CERTIFIED. Offline proof harness for observed envelope / spool-record 
 ```bash
 REPO_ROOT=/path/to/clone ./tests/poc_lab/envelope_bound/run_harness.sh
 GO_BYTES_DIR=<harness OUT_DIR> ./tests/poc_lab/envelope_bound/run_core_hop.sh
-MUTANT=1 ./tests/poc_lab/envelope_bound/run_core_hop.sh   # disabled-gate must exit nonzero
-CONTROL=busy-lock|wrong-source|wrong-image|existing-output ./tests/poc_lab/envelope_bound/run_harness.sh
+GO_TRANSPORT_REQUIRED=1 GO_BYTES_DIR=<harness OUT_DIR> ./tests/poc_lab/envelope_bound/run_core_hop.sh
+MUTANT=1 ./tests/poc_lab/envelope_bound/run_core_hop.sh   # disabled-gate must exit nonzero with ASSERT_FAIL
+CONTROL=busy-lock|wrong-source|wrong-image|existing-output|mismatched-class ./tests/poc_lab/envelope_bound/run_core_hop.sh
 ```
 
 ## Qualifying vs stress
@@ -27,6 +28,9 @@ CONTROL=busy-lock|wrong-source|wrong-image|existing-output ./tests/poc_lab/envel
 - Legacy named-arc `oidForColumn` path: labelled non-qualifying only
 - Do **not** call sizes "worst legal" unless product builders+validators produced them
 
-## Core hop labels
+## Core hop labels / identity
 - Manufactured boundary cases: **SIZE-GATE ONLY** (`validateBatchBounds` with expected ACCEPT/REJECT+code)
-- Real Go upload-batch bytes → `validateAndExtract`: reported as GO_TRANSPORT; otherwise **NOT_PROVEN**
+- Fixture identity: `source.tar` SHA-256 must equal the frozen git-archive of product head `de25af59…`; `IngestionValidator.class` must equal frozen digest `fc2c17eb…` (mismatch → REFUSE). `CONTROL=mismatched-class` exercises that refusal.
+- `GO_TRANSPORT_REQUIRED=1`: pinned Go batch digest `c1e7cebe…` / 1698 bytes must ACCEPT with nonzero observations; malformed/tampered/authority negatives must REJECT. Soft `NOT_PROVEN` remains only when the required flag is off.
+- `makeUploadBatchBytes` is a separately authored map-based mirror of `uploader.makeBatch` (uploader.go:251–279) — component evidence only; it does **not** execute the real uploader, MaxRequestBytes branch, or ACK path.
+- Docker daemon restart / compile setup failure → **NOT_RUN**, never mutant CONTROL_PASS.

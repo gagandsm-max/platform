@@ -119,8 +119,10 @@ func spoolRecordJSON(t *testing.T, envelopeBytes []byte, recordType string, at t
 	return b, base64Only
 }
 
-// makeUploadBatchBytes mirrors sensor/internal/uploader/uploader.go:251-279 exactly
-// (json.Marshal each spool.Record → SHA-256 over those bytes → outer Batch marshal).
+// makeUploadBatchBytes is a separately authored map-based mirror of
+// sensor/internal/uploader/uploader.go:251-279 (json.Marshal each spool.Record →
+// SHA-256 over those bytes → outer Batch marshal). Component evidence only: it does
+// NOT call the real uploader method, MaxRequestBytes branch, or ACK path.
 func makeUploadBatchBytes(t *testing.T, records []spool.Record, sensorID, bootEpoch string) []byte {
 	t.Helper()
 	rawRecords := make([]json.RawMessage, 0, len(records))
