@@ -10,11 +10,12 @@ Exit 0 only for fully derived PASS. DENY=2, BLOCKED=3, invalid inputs=4.
 Process exit alone never upgrades a result.
 
 Consumes #490 modules (catalogue_math / nested_encode / vendor_report1) —
-no vendored copies. dependency #490 head cd3e4de310d95e77a2170dff5243a082bc1d9382.
+no vendored copies. dependency #490 head fb3b498e1d5b51f1503fde2e19e067a8a0dd6d8e.
 
-TEST_ONLY dry-run (--test-only): C7 fixtures + finite-set equality; stamps
-NOT ADMISSIBLE / TEST_ONLY. Governed mode stays BLOCKED until structural E_i
-proof is reviewed.
+TEST_ONLY dry-run (--test-only): C7 fixtures + synthetic FS recompute +
+nonempty finite-set equality; stamps NOT ADMISSIBLE / TEST_ONLY. Empty or
+incomplete synthetic inputs refuse (nonzero). Governed mode stays BLOCKED
+until structural E_i proof is reviewed.
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ from fractions import Fraction  # noqa: E402
 from catalogue_math import (  # noqa: E402
     STAMP,
     c7_fixture_verdict,
+    parse_uncertainty_factor,
     projected_u_strict1,
     route0_fs_compare,
 )
@@ -45,8 +47,8 @@ from vendor_report1.report1 import Report1Error  # noqa: E402
 SCHEMA_RECEIPT = "POC_TOOL_EXECUTION_RECEIPT_V1.schema.json"
 REQUIRED_RECEIPT_SCHEMA_SHA256 = "46c01f3787e4add3ef0c10f9b210ddffb1b5a15ac6cae3b93f52dc825960bc7a"
 REQUIRED_RECEIPT_SCHEMA_BYTES = 1905
-DEP_490 = "cd3e4de310d95e77a2170dff5243a082bc1d9382"
-DEP_490_PRIOR = "162e8d38f82b8c50c51f39d76df95cb1daaa5d7a"
+DEP_490 = "fb3b498e1d5b51f1503fde2e19e067a8a0dd6d8e"
+DEP_490_PRIOR = "cd3e4de310d95e77a2170dff5243a082bc1d9382"
 DEP_488 = "45f50efda3438cc1bd42e9ee0202a72444f0781a"
 HEX = set("0123456789abcdef")
 UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
@@ -138,12 +140,88 @@ def finite_set_equality(
     return "PASS"
 
 
+def require_nonempty_unique_ids(ids: list[str], label: str) -> list[str]:
+    """REPORT-1: no empty fit set can PASS; expected set must be unique."""
+    if len(ids) < 1:
+        raise ToolError(EXIT_INVALID, f"empty {label} binding set refused")
+    if len(ids) != len(set(ids)):
+        raise ToolError(EXIT_INVALID, f"duplicate {label} binding ids refused")
+    return ids
+
+
+def parse_synthetic_filesystem(finite: Mapping[str, Any]) -> dict[str, Any]:
+    """Parse TEST_ONLY synthetic FS + per-binding maxima (not live capacity admission)."""
+    synth = finite.get("synthetic_filesystem")
+    if not isinstance(synth, dict):
+        raise ToolError(EXIT_INVALID, "finite_set.synthetic_filesystem required for TEST_ONLY recompute")
+    for key in ("fs_id", "capacity_bytes", "used_bytes", "reserve_bytes", "placements", "u_used", "u_reserve"):
+        if key not in synth:
+            raise ToolError(EXIT_INVALID, f"synthetic_filesystem missing {key}")
+    capacity = synth["capacity_bytes"]
+    used = synth["used_bytes"]
+    reserve = synth["reserve_bytes"]
+    if not isinstance(capacity, int) or capacity <= 0:
+        raise ToolError(EXIT_INVALID, "synthetic capacity_bytes must be positive int")
+    if not isinstance(used, int) or used < 0:
+        raise ToolError(EXIT_INVALID, "synthetic used_bytes must be nonnegative int")
+    if not isinstance(reserve, int) or reserve < 0:
+        raise ToolError(EXIT_INVALID, "synthetic reserve_bytes must be nonnegative int")
+    placements = synth["placements"]
+    if not isinstance(placements, list) or len(placements) < 1:
+        raise ToolError(EXIT_INVALID, "synthetic placements must be nonempty list")
+    core_max: list[int] = []
+    sensor_max: list[int] = []
+    u_bindings: list[Fraction] = []
+    mapped: list[str] = []
+    for row in placements:
+        if not isinstance(row, dict):
+            raise ToolError(EXIT_INVALID, "synthetic placement must be object")
+        bid = row.get("binding_id")
+        if not isinstance(bid, str) or not bid:
+            raise ToolError(EXIT_INVALID, "synthetic placement.binding_id required")
+        cmax = row.get("core_max_bytes")
+        smax = row.get("sensor_max_bytes")
+        ub = row.get("u_binding")
+        if not isinstance(cmax, int) or cmax < 0 or not isinstance(smax, int) or smax < 0:
+            raise ToolError(EXIT_INVALID, "synthetic placement maxima must be nonnegative int")
+        if not isinstance(ub, str):
+            raise ToolError(EXIT_INVALID, "synthetic placement.u_binding must be decimal string")
+        try:
+            u_e = parse_uncertainty_factor(ub)
+        except Report1Error as e:
+            raise ToolError(EXIT_INVALID, f"synthetic u_binding invalid: {e}") from e
+        mapped.append(bid)
+        core_max.append(cmax)
+        sensor_max.append(smax)
+        u_bindings.append(u_e)
+    if len(mapped) != len(set(mapped)):
+        raise ToolError(EXIT_INVALID, "synthetic placements duplicate binding_id refused")
+    try:
+        u_used = parse_uncertainty_factor(str(synth["u_used"]))
+        u_reserve = parse_uncertainty_factor(str(synth["u_reserve"]))
+    except Report1Error as e:
+        raise ToolError(EXIT_INVALID, f"synthetic u_used/u_reserve invalid: {e}") from e
+    return {
+        "fs_id": str(synth["fs_id"]),
+        "capacity_bytes": capacity,
+        "used_bytes": used,
+        "reserve_bytes": reserve,
+        "binding_ids": mapped,
+        "binding_core_max": core_max,
+        "binding_sensor_max": sensor_max,
+        "u_bindings": u_bindings,
+        "u_used": u_used,
+        "u_reserve": u_reserve,
+    }
+
+
 def run_test_only_c7(
     *,
     finite: Mapping[str, Any],
     c4: Mapping[str, Any],
+    input_digests: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Catalogue C7 fixtures + finite-set equality (NOT ADMISSIBLE / TEST_ONLY)."""
+    """Catalogue C7 + synthetic FS recompute + finite-set equality (NOT ADMISSIBLE / TEST_ONLY)."""
     _ = format_rational_exact(6, 5)
     c7 = {
         "799": c7_fixture_verdict(1000, 799),
@@ -153,35 +231,67 @@ def run_test_only_c7(
     if c7 != {"799": "PASS", "800": "DENY", "801": "DENY"}:
         raise ToolError(EXIT_INVALID, "C7 fixture arithmetic mismatch")
 
-    expected = finite.get("expected_binding_ids") or c4.get("binding_ids")
+    # R24-491-02: do not treat empty list as missing (falsy `or` fallback).
+    if "expected_binding_ids" in finite:
+        expected = finite.get("expected_binding_ids")
+    else:
+        expected = c4.get("binding_ids")
     actual = finite.get("binding_ids")
     if not isinstance(actual, list) or not all(isinstance(x, str) for x in actual):
         raise ToolError(EXIT_INVALID, "finite_set.binding_ids must be string list")
     if not isinstance(expected, list) or not all(isinstance(x, str) for x in expected):
         raise ToolError(EXIT_INVALID, "expected_binding_ids required for TEST_ONLY equality")
+    expected = require_nonempty_unique_ids(list(expected), "expected")
+    actual_list = list(actual)
+    if len(actual_list) < 1:
+        raise ToolError(EXIT_INVALID, "empty actual binding set refused")
 
-    equality = finite_set_equality(list(expected), list(actual))
+    equality = finite_set_equality(expected, actual_list)
     omit = finite_set_equality(["e1", "e2", "e3"], ["e1", "e2"])  # omitted
     dup = finite_set_equality(["e1", "e2"], ["e1", "e1", "e2"])  # duplicated
     add = finite_set_equality(["e1", "e2"], ["e1", "e2", "e3"])  # added
 
-    # U-STRICT-1 wiring proof (symbolic fixture, not capacity admission).
+    # R24-491-01: recompute projected demand from synthetic per-binding maxima + FS map.
+    synth = parse_synthetic_filesystem(finite)
+    if sorted(synth["binding_ids"]) != sorted(expected):
+        raise ToolError(EXIT_INVALID, "synthetic placements must cover expected binding set exactly")
     u = projected_u_strict1(
-        used=10,
-        reserve=5,
-        binding_core_max=[3],
-        binding_sensor_max=[0],
-        u_used=Fraction(6, 5),
-        u_reserve=Fraction(6, 5),
-        u_bindings=[Fraction(3, 2)],
+        used=synth["used_bytes"],
+        reserve=synth["reserve_bytes"],
+        binding_core_max=synth["binding_core_max"],
+        binding_sensor_max=synth["binding_sensor_max"],
+        u_used=synth["u_used"],
+        u_reserve=synth["u_reserve"],
+        u_bindings=synth["u_bindings"],
     )
-    route = route0_fs_compare(capacity_bytes=1000, projected_bytes=799)
+    projected = int(u["projected_bytes"])  # type: ignore[arg-type]
+    route = route0_fs_compare(capacity_bytes=synth["capacity_bytes"], projected_bytes=projected)
+    # Threshold controls: capacity/demand flips must change the arithmetic report.
+    # 5*23=115 vs 4*28=112 => DENY; 5*800=4000 vs 4*1000=4000 => DENY (not <).
+    capacity_tight = route0_fs_compare(capacity_bytes=28, projected_bytes=projected)
+    demand_800 = route0_fs_compare(capacity_bytes=1000, projected_bytes=800)
+    stricter = projected_u_strict1(
+        used=synth["used_bytes"],
+        reserve=synth["reserve_bytes"],
+        binding_core_max=synth["binding_core_max"],
+        binding_sensor_max=synth["binding_sensor_max"],
+        u_used=Fraction(3, 2),
+        u_reserve=Fraction(3, 2),
+        u_bindings=synth["u_bindings"],
+    )
+    if capacity_tight["result"] != "DENY" or demand_800["result"] != "DENY":
+        raise ToolError(EXIT_INVALID, "threshold control arithmetic mismatch")
+    if int(stricter["projected_bytes"]) <= projected:  # type: ignore[arg-type]
+        raise ToolError(EXIT_INVALID, "stricter global factors must increase projected demand")
+
+    fit_ok = route["result"] == "PASS"
+    status = "PASS" if equality == "PASS" and fit_ok else "DENY"
 
     return {
         "schema": "POC_AGGREGATE_FIT_TEST_ONLY_V1",
         "stamp": STAMP,
         "admissible": "false",
-        "status": "PASS" if equality == "PASS" else "DENY",
+        "status": status,
         "c7": c7,
         "finite_set_equality": equality,
         "entity_negative_controls": {
@@ -189,12 +299,23 @@ def run_test_only_c7(
             "duplicated": dup,
             "added": add,
         },
-        "u_strict_1_projected_23": str(u["projected_bytes"]),
-        "route0_799": {
-            "result": str(route["result"]),
+        "synthetic_recompute": {
+            "fs_id": str(synth["fs_id"]),
+            "capacity_bytes": str(synth["capacity_bytes"]),
+            "used_bytes": str(synth["used_bytes"]),
+            "reserve_bytes": str(synth["reserve_bytes"]),
+            "projected_bytes": str(projected),
             "comparison_left_bytes": str(route["comparison_left_bytes"]),
             "comparison_right_bytes": str(route["comparison_right_bytes"]),
+            "result": str(route["result"]),
+            "used_uncertainty_multiplier": str(u["used_uncertainty_multiplier"]),
+            "threshold_controls": {
+                "capacity_28_vs_projected": str(capacity_tight["result"]),
+                "demand_800_of_1000": str(demand_800["result"]),
+                "stricter_global_1_5_projected": str(stricter["projected_bytes"]),
+            },
         },
+        "input_digests": dict(input_digests or {}),
         "governed_promotion": "BLOCKED_UNTIL_STRUCTURAL_EI_REVIEWED",
         "ceiling_chosen": "NONE",
         "coefficient_chosen": "NONE",
@@ -305,12 +426,16 @@ def main(argv: list[str] | None = None) -> int:
                 raise ToolError(EXIT_DENY, "equal snapshot/control timestamps refused")
 
         finite_raw, finite = load_json_object(args.finite_set, "finite_set")
-        del finite_raw
         if not isinstance(finite.get("binding_ids"), list):
             raise ToolError(EXIT_INVALID, "finite_set.binding_ids required")
 
         if args.test_only:
-            report = run_test_only_c7(finite=finite, c4=c4)
+            digests = {
+                "c4_sha256": sha256_bytes(c4_raw),
+                "basis_sha256": sha256_bytes(basis_raw),
+                "finite_set_sha256": sha256_bytes(finite_raw),
+            }
+            report = run_test_only_c7(finite=finite, c4=c4, input_digests=digests)
             code = EXIT_PASS if report["status"] == "PASS" else EXIT_DENY
             ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             parse_utc_strict(started, "started_utc")
