@@ -11,10 +11,16 @@ from pathlib import Path
 from catalogue_math import (
     STAMP,
     c7_fixture_verdict,
+    ceil9_str,
     codex_capacity_vectors,
+    cpu_i,
+    floor9_str,
+    plan_pwu,
     projected_u_strict1,
+    q_i,
+    u_pair,
 )
-from derive import Blocked, main, require_uncertainty, validate_basis_pins
+from derive import Blocked, main, require_uncertainty, run_test_only_arithmetic, validate_basis_pins
 from nested_encode import (
     HAS_NESTED_ROUNDTRIP,
     assert_canonical_roundtrip,
@@ -302,9 +308,49 @@ class DerivationControls(unittest.TestCase):
             self.assertTrue(all(v["match"] == "true" for v in vectors))
             self.assertEqual(ledger["u_strict_1"]["binding_1_5_global_1_2_projected"], "23")
             self.assertEqual(ledger["section7_c7"]["799"], "PASS")
+            # R24-490-01: §4/§5 must exercise shared Q/CPU/U helpers, not fixed display stubs.
+            s45 = ledger["section4_5"]
+            self.assertEqual(s45["q_icmp_r5"], "5")
+            self.assertEqual(s45["q_get_o10"], "10")
+            self.assertEqual(s45["q_walk_o2_w4"], "10")
+            self.assertEqual(s45["cpu_a2_walk_e100_r5"], "230")
+            self.assertEqual(s45["u_joint_complementary"], "1")
+            self.assertEqual(s45["plan_pwu_joint"], "1")
+            self.assertEqual(s45["plan_pwu_separate_sum"], "1.8")
+            self.assertEqual(s45["ceil9_1_over_3"], "0.333333334")
+            self.assertNotIn("CPU/memory coefficients remain UNMEASURED; no admission", s45.get("note", ""))
             receipt = json.loads((out / "POC_TOOL_EXECUTION_RECEIPT_V1.json").read_text())
             self.assertEqual(receipt["exit_code"], 0)
             self.assertIn("--test-only", receipt["command"])
+
+    def test_section4_5_helpers_and_expected_intermediates(self):
+        """Failing-first: Q/CPU/U/plan_PWU helpers must match independent catalogue expectations."""
+        self.assertEqual(q_i(r_i=5, kind="ICMP"), 5)
+        self.assertEqual(q_i(o_i=10, kind="GET"), 10)
+        self.assertEqual(q_i(o_i=2, w_i=4, kind="WALK"), 10)
+        with self.assertRaises(Report1Error):
+            q_i(kind="WALK", o_i=2)  # missing w_i
+        with self.assertRaises(Report1Error):
+            cpu_i(a=1, q=1, e_i=1, r_i=1, k_req=Fraction(0), k_byte=Fraction(1), k_result=Fraction(1))
+        cpu = cpu_i(
+            a=2, q=10, e_i=100, r_i=5, k_req=Fraction(1), k_byte=Fraction(1), k_result=Fraction(1)
+        )
+        self.assertEqual(cpu, Fraction(230, 1))
+        b_cpu = Fraction(10)
+        b_mem = Fraction(10)
+        self.assertEqual(u_pair(Fraction(10), Fraction(10), b_cpu, b_mem), Fraction(1))
+        self.assertEqual(plan_pwu(Fraction(10), Fraction(10), b_cpu, b_mem), Fraction(1))
+        self.assertEqual(
+            plan_pwu(Fraction(9), Fraction(1), b_cpu, b_mem)
+            + plan_pwu(Fraction(1), Fraction(9), b_cpu, b_mem),
+            Fraction(9, 5),
+        )
+        self.assertEqual(ceil9_str(Fraction(1, 3)), "0.333333334")
+        self.assertEqual(floor9_str(Fraction(9, 10)), "0.9")
+        ledger = run_test_only_arithmetic()
+        self.assertEqual(ledger["section4_5"]["plan_pwu_separate_sum"], "1.8")
+        self.assertEqual(ledger["admissible"], "false")
+        self.assertEqual(ledger["governed_promotion"], "BLOCKED_UNTIL_STRUCTURAL_EI_REVIEWED")
 
 
 if __name__ == "__main__":
