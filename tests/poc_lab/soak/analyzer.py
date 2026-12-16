@@ -9,6 +9,7 @@ A caller boolean is never proof of fault eligibility.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -834,7 +835,7 @@ def judge_obs_state_reconciliation(inp: SoakInputs) -> dict[str, Any]:
             and o.get("acked_for_deletion") is True
         ):
             ident = o.get("identity_evidence")
-            id_err = _validate_identity_evidence(oid, ident)
+            id_err = _validate_identity_evidence(oid, ident, inp.root)
             if id_err is not None:
                 return _not_measured(
                     "SOK01_OBS_STATE_RECONCILIATION",
@@ -851,8 +852,12 @@ def judge_obs_state_reconciliation(inp: SoakInputs) -> dict[str, Any]:
     )
 
 
-def _validate_identity_evidence(obs_id: str, ident: Any) -> str | None:
-    """Structured identity evidence only; a bare string/label is not reconciliation."""
+def _validate_identity_evidence(obs_id: str, ident: Any, root: Path) -> str | None:
+    """Structured identity evidence only when independently resolved under soak root.
+
+    A bare string/label is not reconciliation. Self-asserted matching labels and
+    all-zero digests without a resolvable producer artifact stay NOT_MEASURED.
+    """
     if isinstance(ident, str):
         return (
             "identity_evidence must be a structured object with independent identity "
@@ -885,12 +890,57 @@ def _validate_identity_evidence(obs_id: str, ident: Any) -> str | None:
         or any(c not in "0123456789abcdef" for c in digest)
     ):
         return "identity_evidence.evidence_sha256 must be 64-hex"
-    # Independent identities must agree for reconciliation; mismatch is not measured PASS.
+    if digest == ("0" * 64):
+        return (
+            "identity_evidence.evidence_sha256 all-zero is not an independent pin; "
+            "not reconciled"
+        )
+    # Claimed identities must agree before producer resolution.
     if ident["persisted_identity"] != ident["accepted_identity"]:
         return (
             "identity_evidence persisted_identity and accepted_identity disagree; "
             "not reconciled"
         )
+    source = str(ident["source"]).strip()
+    source_path = Path(source)
+    if source_path.is_absolute() or ".." in source_path.parts:
+        return (
+            "identity_evidence.source must be a relative path under the soak root "
+            "(no absolute path or ..)"
+        )
+    try:
+        root_resolved = Path(root).resolve()
+    except OSError:
+        return "identity_evidence soak root not resolvable"
+    evidence_path = (root_resolved / source_path).resolve()
+    try:
+        evidence_path.relative_to(root_resolved)
+    except ValueError:
+        return "identity_evidence.source escapes soak root"
+    if not evidence_path.is_file():
+        return (
+            f"identity_evidence source {source!r} not resolved under soak root "
+            "(missing independent producer evidence)"
+        )
+    raw = evidence_path.read_bytes()
+    actual = hashlib.sha256(raw).hexdigest()
+    if actual != digest:
+        return (
+            "identity_evidence.evidence_sha256 does not match resolved producer "
+            "evidence bytes"
+        )
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return "identity_evidence producer file is not JSON identity payload"
+    if not isinstance(payload, dict):
+        return "identity_evidence producer payload must be a JSON object"
+    if payload.get("obs_id") != obs_id:
+        return "identity_evidence producer obs_id does not match observation"
+    if payload.get("persisted_identity") != ident["persisted_identity"]:
+        return "identity_evidence producer persisted_identity does not match claim"
+    if payload.get("accepted_identity") != ident["accepted_identity"]:
+        return "identity_evidence producer accepted_identity does not match claim"
     return None
 
 
@@ -1100,6 +1150,29 @@ def judge_memory_growth(inp: SoakInputs) -> dict[str, Any]:
     )
 
 
+def _bind_store_captured_at(
+    inp: SoakInputs, field: str, block: dict[str, Any]
+) -> str | None:
+    """Require store captured_at inside the declared soak run; stale snapshots ≠ evidence."""
+    if inp.manifest is None:
+        return (
+            f"{field} captured_at not bound to declared run "
+            "(soak_manifest.json missing; schema alone is not PASS)"
+        )
+    try:
+        t0 = parse_utc(inp.manifest["t0"])
+        end = parse_utc(inp.manifest["end"])
+        captured = parse_utc(block["captured_at"])
+    except (KeyError, TypeError, ValueError) as exc:
+        return f"{field} cannot bind captured_at to declared run: {exc}"
+    if not (t0 <= captured <= end):
+        return (
+            f"{field} captured_at outside declared run [t0,end] "
+            "(stale or foreign snapshot is not this soak's evidence)"
+        )
+    return None
+
+
 def _store_block_or_nm(
     inp: SoakInputs, clause_id: str, field: str, missing_message: str
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -1112,6 +1185,9 @@ def _store_block_or_nm(
     reason = _validate_store_block(field, block)
     if reason is not None:
         return None, _not_measured(clause_id, "SOK-01", reason, field=field)
+    bind_err = _bind_store_captured_at(inp, field, block)
+    if bind_err is not None:
+        return None, _not_measured(clause_id, "SOK-01", bind_err, field=field)
     return block, None
 
 

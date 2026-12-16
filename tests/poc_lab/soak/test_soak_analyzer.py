@@ -6,6 +6,8 @@ Includes Codex S478-01..04 counterexamples as author failing-first controls.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import tempfile
 import unittest
 from datetime import timedelta
@@ -497,7 +499,7 @@ class CodexS478ResidualCounterexamples(unittest.TestCase):
         # Codex 7734566309: capacity1000/used999/abort100/CONTINUE must not PASS.
         block = {
             "schema": "POC_SOAK_STORAGE_HEADROOM_V1",
-            "captured_at": "2026-12-15T00:00:00.000Z",
+            "captured_at": _iso(T0),
             "source": "lab",
             "capacity_bytes": 1000,
             "used_bytes": 999,
@@ -507,6 +509,7 @@ class CodexS478ResidualCounterexamples(unittest.TestCase):
         }
         inp = SoakInputs(
             Path("/tmp"),
+            manifest=base_manifest(),
             store_metrics={"storage_headroom_abort": block},
         )
         row = judge_storage_headroom_abort(inp)
@@ -516,7 +519,7 @@ class CodexS478ResidualCounterexamples(unittest.TestCase):
     def test_headroom_below_80_positive_can_pass(self):
         block = {
             "schema": "POC_SOAK_STORAGE_HEADROOM_V1",
-            "captured_at": "2026-12-15T00:00:00.000Z",
+            "captured_at": _iso(T0),
             "source": "lab",
             "capacity_bytes": 1000,
             "used_bytes": 500,
@@ -526,14 +529,57 @@ class CodexS478ResidualCounterexamples(unittest.TestCase):
         }
         inp = SoakInputs(
             Path("/tmp"),
+            manifest=base_manifest(),
             store_metrics={"storage_headroom_abort": block},
         )
         self.assertEqual("PASS", judge_storage_headroom_abort(inp)["verdict"])
 
+    def test_stale_store_capture_outside_run_not_measured(self):
+        # Codex 7736115334 S478-01: captured_at 2000-01-01 must not PASS for T0=2026-12-27.
+        headroom = {
+            "schema": "POC_SOAK_STORAGE_HEADROOM_V1",
+            "captured_at": "2000-01-01T00:00:00Z",
+            "source": "lab",
+            "capacity_bytes": 1000,
+            "used_bytes": 500,
+            "abort_before_pct": 80,
+            "decision": "CONTINUE",
+            "unit": "bytes",
+        }
+        physical = {
+            "schema": "POC_SOAK_PHYSICAL_FS_V1",
+            "captured_at": "2000-01-01T00:00:00Z",
+            "source": "lab",
+            "filesystems": [
+                {
+                    "fs_id": "fs-a",
+                    "used_bytes": 100,
+                    "total_bytes": 1000,
+                    "unit": "bytes",
+                }
+            ],
+        }
+        inp_h = SoakInputs(
+            Path("/tmp"),
+            manifest=base_manifest(),
+            store_metrics={"storage_headroom_abort": headroom},
+        )
+        inp_p = SoakInputs(
+            Path("/tmp"),
+            manifest=base_manifest(),
+            store_metrics={"physical_filesystems": physical},
+        )
+        for row in (
+            judge_storage_headroom_abort(inp_h),
+            judge_physical_fs_usage(inp_p),
+        ):
+            self.assertNotEqual("PASS", row["verdict"], row)
+            self.assertEqual("NOT_MEASURED", row["verdict"], row)
+
     def test_duplicate_fs_id_and_used_above_total_must_not_pass(self):
         block = {
             "schema": "POC_SOAK_PHYSICAL_FS_V1",
-            "captured_at": "2026-12-15T00:00:00.000Z",
+            "captured_at": _iso(T0),
             "source": "lab",
             "filesystems": [
                 {
@@ -552,6 +598,7 @@ class CodexS478ResidualCounterexamples(unittest.TestCase):
         }
         inp = SoakInputs(
             Path("/tmp"),
+            manifest=base_manifest(),
             store_metrics={"physical_filesystems": block},
         )
         row = judge_physical_fs_usage(inp)
@@ -566,7 +613,11 @@ class CodexS478ResidualCounterexamples(unittest.TestCase):
             "unit": "oranges",
             "samples": [{"t": "not-a-time", "db_bytes": 0, "wal_bytes": 0}],
         }
-        inp = SoakInputs(Path("/tmp"), store_metrics={"postgres": block})
+        inp = SoakInputs(
+            Path("/tmp"),
+            manifest=base_manifest(),
+            store_metrics={"postgres": block},
+        )
         row = judge_postgres_wal_growth(inp)
         self.assertNotEqual("PASS", row["verdict"], row)
         self.assertEqual("NOT_MEASURED", row["verdict"], row)
@@ -588,7 +639,8 @@ class CodexS478ResidualCounterexamples(unittest.TestCase):
         row = judge_obs_state_reconciliation(inp)
         self.assertEqual("NOT_MEASURED", row["verdict"], row)
 
-    def test_identity_evidence_structured_can_pass(self):
+    def test_identity_evidence_unresolved_self_assert_not_measured(self):
+        # Codex 7736115334 S478-04: matching labels + all-zero digest + missing source file.
         inp = SoakInputs(
             Path("/tmp"),
             observations=[
@@ -601,15 +653,53 @@ class CodexS478ResidualCounterexamples(unittest.TestCase):
                     "identity_evidence": {
                         "schema": "POC_SOAK_IDENTITY_EVIDENCE_V1",
                         "obs_id": "a1",
-                        "persisted_identity": "ent-1",
-                        "accepted_identity": "ent-1",
-                        "source": "core-ingress",
-                        "evidence_sha256": "a" * 64,
+                        "persisted_identity": "same-label",
+                        "accepted_identity": "same-label",
+                        "source": "nonexistent-reader-output",
+                        "evidence_sha256": "0" * 64,
                     },
                 }
             ],
         )
-        self.assertEqual("PASS", judge_obs_state_reconciliation(inp)["verdict"])
+        row = judge_obs_state_reconciliation(inp)
+        self.assertNotEqual("PASS", row["verdict"], row)
+        self.assertEqual("NOT_MEASURED", row["verdict"], row)
+
+    def test_identity_evidence_structured_can_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = {
+                "obs_id": "a1",
+                "persisted_identity": "ent-1",
+                "accepted_identity": "ent-1",
+            }
+            evidence_rel = "identity_evidence/a1.json"
+            evidence_path = root / evidence_rel
+            evidence_path.parent.mkdir(parents=True, exist_ok=True)
+            raw = (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8")
+            evidence_path.write_bytes(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            inp = SoakInputs(
+                root,
+                observations=[
+                    {
+                        "obs_id": "a1",
+                        "state": "accepted",
+                        "acked_for_deletion": True,
+                        "accounted": True,
+                        "raw_row_count": 1,
+                        "identity_evidence": {
+                            "schema": "POC_SOAK_IDENTITY_EVIDENCE_V1",
+                            "obs_id": "a1",
+                            "persisted_identity": "ent-1",
+                            "accepted_identity": "ent-1",
+                            "source": evidence_rel,
+                            "evidence_sha256": digest,
+                        },
+                    }
+                ],
+            )
+            self.assertEqual("PASS", judge_obs_state_reconciliation(inp)["verdict"])
 
 
 if __name__ == "__main__":
