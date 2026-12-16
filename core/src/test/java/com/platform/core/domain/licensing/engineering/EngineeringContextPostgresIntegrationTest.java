@@ -23,9 +23,12 @@ import java.security.MessageDigest;
 import java.security.spec.ECGenParameterSpec;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -37,9 +40,10 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * PostgreSQL persistence, revocation, composite-FK association, O1/O2 concurrency,
- * beforeCommit fault, rollback atomicity, and C4/profile cross-checked export suite
- * for #484 Push 2 (L-ENG-DDL engineering lab overlay; variant-safe for -Prelease).
+ * PostgreSQL persistence, complete evidence capture, producer-bound freshness,
+ * changed-approval supersession, issued->bound binding_id identity, O1/O2 concurrency,
+ * beforeCommit expiry/fault controls, and export suite for #484 Push 3.
+ * Variant-safe under both {@code -Prelease} and {@code -Pengineering}.
  */
 @Tag("postgres")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -54,7 +58,9 @@ class EngineeringContextPostgresIntegrationTest {
     private UUID tenantId;
     private UUID depId;
     private UUID entityId;
+    private UUID entityId2;
     private UUID endpointId;
+    private UUID endpointId2;
     private UUID profileId;
     private UUID credProfileId;
     private UUID incId;
@@ -63,7 +69,15 @@ class EngineeringContextPostgresIntegrationTest {
     private String spkiSha;
     private String proofSha;
     private String realPlanSha;
-    private byte[] realC4Bytes;
+    private String profileDigest;
+
+    private UUID cidRev1;
+    private UUID cidRev2;
+    private UUID cidRev3;
+    private String digestRev1;
+    private String digestRev2;
+    private String digestRev3;
+    private FixtureBundle fixtureRev1;
 
     private static boolean isEngineeringBuild() {
         return EffectiveGrantVerifier.TYPE.equals("application/vnd.amrudai.licence.engineering.grant.v2+jws");
@@ -80,7 +94,6 @@ class EngineeringContextPostgresIntegrationTest {
         jdbc = pg.namedJdbc();
         tx = pg.tx();
 
-        // Deactivate any prior active test fixture deployment row in shared CI DB, then apply L-ENG-DDL overlay.
         jdbc.update("UPDATE platform.licence_deployment SET active = FALSE WHERE active", Map.of());
         Class.forName(PREFIX + "EngineeringContextSchema")
                 .getMethod("ensureSchema", NamedParameterJdbcTemplate.class)
@@ -89,6 +102,7 @@ class EngineeringContextPostgresIntegrationTest {
         tenantId = UUID.randomUUID();
         depId = UUID.randomUUID();
         entityId = UUID.randomUUID();
+        entityId2 = UUID.randomUUID();
         profileId = UUID.randomUUID();
         credProfileId = UUID.randomUUID();
         sensorId = "sensor-pg-" + tenantId.toString().substring(0, 8);
@@ -97,7 +111,8 @@ class EngineeringContextPostgresIntegrationTest {
         proofSha = sha256("pg-proof".getBytes(StandardCharsets.UTF_8));
 
         seedBaseTopology();
-        endpointId = seedEndpoint("10.0.0.1");
+        endpointId = seedEndpoint(entityId, "10.0.0.1");
+        endpointId2 = seedEndpoint(entityId2, "10.0.0.2");
         incId = seedIncarnation();
         seedProfileCredentialAndTamperedRecurringAssignment();
     }
@@ -131,66 +146,251 @@ class EngineeringContextPostgresIntegrationTest {
 
     @Test
     @Order(1)
-    void contextInstallReplayRevokeAndSupersedeEndToEnd() throws Exception {
+    void completeEvidenceCaptureAndProducerBoundFreshnessEnforcedBeforeWrites() throws Exception {
         if (!isEngineeringBuild()) {
             return;
         }
-        var fixture = createValidFixture();
         Object svc = newService();
         Class<?> svcCls = svc.getClass();
         Class<?> ctxCls = Class.forName(PREFIX + "LabApprovalContext");
         Class<?> metaCls = Class.forName(PREFIX + "ContextInstallMetadata");
         Method install = svcCls.getMethod("installOrSupersede", ctxCls, Map.class, Collection.class,
                 boolean.class, boolean.class, String.class, Map.class, metaCls);
-        Method revoke = svcCls.getMethod("revokeContext", UUID.class, UUID.class, long.class, String.class, String.class);
-
-        UUID cid1 = UUID.randomUUID();
-        Object meta1 = newMeta(cid1, null, 0L, sha256("desired-1".getBytes(StandardCharsets.UTF_8)));
-        Object res1 = tx.execute(st -> invokeUnchecked(install, svc,
-                fixture.ctx(), Map.of("lab-key-01", spki), List.of("dev", "identity", "poc-engineering"),
-                true, false, proofSha, fixture.captured(), meta1));
-        assertEquals(1L, res1.getClass().getMethod("contextRevision").invoke(res1));
-        assertFalse((Boolean) res1.getClass().getMethod("idempotentReplay").invoke(res1));
-
-        // Exact idempotent replay succeeds
-        Object replay1 = tx.execute(st -> invokeUnchecked(install, svc,
-                fixture.ctx(), Map.of("lab-key-01", spki), List.of("dev", "identity", "poc-engineering"),
-                true, false, proofSha, fixture.captured(), meta1));
-        assertTrue((Boolean) replay1.getClass().getMethod("idempotentReplay").invoke(replay1));
-
-        // Immutable artifact & revision rows reject UPDATE/DELETE
-        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update(
-                "UPDATE platform.eng_lab_context_artifact SET filename='tampered.json' WHERE context_uuid=:cid",
-                Map.of("cid", cid1)));
-
-        // Revoke rev 1 -> head=REVOKED, revocation row persisted, REVOKED->ACTIVE at same rev blocked
-        Object receipt = tx.execute(st -> invokeUnchecked(revoke, svc, depId, tenantId, 1L, "lab-stop", "tester"));
-        assertEquals(1L, receipt.getClass().getMethod("contextRevision").invoke(receipt));
-        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update(
-                "UPDATE platform.eng_lab_context_head SET head_state='ACTIVE' WHERE deployment_id=:dep AND tenant_id=:ten",
-                Map.of("dep", depId, "ten", tenantId)));
-
-        // Mutating lookup against REVOKED throws ENG_CONTEXT_REVOKED
         Method lookupMut = svcCls.getMethod("currentContextForActiveDeploymentForMutation", UUID.class);
-        DomainException revEx = assertThrows(DomainException.class,
-                () -> tx.execute(st -> invokeUnchecked(lookupMut, svc, tenantId)));
-        assertEquals("ENG_CONTEXT_REVOKED", revEx.getCode());
 
-        // Supersede rev 1 -> rev 2 installs cleanly and preserves historical rev 1 + revocation rows
-        UUID cid2 = UUID.randomUUID();
-        Object meta2 = newMeta(cid2, 1L, 1L, sha256("desired-2".getBytes(StandardCharsets.UTF_8)));
-        Object res2 = tx.execute(st -> invokeUnchecked(install, svc,
-                fixture.ctx(), Map.of("lab-key-01", spki), List.of("dev", "identity", "poc-engineering"),
-                true, false, proofSha, fixture.captured(), meta2));
-        assertEquals(2L, res2.getClass().getMethod("contextRevision").invoke(res2));
-        assertEquals(1, jdbc.queryForObject(
-                "SELECT count(*) FROM platform.eng_lab_context_revocation WHERE context_uuid=:cid",
-                Map.of("cid", cid1), Integer.class));
+        Instant now = Instant.now();
+        Instant c4ValidUntil = now.plusSeconds(86_400);
+        // R484-19-01: missing required evidence (only c4_artifact) MUST fail BEFORE any JDBC mutation
+        FixtureBundle valid = createFixture("r1", 1L, now, now.plusSeconds(4 * 86_400),
+                now.plusSeconds(3 * 86_400), c4ValidUntil, null, false, C4Mode.NORMAL);
+        Map<String, Object> incompleteMap = Map.of("c4_artifact", valid.captured().get("c4_artifact"));
+        DomainException missingEx = assertThrows(DomainException.class, () -> tx.execute(st -> invokeUnchecked(
+                install, svc, valid.ctx(), Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha, incompleteMap,
+                newMeta(UUID.randomUUID(), null, 0L, sha256("d".getBytes(StandardCharsets.UTF_8)), null, null, false))));
+        assertEquals("LICENCE_APPROVAL_INVALID", missingEx.getCode());
+        assertNoDeploymentOrContextRowsWritten();
+
+        // Extra unpinned artifact key MUST fail BEFORE writes
+        Map<String, Object> extraMap = new LinkedHashMap<>(valid.captured());
+        extraMap.put("manifest", valid.captured().get("formula_basis"));
+        DomainException extraEx = assertThrows(DomainException.class, () -> tx.execute(st -> invokeUnchecked(
+                install, svc, valid.ctx(), Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha, extraMap,
+                newMeta(UUID.randomUUID(), null, 0L, sha256("d".getBytes(StandardCharsets.UTF_8)), null, null, false))));
+        assertEquals("LICENCE_APPROVAL_INVALID", extraEx.getCode());
+        assertNoDeploymentOrContextRowsWritten();
+
+        // Mislabelled artifact key MUST fail BEFORE writes
+        Map<String, Object> swappedMap = new LinkedHashMap<>(valid.captured());
+        swappedMap.put("formula_basis", valid.captured().get("c4_artifact"));
+        DomainException swappedEx = assertThrows(DomainException.class, () -> tx.execute(st -> invokeUnchecked(
+                install, svc, valid.ctx(), Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha, swappedMap,
+                newMeta(UUID.randomUUID(), null, 0L, sha256("d".getBytes(StandardCharsets.UTF_8)), null, null, false))));
+        assertEquals("LICENCE_APPROVAL_INVALID", swappedEx.getCode());
+        assertNoDeploymentOrContextRowsWritten();
+
+        // Tampered bytes (ref matches but bytes altered) MUST fail BEFORE writes
+        Map<String, Object> tamperedMap = new LinkedHashMap<>(valid.captured());
+        Object basisRef = tamperedMap.get("formula_basis").getClass().getMethod("ref").invoke(tamperedMap.get("formula_basis"));
+        Object tamperedCap = Class.forName(PREFIX + "BoundedEvidenceReader$CapturedEvidence")
+                .getConstructor(Class.forName(PREFIX + "LabApprovalContext$EvidenceRef"), byte[].class)
+                .newInstance(basisRef, "{\"tampered\":true}".getBytes(StandardCharsets.UTF_8));
+        tamperedMap.put("formula_basis", tamperedCap);
+        DomainException tamperedEx = assertThrows(DomainException.class, () -> tx.execute(st -> invokeUnchecked(
+                install, svc, valid.ctx(), Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha, tamperedMap,
+                newMeta(UUID.randomUUID(), null, 0L, sha256("d".getBytes(StandardCharsets.UTF_8)), null, null, false))));
+        assertEquals("LICENCE_APPROVAL_INVALID", tamperedEx.getCode());
+        assertNoDeploymentOrContextRowsWritten();
+
+        // R484-19-02: absent C4 validUntil + metadata override MUST fail
+        FixtureBundle noC4Valid = createFixture("r1-noc4", 1L, now, now.plusSeconds(4 * 86_400),
+                now.plusSeconds(3 * 86_400), c4ValidUntil, null, false, C4Mode.OMIT_VALID_UNTIL);
+        DomainException noC4Ex = assertThrows(DomainException.class, () -> tx.execute(st -> invokeUnchecked(
+                install, svc, noC4Valid.ctx(), Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha, noC4Valid.captured(),
+                newMeta(UUID.randomUUID(), null, 0L, sha256("d".getBytes(StandardCharsets.UTF_8)), c4ValidUntil, null, false))));
+        assertEquals("ENG_CONTEXT_INVALID", noC4Ex.getCode());
+        assertNoDeploymentOrContextRowsWritten();
+
+        // R484-19-02: absent C4 observation bound + metadata override MUST fail
+        DomainException obsOverrideEx = assertThrows(DomainException.class, () -> tx.execute(st -> invokeUnchecked(
+                install, svc, valid.ctx(), Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha, valid.captured(),
+                newMeta(UUID.randomUUID(), null, 0L, sha256("d".getBytes(StandardCharsets.UTF_8)), null, now.plusSeconds(600), false))));
+        assertEquals("ENG_CONTEXT_INVALID", obsOverrideEx.getCode());
+        assertNoDeploymentOrContextRowsWritten();
+
+        // R484-19-02: contradictory snake/camel aliases in C4 MUST fail
+        FixtureBundle dualC4 = createFixture("r1-dual", 1L, now, now.plusSeconds(4 * 86_400),
+                now.plusSeconds(3 * 86_400), c4ValidUntil, null, false, C4Mode.DUAL_VALID_UNTIL_ALIASES);
+        DomainException dualEx = assertThrows(DomainException.class, () -> tx.execute(st -> invokeUnchecked(
+                install, svc, dualC4.ctx(), Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha, dualC4.captured(),
+                newMeta(UUID.randomUUID(), null, 0L, sha256("d".getBytes(StandardCharsets.UTF_8)), null, null, false))));
+        assertEquals("ENG_CONTEXT_INVALID", dualEx.getCode());
+        assertNoDeploymentOrContextRowsWritten();
+
+        // Valid rev 1 install with ALL 3 captured artifacts and ABSENT observation bound (remains null)
+        cidRev1 = UUID.randomUUID();
+        fixtureRev1 = valid;
+        digestRev1 = valid.digest();
+        Object meta1 = newMeta(cidRev1, null, 0L, sha256("desired-1".getBytes(StandardCharsets.UTF_8)), null, null, false);
+        Object res1 = tx.execute(st -> invokeUnchecked(install, svc, valid.ctx(), Map.of("lab-key-01", spki),
+                List.of("dev", "identity", "poc-engineering"), true, false, proofSha, valid.captured(), meta1));
+        assertEquals(1L, res1.getClass().getMethod("contextRevision").invoke(res1));
+        Object bounds1 = res1.getClass().getMethod("bounds").invoke(res1);
+        assertNull(bounds1.getClass().getMethod("resourceObservationValidUntil").invoke(bounds1));
+        assertEquals(3, jdbc.queryForObject(
+                "SELECT count(*) FROM platform.eng_lab_context_artifact WHERE context_uuid=:cid",
+                Map.of("cid", cidRev1), Integer.class));
+        assertNull(jdbc.queryForObject(
+                "SELECT resource_observation_valid_until FROM platform.eng_lab_context_revision WHERE context_uuid=:cid",
+                Map.of("cid", cidRev1), java.sql.Timestamp.class));
+
+        Object loaded = tx.execute(st -> invokeUnchecked(lookupMut, svc, tenantId));
+        Object loadedBounds = loaded.getClass().getMethod("clockBounds").invoke(loaded);
+        assertNull(loadedBounds.getClass().getMethod("resourceObservationValidUntil").invoke(loadedBounds));
     }
 
     @Test
     @Order(2)
-    void deferredGrantTriggerAndCrossScopeAssociationNegativesEnforced() throws Exception {
+    void genuineChangedApprovalSupersessionRevokeAndReadonlyStaleHandleControls() throws Exception {
+        if (!isEngineeringBuild()) {
+            return;
+        }
+        Object svc = newService();
+        Class<?> svcCls = svc.getClass();
+        Class<?> ctxCls = Class.forName(PREFIX + "LabApprovalContext");
+        Class<?> handleCls = Class.forName(PREFIX + "ContextHandle");
+        Class<?> metaCls = Class.forName(PREFIX + "ContextInstallMetadata");
+        Method install = svcCls.getMethod("installOrSupersede", ctxCls, Map.class, Collection.class,
+                boolean.class, boolean.class, String.class, Map.class, metaCls);
+        Method revoke = svcCls.getMethod("revokeContext", UUID.class, UUID.class, long.class, String.class, String.class);
+        Method lookupMut = svcCls.getMethod("currentContextForActiveDeploymentForMutation", UUID.class);
+        Method lookupRo = svcCls.getMethod("currentContextForReadOnly", UUID.class, UUID.class);
+        Method recGrant = svcCls.getMethod("recordIssuedGrantContext",
+                handleCls, UUID.class, String.class, UUID.class, String.class, String.class, long.class, String.class);
+        Method recBound = svcCls.getMethod("recordBoundGrantContext",
+                handleCls, UUID.class, String.class, String.class, long.class, String.class);
+        Method recLease = svcCls.getMethod("recordLeaseContextAssociation", handleCls, UUID.class, UUID.class);
+        Method reqCurrent = svcCls.getMethod("requireGrantLeaseContextCurrent", handleCls, UUID.class, UUID.class, String.class);
+
+        // Idempotent replay on rev 1
+        Object replay1 = tx.execute(st -> invokeUnchecked(install, svc,
+                fixtureRev1.ctx(), Map.of("lab-key-01", spki), List.of("dev", "identity", "poc-engineering"),
+                true, false, proofSha, fixtureRev1.captured(),
+                newMeta(cidRev1, null, 0L, sha256("desired-1".getBytes(StandardCharsets.UTF_8)), null, null, false)));
+        assertTrue((Boolean) replay1.getClass().getMethod("idempotentReplay").invoke(replay1));
+
+        // Issue grant, bind, lease on rev 1 and capture both rev 1 mutating + read-only handles
+        UUID grantR1 = UUID.randomUUID();
+        UUID leaseR1 = UUID.randomUUID();
+        Object handleRev1Mut = tx.execute(st -> {
+            Object h = invokeUnchecked(lookupMut, svc, tenantId);
+            insertPollGrant(grantR1, entityId, 1L, "mon-snmp-if-in-octets", realPlanSha);
+            invokeUnchecked(recGrant, svc, h, grantR1, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 1L, realPlanSha);
+            insertExecutionBinding(grantR1, "assign-r1", 1L, realPlanSha);
+            invokeUnchecked(recBound, svc, h, grantR1, "bind-e1-01", "assign-r1", 1L, realPlanSha);
+            insertLease(leaseR1, entityId, grantR1, "mon-snmp-if-in-octets", 1L);
+            invokeUnchecked(recLease, svc, h, leaseR1, grantR1);
+            return h;
+        });
+        Object handleRev1Ro = tx.execute(st -> invokeUnchecked(lookupRo, svc, depId, tenantId));
+
+        // Read-only handle MUST be refused at mutating association entrypoints
+        UUID unusedGrant = UUID.randomUUID();
+        DomainException roGrant = assertThrows(DomainException.class, () -> tx.execute(st ->
+                invokeUnchecked(recGrant, svc, handleRev1Ro, unusedGrant, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 2L, realPlanSha)));
+        assertEquals("ENG_CONTEXT_READONLY_HANDLE", roGrant.getCode());
+        DomainException roBound = assertThrows(DomainException.class, () -> tx.execute(st ->
+                invokeUnchecked(recBound, svc, handleRev1Ro, grantR1, "bind-e1-01", "assign-r1", 1L, realPlanSha)));
+        assertEquals("ENG_CONTEXT_READONLY_HANDLE", roBound.getCode());
+        DomainException roLease = assertThrows(DomainException.class, () -> tx.execute(st ->
+                invokeUnchecked(recLease, svc, handleRev1Ro, leaseR1, grantR1)));
+        assertEquals("ENG_CONTEXT_READONLY_HANDLE", roLease.getCode());
+
+        // R484-19-03: genuine CHANGED approval supersedes active rev 1 -> rev 2
+        Instant now = Instant.now();
+        FixtureBundle fxRev2 = createFixture("r2-changed", 2L, now, now.plusSeconds(5 * 86_400),
+                now.plusSeconds(2 * 86_400), now.plusSeconds(36_000), now.plusSeconds(18_000), false, C4Mode.NORMAL);
+        cidRev2 = UUID.randomUUID();
+        digestRev2 = fxRev2.digest();
+        assertNotEquals(digestRev1, digestRev2);
+
+        // Wrong expectedCurrentRevision on changed approval rolls back without mutating licence_deployment
+        DomainException badLineage = assertThrows(DomainException.class, () -> tx.execute(st -> invokeUnchecked(
+                install, svc, fxRev2.ctx(), Map.of("lab-key-01", spki), List.of("dev", "identity", "poc-engineering"),
+                true, false, proofSha, fxRev2.captured(),
+                newMeta(cidRev2, 99L, 1L, sha256("desired-2".getBytes(StandardCharsets.UTF_8)), null, null, false))));
+        assertEquals("ENG_CONTEXT_LINEAGE_CONFLICT", badLineage.getCode());
+        assertEquals(digestRev1, jdbc.queryForObject(
+                "SELECT authority_evidence FROM platform.licence_deployment WHERE deployment_id=:d",
+                Map.of("d", depId), String.class));
+
+        // Genuine changed-approval supersession succeeds rev 1 -> rev 2
+        Object res2 = tx.execute(st -> invokeUnchecked(install, svc,
+                fxRev2.ctx(), Map.of("lab-key-01", spki), List.of("dev", "identity", "poc-engineering"),
+                true, false, proofSha, fxRev2.captured(),
+                newMeta(cidRev2, 1L, 1L, sha256("desired-2".getBytes(StandardCharsets.UTF_8)), null, null, false)));
+        assertEquals(2L, res2.getClass().getMethod("contextRevision").invoke(res2));
+        assertEquals(digestRev2, jdbc.queryForObject(
+                "SELECT authority_evidence FROM platform.licence_deployment WHERE deployment_id=:d",
+                Map.of("d", depId), String.class));
+        assertEquals(digestRev1, jdbc.queryForObject(
+                "SELECT context_sha256 FROM platform.eng_lab_context_revision WHERE context_uuid=:cid",
+                Map.of("cid", cidRev1), String.class));
+        assertEquals(cidRev1, jdbc.queryForObject(
+                "SELECT predecessor_context_uuid FROM platform.eng_lab_context_revision WHERE context_uuid=:cid",
+                Map.of("cid", cidRev2), UUID.class));
+
+        // Active rev 2 handle denies old rev 1 grant+lease
+        Object handleRev2 = tx.execute(st -> invokeUnchecked(lookupMut, svc, tenantId));
+        DomainException oldGrantDenied = assertThrows(DomainException.class, () -> tx.execute(st -> {
+            invokeUnchecked(reqCurrent, svc, handleRev2, grantR1, leaseR1, sensorId);
+            return null;
+        }));
+        assertEquals("ENG_CONTEXT_STALE_REVISION", oldGrantDenied.getCode());
+
+        // Stale rev 1 handle refused at ALL entrypoints
+        assertEquals("ENG_CONTEXT_STALE_REVISION", assertThrows(DomainException.class, () -> tx.execute(st ->
+                invokeUnchecked(recGrant, svc, handleRev1Mut, unusedGrant, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 2L, realPlanSha))).getCode());
+        assertEquals("ENG_CONTEXT_STALE_REVISION", assertThrows(DomainException.class, () -> tx.execute(st ->
+                invokeUnchecked(recBound, svc, handleRev1Mut, grantR1, "bind-e1-01", "assign-r1", 1L, realPlanSha))).getCode());
+        assertEquals("ENG_CONTEXT_STALE_REVISION", assertThrows(DomainException.class, () -> tx.execute(st ->
+                invokeUnchecked(recLease, svc, handleRev1Mut, leaseR1, grantR1))).getCode());
+        assertEquals("ENG_CONTEXT_STALE_REVISION", assertThrows(DomainException.class, () -> tx.execute(st -> {
+            invokeUnchecked(reqCurrent, svc, handleRev1Mut, grantR1, leaseR1, sensorId);
+            return null;
+        })).getCode());
+
+        // Revoke rev 2 -> supersede rev 2 -> rev 3 (with two same-plan bindings for R484-19-04!)
+        tx.execute(st -> invokeUnchecked(revoke, svc, depId, tenantId, 2L, "lab-rotate", "tester"));
+        assertEquals("ENG_CONTEXT_REVOKED", assertThrows(DomainException.class,
+                () -> tx.execute(st -> invokeUnchecked(lookupMut, svc, tenantId))).getCode());
+        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update(
+                "UPDATE platform.eng_lab_context_head SET head_state='ACTIVE' WHERE deployment_id=:dep AND tenant_id=:ten",
+                Map.of("dep", depId, "ten", tenantId)));
+
+        FixtureBundle fxRev3 = createFixture("r3-two-entity", 3L, now, now.plusSeconds(6 * 86_400),
+                now.plusSeconds(3 * 86_400), now.plusSeconds(72_000), null, true, C4Mode.NORMAL);
+        cidRev3 = UUID.randomUUID();
+        digestRev3 = fxRev3.digest();
+        Object res3 = tx.execute(st -> invokeUnchecked(install, svc,
+                fxRev3.ctx(), Map.of("lab-key-01", spki), List.of("dev", "identity", "poc-engineering"),
+                true, false, proofSha, fxRev3.captured(),
+                newMeta(cidRev3, 2L, 2L, sha256("desired-3".getBytes(StandardCharsets.UTF_8)), null, null, true)));
+        assertEquals(3L, res3.getClass().getMethod("contextRevision").invoke(res3));
+        assertEquals(1, jdbc.queryForObject(
+                "SELECT count(*) FROM platform.eng_lab_context_revocation WHERE context_uuid=:cid",
+                Map.of("cid", cidRev2), Integer.class));
+    }
+
+    @Test
+    @Order(3)
+    void samePlanBindingIdMismatchCompositeFkAndOrphanGrantEnforced() throws Exception {
         if (!isEngineeringBuild()) {
             return;
         }
@@ -205,53 +405,54 @@ class EngineeringContextPostgresIntegrationTest {
         Method recLease = svcCls.getMethod("recordLeaseContextAssociation", handleCls, UUID.class, UUID.class);
         Method reqCurrent = svcCls.getMethod("requireGrantLeaseContextCurrent", handleCls, UUID.class, UUID.class, String.class);
 
-        // 1. Standalone sensor_poll_grant insert WITHOUT eng_lab_poll_grant_context fails at COMMIT
+        // 1. Standalone grant without eng_lab_poll_grant_context fails at COMMIT
         UUID orphanGrant = UUID.randomUUID();
         assertThrows(Exception.class, () -> tx.execute(st -> {
-            insertPollGrant(orphanGrant, 1L, "mon-snmp-if-in-octets", realPlanSha);
+            insertPollGrant(orphanGrant, entityId, 10L, "mon-snmp-if-in-octets", realPlanSha);
             return null;
         }));
         assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM platform.sensor_poll_grant WHERE grant_id=:g",
                 Map.of("g", orphanGrant), Integer.class));
 
-        // 2. Associated grant A + boundA + leaseA + unleased grant B -> positive verification & negative cross-link
+        // 2. Active context rev 3 has bind-e1-01 (entityId) and bind-e2-01 (entityId2) sharing realPlanSha!
         UUID grantA = UUID.randomUUID();
         UUID grantB = UUID.randomUUID();
         UUID leaseA = UUID.randomUUID();
         tx.execute(st -> {
             Object handle = invokeUnchecked(lookupMut, svc, tenantId);
-            insertPollGrant(grantA, 1L, "mon-snmp-if-in-octets", realPlanSha);
-            invokeUnchecked(recGrant, svc, handle, grantA, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 1L, realPlanSha);
-            insertExecutionBinding(grantA, "assign-a", 1L, realPlanSha);
-            invokeUnchecked(recBound, svc, handle, grantA, "bind-e1-01", "assign-a", 1L, realPlanSha);
-            insertLease(leaseA, grantA, "mon-snmp-if-in-octets", 1L);
+            insertPollGrant(grantA, entityId, 11L, "mon-snmp-if-in-octets", realPlanSha);
+            invokeUnchecked(recGrant, svc, handle, grantA, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 11L, realPlanSha);
+            insertExecutionBinding(grantA, "assign-e1", 11L, realPlanSha);
+            invokeUnchecked(recBound, svc, handle, grantA, "bind-e1-01", "assign-e1", 11L, realPlanSha);
+            insertLease(leaseA, entityId, grantA, "mon-snmp-if-in-octets", 1L);
             invokeUnchecked(recLease, svc, handle, leaseA, grantA);
             invokeUnchecked(reqCurrent, svc, handle, grantA, leaseA, sensorId);
 
-            insertPollGrant(grantB, 2L, "mon-snmp-if-in-octets", realPlanSha);
-            invokeUnchecked(recGrant, svc, handle, grantB, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 2L, realPlanSha);
+            insertPollGrant(grantB, entityId, 12L, "mon-snmp-if-in-octets", realPlanSha);
+            invokeUnchecked(recGrant, svc, handle, grantB, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 12L, realPlanSha);
+            insertExecutionBinding(grantB, "assign-e1-b", 12L, realPlanSha);
             return null;
         });
 
-        // Negative: linking leaseA to grantB in the SAME context refuses
-        DomainException crossEx = assertThrows(DomainException.class, () -> tx.execute(st -> {
+        // R484-19-04: binding grantB (issued with bind-e1-01) as bind-e2-01 (SAME planSha!) MUST refuse
+        DomainException samePlanDiverge = assertThrows(DomainException.class, () -> tx.execute(st -> {
             Object handle = invokeUnchecked(lookupMut, svc, tenantId);
-            invokeUnchecked(recLease, svc, handle, leaseA, grantB);
+            invokeUnchecked(recBound, svc, handle, grantB, "bind-e2-01", "assign-e1-b", 12L, realPlanSha);
             return null;
         }));
-        assertEquals("ENG_CONTEXT_ASSOCIATION_CONFLICT", crossEx.getCode());
+        assertEquals("ENG_CONTEXT_ASSOCIATION_CONFLICT", samePlanDiverge.getCode());
 
-        // Negative: conflicting retry on recordIssuedGrantContext refuses
-        DomainException retryConflict = assertThrows(DomainException.class, () -> tx.execute(st -> {
-            Object handle = invokeUnchecked(lookupMut, svc, tenantId);
-            invokeUnchecked(recGrant, svc, handle, grantA, "bind-e1-01", entityId, "SNMP", "mon-other", 1L, realPlanSha);
-            return null;
-        }));
-        assertEquals("ENG_CONTEXT_ASSOCIATION_CONFLICT", retryConflict.getCode());
+        // Direct SQL attempting mismatched binding_id fails composite FK fk_eng_pgbc_grant_ctx
+        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update("""
+                INSERT INTO platform.eng_lab_poll_grant_binding_context(
+                    grant_id, tenant_id, sensor_id, deployment_id, context_uuid, context_revision,
+                    binding_id, assignment_id, assignment_generation, plan_checksum
+                ) VALUES (:gid, :t, :s, :dep, :cid, 3, 'bind-e2-01', 'assign-e1-b', 12, :chk)
+                """, Map.of("gid", grantB, "t", tenantId, "s", sensorId, "dep", depId, "cid", cidRev3, "chk", realPlanSha)));
     }
 
     @Test
-    @Order(3)
+    @Order(4)
     void approvedPlanSetExportSourcesProfileC4AndIgnoresLiveRecurringAssignments() throws Exception {
         if (!isEngineeringBuild()) {
             return;
@@ -263,9 +464,8 @@ class EngineeringContextPostgresIntegrationTest {
 
         @SuppressWarnings("unchecked")
         List<Object> bindings = (List<Object>) exported.getClass().getMethod("bindings").invoke(exported);
-        assertEquals(1, bindings.size());
+        assertEquals(2, bindings.size());
         Object b = bindings.get(0);
-        // Verified monitoring_profile_revision cadence is 30000 ms (not the tampered 60000 ms live recurring assignment!)
         assertEquals(30000L, b.getClass().getMethod("cadenceMs").invoke(b));
         assertEquals(credProfileId.toString(), b.getClass().getMethod("credentialProfileRef").invoke(b));
         Object snmp = b.getClass().getMethod("snmp").invoke(b);
@@ -273,12 +473,48 @@ class EngineeringContextPostgresIntegrationTest {
     }
 
     @Test
-    @Order(4)
-    void concurrentO1O2SerializationAndBeforeCommitFaultAndRollback() throws Exception {
+    @Order(5)
+    void installOrSupersedeBeforeCommitExpiryRollsBackAtomically() throws Exception {
         if (!isEngineeringBuild()) {
             return;
         }
-        var fixture = createValidFixture();
+        Object svc = newService();
+        Class<?> svcCls = svc.getClass();
+        Class<?> ctxCls = Class.forName(PREFIX + "LabApprovalContext");
+        Class<?> metaCls = Class.forName(PREFIX + "ContextInstallMetadata");
+        Method install = svcCls.getMethod("installOrSupersede", ctxCls, Map.class, Collection.class,
+                boolean.class, boolean.class, String.class, Map.class, metaCls);
+
+        Instant now = Instant.now();
+        FixtureBundle shortFx = createFixture("r4-short-exp", 4L, now, now.plusSeconds(86_400),
+                now.plusSeconds(86_400), now.plusMillis(300), null, false, C4Mode.NORMAL);
+        UUID shortCid = UUID.randomUUID();
+        DomainException expCommit = assertThrows(DomainException.class, () -> tx.execute(st -> {
+            invokeUnchecked(install, svc, shortFx.ctx(), Map.of("lab-key-01", spki),
+                    List.of("dev", "identity", "poc-engineering"), true, false, proofSha, shortFx.captured(),
+                    newMeta(shortCid, 3L, 3L, sha256("desired-short".getBytes(StandardCharsets.UTF_8)), null, null, false));
+            try {
+                Thread.sleep(450);
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+            return null;
+        }));
+        assertEquals("ENG_CONTEXT_EXPIRED", expCommit.getCode());
+        assertEquals(3L, jdbc.queryForObject(
+                "SELECT active_revision FROM platform.eng_lab_context_head WHERE deployment_id=:d AND tenant_id=:t",
+                Map.of("d", depId, "t", tenantId), Long.class));
+        assertEquals(digestRev3, jdbc.queryForObject(
+                "SELECT authority_evidence FROM platform.licence_deployment WHERE deployment_id=:d",
+                Map.of("d", depId), String.class));
+    }
+
+    @Test
+    @Order(6)
+    void concurrentChangedApprovalO1O2SerializationAndSameTxFault() throws Exception {
+        if (!isEngineeringBuild()) {
+            return;
+        }
         Object svc = newService();
         Class<?> svcCls = svc.getClass();
         Class<?> ctxCls = Class.forName(PREFIX + "LabApprovalContext");
@@ -288,50 +524,67 @@ class EngineeringContextPostgresIntegrationTest {
         Method lookupMut = svcCls.getMethod("currentContextForActiveDeploymentForMutation", UUID.class);
         Method revoke = svcCls.getMethod("revokeContext", UUID.class, UUID.class, long.class, String.class, String.class);
 
-        // O1 serialization: TX1 locks deployment+head FOR SHARE on rev 2, holds via latch, TX2 revoke blocks until TX1 commits
+        Instant now = Instant.now();
+        FixtureBundle fxRev4 = createFixture("r4-o1", 4L, now, now.plusSeconds(6 * 86_400),
+                now.plusSeconds(4 * 86_400), now.plusSeconds(90_000), null, false, C4Mode.NORMAL);
+        UUID cid4 = UUID.randomUUID();
+        FixtureBundle fxRev5 = createFixture("r5-o2", 5L, now, now.plusSeconds(6 * 86_400),
+                now.plusSeconds(4 * 86_400), now.plusSeconds(95_000), null, false, C4Mode.NORMAL);
+        UUID cid5 = UUID.randomUUID();
+
         ExecutorService pool = Executors.newFixedThreadPool(2);
         try {
-            CountDownLatch tx1Locked = new CountDownLatch(1);
-            CountDownLatch allowTx1Commit = new CountDownLatch(1);
-            Future<Object> f1 = pool.submit(() -> tx.execute(st -> {
+            // O1: lookup TX1 acquires rev 3 locks, holds latch; TX2 changed-approval supersede (rev 3 -> 4) blocks until TX1 commits
+            CountDownLatch o1Locked = new CountDownLatch(1);
+            CountDownLatch o1Release = new CountDownLatch(1);
+            Future<Object> o1Lookup = pool.submit(() -> tx.execute(st -> {
                 Object h = invokeUnchecked(lookupMut, svc, tenantId);
-                tx1Locked.countDown();
-                try {
-                    assertTrue(allowTx1Commit.await(10, TimeUnit.SECONDS));
-                } catch (InterruptedException e) {
-                    throw new RuntimeException(e);
-                }
+                o1Locked.countDown();
+                awaitLatch(o1Release);
                 return h;
             }));
-            assertTrue(tx1Locked.await(10, TimeUnit.SECONDS));
-            AtomicReference<Throwable> revokeErr = new AtomicReference<>();
-            Future<Object> f2 = pool.submit(() -> {
-                try {
-                    return tx.execute(st -> invokeUnchecked(revoke, svc, depId, tenantId, 2L, "o1-revoke", "tester"));
-                } catch (Throwable t) {
-                    revokeErr.set(t);
-                    return null;
-                }
-            });
+            assertTrue(o1Locked.await(10, TimeUnit.SECONDS));
+            Future<Object> o1Supersede = pool.submit(() -> tx.execute(st -> invokeUnchecked(
+                    install, svc, fxRev4.ctx(), Map.of("lab-key-01", spki),
+                    List.of("dev", "identity", "poc-engineering"), true, false, proofSha, fxRev4.captured(),
+                    newMeta(cid4, 3L, 3L, sha256("desired-4".getBytes(StandardCharsets.UTF_8)), null, null, false))));
             Thread.sleep(150);
-            assertFalse(f2.isDone(), "O1: revokeContext must serialize behind TX1 lock, not deadlock or race");
-            allowTx1Commit.countDown();
-            assertNotNull(f1.get(10, TimeUnit.SECONDS));
-            assertNotNull(f2.get(10, TimeUnit.SECONDS));
-            assertNull(revokeErr.get());
+            assertFalse(o1Supersede.isDone(), "O1: changed-approval supersede must serialize behind active TX1 lock");
+            o1Release.countDown();
+            Object h3 = o1Lookup.get(10, TimeUnit.SECONDS);
+            Object r4 = o1Supersede.get(10, TimeUnit.SECONDS);
+            assertEquals(3L, h3.getClass().getMethod("contextRevision").invoke(h3));
+            assertEquals(4L, r4.getClass().getMethod("contextRevision").invoke(r4));
+
+            // O2: changed-approval supersede TX1 (rev 4 -> 5) holds locks before commit; TX2 lookup blocks until TX1 commits and reads rev 5!
+            CountDownLatch o2Locked = new CountDownLatch(1);
+            CountDownLatch o2Release = new CountDownLatch(1);
+            Future<Object> o2Supersede = pool.submit(() -> tx.execute(st -> {
+                Object r5 = invokeUnchecked(install, svc, fxRev5.ctx(), Map.of("lab-key-01", spki),
+                        List.of("dev", "identity", "poc-engineering"), true, false, proofSha, fxRev5.captured(),
+                        newMeta(cid5, 4L, 4L, sha256("desired-5".getBytes(StandardCharsets.UTF_8)), null, null, false));
+                o2Locked.countDown();
+                awaitLatch(o2Release);
+                return r5;
+            }));
+            assertTrue(o2Locked.await(10, TimeUnit.SECONDS));
+            Future<Object> o2Lookup = pool.submit(() -> tx.execute(st -> invokeUnchecked(lookupMut, svc, tenantId)));
+            Thread.sleep(150);
+            assertFalse(o2Lookup.isDone(), "O2: lookup must serialize behind TX1 changed-approval supersede lock");
+            o2Release.countDown();
+            assertEquals(5L, o2Supersede.get(10, TimeUnit.SECONDS).getClass().getMethod("contextRevision").invoke(
+                    o2Supersede.get()));
+            Object h5 = o2Lookup.get(10, TimeUnit.SECONDS);
+            assertEquals(5L, h5.getClass().getMethod("contextRevision").invoke(h5));
+            assertEquals(fxRev5.digest(), h5.getClass().getMethod("contextSha256").invoke(h5));
         } finally {
             pool.shutdownNow();
         }
 
-        // Deliberate same-transaction fault before commit on rev 3 -> ENG_CONTEXT_CHANGED_CONCURRENTLY + full rollback
-        UUID cid3 = UUID.randomUUID();
-        Object metaC3 = newMeta(cid3, 2L, 2L, sha256("desired-c3".getBytes(StandardCharsets.UTF_8)));
-        tx.execute(st -> invokeUnchecked(install, svc,
-                fixture.ctx(), Map.of("lab-key-01", spki), List.of("dev", "identity", "poc-engineering"),
-                true, false, proofSha, fixture.captured(), metaC3));
+        // Same-tx fault on rev 5 rolls back revoke cleanly
         DomainException faultEx = assertThrows(DomainException.class, () -> tx.execute(st -> {
             invokeUnchecked(lookupMut, svc, tenantId);
-            invokeUnchecked(revoke, svc, depId, tenantId, 3L, "deliberate-same-tx-fault", "tester");
+            invokeUnchecked(revoke, svc, depId, tenantId, 5L, "same-tx-fault", "tester");
             return null;
         }));
         assertEquals("ENG_CONTEXT_CHANGED_CONCURRENTLY", faultEx.getCode());
@@ -340,18 +593,47 @@ class EngineeringContextPostgresIntegrationTest {
                 Map.of("d", depId, "t", tenantId), String.class));
     }
 
+    private void assertNoDeploymentOrContextRowsWritten() {
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT count(*) FROM platform.licence_deployment WHERE deployment_id=:d",
+                Map.of("d", depId), Integer.class));
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT count(*) FROM platform.eng_lab_context_head WHERE deployment_id=:d AND tenant_id=:t",
+                Map.of("d", depId, "t", tenantId), Integer.class));
+    }
+
     private Object newService() throws Exception {
         return Class.forName(PREFIX + "PostgresEngineeringContextService")
                 .getConstructor(NamedParameterJdbcTemplate.class)
                 .newInstance(jdbc);
     }
 
-    private Object newMeta(UUID cid, Long expectedCurrentRev, long gen, String desired) throws Exception {
-        Constructor<?> ctor = Class.forName(PREFIX + "ContextInstallMetadata").getConstructors()[0];
-        Map<?, ?> pins = Map.of("bind-e1-01", Class.forName(PREFIX + "ContextInstallMetadata$BindingPinOverride")
-                .getConstructor(String.class, String.class)
-                .newInstance(credProfileId.toString(), null));
-        return ctor.newInstance(cid, expectedCurrentRev, gen, desired, null, null, pins);
+    private Object newMeta(
+            UUID cid, Long expectedCurrentRev, long gen, String desired,
+            Instant c4Override, Instant obsOverride, boolean includeEntity2Pin
+    ) {
+        try {
+            Constructor<?> ctor = Class.forName(PREFIX + "ContextInstallMetadata").getConstructors()[0];
+            Constructor<?> pinCtor = Class.forName(PREFIX + "ContextInstallMetadata$BindingPinOverride")
+                    .getConstructor(String.class, String.class);
+            Map<String, Object> pins = new LinkedHashMap<>();
+            pins.put("bind-e1-01", pinCtor.newInstance(credProfileId.toString(), null));
+            if (includeEntity2Pin) {
+                pins.put("bind-e2-01", pinCtor.newInstance(credProfileId.toString(), null));
+            }
+            return ctor.newInstance(cid, expectedCurrentRev, gen, desired, c4Override, obsOverride, pins);
+        } catch (Exception ex) {
+            throw new RuntimeException(ex);
+        }
+    }
+
+    private static void awaitLatch(CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(ie);
+        }
     }
 
     private static Object invokeUnchecked(Method m, Object target, Object... args) {
@@ -367,8 +649,12 @@ class EngineeringContextPostgresIntegrationTest {
         }
     }
 
-    private static String sha256(byte[] bytes) throws Exception {
-        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    private static String sha256(byte[] bytes) {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (Exception ex) {
+            throw new RuntimeException(ex);
+        }
     }
 
     private static byte[] p256Spki() throws Exception {
@@ -377,41 +663,134 @@ class EngineeringContextPostgresIntegrationTest {
         return kpg.generateKeyPair().getPublic().getEncoded();
     }
 
-    private record FixtureBundle(Object ctx, Map<String, ?> captured) {}
+    private enum C4Mode { NORMAL, OMIT_VALID_UNTIL, DUAL_VALID_UNTIL_ALIASES }
+
+    private record FixtureBundle(Object ctx, Map<String, Object> captured, String digest) {}
 
     @SuppressWarnings("unchecked")
-    private FixtureBundle createValidFixture() throws Exception {
+    private FixtureBundle createFixture(
+            String suffix, long trustRev, Instant now, Instant expiresUtc, Instant clockVerifiedUntil,
+            Instant c4ValidUntil, Instant obsValidUntil, boolean includeEntity2, C4Mode c4Mode
+    ) throws Exception {
+        var om = new com.fasterxml.jackson.databind.ObjectMapper()
+                .findAndRegisterModules()
+                .enable(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
+        var def = om.readValue(profileJson(), com.platform.core.domain.provisioningprofile.MonitoringProfileService.ProfileDefinition.class);
+
+        Map<String, Object> c4Map = new TreeMap<>();
+        c4Map.put("modelVersion", "v1");
+        c4Map.put("controlConfiguration", Map.of(
+                "schemaVersion", 1,
+                "sensorId", sensorId,
+                "bootEpoch", "b1",
+                "scheduler", Map.of(
+                        "maxTrackedAssignments", 128,
+                        "maxTrackedJobs", 256,
+                        "pools", Map.of("NETWORK_POLL", Map.of("workers", 2, "queueDepth", 16))
+                )
+        ));
+        c4Map.put("executionCapacity", 100);
+        c4Map.put("baselineUnits", 1);
+        c4Map.put("activeJobUnits", 1);
+        c4Map.put("queuedJobUnits", 1);
+        c4Map.put("trackedAssignmentUnits", 1);
+        c4Map.put("plans", List.of(Map.of(
+                "planSha256", realPlanSha,
+                "coreBytes", 1024,
+                "sensorBytes", 2048,
+                "sensorUnits", 1.0,
+                "evidence", Map.of(),
+                "monitors", def.monitors(),
+                "coreResourceId", "core-vol",
+                "sensorStorageResourceId", "sensor-vol"
+        )));
+        if (c4Mode == C4Mode.NORMAL) {
+            c4Map.put("validUntil", c4ValidUntil.toString());
+        } else if (c4Mode == C4Mode.DUAL_VALID_UNTIL_ALIASES) {
+            c4Map.put("valid_until", c4ValidUntil.toString());
+            c4Map.put("validUntil", c4ValidUntil.plusSeconds(60).toString());
+        }
+        if (obsValidUntil != null) {
+            c4Map.put("resourceObservationValidUntil", obsValidUntil.toString());
+        }
+        c4Map.put("synthetic", true);
+        byte[] c4Bytes = om.writeValueAsBytes(c4Map);
+        byte[] basisBytes = ("{\"basis\":\"" + suffix + "\"}").getBytes(StandardCharsets.UTF_8);
+        byte[] aggBytes = ("{\"aggregate\":\"" + suffix + "\"}").getBytes(StandardCharsets.UTF_8);
+
         var helper = Class.forName(PREFIX + "EngineeringInstallerTest");
         var validMap = helper.getDeclaredMethod("validContextMap", String.class, String.class);
         validMap.setAccessible(true);
         var canon = helper.getDeclaredMethod("canonicalBytes", Map.class);
         canon.setAccessible(true);
 
+        String approvalId = "lead-note-pg-" + suffix;
         Map<String, Object> m = (Map<String, Object>) validMap.invoke(null, proofSha, spkiSha);
+        m.put("approval_id", approvalId);
         m.put("deployment_id", depId.toString());
         m.put("tenant_id", tenantId.toString());
         m.put("sensor_id", sensorId);
-        m.put("entity_ids", List.of(entityId.toString()));
+        m.put("trust_revision", trustRev);
+        m.put("issued_utc", now.minusSeconds(60).toString());
+        m.put("expires_utc", expiresUtc.toString());
+        m.put("clock_evidence", Map.of(
+                "observed_utc", now.minusSeconds(10).toString(),
+                "clock_verified_until", clockVerifiedUntil.toString(),
+                "source", "postgres_clock_timestamp",
+                "evidence_sha256", sha256(("clk-" + suffix).getBytes(StandardCharsets.UTF_8))
+        ));
+        m.put("trust_keys", List.of(Map.of(
+                "kid", "lab-key-01",
+                "issuer_id", "lab-issuer",
+                "purpose", "issuer.grant",
+                "spki_sha256", spkiSha,
+                "trust_revision", trustRev,
+                "synthetic", true,
+                "valid_from", now.minusSeconds(3600).toString(),
+                "valid_until", expiresUtc.plusSeconds(86_400).toString()
+        )));
+        m.put("catalogue_bindings", List.of(Map.of(
+                "module_id", "mod-net",
+                "meter_key", "devices",
+                "unit", "COUNT",
+                "accounting_basis", "CANONICAL_ENTITY_COUNT",
+                "revision", 1L,
+                "approval_reference", approvalId
+        )));
+        List<String> entityIds = includeEntity2
+                ? List.of(entityId.toString(), entityId2.toString()).stream().sorted().toList()
+                : List.of(entityId.toString());
+        m.put("entity_ids", entityIds);
         m.put("profile_bindings", List.of(Map.of(
                 "tenant_id", tenantId.toString(),
                 "profile_id", profileId.toString(),
                 "profile_version", 1L
         )));
-        var pb = new java.util.TreeMap<>(((List<Map<String, Object>>) m.get("plan_bindings")).get(0));
-        pb.put("binding_id", "bind-e1-01");
-        pb.put("entity_id", entityId.toString());
-        pb.put("sensor_id", sensorId);
-        pb.put("profile_id", profileId.toString());
-        pb.put("profile_digest_sha256", sha256(profileJson().getBytes(StandardCharsets.UTF_8)));
-        pb.put("plan_sha256", realPlanSha);
-        m.put("plan_bindings", List.of(pb));
+
+        var pb1 = new TreeMap<>(((List<Map<String, Object>>) m.get("plan_bindings")).get(0));
+        pb1.put("binding_id", "bind-e1-01");
+        pb1.put("entity_id", entityId.toString());
+        pb1.put("sensor_id", sensorId);
+        pb1.put("profile_id", profileId.toString());
+        pb1.put("profile_digest_sha256", profileDigest);
+        pb1.put("plan_sha256", realPlanSha);
+        List<Map<String, Object>> planBindings = new java.util.ArrayList<>();
+        planBindings.add(pb1);
+        if (includeEntity2) {
+            var pb2 = new TreeMap<>(pb1);
+            pb2.put("binding_id", "bind-e2-01");
+            pb2.put("entity_id", entityId2.toString());
+            planBindings.add(pb2);
+        }
+        m.put("plan_bindings", planBindings);
+
         m.put("evidence_refs", List.of(
-                Map.of("filename", "c4_artifact.json", "byte_size", realC4Bytes.length,
-                        "sha256", sha256(realC4Bytes), "artifact_kind", "c4_artifact"),
-                Map.of("filename", "formula_basis.json", "byte_size", 512,
-                        "sha256", sha256("fb".getBytes(StandardCharsets.UTF_8)), "artifact_kind", "formula_basis"),
-                Map.of("filename", "aggregate_fit_report.json", "byte_size", 512,
-                        "sha256", sha256("agg".getBytes(StandardCharsets.UTF_8)), "artifact_kind", "aggregate_fit_report")
+                Map.of("filename", "c4_artifact.json", "byte_size", c4Bytes.length,
+                        "sha256", sha256(c4Bytes), "artifact_kind", "c4_artifact"),
+                Map.of("filename", "formula_basis.json", "byte_size", basisBytes.length,
+                        "sha256", sha256(basisBytes), "artifact_kind", "formula_basis"),
+                Map.of("filename", "aggregate_fit_report.json", "byte_size", aggBytes.length,
+                        "sha256", sha256(aggBytes), "artifact_kind", "aggregate_fit_report")
         ));
         byte[] rawWithoutDigest = (byte[]) canon.invoke(null, m);
         String dig = sha256(rawWithoutDigest);
@@ -419,14 +798,16 @@ class EngineeringContextPostgresIntegrationTest {
         byte[] raw = (byte[]) canon.invoke(null, m);
         Object ctx = Class.forName(PREFIX + "LabApprovalContext")
                 .getMethod("parseAndValidate", byte[].class, String.class, String.class, Instant.class)
-                .invoke(null, raw, dig, m.get("source_manifest_sha256"), Instant.parse("2026-12-15T12:00:00Z"));
+                .invoke(null, raw, dig, m.get("source_manifest_sha256"), now);
         @SuppressWarnings("rawtypes")
         List refs = (List) ctx.getClass().getMethod("evidenceRefs").invoke(ctx);
-        Object c4Ref = refs.get(0);
-        Object capC4 = Class.forName(PREFIX + "BoundedEvidenceReader$CapturedEvidence")
-                .getConstructor(Class.forName(PREFIX + "LabApprovalContext$EvidenceRef"), byte[].class)
-                .newInstance(c4Ref, realC4Bytes);
-        return new FixtureBundle(ctx, Map.of("c4_artifact", capC4));
+        Constructor<?> capCtor = Class.forName(PREFIX + "BoundedEvidenceReader$CapturedEvidence")
+                .getConstructor(Class.forName(PREFIX + "LabApprovalContext$EvidenceRef"), byte[].class);
+        Map<String, Object> cap = new LinkedHashMap<>();
+        cap.put("c4_artifact", capCtor.newInstance(refs.get(0), c4Bytes));
+        cap.put("formula_basis", capCtor.newInstance(refs.get(1), basisBytes));
+        cap.put("aggregate_fit_report", capCtor.newInstance(refs.get(2), aggBytes));
+        return new FixtureBundle(ctx, cap, dig);
     }
 
     private String profileJson() {
@@ -440,50 +821,19 @@ class EngineeringContextPostgresIntegrationTest {
                 .findAndRegisterModules()
                 .enable(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
         var def = om.readValue(profileJson(), com.platform.core.domain.provisioningprofile.MonitoringProfileService.ProfileDefinition.class);
-        realPlanSha = sha256(om.writeValueAsBytes(new java.util.TreeMap<>(Map.of(
+        realPlanSha = sha256(om.writeValueAsBytes(new TreeMap<>(Map.of(
                 "coreResourceId", def.demand().coreResourceId(),
                 "monitors", def.monitors(),
                 "schema", 1,
                 "sensorStorageResourceId", def.demand().sensorStorageResourceId()
         ))));
-        var calJson = om.writeValueAsBytes(Map.of(
-                "modelVersion", "v1",
-                "controlConfiguration", Map.of(
-                        "schemaVersion", 1,
-                        "sensorId", sensorId,
-                        "bootEpoch", "b1",
-                        "scheduler", Map.of(
-                                "maxTrackedAssignments", 128,
-                                "maxTrackedJobs", 256,
-                                "pools", Map.of("NETWORK_POLL", Map.of("workers", 2, "queueDepth", 16))
-                        )
-                ),
-                "executionCapacity", 100,
-                "baselineUnits", 1,
-                "activeJobUnits", 1,
-                "queuedJobUnits", 1,
-                "trackedAssignmentUnits", 1,
-                "plans", List.of(Map.of(
-                        "planSha256", realPlanSha,
-                        "coreBytes", 1024,
-                        "sensorBytes", 2048,
-                        "sensorUnits", 1.0,
-                        "evidence", Map.of(),
-                        "monitors", def.monitors(),
-                        "coreResourceId", "core-vol",
-                        "sensorStorageResourceId", "sensor-vol"
-                )),
-                "validUntil", "2026-12-20T12:34:56.789120Z",
-                "synthetic", true
-        ));
-        realC4Bytes = calJson;
-        String profSha = sha256(profileJson().getBytes(StandardCharsets.UTF_8));
+        profileDigest = sha256(profileJson().getBytes(StandardCharsets.UTF_8));
         tx.execute(st -> {
             jdbc.update("""
                     INSERT INTO platform.monitoring_profile_revision(
                         tenant_id, profile_id, version, definition, content_sha256, created_by, reason, created_at
                     ) VALUES (:t, :p, 1, CAST(:d AS jsonb), :s, 'test', 'eng-fixture', clock_timestamp())
-                    """, Map.of("t", tenantId, "p", profileId, "d", profileJson(), "s", profSha));
+                    """, Map.of("t", tenantId, "p", profileId, "d", profileJson(), "s", profileDigest));
             jdbc.update("""
                     INSERT INTO platform.credential_profile(
                         tenant_id, profile_id, type, display_name, status, revision,
@@ -494,7 +844,6 @@ class EngineeringContextPostgresIntegrationTest {
                     )
                     """, Map.of("t", tenantId, "cp", credProfileId, "sec", UUID.randomUUID(),
                     "sids", "[\"" + sensorId + "\"]"));
-            // Seed a divergent live recurring assignment to prove exportApprovedPlanSet never reads it
             jdbc.update("""
                     INSERT INTO platform.sensor_recurring_state(
                         tenant_id, sensor_id, desired_generation, desired_checksum, updated_at
@@ -524,12 +873,14 @@ class EngineeringContextPostgresIntegrationTest {
                     VALUES (:t, 'eng-test', 'SINGLE', 'ACTIVE', 'UTC', clock_timestamp(), clock_timestamp())
                     ON CONFLICT DO NOTHING
                     """, Map.of("t", tenantId));
-            jdbc.update("""
-                    INSERT INTO platform.entity(
-                        entity_id, tenant_id, entity_type, display_name, lifecycle_state, first_seen_at, last_seen_at
-                    ) VALUES (:e, :t, 'ROUTER', :n, 'MONITORED', clock_timestamp(), clock_timestamp())
-                    ON CONFLICT DO NOTHING
-                    """, Map.of("e", entityId, "t", tenantId, "n", "ent-" + entityId));
+            for (UUID eid : List.of(entityId, entityId2)) {
+                jdbc.update("""
+                        INSERT INTO platform.entity(
+                            entity_id, tenant_id, entity_type, display_name, lifecycle_state, first_seen_at, last_seen_at
+                        ) VALUES (:e, :t, 'ROUTER', :n, 'MONITORED', clock_timestamp(), clock_timestamp())
+                        ON CONFLICT DO NOTHING
+                        """, Map.of("e", eid, "t", tenantId, "n", "ent-" + eid));
+            }
             jdbc.update("""
                     INSERT INTO platform.sensor(
                         sensor_id, tenant_id, role, status, allow_all_tenant_entities, created_at, updated_at
@@ -540,7 +891,7 @@ class EngineeringContextPostgresIntegrationTest {
         });
     }
 
-    private UUID seedEndpoint(String addr) {
+    private UUID seedEndpoint(UUID eid, String addr) {
         UUID epId = UUID.randomUUID();
         tx.execute(st -> {
             jdbc.update("""
@@ -548,7 +899,7 @@ class EngineeringContextPostgresIntegrationTest {
                         endpoint_id, tenant_id, entity_id, address_type, address, state, source, is_primary,
                         created_by, created_at, updated_by, updated_at
                     ) VALUES (:id, :t, :e, 'IPV4', :a, 'ACTIVE', 'MANUAL', TRUE, 'test', clock_timestamp(), 'test', clock_timestamp())
-                    """, Map.of("id", epId, "t", tenantId, "e", entityId, "a", addr));
+                    """, Map.of("id", epId, "t", tenantId, "e", eid, "a", addr));
             return null;
         });
         return epId;
@@ -567,7 +918,9 @@ class EngineeringContextPostgresIntegrationTest {
         return id;
     }
 
-    private void insertPollGrant(UUID gid, long gen, String mon, String chk) {
+    private void insertPollGrant(UUID gid, UUID eid, long gen, String mon, String chk) {
+        UUID ep = eid.equals(entityId2) ? endpointId2 : endpointId;
+        String addr = eid.equals(entityId2) ? "10.0.0.2" : "10.0.0.1";
         jdbc.update("""
                 INSERT INTO platform.sensor_poll_grant(
                     grant_id, tenant_id, sensor_id, entity_id, endpoint_id, grant_generation, assignment_generation,
@@ -575,12 +928,12 @@ class EngineeringContextPostgresIntegrationTest {
                     issued_at, window_start, window_end, issued_by, status, updated_at
                 ) VALUES (
                     :g, :t, :s, :e, :ep, :gen, :gen,
-                    'SNMP', 'IPV4', '10.0.0.1', :mon, :chk,
+                    'SNMP', 'IPV4', :addr, :mon, :chk,
                     clock_timestamp(), clock_timestamp(), clock_timestamp() + interval '5 minutes',
                     'test', 'ISSUED', clock_timestamp()
                 )
-                """, Map.of("g", gid, "t", tenantId, "s", sensorId, "e", entityId, "ep", endpointId,
-                "gen", gen, "mon", mon, "chk", chk));
+                """, Map.of("g", gid, "t", tenantId, "s", sensorId, "e", eid, "ep", ep,
+                "addr", addr, "gen", gen, "mon", mon, "chk", chk));
     }
 
     private void insertExecutionBinding(UUID gid, String aid, long gen, String chk) {
@@ -592,7 +945,7 @@ class EngineeringContextPostgresIntegrationTest {
                 """, Map.of("g", gid, "t", tenantId, "s", sensorId, "inc", incId, "aid", aid, "gen", gen, "chk", chk));
     }
 
-    private void insertLease(UUID lid, UUID gid, String mon, long fence) {
+    private void insertLease(UUID lid, UUID eid, UUID gid, String mon, long fence) {
         jdbc.update("""
                 INSERT INTO platform.sensor_poll_execution_lease(
                     lease_id, tenant_id, sensor_id, entity_id, monitor_id, protocol,
@@ -601,7 +954,7 @@ class EngineeringContextPostgresIntegrationTest {
                     :l, :t, :s, :e, :m, 'SNMP',
                     :g, :o, :ot, :f, clock_timestamp(), clock_timestamp() + interval '5 minutes', 'HELD'
                 )
-                """, Map.of("l", lid, "t", tenantId, "s", sensorId, "e", entityId, "m", mon, "g", gid,
+                """, Map.of("l", lid, "t", tenantId, "s", sensorId, "e", eid, "m", mon, "g", gid,
                 "o", UUID.randomUUID(), "ot", UUID.randomUUID(), "f", fence));
     }
 }

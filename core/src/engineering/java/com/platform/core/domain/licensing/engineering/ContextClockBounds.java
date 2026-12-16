@@ -25,9 +25,11 @@ public record ContextClockBounds(
         clockVerifiedUntil = truncMicros(Objects.requireNonNull(clockVerifiedUntil, "clockVerifiedUntil required"));
         activeTrustKeysValidUntil = truncMicros(Objects.requireNonNull(activeTrustKeysValidUntil, "activeTrustKeysValidUntil required"));
         c4ValidUntil = truncMicros(Objects.requireNonNull(c4ValidUntil, "c4ValidUntil required"));
-        resourceObservationValidUntil = truncMicros(Objects.requireNonNull(resourceObservationValidUntil, "resourceObservationValidUntil required"));
+        resourceObservationValidUntil = resourceObservationValidUntil == null ? null : truncMicros(resourceObservationValidUntil);
         effectiveValidUntil = truncMicros(Objects.requireNonNull(effectiveValidUntil, "effectiveValidUntil required"));
-        Instant expectedMin = minOf(expiresUtc, clockVerifiedUntil, activeTrustKeysValidUntil, c4ValidUntil, resourceObservationValidUntil);
+        Instant expectedMin = resourceObservationValidUntil == null
+                ? minOf(expiresUtc, clockVerifiedUntil, activeTrustKeysValidUntil, c4ValidUntil)
+                : minOf(expiresUtc, clockVerifiedUntil, activeTrustKeysValidUntil, c4ValidUntil, resourceObservationValidUntil);
         if (!effectiveValidUntil.equals(expectedMin)) {
             throw new DomainException("ENG_CONTEXT_INVALID", "effectiveValidUntil must equal min of all context bounds");
         }
@@ -41,14 +43,21 @@ public record ContextClockBounds(
             Instant c4ValidUntil,
             Instant resourceObservationValidUntil
     ) {
-        Instant obs = resourceObservationValidUntil != null ? resourceObservationValidUntil : c4ValidUntil;
-        Instant min = minOf(
-                truncMicros(expiresUtc),
-                truncMicros(clockVerifiedUntil),
-                truncMicros(activeTrustKeysValidUntil),
-                truncMicros(c4ValidUntil),
-                truncMicros(obs)
-        );
+        Instant obs = resourceObservationValidUntil == null ? null : truncMicros(resourceObservationValidUntil);
+        Instant min = obs == null
+                ? minOf(
+                        truncMicros(expiresUtc),
+                        truncMicros(clockVerifiedUntil),
+                        truncMicros(activeTrustKeysValidUntil),
+                        truncMicros(c4ValidUntil)
+                )
+                : minOf(
+                        truncMicros(expiresUtc),
+                        truncMicros(clockVerifiedUntil),
+                        truncMicros(activeTrustKeysValidUntil),
+                        truncMicros(c4ValidUntil),
+                        obs
+                );
         return new ContextClockBounds(issuedUtc, expiresUtc, clockVerifiedUntil, activeTrustKeysValidUntil, c4ValidUntil, obs, min);
     }
 

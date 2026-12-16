@@ -10,7 +10,13 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -89,6 +95,7 @@ class ContextHandleUnitTest {
         Object bounds = boundsCls.getMethod("of",
                         Instant.class, Instant.class, Instant.class, Instant.class, Instant.class, Instant.class)
                 .invoke(null, issued, exp, clk, tk, c4, null);
+        assertNull(boundsCls.getMethod("resourceObservationValidUntil").invoke(bounds));
         assertEquals(c4, boundsCls.getMethod("effectiveValidUntil").invoke(bounds));
 
         UUID cid = UUID.fromString("00000000-0000-0000-0000-000000000c01");
@@ -213,5 +220,79 @@ class ContextHandleUnitTest {
                 snmpCtor.newInstance("10.0.0.1", 161, "2c", "BULKWALK",
                         List.of(".1.3.6.1.2.1.2.2.1.10", ".1.3.6.1.2.1.1.3.0"), 3000L,
                         limCtor.newInstance(1, 48, 10L, 48, 65536))).getCode());
+    }
+
+    @Test
+    void unitServiceControlsRejectReadOnlyHandlesAndAbsentProducerFreshnessBeforeJdbc() throws Exception {
+        if (!isEngineeringBuild()) {
+            return;
+        }
+        Class<?> boundsCls = Class.forName(PREFIX + "ContextClockBounds");
+        Class<?> specCls = Class.forName(PREFIX + "PlanBindingSpec");
+        Class<?> handleCls = Class.forName(PREFIX + "ContextHandle");
+        Class<?> svcCls = Class.forName(PREFIX + "PostgresEngineeringContextService");
+        Class<?> metaCls = Class.forName(PREFIX + "ContextInstallMetadata");
+
+        Instant issued = Instant.parse("2026-12-16T00:00:00Z");
+        Instant exp = Instant.parse("2026-12-25T00:00:00Z");
+        Instant clk = Instant.parse("2026-12-22T00:00:00Z");
+        Instant tk = Instant.parse("2026-12-24T00:00:00Z");
+        Instant c4 = Instant.parse("2026-12-20T12:34:56.789120Z");
+        Object bounds = boundsCls.getMethod("of",
+                Instant.class, Instant.class, Instant.class, Instant.class, Instant.class, Instant.class)
+                .invoke(null, issued, exp, clk, tk, c4, null);
+
+        UUID cid = UUID.randomUUID();
+        UUID dep = UUID.randomUUID();
+        UUID ten = UUID.randomUUID();
+        UUID eid = UUID.randomUUID();
+        UUID pid = UUID.randomUUID();
+        String h64 = "1".repeat(64);
+        Object binding = specCls.getConstructors()[0].newInstance(
+                "bind-1", eid, "sensor-lab-01", pid, 1L, h64, h64, h64, h64, 1, "NONE", "NONE", "", null
+        );
+        Object roHandle = handleCls.getConstructors()[0].newInstance(
+                cid, dep, ten, 1L, "ACTIVE", h64, "app-1", "sensor-lab-01",
+                0L, h64, bounds, List.of(eid), List.of(binding), List.of(), false
+        );
+
+        NamedParameterJdbcTemplate mockJdbc = mock(NamedParameterJdbcTemplate.class);
+        Object svc = svcCls.getConstructor(NamedParameterJdbcTemplate.class).newInstance(mockJdbc);
+        Method recGrant = svcCls.getMethod("recordIssuedGrantContext",
+                handleCls, UUID.class, String.class, UUID.class, String.class, String.class, long.class, String.class);
+        Method recBound = svcCls.getMethod("recordBoundGrantContext",
+                handleCls, UUID.class, String.class, String.class, long.class, String.class);
+        Method recLease = svcCls.getMethod("recordLeaseContextAssociation", handleCls, UUID.class, UUID.class);
+        Method extractC4 = svcCls.getDeclaredMethod("extractC4ValidityBounds", byte[].class, metaCls);
+        extractC4.setAccessible(true);
+
+        Object metaWithOverrides = metaCls.getConstructors()[0].newInstance(
+                cid, null, 0L, h64, c4, Instant.parse("2026-12-20T00:00:00Z"), Map.of());
+        Object metaNoOverrides = metaCls.getConstructors()[0].newInstance(
+                cid, null, 0L, h64, null, null, Map.of());
+
+        TransactionSynchronizationManager.initSynchronization();
+        TransactionSynchronizationManager.setActualTransactionActive(true);
+        try {
+            assertEquals("ENG_CONTEXT_READONLY_HANDLE", expectDomain(() ->
+                    recGrant.invoke(svc, roHandle, UUID.randomUUID(), "bind-1", eid, "SNMP", "m1", 1L, h64)).getCode());
+            assertEquals("ENG_CONTEXT_READONLY_HANDLE", expectDomain(() ->
+                    recBound.invoke(svc, roHandle, UUID.randomUUID(), "bind-1", "a1", 1L, h64)).getCode());
+            assertEquals("ENG_CONTEXT_READONLY_HANDLE", expectDomain(() ->
+                    recLease.invoke(svc, roHandle, UUID.randomUUID(), UUID.randomUUID())).getCode());
+            verifyNoInteractions(mockJdbc);
+
+            assertEquals("ENG_CONTEXT_INVALID", expectDomain(() ->
+                    extractC4.invoke(svc, "{}".getBytes(StandardCharsets.UTF_8), metaWithOverrides)).getCode());
+            assertEquals("ENG_CONTEXT_INVALID", expectDomain(() ->
+                    extractC4.invoke(svc, ("{\"validUntil\":\"" + c4 + "\"}").getBytes(StandardCharsets.UTF_8), metaWithOverrides)).getCode());
+            assertEquals("ENG_CONTEXT_INVALID", expectDomain(() ->
+                    extractC4.invoke(svc, ("{\"valid_until\":\"" + c4 + "\",\"validUntil\":\"" + c4 + "\"}").getBytes(StandardCharsets.UTF_8), metaNoOverrides)).getCode());
+
+            Object okBounds = extractC4.invoke(svc, ("{\"validUntil\":\"" + c4 + "\"}").getBytes(StandardCharsets.UTF_8), metaNoOverrides);
+            assertNull(okBounds.getClass().getMethod("resourceObservationValidUntil").invoke(okBounds));
+        } finally {
+            TransactionSynchronizationManager.clear();
+        }
     }
 }

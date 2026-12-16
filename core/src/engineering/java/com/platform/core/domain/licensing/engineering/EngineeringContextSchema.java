@@ -45,7 +45,7 @@ public final class EngineeringContextSchema {
                     clock_verified_until TIMESTAMPTZ NOT NULL,
                     active_trust_keys_valid_until TIMESTAMPTZ NOT NULL,
                     c4_valid_until TIMESTAMPTZ NOT NULL,
-                    resource_observation_valid_until TIMESTAMPTZ NOT NULL,
+                    resource_observation_valid_until TIMESTAMPTZ NULL,
                     effective_valid_until TIMESTAMPTZ NOT NULL,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
                     UNIQUE (deployment_id, tenant_id, context_revision),
@@ -61,7 +61,7 @@ public final class EngineeringContextSchema {
                         AND effective_valid_until <= clock_verified_until
                         AND effective_valid_until <= active_trust_keys_valid_until
                         AND effective_valid_until <= c4_valid_until
-                        AND effective_valid_until <= resource_observation_valid_until
+                        AND (resource_observation_valid_until IS NULL OR effective_valid_until <= resource_observation_valid_until)
                     )
                 );
                 """);
@@ -250,6 +250,7 @@ public final class EngineeringContextSchema {
                     effective_valid_until TIMESTAMPTZ NOT NULL,
                     recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
                     UNIQUE (grant_id, tenant_id, sensor_id, deployment_id, context_uuid, context_revision),
+                    UNIQUE (grant_id, tenant_id, sensor_id, deployment_id, context_uuid, context_revision, binding_id),
                     CONSTRAINT fk_eng_pgc_grant FOREIGN KEY (grant_id, tenant_id, sensor_id, entity_id, protocol, assignment_generation, monitor_definition_id, plan_checksum)
                         REFERENCES platform.sensor_poll_grant (grant_id, tenant_id, sensor_id, entity_id, protocol, assignment_generation, profile_plan_id, profile_plan_version),
                     CONSTRAINT fk_eng_pgc_revision FOREIGN KEY (context_uuid, deployment_id, tenant_id, context_revision)
@@ -276,8 +277,8 @@ public final class EngineeringContextSchema {
                     assignment_generation BIGINT NOT NULL CHECK (assignment_generation BETWEEN 1 AND 9007199254740991),
                     plan_checksum CHAR(64) NOT NULL CHECK (plan_checksum ~ '^[0-9a-f]{64}$'),
                     recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-                    CONSTRAINT fk_eng_pgbc_grant_ctx FOREIGN KEY (grant_id, tenant_id, sensor_id, deployment_id, context_uuid, context_revision)
-                        REFERENCES platform.eng_lab_poll_grant_context (grant_id, tenant_id, sensor_id, deployment_id, context_uuid, context_revision),
+                    CONSTRAINT fk_eng_pgbc_grant_ctx FOREIGN KEY (grant_id, tenant_id, sensor_id, deployment_id, context_uuid, context_revision, binding_id)
+                        REFERENCES platform.eng_lab_poll_grant_context (grant_id, tenant_id, sensor_id, deployment_id, context_uuid, context_revision, binding_id),
                     CONSTRAINT fk_eng_pgbc_exec_binding FOREIGN KEY (grant_id, tenant_id, sensor_id, assignment_id, assignment_generation, plan_checksum)
                         REFERENCES platform.sensor_poll_grant_execution_binding (grant_id, tenant_id, sensor_id, assignment_id, assignment_generation, plan_checksum),
                     CONSTRAINT fk_eng_pgbc_plan_binding FOREIGN KEY (context_uuid, binding_id)

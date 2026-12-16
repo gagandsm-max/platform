@@ -40,6 +40,37 @@ public class GovernedEngineeringInstaller {
             boolean runtimeHotReloadAttempt,
             String externalProofKeySha256
     ) {
+        return installInternal(
+                context, trustSpkiByKid, activeProfiles,
+                engineeringStartupEnabled, runtimeHotReloadAttempt, externalProofKeySha256,
+                false
+        );
+    }
+
+    Instant installForSupersession(
+            LabApprovalContext context,
+            Map<String, byte[]> trustSpkiByKid,
+            Collection<String> activeProfiles,
+            boolean engineeringStartupEnabled,
+            boolean runtimeHotReloadAttempt,
+            String externalProofKeySha256
+    ) {
+        return installInternal(
+                context, trustSpkiByKid, activeProfiles,
+                engineeringStartupEnabled, runtimeHotReloadAttempt, externalProofKeySha256,
+                true
+        );
+    }
+
+    private Instant installInternal(
+            LabApprovalContext context,
+            Map<String, byte[]> trustSpkiByKid,
+            Collection<String> activeProfiles,
+            boolean engineeringStartupEnabled,
+            boolean runtimeHotReloadAttempt,
+            String externalProofKeySha256,
+            boolean allowSupersession
+    ) {
         Objects.requireNonNull(context, "approval context required");
         EngineeringInstallerStartupGate.requireReady(activeProfiles, engineeringStartupEnabled, runtimeHotReloadAttempt);
 
@@ -104,19 +135,38 @@ public class GovernedEngineeringInstaller {
         if (!activeRows.isEmpty()) {
             var row = activeRows.get(0);
             Instant existingClockUntil = (Instant) row.get("clock_verified_until");
+            Long existingTrustRev = (Long) row.get("trust_revision");
             if (!context.deploymentId().equals(row.get("deployment_id"))
                     || !Long.valueOf(context.deploymentEpoch()).equals(row.get("epoch"))
                     || !verifiedProofKey.equals(row.get("proof_key_sha256"))
                     || !context.productVersion().equals(row.get("product_version"))
                     || !context.wireProfile().equals(row.get("wire_profile"))
-                    || !Long.valueOf(context.trustRevision()).equals(row.get("trust_revision"))
-                    || !context.approvalDigestSha256().equals(row.get("authority_evidence"))
-                    || existingClockUntil == null
-                    || !existingClockUntil.equals(effectiveClockUntil)
-                    || existingClockUntil.isAfter(effectiveClockUntil)) {
+                    || existingTrustRev == null
+                    || context.trustRevision() < existingTrustRev
+                    || existingClockUntil == null) {
                 throw new DomainException("LICENCE_DEPLOYMENT_CONFLICT", "Active deployment binding differs from approved context");
             }
-            if (!dbNow.isBefore(existingClockUntil)) {
+            boolean deploymentMetadataChanged = !Long.valueOf(context.trustRevision()).equals(existingTrustRev)
+                    || !context.approvalDigestSha256().equals(row.get("authority_evidence"))
+                    || !existingClockUntil.equals(effectiveClockUntil);
+            if (deploymentMetadataChanged) {
+                if (!allowSupersession) {
+                    throw new DomainException("LICENCE_DEPLOYMENT_CONFLICT", "Active deployment binding differs from approved context");
+                }
+                jdbc.update("""
+                        UPDATE platform.licence_deployment
+                        SET trust_revision = :rev,
+                            clock_verified_until = :until,
+                            authority_evidence = :ev
+                        WHERE deployment_id = :id AND active
+                        """,
+                        new MapSqlParameterSource("rev", context.trustRevision())
+                                .addValue("until", Timestamp.from(effectiveClockUntil))
+                                .addValue("ev", context.approvalDigestSha256())
+                                .addValue("id", context.deploymentId())
+                );
+                recordHistory(context, "DEPLOYMENT_SUPERSEDED", context.approvalDigestSha256(), dbNow);
+            } else if (!dbNow.isBefore(existingClockUntil)) {
                 throw new DomainException("LICENCE_CLOCK_UNVERIFIED", "Existing deployment clock_verified_until expired");
             }
         } else {
@@ -172,19 +222,40 @@ public class GovernedEngineeringInstaller {
                 }
                 Instant existingValidFrom = (Instant) row.get("valid_from");
                 Instant existingValidUntil = (Instant) row.get("valid_until");
+                Long existingKeyRev = (Long) row.get("rev");
                 if (!tk.issuerId().equals(row.get("issuer_id"))
                         || !tk.purpose().equals(row.get("purpose"))
                         || !Arrays.equals(spkiDer, (byte[]) row.get("spki"))
-                        || !Long.valueOf(tk.trustRevision()).equals(row.get("rev"))
+                        || existingKeyRev == null
+                        || tk.trustRevision() < existingKeyRev
                         || !Boolean.TRUE.equals(row.get("syn"))
                         || !tk.validFrom().equals(existingValidFrom)
                         || existingValidUntil == null
-                        || !existingValidUntil.equals(keyUntil)
-                        || existingValidUntil.isAfter(context.expiresUtc())
-                        || !context.approvalId().equals(row.get("qref"))) {
+                        || keyUntil.isAfter(tk.validUntil())) {
                     throw new DomainException("LICENCE_TRUST_KEY_CONFLICT", "Trust key kid collides with different or looser binding: " + tk.kid());
                 }
-                if (!dbNow.isBefore(existingValidUntil)) {
+                boolean keyMetadataChanged = !Long.valueOf(tk.trustRevision()).equals(existingKeyRev)
+                        || !existingValidUntil.equals(keyUntil)
+                        || !context.approvalId().equals(row.get("qref"));
+                if (keyMetadataChanged) {
+                    if (!allowSupersession) {
+                        throw new DomainException("LICENCE_TRUST_KEY_CONFLICT", "Trust key kid collides with different or looser binding: " + tk.kid());
+                    }
+                    jdbc.update("""
+                            UPDATE platform.licence_trust_key
+                            SET trust_revision = :rev,
+                                valid_until = :vu,
+                                qualification_reference = :qref
+                            WHERE deployment_id = :dep AND kid = :kid AND NOT revoked
+                            """,
+                            new MapSqlParameterSource("rev", tk.trustRevision())
+                                    .addValue("vu", Timestamp.from(keyUntil))
+                                    .addValue("qref", context.approvalId())
+                                    .addValue("dep", context.deploymentId())
+                                    .addValue("kid", tk.kid())
+                    );
+                    recordHistory(context, "TRUST_KEY_SUPERSEDED", tk.kid(), dbNow);
+                } else if (!dbNow.isBefore(existingValidUntil)) {
                     throw new DomainException("LICENCE_TRUST_INVALID", "Existing trust key validity expired: " + tk.kid());
                 }
             } else {

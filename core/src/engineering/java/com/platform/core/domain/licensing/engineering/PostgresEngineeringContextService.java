@@ -146,17 +146,21 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
         Objects.requireNonNull(capturedEvidence, "capturedEvidence required");
         Objects.requireNonNull(metadata, "metadata required");
 
+        verifyCompleteCapturedEvidence(context, capturedEvidence);
         BoundedEvidenceReader.CapturedEvidence c4Ev = capturedEvidence.get(C4_KIND);
-        if (c4Ev == null) {
-            throw new DomainException("LICENCE_APPROVAL_INVALID", "Captured c4_artifact bytes required");
-        }
         C4Bounds c4Bounds = extractC4ValidityBounds(c4Ev.bytesCopy(), metadata);
 
-        // Lock order steps 1..3 (deployment U -> sorted trust keys U -> tenant U) happen inside installer.install().
-        Instant effectiveClockUntil = installer.install(
-                context, trustSpkiByKid, activeProfiles,
-                engineeringStartupEnabled, runtimeHotReloadAttempt, externalProofKeySha256
-        );
+        boolean allowSupersession = metadata.expectedCurrentRevision() != null && metadata.expectedCurrentRevision() > 0L;
+        // Lock order steps 1..3 (deployment U -> sorted trust keys U -> tenant U) happen inside installer.
+        Instant effectiveClockUntil = allowSupersession
+                ? installer.installForSupersession(
+                        context, trustSpkiByKid, activeProfiles,
+                        engineeringStartupEnabled, runtimeHotReloadAttempt, externalProofKeySha256
+                )
+                : installer.install(
+                        context, trustSpkiByKid, activeProfiles,
+                        engineeringStartupEnabled, runtimeHotReloadAttempt, externalProofKeySha256
+                );
         Instant pgNow = dbNow();
 
         // Compute activeTrustKeysValidUntil directly from locked/persisted keys bounded by context.expiresUtc.
@@ -229,6 +233,26 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                         || !context.sensorId().equals(r.get("sensor"))) {
                     throw new DomainException("ENG_CONTEXT_LINEAGE_CONFLICT", "Conflicting install payload for active context_uuid");
                 }
+                ContextHandle replayHandle = new ContextHandle(
+                        head.activeContextUuid(), context.deploymentId(), context.tenantId(), head.activeRevision(),
+                        "ACTIVE", context.approvalDigestSha256(), context.approvalId(), context.sensorId(),
+                        metadata.approvedGeneration(), metadata.approvedDesiredChecksum(), bounds,
+                        context.entityIds(),
+                        context.planBindings().stream()
+                                .map(pb -> {
+                                    var pin = metadata.pinFor(pb.bindingId());
+                                    return new PlanBindingSpec(
+                                            pb.bindingId(), pb.entityId(), pb.sensorId(), pb.profileId(), pb.profileVersion(),
+                                            pb.profileDigestSha256(), pb.planSha256(), pb.desiredControlChecksum(),
+                                            pb.desiredRecurringChecksum(), pb.multiplicity(), pb.exclusivityGroup(),
+                                            pb.coexistenceGroup(), pin.credentialProfileRef(), pin.assignmentIdPin()
+                                    );
+                                })
+                                .toList(),
+                        buildAltSpecs(context),
+                        true
+                );
+                registerBeforeCommitValidityCheck(replayHandle);
                 return new ContextInstallResult(
                         head.activeContextUuid(), head.activeRevision(), "ACTIVE", context.approvalDigestSha256(), bounds, true
                 );
@@ -260,7 +284,7 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                 .addValue("clk", Timestamp.from(bounds.clockVerifiedUntil()))
                 .addValue("tkv", Timestamp.from(bounds.activeTrustKeysValidUntil()))
                 .addValue("c4v", Timestamp.from(bounds.c4ValidUntil()))
-                .addValue("robs", Timestamp.from(bounds.resourceObservationValidUntil()))
+                .addValue("robs", bounds.resourceObservationValidUntil() == null ? null : Timestamp.from(bounds.resourceObservationValidUntil()), java.sql.Types.TIMESTAMP)
                 .addValue("eff", Timestamp.from(bounds.effectiveValidUntil()));
         jdbc.update("""
                 INSERT INTO platform.eng_lab_context_revision(
@@ -328,24 +352,25 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
 
         for (var ref : context.evidenceRefs()) {
             var ev = capturedEvidence.get(ref.artifactKind());
-            if (ev != null) {
-                byte[] bytes = ev.bytesCopy();
-                if (!sha256Hex(bytes).equals(ref.sha256()) || bytes.length != ref.byteSize()) {
-                    throw new DomainException("LICENCE_APPROVAL_INVALID", "Captured artifact mismatch during persist: " + ref.artifactKind());
-                }
-                jdbc.update("""
-                        INSERT INTO platform.eng_lab_context_artifact(
-                            context_uuid, artifact_kind, filename, byte_size, sha256, captured_bytes
-                        ) VALUES (:cid, :kind, :fn, :sz, :sha, :bytes)
-                        """,
-                        new MapSqlParameterSource("cid", metadata.contextUuid())
-                                .addValue("kind", ref.artifactKind())
-                                .addValue("fn", ref.filename())
-                                .addValue("sz", ref.byteSize())
-                                .addValue("sha", ref.sha256())
-                                .addValue("bytes", bytes)
-                );
+            if (ev == null || !ref.equals(ev.ref())) {
+                throw new DomainException("LICENCE_APPROVAL_INVALID", "Missing or mismatched captured evidence for " + ref.artifactKind());
             }
+            byte[] bytes = ev.bytesCopy();
+            if (!sha256Hex(bytes).equals(ref.sha256()) || bytes.length != ref.byteSize()) {
+                throw new DomainException("LICENCE_APPROVAL_INVALID", "Captured artifact mismatch during persist: " + ref.artifactKind());
+            }
+            jdbc.update("""
+                    INSERT INTO platform.eng_lab_context_artifact(
+                        context_uuid, artifact_kind, filename, byte_size, sha256, captured_bytes
+                    ) VALUES (:cid, :kind, :fn, :sz, :sha, :bytes)
+                    """,
+                    new MapSqlParameterSource("cid", metadata.contextUuid())
+                            .addValue("kind", ref.artifactKind())
+                            .addValue("fn", ref.filename())
+                            .addValue("sz", ref.byteSize())
+                            .addValue("sha", ref.sha256())
+                            .addValue("bytes", bytes)
+            );
         }
 
         if (headRows.isEmpty()) {
@@ -371,6 +396,26 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                             .addValue("rev", nextRevision)
             );
         }
+        ContextHandle installedHandle = new ContextHandle(
+                metadata.contextUuid(), context.deploymentId(), context.tenantId(), nextRevision, "ACTIVE",
+                context.approvalDigestSha256(), context.approvalId(), context.sensorId(),
+                metadata.approvedGeneration(), metadata.approvedDesiredChecksum(), bounds,
+                context.entityIds(),
+                context.planBindings().stream()
+                        .map(pb -> {
+                            var pin = metadata.pinFor(pb.bindingId());
+                            return new PlanBindingSpec(
+                                    pb.bindingId(), pb.entityId(), pb.sensorId(), pb.profileId(), pb.profileVersion(),
+                                    pb.profileDigestSha256(), pb.planSha256(), pb.desiredControlChecksum(),
+                                    pb.desiredRecurringChecksum(), pb.multiplicity(), pb.exclusivityGroup(),
+                                    pb.coexistenceGroup(), pin.credentialProfileRef(), pin.assignmentIdPin()
+                            );
+                        })
+                        .toList(),
+                buildAltSpecs(context),
+                true
+        );
+        registerBeforeCommitValidityCheck(installedHandle);
         return new ContextInstallResult(metadata.contextUuid(), nextRevision, "ACTIVE", context.approvalDigestSha256(), bounds, false);
     }
 
@@ -463,6 +508,7 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
         Objects.requireNonNull(activeContext, "activeContext required");
         Objects.requireNonNull(grantId, "grantId required");
         Objects.requireNonNull(entityId, "entityId required");
+        requireMutatingActiveContext(activeContext);
         PlanBindingSpec binding = activeContext.requirePlanBinding(bindingId);
         if (!binding.entityId().equals(entityId) || !binding.planSha256().equals(planChecksum)) {
             throw new DomainException("ENG_CONTEXT_ASSOCIATION_CONFLICT",
@@ -583,12 +629,48 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
         requireActiveSynchronization();
         Objects.requireNonNull(activeContext, "activeContext required");
         Objects.requireNonNull(grantId, "grantId required");
+        requireMutatingActiveContext(activeContext);
         PlanBindingSpec binding = activeContext.requirePlanBinding(bindingId);
         if (!binding.planSha256().equals(planChecksum)) {
             throw new DomainException("ENG_CONTEXT_ASSOCIATION_CONFLICT", "Binding checksum differs from active context");
         }
         if (binding.assignmentIdPin() != null && !binding.assignmentIdPin().equals(assignmentId)) {
             throw new DomainException("ENG_CONTEXT_ASSOCIATION_CONFLICT", "Pinned assignmentId mismatch on binding " + bindingId);
+        }
+
+        // Verify exact issued grant context identity, including binding_id!
+        var issuedRows = jdbc.query(
+                """
+                SELECT tenant_id, sensor_id, deployment_id, context_uuid, context_revision,
+                       binding_id, entity_id, plan_checksum
+                FROM platform.eng_lab_poll_grant_context WHERE grant_id=:gid FOR SHARE
+                """,
+                Map.of("gid", grantId),
+                (rs, n) -> Map.<String, Object>of(
+                        "tenant", rs.getObject(1, UUID.class),
+                        "sensor", rs.getString(2),
+                        "dep", rs.getObject(3, UUID.class),
+                        "cid", rs.getObject(4, UUID.class),
+                        "crev", rs.getLong(5),
+                        "bid", rs.getString(6),
+                        "entity", rs.getObject(7, UUID.class),
+                        "chk", rs.getString(8)
+                )
+        );
+        if (issuedRows.size() != 1) {
+            throw new DomainException("ENG_CONTEXT_ASSOCIATION_MISSING", "Issued grant context missing for grant " + grantId);
+        }
+        var ir = issuedRows.get(0);
+        if (!activeContext.tenantId().equals(ir.get("tenant"))
+                || !activeContext.sensorId().equals(ir.get("sensor"))
+                || !activeContext.deploymentId().equals(ir.get("dep"))
+                || !activeContext.contextUuid().equals(ir.get("cid"))
+                || activeContext.contextRevision() != (Long) ir.get("crev")
+                || !bindingId.equals(ir.get("bid"))
+                || !binding.entityId().equals(ir.get("entity"))
+                || !binding.planSha256().equals(ir.get("chk"))) {
+            throw new DomainException("ENG_CONTEXT_ASSOCIATION_CONFLICT",
+                    "Bound binding_id/context/entity diverges from issued grant context for grant " + grantId);
         }
 
         // Verify persisted sensor_poll_grant_execution_binding full tuple equality.
@@ -684,6 +766,7 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
         Objects.requireNonNull(activeContext, "activeContext required");
         Objects.requireNonNull(leaseId, "leaseId required");
         Objects.requireNonNull(grantId, "grantId required");
+        requireMutatingActiveContext(activeContext);
 
         // Verify lease belongs to the exact persisted grant, tenant, and sensor.
         var leases = jdbc.query(
@@ -807,9 +890,11 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
             var boundRows = jdbc.query(
                     """
                     SELECT eb.assignment_id, eb.assignment_generation, eb.plan_checksum,
-                           gbc.deployment_id, gbc.context_uuid, gbc.context_revision, gbc.binding_id
+                           gbc.deployment_id, gbc.context_uuid, gbc.context_revision, gbc.binding_id,
+                           pgc.binding_id AS issued_binding_id
                     FROM platform.sensor_poll_grant_execution_binding eb
                     LEFT JOIN platform.eng_lab_poll_grant_binding_context gbc ON gbc.grant_id = eb.grant_id
+                    LEFT JOIN platform.eng_lab_poll_grant_context pgc ON pgc.grant_id = eb.grant_id
                     WHERE eb.grant_id = :gid
                     FOR SHARE OF eb
                     """,
@@ -824,10 +909,11 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                         Object crev = rs.getObject(6);
                         m.put("crev", crev == null ? null : ((Number) crev).longValue());
                         m.put("bid", rs.getString(7));
+                        m.put("issued_bid", rs.getString(8));
                         return m;
                     }
             );
-            if (boundRows.size() != 1 || boundRows.get(0).get("cid") == null) {
+            if (boundRows.size() != 1 || boundRows.get(0).get("cid") == null || boundRows.get(0).get("bid") == null) {
                 throw new DomainException("ENG_CONTEXT_ASSOCIATION_MISSING", "Bound grant context missing for grant " + grantId);
             }
             var br = boundRows.get(0);
@@ -836,6 +922,13 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                     || !Long.valueOf(activeContext.contextRevision()).equals(br.get("crev"))) {
                 throw new DomainException("ENG_CONTEXT_STALE_REVISION", "Bound grant belongs to stale or other context revision");
             }
+            String boundBid = (String) br.get("bid");
+            String issuedBid = (String) br.get("issued_bid");
+            if (issuedBid == null || !issuedBid.equals(boundBid)) {
+                throw new DomainException("ENG_CONTEXT_ASSOCIATION_CONFLICT",
+                        "Bound grant binding_id diverges from issued grant binding_id on grant " + grantId);
+            }
+            activeContext.requirePlanBinding(boundBid);
         }
     }
 
@@ -1022,20 +1115,23 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                 FOR SHARE
                 """,
                 Map.of("cid", head.activeContextUuid(), "dep", depId, "tenant", tenantId, "rev", head.activeRevision()),
-                (rs, n) -> Map.<String, Object>ofEntries(
-                        Map.entry("sha", rs.getString(1)),
-                        Map.entry("appid", rs.getString(2)),
-                        Map.entry("sensor", rs.getString(3)),
-                        Map.entry("gen", rs.getLong(4)),
-                        Map.entry("desired", rs.getString(5)),
-                        Map.entry("issued", rs.getTimestamp(6).toInstant()),
-                        Map.entry("exp", rs.getTimestamp(7).toInstant()),
-                        Map.entry("clk", rs.getTimestamp(8).toInstant()),
-                        Map.entry("tkv", rs.getTimestamp(9).toInstant()),
-                        Map.entry("c4v", rs.getTimestamp(10).toInstant()),
-                        Map.entry("robs", rs.getTimestamp(11).toInstant()),
-                        Map.entry("eff", rs.getTimestamp(12).toInstant())
-                )
+                (rs, n) -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("sha", rs.getString(1));
+                    m.put("appid", rs.getString(2));
+                    m.put("sensor", rs.getString(3));
+                    m.put("gen", rs.getLong(4));
+                    m.put("desired", rs.getString(5));
+                    m.put("issued", rs.getTimestamp(6).toInstant());
+                    m.put("exp", rs.getTimestamp(7).toInstant());
+                    m.put("clk", rs.getTimestamp(8).toInstant());
+                    m.put("tkv", rs.getTimestamp(9).toInstant());
+                    m.put("c4v", rs.getTimestamp(10).toInstant());
+                    Timestamp robsTs = rs.getTimestamp(11);
+                    m.put("robs", robsTs == null ? null : robsTs.toInstant());
+                    m.put("eff", rs.getTimestamp(12).toInstant());
+                    return m;
+                }
         );
         if (revRows.size() != 1) {
             throw new DomainException("ENG_CONTEXT_MISSING", "Context revision row missing for active head");
@@ -1163,6 +1259,24 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                     throw new DomainException("ENG_CONTEXT_EXPIRED",
                             "Context expired prior to commit at " + handle.clockBounds().effectiveValidUntil());
                 }
+                var deps = jdbc.query(
+                        "SELECT clock_verified_until FROM platform.licence_deployment WHERE deployment_id=:dep AND active FOR SHARE",
+                        Map.of("dep", handle.deploymentId()),
+                        (rs, n) -> rs.getTimestamp(1).toInstant()
+                );
+                if (deps.size() != 1 || !beforeCommitNow.isBefore(deps.get(0))) {
+                    throw new DomainException("LICENCE_CLOCK_UNVERIFIED",
+                            "Deployment missing or clock_verified_until expired before commit");
+                }
+                var keyUntils = jdbc.query(
+                        "SELECT valid_until FROM platform.licence_trust_key WHERE deployment_id=:dep AND NOT revoked ORDER BY deployment_id ASC, kid ASC FOR SHARE",
+                        Map.of("dep", handle.deploymentId()),
+                        (rs, n) -> rs.getTimestamp(1).toInstant()
+                );
+                if (keyUntils.isEmpty() || keyUntils.stream().anyMatch(ku -> !beforeCommitNow.isBefore(ku))) {
+                    throw new DomainException("LICENCE_TRUST_INVALID",
+                            "Active trust key missing or expired before commit");
+                }
                 var heads = jdbc.query(
                         "SELECT active_context_uuid, active_revision, head_state FROM platform.eng_lab_context_head WHERE deployment_id=:dep AND tenant_id=:tenant FOR SHARE",
                         Map.of("dep", handle.deploymentId(), "tenant", handle.tenantId()),
@@ -1193,7 +1307,8 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                 """
                 SELECT g.tenant_id, g.sensor_id, pgc.deployment_id, pgc.context_uuid, pgc.context_revision,
                        pgc.entity_id, g.entity_id, pgc.protocol, g.protocol, pgc.monitor_definition_id, g.profile_plan_id,
-                       pgc.assignment_generation, g.assignment_generation, pgc.plan_checksum, g.profile_plan_version
+                       pgc.assignment_generation, g.assignment_generation, pgc.plan_checksum, g.profile_plan_version,
+                       pgc.binding_id
                 FROM platform.sensor_poll_grant g
                 LEFT JOIN platform.eng_lab_poll_grant_context pgc ON pgc.grant_id = g.grant_id
                 WHERE g.grant_id = :gid
@@ -1219,21 +1334,25 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                     m.put("g_gen", rs.getLong(13));
                     m.put("c_chk", rs.getString(14));
                     m.put("g_chk", rs.getString(15));
+                    m.put("bid", rs.getString(16));
                     return m;
                 }
         );
-        if (grantRows.size() != 1 || grantRows.get(0).get("cid") == null) {
+        if (grantRows.size() != 1 || grantRows.get(0).get("cid") == null || grantRows.get(0).get("bid") == null) {
             throw new DomainException("ENG_CONTEXT_ASSOCIATION_MISSING", "Unassociated or missing grant context for " + grantId);
         }
         var r = grantRows.get(0);
         if (!activeContext.tenantId().equals(r.get("g_tenant")) || !sensorId.equals(r.get("g_sensor"))) {
             throw new DomainException("ENG_CONTEXT_ASSOCIATION_CONFLICT", "Grant scope mismatch on " + grantId);
         }
+        PlanBindingSpec issuedBinding = activeContext.requirePlanBinding((String) r.get("bid"));
         if (!Objects.equals(r.get("c_entity"), r.get("g_entity"))
+                || !issuedBinding.entityId().equals(r.get("c_entity"))
                 || !Objects.equals(r.get("c_proto"), r.get("g_proto"))
                 || !Objects.equals(r.get("c_mon"), r.get("g_mon"))
                 || !Objects.equals(r.get("c_gen"), r.get("g_gen"))
-                || !Objects.equals(r.get("c_chk"), r.get("g_chk"))) {
+                || !Objects.equals(r.get("c_chk"), r.get("g_chk"))
+                || !issuedBinding.planSha256().equals(r.get("c_chk"))) {
             throw new DomainException("ENG_CONTEXT_ASSOCIATION_CONFLICT", "Grant context tuple mismatch on " + grantId);
         }
         if (!activeContext.deploymentId().equals(r.get("dep"))
@@ -1241,6 +1360,14 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                 || !Long.valueOf(activeContext.contextRevision()).equals(r.get("crev"))) {
             throw new DomainException("ENG_CONTEXT_STALE_REVISION", "Grant belongs to stale or other context revision");
         }
+    }
+
+    private void requireMutatingActiveContext(ContextHandle activeContext) {
+        if (!activeContext.mutationMode()) {
+            throw new DomainException("ENG_CONTEXT_READONLY_HANDLE",
+                    "Read-only ContextHandle cannot authorize association mutations");
+        }
+        assertRevisionStillActive(activeContext, dbNow());
     }
 
     private void verifyActiveCredentialProfile(UUID tenantId, UUID credProfileId, String sensorId) {
@@ -1329,29 +1456,75 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
         }
     }
 
+    private void verifyCompleteCapturedEvidence(
+            LabApprovalContext context,
+            Map<String, BoundedEvidenceReader.CapturedEvidence> capturedEvidence
+    ) {
+        Map<String, LabApprovalContext.EvidenceRef> refByKind = new LinkedHashMap<>();
+        for (var ref : context.evidenceRefs()) {
+            if (refByKind.put(ref.artifactKind(), ref) != null) {
+                throw new DomainException("LICENCE_APPROVAL_INVALID", "Duplicate artifact_kind in evidence_refs: " + ref.artifactKind());
+            }
+        }
+        if (!refByKind.keySet().containsAll(LabApprovalContext.REQUIRED_PINNED_JSON_KINDS)) {
+            throw new DomainException("LICENCE_APPROVAL_INVALID",
+                    "Context evidence_refs missing required kinds " + LabApprovalContext.REQUIRED_PINNED_JSON_KINDS);
+        }
+        if (!capturedEvidence.keySet().equals(refByKind.keySet())) {
+            throw new DomainException("LICENCE_APPROVAL_INVALID",
+                    "Captured evidence kinds must exactly match pinned evidence_refs kinds");
+        }
+        for (var ref : context.evidenceRefs()) {
+            var ev = capturedEvidence.get(ref.artifactKind());
+            if (ev == null || !ref.equals(ev.ref())) {
+                throw new DomainException("LICENCE_APPROVAL_INVALID",
+                        "Captured EvidenceRef identity mismatch for " + ref.artifactKind());
+            }
+            byte[] bytes = ev.bytesCopy();
+            long limit = LabApprovalContext.REQUIRED_PINNED_JSON_KINDS.contains(ref.artifactKind())
+                    ? LabApprovalContext.MAX_PINNED_JSON_BYTES
+                    : BoundedEvidenceReader.HARD_MAX_BYTES;
+            if (bytes.length == 0 || bytes.length != ref.byteSize() || bytes.length > limit) {
+                throw new DomainException("LICENCE_APPROVAL_INVALID",
+                        "Captured evidence byte length invalid for " + ref.artifactKind());
+            }
+            if (!sha256Hex(bytes).equals(ref.sha256())) {
+                throw new DomainException("LICENCE_APPROVAL_INVALID",
+                        "Captured evidence SHA-256 mismatch for " + ref.artifactKind());
+            }
+        }
+    }
+
+    private List<AlternativeGroupSpec> buildAltSpecs(LabApprovalContext context) {
+        List<AlternativeGroupSpec> out = new ArrayList<>();
+        context.exclusiveAlternatives().forEach(g -> out.add(new AlternativeGroupSpec("EXCLUSIVE", g.group(), g.bindingIds())));
+        context.coexistingAlternatives().forEach(g -> out.add(new AlternativeGroupSpec("COEXISTING", g.group(), g.bindingIds())));
+        return out;
+    }
+
     private C4Bounds extractC4ValidityBounds(byte[] c4Bytes, ContextInstallMetadata metadata) {
         try {
             JsonNode root = json.readTree(c4Bytes);
-            Instant parsedC4 = readOptionalInstant(root, "valid_until", "validUntil");
-            Instant c4ValidUntil;
-            if (metadata.c4ValidUntilOverride() != null) {
-                if (parsedC4 != null && !parsedC4.truncatedTo(ChronoUnit.MICROS)
-                        .equals(metadata.c4ValidUntilOverride().truncatedTo(ChronoUnit.MICROS))) {
-                    throw new DomainException("ENG_CONTEXT_INVALID", "c4_artifact valid_until mismatches metadata override");
-                }
-                c4ValidUntil = metadata.c4ValidUntilOverride();
-            } else if (parsedC4 != null) {
-                c4ValidUntil = parsedC4;
-            } else {
-                throw new DomainException("ENG_CONTEXT_INVALID", "Captured c4_artifact lacks valid_until");
+            Instant parsedC4 = readDualKeyInstant(root, "valid_until", "validUntil");
+            if (parsedC4 == null) {
+                throw new DomainException("ENG_CONTEXT_INVALID", "Captured c4_artifact lacks producer valid_until");
             }
-            Instant parsedObs = readOptionalInstant(root, "resource_observation_valid_until", "resourceObservationValidUntil");
-            Instant obsValidUntil = parsedObs != null
-                    ? parsedObs
-                    : (metadata.resourceObservationValidUntilOverride() != null
-                        ? metadata.resourceObservationValidUntilOverride()
-                        : c4ValidUntil);
-            return new C4Bounds(c4ValidUntil, obsValidUntil);
+            if (metadata.c4ValidUntilOverride() != null && !parsedC4.truncatedTo(ChronoUnit.MICROS)
+                    .equals(metadata.c4ValidUntilOverride().truncatedTo(ChronoUnit.MICROS))) {
+                throw new DomainException("ENG_CONTEXT_INVALID", "c4_artifact valid_until mismatches metadata override");
+            }
+            Instant parsedObs = readDualKeyInstant(root, "resource_observation_valid_until", "resourceObservationValidUntil");
+            if (parsedObs == null && metadata.resourceObservationValidUntilOverride() != null) {
+                throw new DomainException("ENG_CONTEXT_INVALID",
+                        "Metadata resourceObservationValidUntilOverride cannot manufacture absent producer observation bound");
+            }
+            if (parsedObs != null && metadata.resourceObservationValidUntilOverride() != null
+                    && !parsedObs.truncatedTo(ChronoUnit.MICROS)
+                    .equals(metadata.resourceObservationValidUntilOverride().truncatedTo(ChronoUnit.MICROS))) {
+                throw new DomainException("ENG_CONTEXT_INVALID",
+                        "c4_artifact resource_observation_valid_until mismatches metadata override");
+            }
+            return new C4Bounds(parsedC4, parsedObs);
         } catch (DomainException ex) {
             throw ex;
         } catch (Exception ex) {
@@ -1359,9 +1532,15 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
         }
     }
 
-    private static Instant readOptionalInstant(JsonNode root, String snake, String camel) {
-        JsonNode n = root.hasNonNull(snake) ? root.get(snake) : (root.hasNonNull(camel) ? root.get(camel) : null);
-        if (n == null) {
+    private static Instant readDualKeyInstant(JsonNode root, String snake, String camel) {
+        boolean hasSnake = root.has(snake);
+        boolean hasCamel = root.has(camel);
+        if (hasSnake && hasCamel) {
+            throw new DomainException("ENG_CONTEXT_INVALID",
+                    "Contradictory dual aliases present in captured c4_artifact: " + snake + " and " + camel);
+        }
+        JsonNode n = hasSnake ? root.get(snake) : (hasCamel ? root.get(camel) : null);
+        if (n == null || n.isNull()) {
             return null;
         }
         if (!n.isTextual()) {
