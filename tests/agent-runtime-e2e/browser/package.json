@@ -1,0 +1,9 @@
+{
+  "name": "platform-agent-runtime-e2e-browser",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Declared Playwright pin for authenticated Agent E2E UI readback (AUD-CUR-017 DEF-016-005).",
+  "dependencies": {
+    "playwright": "1.55.0"
+  }
+}
