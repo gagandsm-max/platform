@@ -72,3 +72,29 @@ absolute/relative epsilon. Counter64 uses exact unsigned integer comparison and
 rejects float coercion. The scalar readback does not establish a raw-Counter64
 physical path. Timestamp truncation to existing DateTime64(3) is recorded
 separately and never described as nanosecond preservation.
+
+## Identity-enabled authenticated API/UI profile
+
+Opt-in only. Default Agent E2E (41 checks) is unchanged.
+
+```bash
+PLATFORM_E2E_IDENTITY=1 PLATFORM_E2E_RUN_DIR=/absolute/new/dir make test-agent-runtime-e2e
+```
+
+Adds `compose.keycloak.yaml`, exclusive-lease UI `:23010` / Core `:28453` (loopback) and
+Keycloak `:28445` (exclusive published port; host_ip unset so Core/UI host-gateway OIDC
+works per `compose.keycloak.yaml`), directory grants for the Agent E2E tenant plus a peer
+disposable tenant for genuine cross-tenant denial, and authenticated browser/API readback
+of a genuine Agent `system.cpu.utilization` observation (**percent**, collector `Unit: "%"`)
+**after** the mandatory 41 checks and **before** isolated cleanup. Does not INSERT telemetry
+into ClickHouse.
+
+### BUILD mapping (CUR21-DOC-001)
+
+| BUILD | Canonical Register meaning | Role in this harness |
+|---|---|---|
+| BUILD-011 | Linux Agent collectors | Host `system.cpu.utilization` producer |
+| BUILD-024 | Infra Sensor Agent gateway | Agent receive / spool / drain toward Core |
+| BUILD-060 | Persistent IAM/RBAC | Keycloak + directory grants / browser session |
+| BUILD-062 | Ingestion gateway | Core admission → Kafka |
+| BUILD-067 | Large-estate Query Service | **Not** this harness path (do not map Agent gateway here) |

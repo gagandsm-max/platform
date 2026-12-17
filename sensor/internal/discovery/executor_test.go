@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"platform/sensor/internal/coreclient"
+ "platform/sensor/internal/spool"
 	"platform/sensor/internal/scheduler"
 )
 
@@ -188,19 +189,20 @@ func TestService_PollOncePreservesFenceAndResultWireHasNoSensorOrTenantAuthority
 	mockClient := &mockCoreDiscoveryClient{
 		fetchTaskFn: func(context.Context) (coreclient.DiscoveryTaskResponse, error) {
 			return coreclient.DiscoveryTaskResponse{
-				Status: "ASSIGNED", HasTask: true, RequestID: "018f0e0a-0000-7000-8000-000000000123",
+				LeaseExpiresAt: time.Now().Add(time.Minute), Status: "ASSIGNED", HasTask: true, RequestID: "018f0e0a-0000-7000-8000-000000000123",
 				TenantID: "tenant-1", CorrelationID: "corr-123", AssignmentVersion: 7,
 				Targets: []string{"192.168.1.50"}, RequestedMethods: []string{"ICMP"}, TimeoutMS: 1000,
 			}, nil
 		},
 		submitResultsFn: func(_ context.Context, results coreclient.DiscoveryResultSubmission, _ string) (coreclient.DiscoveryResultAck, error) {
 			received = results
-			return coreclient.DiscoveryResultAck{Status: "ACCEPTED", RequestID: results.RequestID, SensorIdentity: "sensor-test-01"}, nil
+			return coreclient.DiscoveryResultAck{Status: "ACCEPTED", RequestID: results.RequestID, SensorIdentity: "sensor-test-01", AssignmentVersion:results.AssignmentVersion,ReceiptID:"018f0e0a-0000-7000-8000-000000000001",ResultSHA256:strings.Repeat("a",64)}, nil
 		},
 	}
 	exec := NewExecutor("sensor-test-01", 2, nil)
 	exec.SetProbers(&mockICMPProber{}, nil)
-	svc := NewService("sensor-test-01", mockClient, exec, 100*time.Millisecond, nil)
+	durable,err:=spool.Open(spool.Config{Dir:t.TempDir(),MaxRecordBytes:maxDiscoveryResultBytes});if err!=nil{t.Fatal(err)};defer durable.Close()
+ svc,err := NewDurableService("sensor-test-01", mockClient, exec, 100*time.Millisecond, nil,durable);if err!=nil{t.Fatal(err)}
 	if err := svc.PollOnce(context.Background()); err != nil { t.Fatalf("PollOnce failed: %v", err) }
 	if received.AssignmentVersion != 7 { t.Fatalf("assignment fence lost: %d", received.AssignmentVersion) }
 	if len(received.Evidence) != 1 || received.Evidence[0].Status != "SUCCESS" { t.Fatalf("unexpected result: %+v", received) }
