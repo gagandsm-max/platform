@@ -198,7 +198,7 @@ class JdbcMetricObservationSecurityIntegrationTest {
                 null, null, null, null, null, FROM, FROM, "test", FROM, FROM));
         when(reader.read(any())).thenReturn(new MetricObservationPage(List.of(
                 new MetricObservationRow(FROM.plusSeconds(1), null, COUNTER, 1, 0,
-                        "sensor-test", "7", "SNMP")), false));
+                        "sensor-test", "7", "SNMP", null)), false));
     }
 
     private void refuseExistingFixture() {
