@@ -101,6 +101,23 @@ class EntityMetricObservationServiceTest {
     }
 
     @Test
+    void liveWindowNewestFreshRemainsFreshWhenOlderAgedRowAlsoPresent() {
+        // AUD-CUR-017 / AG021: aged evidence may remain; newest age drives liveness.
+        MetricObservationQuery query = liveQuery();
+        var result = service.classify(
+                query,
+                new MetricObservationPage(List.of(
+                        row(Instant.parse("2026-10-16T00:00:00Z"), 1),
+                        row(Instant.parse("2026-10-16T00:58:00Z"), 1)
+                ), false),
+                Instant.parse("2026-10-16T01:00:00Z")
+        );
+        assertEquals(ObservationReadState.OK, result.observationState());
+        assertEquals(FreshnessClass.FRESH, result.freshness());
+        assertEquals(2, result.observations().size());
+    }
+
+    @Test
     void liveWindowStaleRowsAreStaleNotDeviceDown() {
         MetricObservationQuery query = liveQuery();
         when(entities.get(TENANT, ENTITY)).thenReturn(entity());
