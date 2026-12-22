@@ -171,6 +171,8 @@ declare -F platform_test19_kafka_health >/dev/null
         # Whole-file byte copy isolates .env/deployment side effects; the other
         # controls source the original helper directly. No line extraction.
         script=path/'tests/run-all-tests.sh';script.write_bytes(helper.read_bytes())
+        (path/'tests/helpers').mkdir()
+        (path/'tests/helpers/compose-readiness.sh').write_bytes((root/'tests/helpers/compose-readiness.sh').read_bytes())
         (path/'.env').write_text('');(path/'state').write_text(json.dumps({'paused':paused}))
         marker=path/'test20-entered'
         wrappers={
@@ -182,6 +184,14 @@ declare -F platform_test19_kafka_health >/dev/null
             'docker': '#!/bin/bash\nCORE_IMG=sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nif [[ "$*" == *"INSERT INTO platform.tenant"* ]]; then touch "$T19_FIXTURE/test20-entered"; fi\nif [[ ($1 == image && $2 == inspect) || ($1 == inspect && "$*" == *platform-core:dev* && "$*" != *"--type container"*) ]]; then printf \'%s\\n\' "$CORE_IMG"; exit 0; fi\nif [[ $1 == inspect && $* == *"--type container"* && "$*" == *platform-core* ]]; then printf \'%s\\n\' "$CORE_IMG"; exit 0; fi\nif [[ $1 == inspect && $* == *"--type container"* || $1 == pause || $1 == unpause ]]; then touch "$T19_FIXTURE/lifecycle"; exec "'+str(docker)+'" "$@"; fi\n[[ $1 != exec ]] || echo 1\nexit 0\n',
             'curl': '#!/bin/bash\nif [[ -e "$T19_FIXTURE/lifecycle" ]]; then args=("$@"); args[${#args[@]}-1]="$T19_URL"; exec "'+str(curl)+'" "${args[@]}"; fi\nif [[ "$*" == *count* ]]; then echo 1; elif [[ "$*" == *http_code* ]]; then echo 200; else echo \'{"status":"UP","product":"Platform"}\'; fi\n'
         }
+        # Explicit successful readiness fixture reaches Test19; an empty Docker
+        # status is intentionally no longer sufficient after the DEP-02 fix.
+        readiness_rows = [name+'|running|healthy|0' for name in
+                          ('postgres','clickhouse','kafka','valkey','core','ui','sensor-net')]
+        readiness_rows.append('clickhouse-migrate|exited||0')
+        ready_case = ('if [[ $1 == compose && $2 == ps ]]; then printf \'%s\\n\' '
+                      + ' '.join(shlex.quote(row) for row in readiness_rows) + '; exit 0; fi\n')
+        wrappers['docker'] = wrappers['docker'].replace('[[ $1 != exec ]]', ready_case+'[[ $1 != exec ]]')
         for cmd,body in wrappers.items():p=path/'bin'/cmd;p.write_text(body);p.chmod(0o755)
         class Complete(http.server.BaseHTTPRequestHandler):
             def log_message(self,*a):pass
