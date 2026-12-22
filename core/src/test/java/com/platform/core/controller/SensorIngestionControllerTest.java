@@ -62,11 +62,16 @@ class SensorIngestionControllerTest {
         ingestionService = mock(SensorIngestionService.class);
         objectMapper = new ObjectMapper().findAndRegisterModules();
         discoveryService = mock(DiscoveryService.class);
-        authorityResolver = new TestSensorAuthorityResolver();
+        authorityResolver = new TestSensorAuthorityResolver(){
+            @Override public com.platform.core.ingestion.authority.ResolvedSensorAuthority resolveAuthority(X509Certificate cert){return new com.platform.core.ingestion.authority.ResolvedSensorAuthority(resolve(cert),UUID.fromString("018f0e0a-0000-7000-8000-000000000abc"),"synthetic-enrolled-fingerprint");}
+        };
         authorityResolver.registerScope("sensor-a", new SensorScope(
                 "sensor-a", tenantId, null, Set.of(), true));
-        controller = new SensorIngestionController(
-                ingestionService, objectMapper, discoveryService, authorityResolver);
+        var execution=mock(com.platform.core.domain.discovery.DiscoveryExecutionService.class);
+        when(execution.fetch(any())).thenAnswer(call->{var a=call.getArgument(0,com.platform.core.ingestion.authority.ResolvedSensorAuthority.class);return discoveryService.fetchTaskForSensor(a.scope().tenantId(),a.scope().sensorId());});
+        when(execution.renew(any(),any(),org.mockito.ArgumentMatchers.anyLong())).thenAnswer(call->{var a=call.getArgument(0,com.platform.core.ingestion.authority.ResolvedSensorAuthority.class);return discoveryService.renewLease(a.scope().tenantId(),a.scope().sensorId(),call.getArgument(1),call.getArgument(2));});
+        when(execution.submit(any(),any(),org.mockito.ArgumentMatchers.anyLong(),anyList(),any(),any())).thenAnswer(call->{var a=call.getArgument(0,com.platform.core.ingestion.authority.ResolvedSensorAuthority.class);return discoveryService.ingestResultsFromSensor(a.scope().tenantId(),a.scope().sensorId(),call.getArgument(1),call.getArgument(2),call.getArgument(3),call.getArgument(4),call.getArgument(5));});
+        controller = new SensorIngestionController(ingestionService,objectMapper,discoveryService,authorityResolver,execution);
         mockMvc = MockMvcBuilders.standaloneSetup(controller)
                 .setControllerAdvice(new ApiExceptionHandler())
                 .build();
@@ -229,7 +234,7 @@ class SensorIngestionControllerTest {
 
     @Test
     void taskFetchUsesAuthoritativeSensorIdentityAndIgnoresJsonSensorChoice() throws Exception {
-        when(discoveryService.fetchTaskForSensor("sensor-a")).thenReturn(Optional.empty());
+        when(discoveryService.fetchTaskForSensor(tenantId,"sensor-a")).thenReturn(Optional.empty());
 
         mockMvc.perform(post("/api/v1/sensor/discovery/tasks")
                         .requestAttr(CERT_ATTR, new X509Certificate[]{sensorACertificate})
@@ -238,8 +243,8 @@ class SensorIngestionControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.has_task").value(false));
 
-        verify(discoveryService).fetchTaskForSensor("sensor-a");
-        verify(discoveryService, never()).fetchTaskForSensor("sensor-b");
+        verify(discoveryService).fetchTaskForSensor(tenantId,"sensor-a");
+        verify(discoveryService, never()).fetchTaskForSensor(tenantId,"sensor-b");
     }
 
     @Test
@@ -261,13 +266,13 @@ class SensorIngestionControllerTest {
                 .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
 
         verify(discoveryService, never()).ingestResultsFromSensor(
-                eq("sensor-a"), eq(requestId), eq(7L), anyList(), eq("COMPLETED"), eq(null));
+                eq(tenantId),eq("sensor-a"), eq(requestId), eq(7L), anyList(), eq("COMPLETED"), eq(null));
     }
 
     @Test
     void validResultUsesAuthoritativeSensorIdentityAndAuthoritativeRequestTenantIsNotInWirePayload() throws Exception {
         when(discoveryService.ingestResultsFromSensor(
-                eq("sensor-a"), eq(requestId), eq(7L), anyList(), eq("COMPLETED"), eq(null)))
+                eq(tenantId),eq("sensor-a"), eq(requestId), eq(7L), anyList(), eq("COMPLETED"), eq(null)))
                 .thenReturn(new DiscoveryService.ResultIngestOutcome(
                         DiscoveryStatus.COMPLETED, false, tenantId));
 
@@ -287,7 +292,7 @@ class SensorIngestionControllerTest {
                 .andExpect(jsonPath("$.sensor_identity").value("sensor-a"));
 
         verify(discoveryService).ingestResultsFromSensor(
-                eq("sensor-a"), eq(requestId), eq(7L), anyList(), eq("COMPLETED"), eq(null));
+                eq(tenantId),eq("sensor-a"), eq(requestId), eq(7L), anyList(), eq("COMPLETED"), eq(null));
     }
 
     @Test
@@ -307,7 +312,24 @@ class SensorIngestionControllerTest {
                 .andExpect(jsonPath("$.code").value("VALIDATION_FAILED"));
 
         verify(discoveryService, never()).ingestResultsFromSensor(
-                eq("sensor-a"), eq(requestId), eq(7L), anyList(), eq("COMPLETED"), eq(null));
+                eq(tenantId),eq("sensor-a"), eq(requestId), eq(7L), anyList(), eq("COMPLETED"), eq(null));
+    }
+
+    @Test
+    void discoveryLeaseRenewalBindsCertificateTenantAndGeneration() throws Exception {
+        var expiry=java.time.Instant.now().plusSeconds(300);
+        when(discoveryService.renewLease(tenantId,"sensor-a",requestId,7L)).thenReturn(expiry);
+        mockMvc.perform(post("/api/v1/sensor/discovery/lease:renew").requestAttr(CERT_ATTR,new X509Certificate[]{sensorACertificate})
+            .contentType(MediaType.APPLICATION_JSON).content("{\"request_id\":\""+requestId+"\",\"assignment_version\":7}"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.lease_expires_at").value(expiry.toString()));
+        verify(discoveryService).renewLease(tenantId,"sensor-a",requestId,7L);
+    }
+    @Test
+    void renewalRejectsClientSelectedTenant() throws Exception {
+        mockMvc.perform(post("/api/v1/sensor/discovery/lease:renew").requestAttr(CERT_ATTR,new X509Certificate[]{sensorACertificate})
+            .contentType(MediaType.APPLICATION_JSON).content("{\"request_id\":\""+requestId+"\",\"assignment_version\":7,\"tenant_id\":\""+tenantId+"\"}"))
+            .andExpect(status().isBadRequest());
+        verify(discoveryService,never()).renewLease(any(),any(),any(),org.mockito.ArgumentMatchers.anyLong());
     }
 
     @Test
@@ -315,7 +337,7 @@ class SensorIngestionControllerTest {
         mockMvc.perform(post("/api/v1/sensor/discovery/tasks"))
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value("ERR_AUTH_CLIENT_CERT_REQUIRED"));
-        verify(discoveryService, never()).fetchTaskForSensor("sensor-a");
+        verify(discoveryService, never()).fetchTaskForSensor(tenantId,"sensor-a");
     }
 
     @Test
@@ -332,7 +354,7 @@ class SensorIngestionControllerTest {
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("ERR_SENSOR_AUTHORITY_UNAVAILABLE"));
 
-        verify(discoveryService, never()).fetchTaskForSensor("sensor-a");
+        verify(discoveryService, never()).fetchTaskForSensor(tenantId,"sensor-a");
     }
 
     @Test
@@ -346,6 +368,6 @@ class SensorIngestionControllerTest {
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("ERR_SENSOR_AUTHORITY_UNAVAILABLE"));
 
-        verify(discoveryService, never()).fetchTaskForSensor("sensor-a");
+        verify(discoveryService, never()).fetchTaskForSensor(tenantId,"sensor-a");
     }
 }
