@@ -79,6 +79,7 @@ public class ClickHouseClient {
             row.put("sequence_id", obs.sequenceId());
             row.put("source_protocol", obs.sourceProtocol());
             row.put("labels", obs.labels() == null ? Map.of() : obs.labels());
+            row.put("unit", obs.unit());
 
             body.append(objectMapper.writeValueAsString(row)).append("\n");
         }
@@ -126,6 +127,31 @@ public class ClickHouseClient {
         postInsert("platform.metric_counter_raw", body.toString(), observations.size(), startTime);
     }
 
+    /** Source-faithful evidence rows; replay collapse is scoped to immutable sequence identity. */
+    public void insertTypedBatch(List<com.platform.core.ingestion.typed.CanonicalTypedObservation> observations) throws Exception {
+        if (observations == null || observations.isEmpty()) return;
+        var decoder = new com.platform.core.ingestion.typed.TypedEvidenceDecoder(objectMapper);
+        Map<String,StringBuilder> rows = new LinkedHashMap<>();
+        Map<String,Integer> counts = new LinkedHashMap<>();
+        for (var obs : observations) {
+            decoder.validateStored(obs);
+            String table = switch(obs.topic()) {
+                case "telemetry.event.v1" -> "platform.icmp_observation_raw";
+                case "telemetry.flow.v1" -> "platform.flow_evidence_raw";
+                case "telemetry.log.v1" -> "platform.syslog_event_raw";
+                default -> throw new IllegalArgumentException("Unsupported typed evidence destination");
+            };
+            Map<String,Object> row = new LinkedHashMap<>();
+            row.put("tenant_id",obs.tenantId());row.put("entity_id",obs.entityId());row.put("sensor_id",obs.sensorId());
+            row.put("sequence_id",obs.sequenceId());row.put("ts",DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSSSSS").withZone(java.time.ZoneOffset.UTC).format(obs.timestamp()));
+            row.put("record_type",obs.recordType());row.put("source_protocol",obs.sourceProtocol());
+            row.put("quality",obs.quality());row.put("status",obs.status());row.put("payload_json",obs.payloadJson());
+            rows.computeIfAbsent(table,key -> new StringBuilder()).append(objectMapper.writeValueAsString(row)).append("\n");
+            counts.merge(table,1,Integer::sum);
+        }
+        for (var entry : rows.entrySet()) postInsert(entry.getKey(),entry.getValue().toString(),counts.get(entry.getKey()),System.currentTimeMillis());
+    }
+
     private void postInsert(String table, String jsonEachRowBody, int count, long startTime) throws Exception {
         URI uri = URI.create(baseUrl + "/?query=INSERT+INTO+" + table + "+FORMAT+JSONEachRow");
         HttpRequest request = HttpRequest.newBuilder()
@@ -136,12 +162,27 @@ public class ClickHouseClient {
                 .POST(HttpRequest.BodyPublishers.ofString(jsonEachRowBody, StandardCharsets.UTF_8))
                 .build();
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        var exchange = httpClient.sendAsync(request,
+                com.platform.core.telemetry.read.ClickHouseMetricObservationReader.boundedStringHandler(64 * 1024));
+        final HttpResponse<String> response;
+        try {
+            response = exchange.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            exchange.cancel(true);Thread.currentThread().interrupt();throw e;
+        } catch (Exception e) {exchange.cancel(true);throw e;}
+        if (response.headers().firstValue("X-ClickHouse-Exception-Code").filter(code -> !"0".equals(code)).isPresent())
+            throw new RuntimeException("ClickHouse insert reported an exception");
         if (response.statusCode() != 200) {
             metrics.recordClickHouseFailure(com.platform.core.logging.CoreSupportabilityEventCodes.CLICKHOUSE_INSERT_FAILED);
             throw new RuntimeException("ClickHouse insert failed with status " + response.statusCode());
         }
 
+        // A 200 response is insufficient if the server streams a trailing exception.
+        // Inserts have no result set; consume the complete body and accept only an empty response.
+        if (response.body() != null && !response.body().isBlank()) {
+            metrics.recordClickHouseFailure(com.platform.core.logging.CoreSupportabilityEventCodes.CLICKHOUSE_INSERT_FAILED);
+            throw new RuntimeException("ClickHouse insert returned an unexpected response body");
+        }
         long durationMs = System.currentTimeMillis() - startTime;
         metrics.recordClickHouseInsert(count, durationMs);
         log.debug("Successfully inserted {} observations into ClickHouse {} ({}ms)",
