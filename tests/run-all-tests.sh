@@ -296,7 +296,7 @@ ELAPSED=0
 ALL_HEALTHY=false
 
 while [ $ELAPSED -lt $START_TIMEOUT ]; do
-    UNHEALTHY=$(docker compose ps --format '{{.Service}}:{{.Health}}' | grep -v 'healthy' || true)
+    UNHEALTHY=$(docker compose ps --format '{{.Service}}:{{.Health}}' | grep -Ev ':healthy$' || true)
     if [ -z "${UNHEALTHY}" ]; then
         ALL_HEALTHY=true
         break
@@ -772,7 +772,7 @@ bash deploy/docker/kafka/deployment-preflight.sh up > /dev/null 2>&1 || exit 1
 
 # Wait for healthy
 for i in $(seq 1 45); do
-    UNHEALTHY=$(docker compose ps --format '{{.Service}}:{{.Health}}' 2>/dev/null | grep -v 'healthy' || true)
+    UNHEALTHY=$(docker compose ps --format '{{.Service}}:{{.Health}}' 2>/dev/null | grep -Ev ':healthy$' || true)
     if [ -z "${UNHEALTHY}" ]; then
         break
     fi
