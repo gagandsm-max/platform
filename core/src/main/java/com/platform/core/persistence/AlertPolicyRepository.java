@@ -1,0 +1,326 @@
+package com.platform.core.persistence;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.core.domain.alert.AlertPolicy;
+import com.platform.core.domain.alert.AlertPolicyDefinitionV1;
+import com.platform.core.domain.alert.AlertPolicyVersion;
+import com.platform.core.domain.alert.EvalStateSnapshot;
+import com.platform.core.domain.alert.TriState;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.stereotype.Repository;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+
+@Repository
+public class AlertPolicyRepository {
+
+    private final NamedParameterJdbcTemplate jdbc;
+    private final ObjectMapper mapper;
+    private final RowMapper<AlertPolicy> policyMapper;
+    private final RowMapper<AlertPolicyVersion> versionMapper;
+
+    public AlertPolicyRepository(NamedParameterJdbcTemplate jdbc, ObjectMapper mapper) {
+        this.jdbc = jdbc;
+        this.mapper = mapper;
+        this.policyMapper = (rs, rowNum) -> {
+            Map<String, Object> scope = Map.of();
+            String scopeJson = rs.getString("scope");
+            if (scopeJson != null && !scopeJson.isBlank()) {
+                try {
+                    scope = this.mapper.readValue(scopeJson, new TypeReference<>() {});
+                } catch (Exception ignored) {
+                    scope = Map.of();
+                }
+            }
+            return new AlertPolicy(
+                    rs.getObject("policy_id", UUID.class),
+                    rs.getObject("tenant_id", UUID.class),
+                    rs.getString("name"),
+                    rs.getString("evidence_class"),
+                    scope,
+                    rs.getString("lifecycle_state"),
+                    (Integer) rs.getObject("current_version_no"),
+                    rs.getLong("version"),
+                    JdbcTime.instant(rs.getTimestamp("created_at")),
+                    JdbcTime.instant(rs.getTimestamp("updated_at")),
+                    rs.getString("created_by")
+            );
+        };
+        this.versionMapper = (rs, rowNum) -> {
+            AlertPolicyDefinitionV1 def;
+            try {
+                def = this.mapper.readValue(rs.getString("definition"), AlertPolicyDefinitionV1.class);
+            } catch (Exception e) {
+                throw new IllegalStateException("Corrupt stored policy definition JSON", e);
+            }
+            return new AlertPolicyVersion(
+                    rs.getObject("policy_id", UUID.class),
+                    rs.getObject("tenant_id", UUID.class),
+                    rs.getInt("version_no"),
+                    def,
+                    rs.getString("evidence_contract_ref"),
+                    rs.getBytes("content_hash"),
+                    rs.getString("state_at_creation"),
+                    rs.getString("backtest_ref"),
+                    rs.getString("shadow_ref"),
+                    JdbcTime.instant(rs.getTimestamp("activated_at")),
+                    rs.getString("activated_by"),
+                    JdbcTime.instant(rs.getTimestamp("created_at"))
+            );
+        };
+    }
+
+    public void insertPolicy(AlertPolicy policy) {
+        String scopeJson = writeJson(policy.scope() == null ? Map.of() : policy.scope());
+        jdbc.update("""
+                INSERT INTO platform.alert_policy (
+                    policy_id, tenant_id, name, evidence_class, scope, lifecycle_state,
+                    current_version_no, version, created_at, updated_at, created_by
+                ) VALUES (
+                    :policyId, :tenantId, :name, :evidenceClass, CAST(:scope AS JSONB), :lifecycleState,
+                    :currentVersionNo, :version, :createdAt, :updatedAt, :createdBy
+                )
+                """,
+                new MapSqlParameterSource()
+                        .addValue("policyId", policy.policyId())
+                        .addValue("tenantId", policy.tenantId())
+                        .addValue("name", policy.name())
+                        .addValue("evidenceClass", policy.evidenceClass())
+                        .addValue("scope", scopeJson)
+                        .addValue("lifecycleState", policy.lifecycleState())
+                        .addValue("currentVersionNo", policy.currentVersionNo())
+                        .addValue("version", policy.version())
+                        .addValue("createdAt", JdbcTime.ts(policy.createdAt()))
+                        .addValue("updatedAt", JdbcTime.ts(policy.updatedAt()))
+                        .addValue("createdBy", policy.createdBy()));
+    }
+
+    public void insertVersion(AlertPolicyVersion version) {
+        String defJson = writeJson(version.definition());
+        jdbc.update("""
+                INSERT INTO platform.alert_policy_version (
+                    policy_id, tenant_id, version_no, definition, evidence_contract_ref,
+                    content_hash, state_at_creation, backtest_ref, shadow_ref,
+                    activated_at, activated_by, created_at
+                ) VALUES (
+                    :policyId, :tenantId, :versionNo, CAST(:definition AS JSONB), :contractRef,
+                    :contentHash, :stateAtCreation, :backtestRef, :shadowRef,
+                    :activatedAt, :activatedBy, :createdAt
+                )
+                """,
+                new MapSqlParameterSource()
+                        .addValue("policyId", version.policyId())
+                        .addValue("tenantId", version.tenantId())
+                        .addValue("versionNo", version.versionNo())
+                        .addValue("definition", defJson)
+                        .addValue("contractRef", version.evidenceContractRef())
+                        .addValue("contentHash", version.contentHash())
+                        .addValue("stateAtCreation", version.stateAtCreation())
+                        .addValue("backtestRef", version.backtestRef())
+                        .addValue("shadowRef", version.shadowRef())
+                        .addValue("activatedAt", JdbcTime.ts(version.activatedAt()))
+                        .addValue("activatedBy", version.activatedBy())
+                        .addValue("createdAt", JdbcTime.ts(version.createdAt())));
+    }
+
+    public int updatePolicyLifecycleWithVersionCheck(
+            UUID tenantId,
+            UUID policyId,
+            String lifecycleState,
+            Integer currentVersionNo,
+            long expectedVersion,
+            Instant updatedAt
+    ) {
+        return jdbc.update("""
+                UPDATE platform.alert_policy
+                   SET lifecycle_state = :lifecycleState,
+                       current_version_no = COALESCE(:currentVersionNo, current_version_no),
+                       version = version + 1,
+                       updated_at = :updatedAt
+                 WHERE tenant_id = :tenantId
+                   AND policy_id = :policyId
+                   AND version = :expectedVersion
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("policyId", policyId)
+                        .addValue("lifecycleState", lifecycleState)
+                        .addValue("currentVersionNo", currentVersionNo)
+                        .addValue("expectedVersion", expectedVersion)
+                        .addValue("updatedAt", JdbcTime.ts(updatedAt)));
+    }
+
+    public int updateVersionRefs(
+            UUID tenantId,
+            UUID policyId,
+            int versionNo,
+            String backtestRef,
+            String shadowRef,
+            Instant activatedAt,
+            String activatedBy
+    ) {
+        return jdbc.update("""
+                UPDATE platform.alert_policy_version
+                   SET backtest_ref = COALESCE(:backtestRef, backtest_ref),
+                       shadow_ref = COALESCE(:shadowRef, shadow_ref),
+                       activated_at = COALESCE(:activatedAt, activated_at),
+                       activated_by = COALESCE(:activatedBy, activated_by)
+                 WHERE tenant_id = :tenantId AND policy_id = :policyId AND version_no = :versionNo
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("policyId", policyId)
+                        .addValue("versionNo", versionNo)
+                        .addValue("backtestRef", backtestRef)
+                        .addValue("shadowRef", shadowRef)
+                        .addValue("activatedAt", JdbcTime.ts(activatedAt))
+                        .addValue("activatedBy", activatedBy));
+    }
+
+    public Optional<AlertPolicy> findPolicy(UUID tenantId, UUID policyId) {
+        return jdbc.query(
+                "SELECT * FROM platform.alert_policy WHERE tenant_id = :tenantId AND policy_id = :policyId",
+                Map.of("tenantId", tenantId, "policyId", policyId),
+                policyMapper).stream().findFirst();
+    }
+
+    public List<AlertPolicy> listPolicies(UUID tenantId, String lifecycleState, int limit, long offset) {
+        MapSqlParameterSource params = new MapSqlParameterSource()
+                .addValue("tenantId", tenantId)
+                .addValue("limit", limit)
+                .addValue("offset", offset);
+        String sql = "SELECT * FROM platform.alert_policy WHERE tenant_id = :tenantId";
+        if (lifecycleState != null) {
+            sql += " AND lifecycle_state = :lifecycleState";
+            params.addValue("lifecycleState", lifecycleState);
+        }
+        sql += " ORDER BY updated_at DESC, policy_id DESC LIMIT :limit OFFSET :offset";
+        return jdbc.query(sql, params, policyMapper);
+    }
+
+    public Optional<AlertPolicyVersion> findVersion(UUID tenantId, UUID policyId, int versionNo) {
+        return jdbc.query(
+                """
+                SELECT * FROM platform.alert_policy_version
+                 WHERE tenant_id = :tenantId AND policy_id = :policyId AND version_no = :versionNo
+                """,
+                Map.of("tenantId", tenantId, "policyId", policyId, "versionNo", versionNo),
+                versionMapper).stream().findFirst();
+    }
+
+    public List<AlertPolicyVersion> listVersions(UUID tenantId, UUID policyId) {
+        return jdbc.query(
+                """
+                SELECT * FROM platform.alert_policy_version
+                 WHERE tenant_id = :tenantId AND policy_id = :policyId
+                 ORDER BY version_no DESC
+                """,
+                Map.of("tenantId", tenantId, "policyId", policyId),
+                versionMapper);
+    }
+
+    public EvalStateSnapshot loadEvalState(UUID tenantId, UUID policyId, UUID entityId) {
+        return jdbc.query(
+                """
+                SELECT * FROM platform.alert_policy_eval_state
+                 WHERE tenant_id = :tenantId AND policy_id = :policyId AND entity_id = :entityId
+                """,
+                Map.of("tenantId", tenantId, "policyId", policyId, "entityId", entityId),
+                (rs, rowNum) -> new EvalStateSnapshot(
+                        rs.getInt("consecutive_true_count"),
+                        rs.getInt("consecutive_clear_count"),
+                        JdbcTime.instant(rs.getTimestamp("condition_started_at")),
+                        JdbcTime.instant(rs.getTimestamp("last_unknown_at")),
+                        TriState.valueOf(rs.getString("last_eval_result")),
+                        JdbcTime.instant(rs.getTimestamp("last_observed_at")),
+                        rs.getString("last_counter_value"),
+                        (Double) rs.getObject("last_numeric_value"),
+                        rs.getInt("flap_transitions"),
+                        JdbcTime.instant(rs.getTimestamp("flap_window_started_at")),
+                        rs.getBoolean("flapping")
+                )).stream().findFirst().orElseGet(EvalStateSnapshot::initial);
+    }
+
+    public void saveEvalState(UUID tenantId, UUID policyId, UUID entityId, EvalStateSnapshot s, Instant updatedAt) {
+        jdbc.update("""
+                INSERT INTO platform.alert_policy_eval_state (
+                    tenant_id, policy_id, entity_id, consecutive_true_count, consecutive_clear_count,
+                    condition_started_at, last_unknown_at, last_eval_result, last_observed_at,
+                    last_counter_value, last_numeric_value, flap_transitions, flap_window_started_at,
+                    flapping, updated_at
+                ) VALUES (
+                    :tenantId, :policyId, :entityId, :trueCount, :clearCount,
+                    :startedAt, :lastUnknownAt, :lastEvalResult, :lastObservedAt,
+                    :lastCounterValue, :lastNumericValue, :flapTransitions, :flapWindowStartedAt,
+                    :flapping, :updatedAt
+                )
+                ON CONFLICT (tenant_id, policy_id, entity_id) DO UPDATE SET
+                    consecutive_true_count = EXCLUDED.consecutive_true_count,
+                    consecutive_clear_count = EXCLUDED.consecutive_clear_count,
+                    condition_started_at = EXCLUDED.condition_started_at,
+                    last_unknown_at = EXCLUDED.last_unknown_at,
+                    last_eval_result = EXCLUDED.last_eval_result,
+                    last_observed_at = EXCLUDED.last_observed_at,
+                    last_counter_value = EXCLUDED.last_counter_value,
+                    last_numeric_value = EXCLUDED.last_numeric_value,
+                    flap_transitions = EXCLUDED.flap_transitions,
+                    flap_window_started_at = EXCLUDED.flap_window_started_at,
+                    flapping = EXCLUDED.flapping,
+                    updated_at = EXCLUDED.updated_at
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("policyId", policyId)
+                        .addValue("entityId", entityId)
+                        .addValue("trueCount", s.consecutiveTrueCount())
+                        .addValue("clearCount", s.consecutiveClearCount())
+                        .addValue("startedAt", JdbcTime.ts(s.conditionStartedAt()))
+                        .addValue("lastUnknownAt", JdbcTime.ts(s.lastUnknownAt()))
+                        .addValue("lastEvalResult", s.lastEvalResult().name())
+                        .addValue("lastObservedAt", JdbcTime.ts(s.lastObservedAt()))
+                        .addValue("lastCounterValue", s.lastCounterValue())
+                        .addValue("lastNumericValue", s.lastNumericValue())
+                        .addValue("flapTransitions", s.flapTransitions())
+                        .addValue("flapWindowStartedAt", JdbcTime.ts(s.flapWindowStartedAt()))
+                        .addValue("flapping", s.flapping())
+                        .addValue("updatedAt", JdbcTime.ts(updatedAt)));
+    }
+
+    public long countEvaluatedStates(UUID tenantId) {
+        Long count = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM platform.alert_policy_eval_state WHERE tenant_id = :tenantId",
+                Map.of("tenantId", tenantId), Long.class);
+        return count == null ? 0L : count;
+    }
+
+    public Optional<Instant> latestEvalUpdatedAt(UUID tenantId) {
+        return jdbc.query(
+                "SELECT MAX(updated_at) AS max_ts FROM platform.alert_policy_eval_state WHERE tenant_id = :tenantId",
+                Map.of("tenantId", tenantId),
+                (rs, rowNum) -> JdbcTime.instant(rs.getTimestamp("max_ts"))
+        ).stream().filter(java.util.Objects::nonNull).findFirst();
+    }
+
+    public Optional<Instant> latestEvalUpdatedAtForPolicy(UUID tenantId, UUID policyId) {
+        return jdbc.query(
+                "SELECT MAX(updated_at) AS max_ts FROM platform.alert_policy_eval_state WHERE tenant_id = :tenantId AND policy_id = :policyId",
+                Map.of("tenantId", tenantId, "policyId", policyId),
+                (rs, rowNum) -> JdbcTime.instant(rs.getTimestamp("max_ts"))
+        ).stream().filter(java.util.Objects::nonNull).findFirst();
+    }
+
+    private String writeJson(Object obj) {
+        try {
+            return mapper.writeValueAsString(obj);
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to serialize JSON", e);
+        }
+    }
+}

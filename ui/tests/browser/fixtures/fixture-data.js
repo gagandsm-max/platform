@@ -1,0 +1,148 @@
+// CONTROLLED FIXTURE for browser behaviour tests only. Not live product telemetry.
+// Exposes globalThis.__fixtureHandler(path, init) returning a Response for Core API paths.
+(function () {
+  const params = new URLSearchParams(location.search);
+  const mode = params.get('mode') || 'fixture';
+  const T = '018f0e0a-0000-7000-8000-0000000000a1';
+  const E = ['018f0e0a-0000-7000-8000-0000000000e1', '018f0e0a-0000-7000-8000-0000000000e2', '018f0e0a-0000-7000-8000-0000000000e3'];
+  const names = ['edge-sw-1 (fixture)', 'core-rtr-1 (fixture)', 'linux-app-01 (fixture)'];
+  const calls = (globalThis.__fixtureCalls = { total: 0, byPath: {} });
+  const json = (b, s = 200) => new Response(JSON.stringify(b), { status: s, headers: { 'content-type': 'application/json' } });
+  const entity = (i) => ({ entityId: E[i], tenantId: T, entityType: i === 2 ? 'HOST' : 'NETWORK_DEVICE', displayName: names[i], description: null, lifecycleState: 'ACTIVE', siteId: null, criticality: i === 1 ? 'HIGH' : null });
+  const alert = (n, i, sev, conf, sem) => ({ alertId: '018f0e0a-0000-7000-8000-0000000000c' + n, alertKey: 'fixture-alert-' + n, entityId: E[i], policyId: 'fixture-policy-' + n, semanticState: sem, severity: sev, confidence: conf, lifecycleState: 'NEW', assigneeRef: null, overlayFlags: [], firstFiredAt: '2026-12-07T08:00:00Z', lastEvaluatedAt: '2026-12-07T08:05:00Z', evidenceRef: 'fixture://evidence/' + n, incidentId: null, sourceKind: 'ALERT_CURRENT', version: 1 });
+  const alerts = [alert(1, 1, 'CRITICAL', 'HIGH', 'REDUNDANCY_LOST'), alert(2, 0, 'MAJOR', 'MEDIUM', 'SLA_DEGRADED'), alert(3, 2, 'WARNING', 'LOW', 'MONITORING_DEGRADED')];
+  const alertQuality = { coverage: 'UNEVALUATED', reason: 'STORAGE_ONLY_NO_EVALUATION', evaluatedAt: '2026-12-07T08:05:00Z', freshness: 'FRESH', correlationAvailable: false, sourceEventStoreAvailable: false, storeAvailable: true };
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // CONTROLLED FIXTURE provisioning state: onboarding candidates, discovery requests, credential profiles.
+  const TR = `/api/v1/tenants/${T}`;
+  const now = '2026-12-07T08:00:00Z';
+  const SITE = '018f0e0a-0000-7000-8000-0000000000c8';
+  const ENTITY_PROV = '018f0e0a-0000-7000-8000-0000000000e8';
+  const sites = [{ siteId: SITE, tenantId: T, parentSiteId: null, name: 'Lab rack 4 (fixture)', description: null, timezone: 'UTC', createdAt: now, updatedAt: now }];
+  const sensors = [{ sensorId: 'fixture-sensor-1', tenantId: T, siteId: SITE, role: 'NETWORK', status: 'ACTIVE', capabilityState: 'NOT_REPORTED' }];
+  const candidates = [
+    { candidateId: '018f0e0a-0000-7000-8000-0000000000b1', discoveredName: 'edge-sw-9 (fixture)', lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'NONE', revision: 1 },
+    { candidateId: '018f0e0a-0000-7000-8000-0000000000b2', discoveredName: 'branch-fw-2 (fixture)', lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'HOSTNAME_COLLISION', revision: 3 },
+    { candidateId: '018f0e0a-0000-7000-8000-0000000000b3', discoveredName: 'old-printer (fixture)', lifecycleState: 'EXCLUDED', identityConflictState: 'NONE', revision: 2 },
+    { candidateId: '018f0e0a-0000-7000-8000-0000000000b4', discoveredName: 'core-rtr-awaiting (fixture)', lifecycleState: 'PROVISIONING', identityConflictState: 'NONE', revision: 4, entityId: ENTITY_PROV, proposedSiteId: SITE },
+    ...(mode === 'manypages' ? Array.from({ length: 30 }, (_, i) => ({ candidateId: `018f0e0a-0000-7000-8000-0000000001${String(i).padStart(2, '0')}`, discoveredName: `bulk-host-${i} (fixture)`, lifecycleState: 'PENDING_APPROVAL', identityConflictState: 'NONE', revision: 1 })) : []),
+  ].map((c) => ({ tenantId: T, sourceType: 'NETWORK_DISCOVERY', sourceRef: null, entityId: null, proposedDisplayName: null, proposedSiteId: null, firstSeenAt: now, lastSeenAt: now, ...c }));
+  const discoveryRecord = (o) => ({ tenantId: T, correlationId: 'fixture-corr', idempotencyKey: null, siteId: null, sensorPoolId: null, assignedSensorId: null, requestedMethods: ['ICMP'], credentialProfileRef: null, snmpPort: 161, timeoutMs: 1000, maxRetries: 1, createdBy: null, createdAt: now, startedAt: null, completedAt: null, summary: {}, failureReason: null, ...o });
+  const discoveries = [discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d7', name: 'Lab sweep (fixture)', status: 'COMPLETED', assignedSensorId: 'fixture-sensor-1', startedAt: now, completedAt: now })];
+  const profiles = [{ profileId: '018f0e0a-0000-7000-8000-0000000000f1', tenantId: T, type: 'SNMP', displayName: 'Core SNMPv3 (fixture)', status: 'ACTIVE', revision: 1, allowedSensorIds: ['fixture-sensor-1'], nonsecretParameters: { version: '3', legacyAcknowledged: false, username: 'fixture-ops', securityLevel: 'AUTH_PRIV', authProtocol: 'SHA256', privacyProtocol: 'AES', contextName: null }, createdBy: null, updatedAt: now }];
+  const prov = (calls.provisioning = { decide: [], discovery: [], activate: [] });
+  const headerOf = (init, name) => (init && init.headers ? init.headers[name] ?? null : null);
+  const page = (items, url) => {
+    const pg = Number(url.searchParams.get('page'));
+    const limit = Number(url.searchParams.get('limit'));
+    return json({ items: items.slice((pg - 1) * limit, pg * limit), page: pg, limit, total: items.length, hasMore: pg * limit < items.length });
+  };
+  const AFTER = { APPROVE: 'PROVISIONING', UNMANAGED: 'UNMANAGED', REJECT: 'REJECTED', EXCLUDE: 'EXCLUDED', REOPEN: 'PENDING_APPROVAL' };
+  const provisioningRoute = (url, init) => {
+    const p = url.pathname;
+    const method = (init && init.method) || 'GET';
+    if (p === `${TR}/onboarding/candidates`) {
+      const state = url.searchParams.get('state');
+      return page(candidates.filter((c) => !state || c.lifecycleState === state), url);
+    }
+    const decide = /\/onboarding\/candidates\/([0-9a-f-]+):decide$/.exec(p);
+    if (decide && method === 'POST') {
+      const body = JSON.parse(init.body);
+      prov.decide.push({ body, idempotencyKey: headerOf(init, 'Idempotency-Key'), ifMatch: headerOf(init, 'If-Match') });
+      if (mode === 'stale') return json({ code: 'STALE_VERSION', correlationId: 'fixture-stale-corr' }, 409);
+      const c = candidates.find((x) => x.candidateId === decide[1]);
+      if (!c) return json({ code: 'RESOURCE_NOT_FOUND' }, 404);
+      if (body.expectedRevision !== c.revision) return json({ code: 'STALE_VERSION' }, 409);
+      c.lifecycleState = AFTER[body.decision];
+      c.revision += 1;
+      return json({ decisionId: '018f0e0a-0000-7000-8000-0000000000e9', candidateId: c.candidateId, decision: body.decision, afterRevision: c.revision, lifecycleState: c.lifecycleState, entityId: null, provisioningStatus: body.decision === 'APPROVE' ? 'PENDING_PREFLIGHT' : 'NOT_REQUESTED' });
+    }
+    const activate = /\/onboarding\/candidates\/([0-9a-f-]+):activate$/.exec(p);
+    if (activate && method === 'POST') {
+      const body = JSON.parse(init.body);
+      prov.activate.push({ body, idempotencyKey: headerOf(init, 'Idempotency-Key'), ifMatch: headerOf(init, 'If-Match') });
+      const c = candidates.find((x) => x.candidateId === activate[1]);
+      if (!c) return json({ code: 'RESOURCE_NOT_FOUND' }, 404);
+      if (body.expectedRevision !== c.revision) return json({ code: 'STALE_VERSION' }, 409);
+      // CONTROLLED FIXTURE: mirror Core when ProvisioningAuthority is absent — durable PREFLIGHT, never fake ACTIVE.
+      return json({
+        requestId: '018f0e0a-0000-7000-8000-0000000000a9',
+        candidateId: c.candidateId,
+        candidateRevision: c.revision,
+        state: 'PREFLIGHT',
+        blockers: ['PROVISIONING_AUTHORITY_UNAVAILABLE'],
+      });
+    }
+    if (p === `${TR}/sites`) return page(sites, url);
+    const siteMatch = sites.find((s) => p === `${TR}/sites/${s.siteId}`);
+    if (siteMatch) return json(siteMatch);
+    if (p === `${TR}/sensors`) return page(sensors, url);
+    const candidate = candidates.find((c) => p === `${TR}/onboarding/candidates/${c.candidateId}`);
+    if (candidate) return new Response(JSON.stringify(candidate), { status: 200, headers: { 'content-type': 'application/json', etag: `"${candidate.revision}"` } });
+    if (p === `${TR}/discovery/requests` && method === 'POST') {
+      const body = JSON.parse(init.body);
+      prov.discovery.push({ body, idempotencyKey: headerOf(init, 'Idempotency-Key') });
+      const record = discoveryRecord({ requestId: '018f0e0a-0000-7000-8000-0000000000d8', name: body.name, status: 'PENDING', requestedMethods: body.requestedMethods, credentialProfileRef: body.credentialProfileRef ?? null, failureReason: 'ERR_NO_ELIGIBLE_SENSOR' });
+      discoveries.unshift(record);
+      return json(record, 202);
+    }
+    if (p === `${TR}/discovery/requests`) return page(discoveries, url);
+    for (const d of discoveries) {
+      const root = `${TR}/discovery/requests/${d.requestId}`;
+      if (p === root) return json(d);
+      if (p === `${root}/candidates`) {
+        return page(d.status !== 'COMPLETED' ? [] : [{ candidateId: candidates[0].candidateId, tenantId: T, requestId: d.requestId, targetAddress: '192.0.2.10', discoveredName: 'edge-sw-9 (fixture)', sysObjectId: null, sysDescr: null, evidencedProtocols: ['ICMP'], attributes: {}, confidence: 'MEDIUM', reviewStatus: 'PENDING_REVIEW', conflictDetected: false, conflictDetails: null, siteId: null, firstSeenAt: now, lastSeenAt: now, createdAt: now, updatedAt: now }], url);
+      }
+      if (p === `${root}/evidence`) {
+        return page(d.status !== 'COMPLETED' ? [] : [{ evidenceId: '018f0e0a-0000-7000-8000-0000000000ea', tenantId: T, requestId: d.requestId, targetId: null, sensorId: 'fixture-sensor-1', protocol: 'ICMP', method: 'ECHO', status: 'SUCCESS', reachabilityKind: 'OBSERVED', technicalCode: null, attributes: {}, durationMs: 4, observedAt: now }], url);
+      }
+    }
+    if (p === `${TR}/credential-profiles` && method === 'POST') {
+      const body = JSON.parse(init.body);
+      prov.credentialCreates = (prov.credentialCreates || 0) + 1;
+      prov.lastCredentialSecretSent = Boolean(body.material && body.material.authSecret && body.material.privacySecret);
+      const m = body.material;
+      const created = { profileId: '018f0e0a-0000-7000-8000-0000000000f2', tenantId: T, type: 'SNMP', displayName: body.displayName, status: 'ACTIVE', revision: 1, allowedSensorIds: body.allowedSensorIds, nonsecretParameters: { version: m.version, legacyAcknowledged: m.legacyAcknowledged, username: m.username ?? null, securityLevel: m.securityLevel ?? null, authProtocol: m.authProtocol ?? null, privacyProtocol: m.privacyProtocol ?? null, contextName: null }, createdBy: null, updatedAt: now };
+      profiles.push(created);
+      return new Response(JSON.stringify(created), { status: 201, headers: { 'content-type': 'application/json', etag: '"1"' } });
+    }
+    if (p === `${TR}/credential-profiles` && method === 'GET') return json(profiles.slice(Number(url.searchParams.get('offset')), Number(url.searchParams.get('offset')) + Number(url.searchParams.get('limit'))));
+    return null;
+  };
+
+  globalThis.__fixtureTenant = T;
+  globalThis.__fixtureHandler = async (path, init) => {
+    const url = new URL(path, location.origin);
+    const p = url.pathname;
+    calls.total += 1;
+    calls.byPath[p] = (calls.byPath[p] || 0) + 1;
+    if (mode === 'slow') await delay(900);
+    if (mode === 'manypages' && p.endsWith('/onboarding/candidates')) await delay(500);
+    if (mode === 'slowdecide' && p.endsWith(':decide')) await delay(1200);
+    // Feature fixture shims register extra routes: (globalThis.__fixtureExtraRoutes ||= []).push((url, init, ctx) => Response | null).
+    for (const route of globalThis.__fixtureExtraRoutes || []) {
+      const extra = await route(url, init, { T, E, json, calls, mode, delay, now: '2026-12-07T08:00:00Z' });
+      if (extra) return extra;
+    }
+    const provisioned = provisioningRoute(url, init);
+    if (provisioned) return provisioned;
+    if (p === '/api/v1/me') return json({ authenticated: true, subjectId: '018f0e0a-0000-7000-8000-0000000000aa', tenantScopes: [T] });
+    if (p === '/api/v1/tenants') return json({ items: [{ tenantId: T, name: 'Fixture tenant', mode: 'SINGLE', status: 'ACTIVE', timezone: 'UTC' }], page: 1, limit: Number(url.searchParams.get('limit')), total: 1, hasMore: false });
+    if (p === `/api/v1/tenants/${T}/entities`) {
+      const limit = Number(url.searchParams.get('limit'));
+      return json({ items: [0, 1, 2].slice(0, limit).map(entity), page: 1, limit, total: 3, hasMore: limit < 3 });
+    }
+    for (let i = 0; i < 3; i++) {
+      if (p === `/api/v1/tenants/${T}/entities/${E[i]}`) return json(entity(i));
+    }
+    if (p === `/api/v1/tenants/${T}/alerts`) {
+      if (mode === 'flaky' && calls.byPath[p] === 1) return json({ code: 'INTERNAL' }, 500);
+      return json({ items: alerts, nextCursor: null, limit: 50, truncated: false, collectionRevision: 'fixture-rev-' + calls.byPath[p], dataQuality: alertQuality });
+    }
+    if (p.startsWith(`/api/v1/tenants/${T}/alerts/`)) { const a = alerts.find((x) => p.endsWith(x.alertId)); return a ? json(a) : json({ code: 'NOT_FOUND' }, 404); }
+    if (p === `/api/v1/tenants/${T}/query/health:summary`) return json({ scopeId: T, semanticState: 'NO_DATA', countsByState: {}, topRisks: [], dataQuality: { coverage: 'NONE', reason: 'ALERT_EVIDENCE_UNAVAILABLE', evaluatedAt: '2026-12-07T08:05:00Z', freshness: 'MISSING' } });
+    if (p === `/api/v1/tenants/${T}/query/health:grid`) return json({ items: [], nextCursor: null, limit: 50, truncated: false, dataQuality: { coverage: 'NONE', reason: 'ALERT_EVIDENCE_UNAVAILABLE' } });
+    return json({ code: 'NOT_FOUND' }, 404);
+  };
+})();

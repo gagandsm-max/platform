@@ -1,0 +1,393 @@
+package com.platform.core.security.http;
+
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
+import com.platform.core.api.AlertController;
+import com.platform.core.api.AlertPolicyController;
+import com.platform.core.api.IncidentAndRcaController;
+import com.platform.core.api.MaintenanceWindowController;
+import com.platform.core.api.OperationalIntelligenceController;
+import com.platform.core.api.ReportingController;
+import com.platform.core.api.error.ApiExceptionHandler;
+import com.platform.core.domain.DomainException;
+import com.platform.core.domain.alert.AlertCurrent;
+import com.platform.core.domain.alert.AlertGenerationService;
+import com.platform.core.domain.alert.AlertLifecycleService;
+import com.platform.core.domain.alert.AlertPolicyService;
+import com.platform.core.domain.alert.AlertQueryService;
+import com.platform.core.domain.incident.Incident;
+import com.platform.core.domain.incident.IncidentCorrelationService;
+import com.platform.core.domain.incident.RcaEngineService;
+import com.platform.core.domain.incident.RcaRevision;
+import com.platform.core.domain.intelligence.OperationalIntelligencePipelineService;
+import com.platform.core.domain.reporting.ReportArtifact;
+import com.platform.core.domain.reporting.ReportDefinition;
+import com.platform.core.domain.reporting.ReportRenderer;
+import com.platform.core.domain.reporting.ReportRun;
+import com.platform.core.domain.reporting.ReportingService;
+import com.platform.core.logging.CorrelationIdFilter;
+import com.platform.core.security.authorization.Permission;
+import com.platform.core.security.authorization.PermissionGrant;
+import com.platform.core.security.authorization.PermissionGrantDirectory;
+import com.platform.core.security.authorization.PlatformPermissions;
+import com.platform.core.security.authorization.ResourceScope;
+import com.platform.core.security.authorization.ResourceType;
+import com.platform.core.security.identity.DirectoryIdentityResolver;
+import com.platform.core.security.identity.IdentityDirectory;
+import com.platform.core.security.identity.IdentityProviderType;
+import com.platform.core.security.identity.IdentityResolver;
+import com.platform.core.security.identity.PlatformSubject;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.SpringBootConfiguration;
+import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+import org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration;
+import org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.mock.mockito.MockBean;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.Import;
+import org.springframework.context.annotation.Primary;
+import org.springframework.http.MediaType;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
+import org.springframework.test.web.servlet.MockMvc;
+
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.interfaces.RSAPrivateKey;
+import java.security.interfaces.RSAPublicKey;
+import java.time.Instant;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@SpringBootTest(classes = OperationalIntelligenceWebMvcTest.TestApplication.class)
+@AutoConfigureMockMvc
+class OperationalIntelligenceWebMvcTest {
+
+    private static final String ISSUER = "https://idp.platform.test/realms/platform";
+    private static final String AUDIENCE = "platform-core-api";
+    private static final String PROVIDER = "platform-oidc";
+    private static final KeyPair KEY_PAIR = rsaKeyPair();
+    private static final UUID SUBJECT_ADMIN = UUID.fromString("018f0e0a-0000-7000-8000-0000000000ab");
+    private static final UUID SUBJECT_READER = UUID.fromString("018f0e0a-0000-7000-8000-0000000000ac");
+    private static final UUID SUBJECT_ACK_ONLY = UUID.fromString("018f0e0a-0000-7000-8000-0000000000ad");
+    private static final UUID SUBJECT_CLOSE_ONLY = UUID.fromString("018f0e0a-0000-7000-8000-0000000000ae");
+    private static final UUID TENANT_A = UUID.fromString("018f0e0a-0000-7000-8000-0000000000a1");
+    private static final UUID ALERT_1 = UUID.fromString("018f0e0a-0000-7000-8000-000000000c01");
+    private static final UUID INC_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000d001");
+    private static final UUID RCA_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000e001");
+    private static final UUID DEF_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000f101");
+    private static final UUID RUN_1 = UUID.fromString("018f0e0a-0000-7000-8000-00000000f201");
+    private static final Instant NOW = Instant.parse("2026-12-07T12:00:00Z");
+
+    @Autowired private MockMvc mockMvc;
+
+    @MockBean private AlertQueryService alertQueryService;
+    @MockBean private AlertLifecycleService alertLifecycleService;
+    @MockBean private AlertPolicyService alertPolicyService;
+    @MockBean private AlertGenerationService alertGenerationService;
+    @MockBean private IncidentCorrelationService incidentService;
+    @MockBean private RcaEngineService rcaService;
+    @MockBean private ReportingService reportingService;
+    @MockBean private OperationalIntelligencePipelineService pipelineService;
+
+    @Test
+    void alertAcknowledgeHonorsIfMatchEtagAndRejectsUnauthorizedReader() throws Exception {
+        AlertCurrent acked = new AlertCurrent(
+                ALERT_1, TENANT_A, "k", UUID.randomUUID(), UUID.randomUUID(), 1,
+                "DEGRADED", "MAJOR", "HIGH", "ACKNOWLEDGED", null, "op-admin", NOW,
+                List.of(), 1, NOW, NOW, "ev:1", null, 2L, NOW, NOW);
+        when(alertLifecycleService.acknowledge(eq(TENANT_A), eq(ALERT_1), eq(1L), eq(SUBJECT_ADMIN.toString()), any()))
+                .thenReturn(acked);
+
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/alerts/" + ALERT_1 + ":acknowledge")
+                        .header("Authorization", "Bearer " + signedJwt("reader"))
+                        .header("If-Match", "\"1\"")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"note\":\"checking\"}"))
+                .andExpect(status().isNotFound()); // concealed authz deny
+
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/alerts/" + ALERT_1 + ":acknowledge")
+                        .header("Authorization", "Bearer " + signedJwt("admin"))
+                        .header("If-Match", "\"1\"")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"note\":\"checking\"}"))
+                .andExpect(status().isOk())
+                .andExpect(header().string("ETag", "\"2\""))
+                .andExpect(jsonPath("$.lifecycleState").value("ACKNOWLEDGED"))
+                .andExpect(jsonPath("$.version").value(2));
+    }
+
+    @Test
+    void rcaRerunReturnsAcceptedAndReportingStreamsPdfWithSha256() throws Exception {
+        RcaRevision rev = new RcaRevision(
+                RCA_1, TENANT_A, 2, "INCONCLUSIVE", Map.of("summary", "missing"), "UNKNOWN",
+                List.of(), List.of("ev:1"), List.of(), List.of("collector:1"), List.of(),
+                "ag-deterministic-rca-1.0", "rules-p22-v1", new byte[]{1, 2}, NOW);
+        when(rcaService.rerunByRcaId(eq(TENANT_A), eq(RCA_1), any())).thenReturn(rev);
+
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/rca/" + RCA_1 + ":rerun")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isAccepted())
+                .andExpect(header().string("ETag", "\"2\""))
+                .andExpect(jsonPath("$.outcome").value("INCONCLUSIVE"));
+
+        var rendered = ReportRenderer.render(
+                "PDF", "Executive Report", "OPERATIONAL_EXECUTIVE",
+                TENANT_A.toString(), null, NOW.toString(), "partial=false",
+                List.of(new ReportRenderer.ReportRow("HEALTH", "Core Router", "r1", "UP", "UP", "FULL", "")));
+        ReportArtifact artifact = new ReportArtifact(
+                UUID.randomUUID(), TENANT_A, RUN_1, "PDF", rendered.sha256(),
+                rendered.payload().length, "db://art", rendered.payload(), null, "AVAILABLE",
+                NOW.plusSeconds(3600), NOW);
+        when(reportingService.downloadArtifact(TENANT_A, RUN_1)).thenReturn(artifact);
+
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/report-runs/" + RUN_1 + "/artifact")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.APPLICATION_PDF))
+                .andExpect(header().string("X-Content-SHA256", ReportingService.hex(rendered.sha256())));
+
+        when(reportingService.downloadArtifact(TENANT_A, RUN_1))
+                .thenThrow(new DomainException("ARTIFACT_EXPIRED", "Report artifact has expired"));
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/report-runs/" + RUN_1 + "/artifact")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isGone())
+                .andExpect(jsonPath("$.code").value("ARTIFACT_EXPIRED"));
+    }
+
+    @Test
+    void bulkActionEnforcesPerActionPermissionAndRejectsGenericAlertsAckEscalation() throws Exception {
+        when(alertLifecycleService.bulkAction(eq(TENANT_A), any(), eq("ACKNOWLEDGE"), any(), any(), any()))
+                .thenReturn(List.of(new AlertLifecycleService.BulkItemResult(ALERT_1.toString(), "APPLIED", null, 2L)));
+        when(alertLifecycleService.bulkAction(eq(TENANT_A), any(), eq("CLOSE"), any(), any(), any()))
+                .thenReturn(List.of(new AlertLifecycleService.BulkItemResult(ALERT_1.toString(), "APPLIED", null, 3L)));
+
+        // ack-only caller may bulk ACKNOWLEDGE, but MUST be denied (403) when requesting CLOSE or ASSIGN
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/alerts:bulk-action")
+                        .header("Authorization", "Bearer " + signedJwt("ack-only"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"alertId\":\"" + ALERT_1 + "\",\"expectedVersion\":1}],\"action\":\"ACKNOWLEDGE\",\"reason\":\"ok\"}"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$[0].result").value("APPLIED"));
+
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/alerts:bulk-action")
+                        .header("Authorization", "Bearer " + signedJwt("ack-only"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"alertId\":\"" + ALERT_1 + "\",\"expectedVersion\":1}],\"action\":\"CLOSE\",\"reason\":\"escalate\"}"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("SCOPE_NOT_AUTHORIZED"));
+
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/alerts:bulk-action")
+                        .header("Authorization", "Bearer " + signedJwt("ack-only"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"alertId\":\"" + ALERT_1 + "\",\"expectedVersion\":1}],\"action\":\"ASSIGN\",\"assigneeRef\":\"noc-2\"}"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("SCOPE_NOT_AUTHORIZED"));
+
+        // close-only caller (without alerts.ack) may bulk CLOSE, but is denied on ACKNOWLEDGE
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/alerts:bulk-action")
+                        .header("Authorization", "Bearer " + signedJwt("close-only"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"alertId\":\"" + ALERT_1 + "\",\"expectedVersion\":1}],\"action\":\"CLOSE\",\"reason\":\"resolved\"}"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$[0].result").value("APPLIED"));
+
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/alerts:bulk-action")
+                        .header("Authorization", "Bearer " + signedJwt("close-only"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"alertId\":\"" + ALERT_1 + "\",\"expectedVersion\":1}],\"action\":\"ACKNOWLEDGE\",\"reason\":\"try\"}"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("SCOPE_NOT_AUTHORIZED"));
+    }
+
+    @Test
+    void maintenancePreviewPipelineEndpointsAndArtifactRevokeDispatchCleanly() throws Exception {
+        when(alertLifecycleService.listMaintenanceWindows(TENANT_A, null)).thenReturn(List.of());
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/maintenance-windows:preview")
+                        .header("Authorization", "Bearer " + signedJwt("admin"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"scope\":{\"scopeKind\":\"TENANT\"}}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.affectedCount").value(0));
+
+        when(pipelineService.getStatus(TENANT_A)).thenReturn(
+                com.platform.core.domain.intelligence.OperationalIntelligenceScheduleState.idle(TENANT_A));
+        when(pipelineService.runTenantCycle(TENANT_A, true)).thenReturn(
+                new com.platform.core.domain.intelligence.OperationalIntelligencePipelineService.PipelineCycleResult(
+                        TENANT_A, "SUCCEEDED", 2, 1, 1, 1, 0, NOW));
+        mockMvc.perform(get("/api/v1/tenants/" + TENANT_A + "/operational-intelligence/status")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.lastStatus").value("IDLE"));
+
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/operational-intelligence:run")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.policiesEvaluated").value(2));
+
+        ReportArtifact revoked = new ReportArtifact(
+                UUID.randomUUID(), TENANT_A, RUN_1, "PDF", new byte[]{1, 2},
+                10L, "db://art", new byte[]{1}, null, "REVOKED", NOW.plusSeconds(3600), NOW);
+        when(reportingService.revokeArtifact(TENANT_A, RUN_1)).thenReturn(revoked);
+        mockMvc.perform(post("/api/v1/tenants/" + TENANT_A + "/report-runs/" + RUN_1 + "/artifact:revoke")
+                        .header("Authorization", "Bearer " + signedJwt("admin")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.state").value("REVOKED"));
+    }
+
+    private static String signedJwt(String subject) throws Exception {
+        Instant now = Instant.now();
+        JWTClaimsSet claims = new JWTClaimsSet.Builder()
+                .issuer(ISSUER)
+                .audience(AUDIENCE)
+                .subject(subject)
+                .issueTime(Date.from(now.minusSeconds(30)))
+                .notBeforeTime(Date.from(now.minusSeconds(30)))
+                .expirationTime(Date.from(now.plusSeconds(600)))
+                .build();
+        SignedJWT jwt = new SignedJWT(new JWSHeader(JWSAlgorithm.RS256), claims);
+        jwt.sign(new RSASSASigner((RSAPrivateKey) KEY_PAIR.getPrivate()));
+        return jwt.serialize();
+    }
+
+    private static KeyPair rsaKeyPair() {
+        try {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+            generator.initialize(2048);
+            return generator.generateKeyPair();
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    @SpringBootConfiguration
+    @EnableAutoConfiguration(exclude = {
+            DataSourceAutoConfiguration.class,
+            KafkaAutoConfiguration.class
+    })
+    @Import({
+            HttpSecurityConfiguration.class,
+            PlatformJwtAuthenticationConverter.class,
+            AuthorizationRouteMapper.class,
+            AuthorizationEnforcementFilter.class,
+            SecurityErrorResponseWriter.class,
+            SecurityAuditEmitter.class,
+            ApiExceptionHandler.class,
+            CorrelationIdFilter.class,
+            AlertController.class,
+            AlertPolicyController.class,
+            MaintenanceWindowController.class,
+            IncidentAndRcaController.class,
+            ReportingController.class,
+            OperationalIntelligenceController.class,
+            TestSecurityBeans.class
+    })
+    static class TestApplication {
+    }
+
+    @Configuration
+    static class TestSecurityBeans {
+        @Bean @Primary
+        OidcResourceServerProperties oidcResourceServerProperties() {
+            OidcResourceServerProperties props = new OidcResourceServerProperties();
+            props.setIssuerUri(ISSUER);
+            props.setAudience(AUDIENCE);
+            props.setProviderInstanceId(PROVIDER);
+            return props;
+        }
+
+        @Bean @Primary
+        JwtDecoder jwtDecoder() {
+            NimbusJwtDecoder decoder = NimbusJwtDecoder.withPublicKey((RSAPublicKey) KEY_PAIR.getPublic()).build();
+            decoder.setJwtValidator(token -> org.springframework.security.oauth2.core.OAuth2TokenValidatorResult.success());
+            return decoder;
+        }
+
+        @Bean
+        IdentityDirectory identityDirectory() {
+            return key -> {
+                if ("admin".equals(key.externalSubject().value())) {
+                    return Optional.of(new IdentityDirectory.MappedIdentity(new PlatformSubject(SUBJECT_ADMIN), false));
+                }
+                if ("reader".equals(key.externalSubject().value())) {
+                    return Optional.of(new IdentityDirectory.MappedIdentity(new PlatformSubject(SUBJECT_READER), false));
+                }
+                if ("ack-only".equals(key.externalSubject().value())) {
+                    return Optional.of(new IdentityDirectory.MappedIdentity(new PlatformSubject(SUBJECT_ACK_ONLY), false));
+                }
+                if ("close-only".equals(key.externalSubject().value())) {
+                    return Optional.of(new IdentityDirectory.MappedIdentity(new PlatformSubject(SUBJECT_CLOSE_ONLY), false));
+                }
+                return Optional.empty();
+            };
+        }
+
+        @Bean
+        IdentityResolver identityResolver(IdentityDirectory dir) {
+            return new DirectoryIdentityResolver(dir);
+        }
+
+        @Bean
+        PermissionGrantDirectory permissionGrantDirectory() {
+            return subject -> {
+                if (SUBJECT_ADMIN.equals(subject.subjectId())) {
+                    Set<PermissionGrant> grants = new HashSet<>();
+                    for (Permission p : List.of(
+                            PlatformPermissions.HEALTH_READ,
+                            PlatformPermissions.ALERTS_READ, PlatformPermissions.ALERTS_ACK,
+                            PlatformPermissions.MAINTENANCE_MANAGE,
+                            PlatformPermissions.POLICY_READ, PlatformPermissions.POLICY_MANAGE,
+                            PlatformPermissions.INCIDENTS_READ, PlatformPermissions.INCIDENTS_MANAGE,
+                            PlatformPermissions.RCA_VIEW, PlatformPermissions.RCA_FEEDBACK,
+                            PlatformPermissions.REPORTS_MANAGE, PlatformPermissions.REPORTS_RUN,
+                            PlatformPermissions.REPORTS_DOWNLOAD)) {
+                        grants.add(new PermissionGrant(TENANT_A, p, ResourceScope.tenantWide(ResourceType.TENANT)));
+                    }
+                    return new PermissionGrantDirectory.PrincipalAuthorization(Set.of(TENANT_A), grants);
+                }
+                if (SUBJECT_READER.equals(subject.subjectId())) {
+                    return new PermissionGrantDirectory.PrincipalAuthorization(
+                            Set.of(TENANT_A),
+                            Set.of(new PermissionGrant(TENANT_A, PlatformPermissions.ALERTS_READ,
+                                    ResourceScope.tenantWide(ResourceType.TENANT))));
+                }
+                if (SUBJECT_ACK_ONLY.equals(subject.subjectId())) {
+                    return new PermissionGrantDirectory.PrincipalAuthorization(
+                            Set.of(TENANT_A),
+                            Set.of(new PermissionGrant(TENANT_A, PlatformPermissions.ALERTS_ACK,
+                                    ResourceScope.tenantWide(ResourceType.TENANT))));
+                }
+                if (SUBJECT_CLOSE_ONLY.equals(subject.subjectId())) {
+                    return new PermissionGrantDirectory.PrincipalAuthorization(
+                            Set.of(TENANT_A),
+                            Set.of(new PermissionGrant(TENANT_A, PlatformPermissions.ALERTS_CLOSE,
+                                    ResourceScope.tenantWide(ResourceType.TENANT))));
+                }
+                return new PermissionGrantDirectory.PrincipalAuthorization(Set.of(), Set.of());
+            };
+        }
+    }
+}
