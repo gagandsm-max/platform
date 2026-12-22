@@ -22,6 +22,7 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 import static org.mockito.ArgumentMatchers.any;
@@ -71,7 +72,7 @@ class EntityMetricObservationApiTest {
                 ObservationReadState.OK,
                 FreshnessClass.FRESH,
                 List.of(new MetricObservationRow(
-                        Instant.parse("2026-10-16T00:30:00Z"), null, huge, 1, 0, "s1", "seq-1", "snmp")),
+                        Instant.parse("2026-10-16T00:30:00Z"), null, huge, 1, 0, "s1", "seq-1", "snmp", null)),
                 false,
                 new MetricObservationProvenance(
                         "platform.metric_counter",
@@ -110,7 +111,7 @@ class EntityMetricObservationApiTest {
                 FreshnessClass.FRESH,
                 List.of(new MetricObservationRow(
                         Instant.parse("2026-10-16T00:00:00.001Z"), 0.42, null, 1, 4_294_967_295L,
-                        "s1", "seq-1", "agent")),
+                        "s1", "seq-1", "agent", Map.of(), "%")),
                 false,
                 new MetricObservationProvenance(
                         "platform.metric_numeric",
@@ -145,7 +146,7 @@ class EntityMetricObservationApiTest {
                 ObservationReadState.OK,
                 FreshnessClass.FRESH,
                 List.of(new MetricObservationRow(
-                        Instant.parse("2026-10-16T00:30:00Z"), 12.5, null, 1, 0, "agent-1", "seq-1", "agent")),
+                        Instant.parse("2026-10-16T00:30:00Z"), 12.5, null, 1, 0, "agent-1", "seq-1", "agent", Map.of(), "%")),
                 true,
                 new MetricObservationProvenance(
                         "platform.metric_numeric",
