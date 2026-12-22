@@ -79,6 +79,15 @@ public class IngestionValidator {
 
         try {
             validateBatchBounds(batch, rawBody, scope);
+            if (rawBody != null && batch.records().stream().anyMatch(record ->
+                    com.platform.core.ingestion.typed.TypedEvidenceDecoder.supports(record.path("type").asText("")))) {
+                try (var parser = objectMapper.copy().enable(com.fasterxml.jackson.core.JsonParser.Feature.STRICT_DUPLICATE_DETECTION).createParser(rawBody)) {
+                    objectMapper.readTree(parser);
+                    if (parser.nextToken() != null) throw new IllegalArgumentException("Trailing upload data");
+                } catch (Exception ex) {
+                    throw new IngestionException(HttpStatus.BAD_REQUEST,"ERR_TYPED_EVIDENCE_INVALID","Typed upload has ambiguous or malformed JSON");
+                }
+            }
             TelemetryObservationBatch observations = extractCanonicalObservations(batch, scope);
             if (observations.isEmpty()) {
                 throw new IngestionException(
@@ -347,6 +356,8 @@ public class IngestionValidator {
     public TelemetryObservationBatch extractCanonicalObservations(TelemetryBatchRequest batch, SensorScope scope) {
         List<CanonicalObservation> numericResults = new ArrayList<>();
         List<CanonicalCounterObservation> counterResults = new ArrayList<>();
+        List<com.platform.core.ingestion.typed.CanonicalTypedObservation> typedResults = new ArrayList<>();
+        var typedDecoder = new com.platform.core.ingestion.typed.TypedEvidenceDecoder(objectMapper);
         String authoritativeTenantId = scope.tenantId().toString();
         String authoritativeSensorId = scope.sensorId();
 
@@ -358,7 +369,13 @@ public class IngestionValidator {
             int initialCount = numericResults.size() + counterResults.size();
             long sequence = recordNode.path("sequence").asLong(0);
 
-            // P0-3: Fail closed on non-numeric telemetry / unsupported record types.
+            String typedType = recordNode.path("type").asText("");
+            if (com.platform.core.ingestion.typed.TypedEvidenceDecoder.supports(typedType)) {
+                String identity = authoritativeTenantId + ":" + authoritativeSensorId + ":" + batch.bootEpoch() + ":" + sequence + ":typed:" + typedType;
+                typedResults.add(typedDecoder.decode(typedType,recordNode.path("class").asText(""),recordNode.path("payload"),scope,identity));
+                continue;
+            }
+            // Fail closed on every other unsupported type, including local quarantine.
             // Sensor ClassFlow/ClassSyslog durable records use spool class FLOW/SYSLOG with
             // protocol-specific type names (e.g. NETFLOW_V5_PACKET). Reject both the class
             // and known type discriminators until a typed event acceptance contract is admitted.
@@ -788,6 +805,6 @@ public class IngestionValidator {
             }
         }
 
-        return new TelemetryObservationBatch(numericResults, counterResults);
+        return new TelemetryObservationBatch(numericResults, counterResults, typedResults);
     }
 }
