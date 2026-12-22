@@ -23,16 +23,28 @@ export type HealthOverviewPresentationState =
   /** Bound provider query completed normally — not DEVICE_UP / HOST_UP / healthy metrics. */
   | 'normal'
   | 'source-unavailable'
-  | 'unknown';
+  | 'unknown'
+  /** Connected source with no reported evidence (coverage NONE); distinct from an authoritative empty scope. */
+  | 'no-data';
+
+/** Bound health data state: governed screen states plus server NO_DATA evidence. */
+export type HealthBindingDataState = ScreenDataState | 'no-data';
 
 /**
  * Semantic entity presentation status.
  * Missing or unavailable monitoring evidence must never collapse to DEVICE_DOWN.
+ * Authoritative Core states (UP / DEGRADED / SLA_DEGRADED / REDUNDANCY_LOST / DOWN)
+ * stay distinct from MONITORING_DEGRADED and must not be remapped into UNKNOWN.
  */
 export type EntityEvidenceStatus =
   | 'UNKNOWN'
   | 'STALE'
+  | 'UP'
+  | 'DEGRADED'
   | 'MONITORING_DEGRADED'
+  | 'SLA_DEGRADED'
+  | 'REDUNDANCY_LOST'
+  | 'DOWN'
   | 'PARTIAL'
   | 'SOURCE_UNAVAILABLE'
   | 'NO_MONITORING_DATA'
@@ -129,13 +141,22 @@ export interface HealthOverviewBuildInput {
   readonly errorId?: string;
   readonly affectedSource?: string;
   readonly rows?: readonly HealthOverviewRowPlaceholder[];
+  /**
+   * Explicit panel values for a trusted bound provider / non-production fixture.
+   * Ignored on the unbound path so production never invents KPI numbers.
+   */
+  readonly panels?: readonly HealthOverviewPanelDescriptor[];
+  /** Live Core reads are described differently from controlled fixtures. */
+  readonly evidenceClass?: 'CONTROLLED_FIXTURE' | 'LIVE_AUTHORIZED_CORE';
 }
 
 /** Maps a Platform_09 screen data state into health-overview presentation when bound. */
 export const screenDataStateToHealthPresentation = (
-  state: ScreenDataState,
+  state: HealthBindingDataState,
 ): HealthOverviewPresentationState => {
   switch (state) {
+    case 'no-data':
+      return 'no-data';
     case 'loading':
       return 'loading';
     case 'empty':
@@ -166,7 +187,7 @@ export const screenDataStateToHealthPresentation = (
 
 export interface HealthOverviewProviderBindingInput {
   readonly dataBound?: boolean;
-  readonly dataState?: ScreenDataState;
+  readonly dataState?: HealthBindingDataState;
   readonly presentationState?: HealthOverviewPresentationState;
 }
 
@@ -200,8 +221,8 @@ export const resolveHealthOverviewProviderBinding = (
  * Does not change foundationDataStateForCapability for other workspaces.
  */
 export const resolveHealthOverviewHostDataState = (
-  dataState?: ScreenDataState,
-): ScreenDataState | 'source-unavailable' => {
+  dataState?: HealthBindingDataState,
+): HealthBindingDataState | 'source-unavailable' => {
   if (dataState !== undefined) {
     return dataState;
   }
@@ -211,14 +232,20 @@ export const resolveHealthOverviewHostDataState = (
 export const ENTITY_EVIDENCE_STATUS_LABELS: Readonly<Record<EntityEvidenceStatus, string>> = {
   UNKNOWN: 'Unknown',
   STALE: 'Stale',
+  UP: 'Up',
+  DEGRADED: 'Degraded',
   MONITORING_DEGRADED: 'Monitoring degraded',
+  SLA_DEGRADED: 'SLA degraded',
+  REDUNDANCY_LOST: 'Redundancy lost',
+  DOWN: 'Down',
   PARTIAL: 'Partial evidence',
   SOURCE_UNAVAILABLE: 'Source unavailable',
   NO_MONITORING_DATA: 'No monitoring data',
   EXPECTED_STATE: 'Expected state',
 };
 
+/** Fabricated client labels only — Core authoritative DOWN is a distinct semantic state. */
 export const isDeviceDownFabrication = (status: string): boolean => {
   const normalized = status.trim().toUpperCase().replace(/[\s-]+/g, '_');
-  return normalized === 'DEVICE_DOWN' || normalized === 'DOWN' || normalized === 'HOST_DOWN';
+  return normalized === 'DEVICE_DOWN' || normalized === 'HOST_DOWN';
 };
