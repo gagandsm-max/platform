@@ -1,0 +1,62 @@
+# Builder A case automation — Stage A preparation, NOT_CERTIFIED
+
+Lead ruling7696110961 separates the host standard-library controller from
+container-only assertions. `--live` is therefore explicitly disabled in this
+draft until that split is integrated and independently reviewed. A Stage B GO
+alone does not enable the currently prepared same-process live adapters.
+
+Run in a pinned disposable toolchain; do not run project Python on the host.
+`run_a.py` verifies the exact Founder-admitted workbook bytes and selects all37
+assigned IDs or one `--test-id`. `--plan` emits NOT_RUN definitions, no result.
+Default execution writes BLOCKED receipts without entering a live session. Source
+hashes, full captured output and stdout-then-stderr digests accompany receipts.
+Only DEV_TEST and INTEG_TEST are accepted; this author-run harness grants no VERIFY.
+
+Live adapters currently wired: DEP-02 (the actual bootstrap helper and guard
+readiness against healthy, failed/empty, actually unhealthy and restored states),
+SEC-01 (strict CA validation, TLS1.2+ positive, old-TLS server alerts, plaintext and
+port80 checks), SEC-05 (effective configuration has zero development-password
+markers). Remaining34 adapters explicitly BLOCKED, not scripted product successes.
+DEP-02 needs the separate #456 readiness fix in the frozen candidate.
+
+`--live` starts the integrated stack by entering `runtime.admitted_session` once,
+requiring the full candidate/run/config/private-root/Lead GO binding. This is Stage
+B and has NOT_RUN. All Docker health faults run through the existing guard. The
+new typed `force-unhealthy`/`restore-health` actions only recreate the owned Valkey
+container with a fixed failing health probe, then restore its original probe;
+there is no arbitrary command/target input. Context exit performs guarded cleanup.
+No full `tests/run-all-tests.sh` execution is performed by these adapters.
+
+`clients.py` prepares normal browser-code login for later API adapters. It uses the
+real IdP form and Core server-session gateway, private cookies, normal CSRF, strict
+CA/hostname validation and only explicit lab HTTPS origins. No password grant,
+token extraction, UI-transport mock or authentication bypass. Stage A checks cover
+parser/origin/private-file boundaries only; real login/API/UI remains NOT_RUN.
+The container controller's lock/socket/network mounts remain a Lead/Founder Stage
+B execution prerequisite. Never start the stack to resolve that boundary yourself.
+
+## Receipt closure
+
+Case assertions first write `case-result.json` with `receipt_status=NOT_FINALIZED`.
+They do **not** write qualifying receipts before the process exits. Use the small
+host Bash recorder `capture.sh EVIDENCE_ROOT JOB_ID CWD STAGE COMMAND [ARGS...]`
+around the already-authorized pinned toolchain command; it captures actual argv
+(including literal newlines), full stdout/stderr, exit and output digest. The
+recorder itself grants no runtime authority and does not start Docker implicitly.
+
+After that process finishes, run `finalize.py --launcher-evidence PATH
+--result-root PATH` in a pinned, socket-free toolchain. It verifies the launcher
+bytes/exit/source, provisional evidence digests and completed guard custody before
+writing append-only receipts. Case assertion logs remain separate; each receipt's
+command/output/exit refer to the actual complete launcher command. A failed or
+partial batch cannot qualify individual PASS assertions. Select the supported
+cases individually while other adapters are incomplete. Cancellation or cleanup
+failure withholds intermediate successes. Closure never grants independent VERIFY.
+
+Stage A `--plan` or default blocked runs need no Docker socket, canonical-lock
+mount or network. A fresh clone mounted read-only at the same absolute path lets
+Git identify the source; also bind the admitted workbook read-only and evidence
+root writable. Existing worktrees additionally need their own common Git metadata
+read-only, never `/home/gagan/nms`. Actual controller mounts/network for Stage B
+remain pending Lead/Founder admission. Use a fresh disposable browser profile for
+the lab; do not reuse the Founder's dev browser/session cookies on localhost.
