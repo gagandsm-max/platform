@@ -26,6 +26,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Tag("postgres")
 class MigrationIntegrationTest {
 
+    static final int FULL_CATALOGUE_MIGRATION_COUNT = 40;
+
     private PostgresTestSupport pg;
 
     @BeforeEach
@@ -75,7 +77,8 @@ class MigrationIntegrationTest {
         List<Map<String, Object>> history = jdbc.queryForList(
                 "SELECT version, checksum FROM platform.schema_history ORDER BY version"
         );
-        assertEquals(22, history.size());
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, history.size());
         assertEquals("V001", history.get(0).get("version"));
         assertEquals("V002", history.get(1).get("version"));
         assertEquals("V003", history.get(2).get("version"));
@@ -98,11 +101,30 @@ class MigrationIntegrationTest {
         assertEquals("V020", history.get(19).get("version"));
         assertEquals("V021", history.get(20).get("version"));
         assertEquals("V022", history.get(21).get("version"));
+        assertEquals("V023", history.get(22).get("version"));
+        assertEquals("V024", history.get(23).get("version"));
+        assertEquals("V025", history.get(24).get("version"));
+        assertEquals("V026", history.get(25).get("version"));
+        assertEquals("V027", history.get(26).get("version"));
+        assertEquals("V028", history.get(27).get("version"));
+        assertEquals("V029", history.get(28).get("version"));
+        assertEquals("V030", history.get(29).get("version"));
+        assertEquals("V031", history.get(30).get("version"));
+        assertEquals("V032", history.get(31).get("version"));
+        assertEquals("V033", history.get(32).get("version"));
+        assertEquals("V034", history.get(33).get("version"));
+        assertEquals("V035", history.get(34).get("version"));
+        assertEquals("V036", history.get(35).get("version"));
+        assertEquals("V037", history.get(36).get("version"));
+        assertEquals("V038", history.get(37).get("version"));
+        assertEquals("V039", history.get(38).get("version"));
+        assertEquals("V040", history.get(39).get("version"));
         String checksum = String.valueOf(history.get(0).get("checksum"));
         assertTrue(checksum.matches("[a-f0-9]{64}"));
 
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
 
         jdbc.update("UPDATE platform.schema_history SET checksum='deadbeef' WHERE version='V001'");
         MigrationException ex = assertThrows(MigrationException.class, pg::migrate);
@@ -212,7 +234,8 @@ class MigrationIntegrationTest {
 
         // 10. Assert restart is idempotent and does not alter data
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM platform.tenant", Integer.class));
 
         // 11. V001→V018 combined upgrade must materialize Sensor/Agent Control/Capability Pack,
@@ -1284,7 +1307,8 @@ class MigrationIntegrationTest {
         // Full catalogue migrate advances the V015 checkpoint through IAM V016, audit-intent V017
         // and incarnation V018.
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject(
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V016'", Integer.class));
@@ -1501,7 +1525,9 @@ class MigrationIntegrationTest {
 
         pg.migrate();
 
-        assertEquals(22, jdbc.queryForObject(
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
+
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V018'", Integer.class));
@@ -1532,9 +1558,57 @@ class MigrationIntegrationTest {
         assertTrue(v018Checksum.matches("[a-f0-9]{64}"));
 
         pg.migrate();
-        assertEquals(22, jdbc.queryForObject(
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
+        assertEquals(FULL_CATALOGUE_MIGRATION_COUNT, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
-                "Successful repeat must remain idempotent at twenty-one history rows");
+                "Successful repeat must remain idempotent across full catalogue");
+    }
+
+    @Test
+    void v040BackfillsLegacyConsecutiveClearStreaksToZeroOnUpgrade() {
+        pg.runner(catalogThroughVersion("V039")).applyPendingMigrations();
+        JdbcTemplate jdbc = pg.jdbc();
+        UUID tenantId = UUID.fromString("018f0e0a-0000-7000-8000-000000000401");
+        UUID policyId = UUID.fromString("018f0e0a-0000-7000-8000-000000000402");
+        UUID entityId = UUID.fromString("018f0e0a-0000-7000-8000-000000000403");
+        jdbc.update("""
+                INSERT INTO platform.tenant (tenant_id, name, mode, status, timezone, created_at, updated_at)
+                VALUES (?::uuid, 'V040 Upgrade Tenant', 'SINGLE', 'ACTIVE', 'UTC', NOW(), NOW())
+                """, tenantId);
+        jdbc.update("""
+                INSERT INTO platform.entity (
+                    entity_id, tenant_id, entity_type, display_name, lifecycle_state,
+                    first_seen_at, last_seen_at, created_at, updated_at
+                ) VALUES (?::uuid, ?::uuid, 'network_device', 'sw-v040', 'ACTIVE', NOW(), NOW(), NOW(), NOW())
+                """, entityId, tenantId);
+        jdbc.update("""
+                INSERT INTO platform.alert_policy (
+                    policy_id, tenant_id, name, evidence_class, scope, lifecycle_state,
+                    current_version_no, version, created_at, updated_at, created_by
+                ) VALUES (?::uuid, ?::uuid, 'default-avail-v040', 'DEVICE_DOWN', '{"scopeKind":"TENANT"}'::jsonb,
+                          'ACTIVE', 1, 1, NOW(), NOW(), 'sys')
+                """, policyId, tenantId);
+        jdbc.update("""
+                INSERT INTO platform.alert_policy_eval_state (
+                    tenant_id, policy_id, entity_id, consecutive_true_count, consecutive_clear_count,
+                    last_eval_result, last_observed_at, updated_at
+                ) VALUES (?::uuid, ?::uuid, ?::uuid, 0, 1, 'FALSE', NOW(), NOW())
+                """, tenantId, policyId, entityId);
+
+        pg.migrate();
+        MigrationCatalogueSourceContractTest.assertCurrentCatalogueHistory(jdbc);
+        Integer clearCount = jdbc.queryForObject("""
+                SELECT consecutive_clear_count
+                  FROM platform.alert_policy_eval_state
+                 WHERE tenant_id = ?::uuid AND policy_id = ?::uuid AND entity_id = ?::uuid
+                """, Integer.class, tenantId, policyId, entityId);
+        Object recoveryTs = jdbc.queryForObject("""
+                SELECT recovery_last_observed_at
+                  FROM platform.alert_policy_eval_state
+                 WHERE tenant_id = ?::uuid AND policy_id = ?::uuid AND entity_id = ?::uuid
+                """, Object.class, tenantId, policyId, entityId);
+        assertEquals(0, clearCount, "V040 must backfill legacy consecutive_clear_count to 0 fail closed");
+        assertNull(recoveryTs);
     }
 
     private static void assertLegacyWatermarkConserved(Map<String, Object> before, Map<String, Object> after) {
@@ -1696,5 +1770,64 @@ class MigrationIntegrationTest {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Concurrent migration interrupted", e);
         }
+    }
+}
+
+
+/** Source-only guard: fixed reviewed version identities, independent of database state. */
+@Tag("source-only")
+class MigrationCatalogueSourceContractTest {
+    private static final List<String> REVIEWED_VERSIONS = List.of(
+            "V001", "V002", "V003", "V004", "V005", "V006", "V007", "V008", "V009", "V010", "V011", "V012", "V013", "V014", "V015", "V016", "V017", "V018", "V019", "V020", "V021", "V022", "V023", "V024", "V025", "V026", "V027", "V028", "V029", "V030", "V031", "V032", "V033", "V034", "V035", "V036", "V037", "V038", "V039", "V040");
+
+    /** Combined-product history check; historical prefix fixtures retain their own boundaries. */
+    static void assertCurrentCatalogueHistory(JdbcTemplate jdbc) {
+        List<MigrationDefinition> definitions = new MigrationCatalog().load();
+        assertEquals(REVIEWED_VERSIONS, definitions.stream()
+                .map(MigrationDefinition::version).toList(), "Current source manifest boundary changed");
+        List<Map<String, Object>> history = jdbc.queryForList(
+                "SELECT version, checksum FROM platform.schema_history ORDER BY version");
+        assertEquals(REVIEWED_VERSIONS, history.stream()
+                .map(row -> row.get("version").toString()).toList(),
+                "Applied history must match the complete ordered current catalogue");
+        for (int index = 0; index < definitions.size(); index++) {
+            assertEquals(definitions.get(index).checksum(), history.get(index).get("checksum"),
+                    "Applied checksum differs for " + definitions.get(index).version());
+        }
+    }
+
+    @Test
+    void maintainedFullCatalogueCountsMatchReviewedVersionIdentities() {
+        assertEquals(REVIEWED_VERSIONS.size(), MigrationIntegrationTest.FULL_CATALOGUE_MIGRATION_COUNT);
+        assertEquals(REVIEWED_VERSIONS.size(), G0IamMigrationIntegrationTest.FULL_CATALOGUE_MIGRATION_COUNT);
+    }
+
+    @Test
+    void orderedManifestMatchesReviewedVersionIdentities() throws Exception {
+        try (var input = getClass().getClassLoader().getResourceAsStream("db/migrations/manifest.txt")) {
+            assertNotNull(input, "migration manifest must be present");
+            try (var reader = new java.io.BufferedReader(new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8))) {
+                var versions = reader.lines().map(String::trim)
+                        .filter(line -> !line.isEmpty() && !line.startsWith("#"))
+                        .map(line -> line.substring(0, line.indexOf("__"))).toList();
+                assertEquals(REVIEWED_VERSIONS, versions, "review every added, missing or reordered migration");
+            }
+        }
+    }
+
+    @Test
+    void driftedVersionInventoriesAreRejected() {
+        var missing = new java.util.ArrayList<>(REVIEWED_VERSIONS);
+        missing.remove(missing.size() - 1);
+        assertThrows(AssertionError.class, () -> assertEquals(REVIEWED_VERSIONS, missing));
+        var extra = new java.util.ArrayList<>(REVIEWED_VERSIONS);
+        extra.add("V999");
+        assertThrows(AssertionError.class, () -> assertEquals(REVIEWED_VERSIONS, extra));
+        var reordered = new java.util.ArrayList<>(REVIEWED_VERSIONS);
+        java.util.Collections.swap(reordered, 0, 1);
+        assertThrows(AssertionError.class, () -> assertEquals(REVIEWED_VERSIONS, reordered));
+        var duplicated = new java.util.ArrayList<>(REVIEWED_VERSIONS);
+        duplicated.set(1, duplicated.get(0));
+        assertThrows(AssertionError.class, () -> assertEquals(REVIEWED_VERSIONS, duplicated));
     }
 }
