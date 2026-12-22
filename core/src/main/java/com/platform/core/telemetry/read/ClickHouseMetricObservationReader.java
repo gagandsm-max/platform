@@ -187,11 +187,16 @@ public class ClickHouseMetricObservationReader {
      * Selection is newest-first with deterministic sensor/sequence ties; callers reorder for presentation.
      */
     static String buildStaticSql(MetricValueKind kind) {
+        // Counter64: labels from V004; unit projected NULL (no counter unit column).
+        // Numeric: labels + additive nullable unit (V005 / A1).
+        String selectList = kind == MetricValueKind.COUNTER64
+                ? "tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol, labels, CAST(NULL AS Nullable(String)) AS unit"
+                : "tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol, labels, unit";
         String view = kind == MetricValueKind.COUNTER64
                 ? "platform.metric_counter"
                 : "platform.metric_numeric";
         return """
-                SELECT tenant_id, entity_id, metric_id, sensor_id, ts, value, quality, flags, sequence_id, source_protocol, labels
+                SELECT %s
                 FROM %s
                 WHERE tenant_id = {tenant_id:String}
                   AND entity_id = {entity_id:String}
@@ -201,7 +206,7 @@ public class ClickHouseMetricObservationReader {
                 ORDER BY ts DESC, sensor_id DESC, sequence_id DESC
                 LIMIT {row_limit:UInt32}
                 FORMAT JSONEachRow
-                """.formatted(view).trim();
+                """.formatted(selectList, view).trim();
     }
 
     /**
@@ -285,10 +290,11 @@ public class ClickHouseMetricObservationReader {
         String sequenceId = textOrEmpty(node, "sequence_id");
         String sourceProtocol = textOrEmpty(node, "source_protocol");
         Map<String, String> labels = parseLabels(node.get("labels"));
+        String unit = optionalUnit(node);
         if (kind == MetricValueKind.COUNTER64) {
             String counter = parseCounter64(node.get("value"));
             return new MetricObservationRow(
-                    ts, null, counter, quality, flags, sensorId, sequenceId, sourceProtocol, labels);
+                    ts, null, counter, quality, flags, sensorId, sequenceId, sourceProtocol, labels, unit);
         }
         if (!node.has("value") || node.get("value").isNull() || !node.get("value").isNumber()) {
             throw new DomainException(
@@ -302,7 +308,7 @@ public class ClickHouseMetricObservationReader {
                     "Telemetry store returned malformed observation data");
         }
         return new MetricObservationRow(
-                ts, value, null, quality, flags, sensorId, sequenceId, sourceProtocol, labels);
+                ts, value, null, quality, flags, sensorId, sequenceId, sourceProtocol, labels, unit);
     }
 
     /**
@@ -310,6 +316,15 @@ public class ClickHouseMetricObservationReader {
      * maps are empty. Malformed label objects fail closed. Label-key filtering as a query
      * selector remains CORE-X-024 HOLD — this only projects already-authorized entity rows.
      */
+    /** Null/absent unit is valid for historical rows; blank treated as unknown on read. */
+    private static String optionalUnit(JsonNode node) {
+        if (node == null || !node.has("unit") || node.get("unit").isNull()) {
+            return null;
+        }
+        String unit = node.get("unit").asText("").trim();
+        return unit.isEmpty() ? null : unit;
+    }
+
     static Map<String, String> parseLabels(JsonNode labelsNode) {
         if (labelsNode == null || labelsNode.isNull()) {
             return Map.of();

@@ -1,6 +1,9 @@
 server:
   port: 8443
   shutdown: graceful
+  # UI nginx terminates TLS and forwards the browser Host/port. Required so
+  # OAuth redirect_uri and absolute Locations keep the published UI port (23010).
+  forward-headers-strategy: framework
   ssl:
     enabled: true
     key-store: ${CORE_KEYSTORE_PATH:file:/certs/core-keystore.p12}
@@ -98,6 +101,19 @@ platform:
       issuer-uri: ${PLATFORM_OIDC_ISSUER_URI:}
       audience: ${PLATFORM_OIDC_AUDIENCE:}
       provider-instance-id: ${PLATFORM_OIDC_PROVIDER_INSTANCE_ID:platform-oidc}
+      # Optional Core-reachable JWKS (identity profile). Blank → issuer-location discovery.
+      jwk-set-uri: ${PLATFORM_OIDC_JWK_SET_URI:}
+      # Optional Core-reachable realm base for token/userinfo (identity profile).
+      internal-base-uri: ${PLATFORM_OIDC_INTERNAL_BASE_URI:}
+    browser-session:
+      # Same-origin authorization-code session. Off until client id, secret, issuer and audience are set.
+      # The secret has no default and must come from the deployment environment.
+      enabled: ${PLATFORM_BROWSER_SESSION_ENABLED:false}
+      client-id: ${PLATFORM_BROWSER_OIDC_CLIENT_ID:}
+      client-secret: ${PLATFORM_BROWSER_OIDC_CLIENT_SECRET:}
+      post-login-path: ${PLATFORM_BROWSER_POST_LOGIN_PATH:/}
+      cookie-secure: ${PLATFORM_BROWSER_COOKIE_SECURE:true}
+      session-timeout-minutes: ${PLATFORM_BROWSER_SESSION_TIMEOUT_MINUTES:30}
     directories:
       # Default-off. Production enablement is not authorized by the Issue #249 source draft alone.
       # Flag-off rollback requires restart/reload and restores Empty directories (not schema rollback).

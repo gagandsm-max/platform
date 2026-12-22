@@ -4,6 +4,7 @@ import {
   ALL_PRESENTATION_STATES,
   FIXTURE_PROVENANCE,
   INFRA_UNKNOWN_ROWS,
+  NETWORK_BOUND_NUMERIC_PANELS,
   NETWORK_PARTIAL_ROWS,
 } from './fixtures/health-overview.fixture.mjs';
 import {
@@ -30,17 +31,17 @@ test('health-overview fixture is explicitly non-production', () => {
   assert.match(FIXTURE_PROVENANCE.path, /tests\/fixtures\//);
 });
 
-test('UI-009 and UI-029 registry routes remain PRESENTATION PENDING_BACKEND', () => {
+test('UI-009 and UI-029 registry routes are source-bound INTEGRATED without implying Normal data', () => {
   const network = findWorkspaceByPath('/network-health-overview');
   const infra = findWorkspaceByPath('/infrastructure-health-overview');
   assert.ok(network);
   assert.ok(infra);
   assert.equal(network.id, 'ui-009');
   assert.equal(network.uiCode, 'UI-009');
-  assert.equal(network.backendCapability, 'PENDING_BACKEND');
+  assert.equal(network.backendCapability, 'INTEGRATED');
   assert.equal(infra.id, 'ui-029');
   assert.equal(infra.uiCode, 'UI-029');
-  assert.equal(infra.backendCapability, 'PENDING_BACKEND');
+  assert.equal(infra.backendCapability, 'INTEGRATED');
 });
 
 test('unbound network health overview defaults to source-unavailable without fabricated rows', () => {
@@ -284,6 +285,46 @@ test('active tab metadata flows into the view-model', () => {
   assert.equal(infra.activeTab, 'Servers');
   assert.ok(
     infra.panels.every((panel) =>
+      ['Not connected', 'Unknown', 'Source unavailable'].includes(panel.valueLabel)),
+  );
+});
+
+test('supplied bound numeric panel values render accurately without fabricating unbound zeros', () => {
+  const ignoredOnUnbound = buildNetworkHealthOverviewVm({
+    panels: NETWORK_BOUND_NUMERIC_PANELS,
+  });
+  assert.equal(ignoredOnUnbound.dataBound, false);
+  assert.ok(
+    ignoredOnUnbound.panels.every((panel) =>
+      ['Not connected', 'Unknown', 'Source unavailable'].includes(panel.valueLabel)),
+  );
+  assert.ok(ignoredOnUnbound.panels.every((panel) => panel.valueLabel !== '0'));
+  assert.ok(ignoredOnUnbound.panels.every((panel) => panel.valueLabel !== '12'));
+
+  const bound = buildNetworkHealthOverviewVm({
+    dataBound: true,
+    presentationState: 'partial',
+    rows: NETWORK_PARTIAL_ROWS,
+    panels: NETWORK_BOUND_NUMERIC_PANELS,
+  });
+  assert.equal(bound.dataBound, true);
+  assert.equal(bound.panels.length, 4);
+  assert.deepEqual(
+    bound.panels.map((panel) => panel.valueLabel),
+    ['12', '48', '97%', '2 degraded'],
+  );
+  assert.equal(bound.panels[0].valueLabel, '12');
+  assert.ok(bound.panels.every((panel) => !['Not connected', 'Unknown', 'Source unavailable'].includes(panel.valueLabel)));
+});
+
+test('bound path without supplied panels keeps placeholder panels (no invented KPIs)', () => {
+  const bound = buildNetworkHealthOverviewVm({
+    dataBound: true,
+    presentationState: 'normal',
+    rows: NETWORK_PARTIAL_ROWS,
+  });
+  assert.ok(
+    bound.panels.every((panel) =>
       ['Not connected', 'Unknown', 'Source unavailable'].includes(panel.valueLabel)),
   );
 });

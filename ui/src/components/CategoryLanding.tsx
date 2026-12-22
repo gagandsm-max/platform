@@ -1,11 +1,13 @@
 import React from 'react';
 import { PageState } from './PageState';
+import { EntityMonitoringWorkflow } from './entity-monitoring/EntityMonitoringWorkflow';
 import {
   AccessContext,
   PrimaryNavDestination,
   WorkspaceDefinition,
   relatedWorkspacesForCategory,
 } from '../platform/navigation';
+import type { MonitoringSession } from '../platform/entity-monitoring';
 import { foundationDataStateForCapability } from '../platform/workspace-host-state';
 
 interface CategoryLandingProps {
@@ -14,11 +16,17 @@ interface CategoryLandingProps {
   onNavigateWorkspace: (workspace: WorkspaceDefinition) => void;
   onNavigatePrimary: (destination: PrimaryNavDestination) => void;
   studioChildren?: readonly PrimaryNavDestination[];
+  /**
+   * Authenticated transport for Inventory entity binding.
+   * Absence keeps the foundation placeholder; FOUNDATION_ACCESS is never used as auth.
+   */
+  monitoringSession?: MonitoringSession | null;
 }
 
 /**
  * Generic landing for Platform_09 §2.1 primary/application navigation destinations.
  * Not one of the §5 workspaces unless Mother Reference explicitly equates them.
+ * Inventory mounts the existing EntityMonitoringWorkflow when a session is present.
  */
 export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   destination,
@@ -26,15 +34,19 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
   onNavigateWorkspace,
   onNavigatePrimary,
   studioChildren = [],
+  monitoringSession = null,
 }) => {
   const related = relatedWorkspacesForCategory(destination, access);
   const dataState = foundationDataStateForCapability(destination.backendCapability);
+  const inventorySession = destination.id === 'inventory' ? monitoringSession : null;
+  const bindInventory = inventorySession != null;
 
   return (
     <div
       className="category-landing"
       data-primary-nav-id={destination.id}
       data-primary-nav-kind={destination.kind}
+      data-inventory-bound={bindInventory ? 'true' : 'false'}
     >
       <header className="workspace-header">
         <div>
@@ -102,17 +114,32 @@ export const CategoryLanding: React.FC<CategoryLandingProps> = ({
         </section>
       ) : null}
 
-      <section className="workspace-state-region" data-data-state={dataState}>
-        <PageState
-          kind={dataState}
-          title="Category capability not fabricating operational data"
-          message={`${destination.label} is a primary/application navigation destination. Backend panels for this category are not fabricated in the UI foundation. Use related workspace routes or the command palette to open registered §5 workspaces.`}
-          evidence={[
-            `Primary destination id: ${destination.id}`,
-            `Capability availability: ${destination.backendCapability}`,
-            `Resolved foundation data state: ${dataState}`,
-          ]}
-        />
+      <section
+        className="workspace-state-region"
+        data-data-state={dataState}
+        data-testid={destination.id === 'inventory' ? 'inventory-category-panel' : undefined}
+      >
+        {bindInventory && inventorySession ? (
+          <EntityMonitoringWorkflow session={inventorySession} />
+        ) : (
+          <PageState
+            kind={dataState}
+            title="Category capability not fabricating operational data"
+            message={
+              destination.id === 'inventory'
+                ? 'Inventory entity reads require an authenticated browser session. This page does not fabricate monitored entities.'
+                : `${destination.label} is a primary/application navigation destination. Backend panels for this category are not fabricated in the UI foundation. Use related workspace routes or the command palette to open registered §5 workspaces.`
+            }
+            evidence={[
+              `Primary destination id: ${destination.id}`,
+              `Capability availability: ${destination.backendCapability}`,
+              `Resolved foundation data state: ${dataState}`,
+              destination.id === 'inventory'
+                ? 'Authenticated session absent — entity list not requested.'
+                : 'Use related registered §5 workspaces when available.',
+            ]}
+          />
+        )}
       </section>
     </div>
   );

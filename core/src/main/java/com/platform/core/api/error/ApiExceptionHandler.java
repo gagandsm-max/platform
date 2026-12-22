@@ -133,14 +133,16 @@ public class ApiExceptionHandler {
 
     private static HttpStatus mapStatus(String code) {
         return switch (code) {
-            case "VALIDATION_FAILED", "QUERY_LIMIT_EXCEEDED",
+            case "VALIDATION_FAILED", "QUERY_LIMIT_EXCEEDED", "QUERY_LIMITED",
+                 "CURSOR_INVALID", "STALE_AS_OF",
                  "CAPABILITY_PACK_PATH_IDENTITY_MISMATCH", "CAPABILITY_PACK_SNAPSHOT_INVALID",
                  "CAPABILITY_PACK_DEPENDENCY_IN_USE", "MANIFEST_TOO_LARGE",
                  "SENSOR_NOT_ACTIVE" -> HttpStatus.BAD_REQUEST;
+            case "SCOPE_NOT_AUTHORIZED" -> HttpStatus.FORBIDDEN;
             case "TENANT_NOT_FOUND", "SITE_NOT_FOUND", "GROUP_NOT_FOUND", "TAG_NOT_FOUND",
                  "ENTITY_NOT_FOUND", "IDENTIFIER_NOT_FOUND", "CAPABILITY_PACK_NOT_FOUND",
                  "SENSOR_NOT_FOUND", "CAPABILITY_PACK_ARTIFACT_NOT_FOUND",
-                 "MANAGEMENT_ENDPOINT_NOT_FOUND" -> HttpStatus.NOT_FOUND;
+                 "MANAGEMENT_ENDPOINT_NOT_FOUND", "ALERT_NOT_FOUND" -> HttpStatus.NOT_FOUND;
             case "IDENTIFIER_CONFLICT", "RESOURCE_CONFLICT", "HIERARCHY_CYCLE", "CROSS_TENANT_REFERENCE",
                  "CAPABILITY_PACK_IDENTITY_CONFLICT", "CAPABILITY_PACK_GENERATION_CONFLICT",
                  "CAPABILITY_PACK_SENSOR_GENERATION_CONFLICT", "CAPABILITY_PACK_VERSION_NOT_ACTIVE",
@@ -155,7 +157,7 @@ public class ApiExceptionHandler {
                  "ERR_SENSOR_CONTROL_OUTCOME_CONFLICT",
                  "ERR_SENSOR_CONTROL_SCHEMA_UNSUPPORTED" ->
                     HttpStatus.CONFLICT;
-            case "DATABASE_UNAVAILABLE" -> HttpStatus.SERVICE_UNAVAILABLE;
+            case "DATABASE_UNAVAILABLE", "ALERT_STORE_UNAVAILABLE" -> HttpStatus.SERVICE_UNAVAILABLE;
             case "DATA_INTEGRITY_ERROR", "INTERNAL_ERROR" -> HttpStatus.INTERNAL_SERVER_ERROR;
             default -> HttpStatus.BAD_REQUEST;
         };

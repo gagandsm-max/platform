@@ -1,5 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { PageState } from './PageState';
+import { AlertConsole } from './alert-console/AlertConsole';
+import { EntityMonitoringWorkflow } from './entity-monitoring/EntityMonitoringWorkflow';
 import { InfrastructureHealthOverview } from './health-overview/InfrastructureHealthOverview';
 import { NetworkHealthOverview } from './health-overview/NetworkHealthOverview';
 import {
@@ -11,7 +13,15 @@ import {
   workspaceTabDomId,
   workspaceTabPanelDomId,
 } from '../platform/navigation';
+import type { MonitoringSession } from '../platform/entity-monitoring';
+import {
+  readHealthOverviewBinding,
+  type HealthOverviewBinding,
+} from '../platform/health-overview-binding';
+import { loadHealthOverviewBinding } from '../platform/health-overview-live-client';
 import { resolveHealthOverviewHostDataState } from '../platform/health-overview';
+import { loadAlertConsoleBinding } from '../platform/alert-console-live-client';
+import type { AlertConsoleVm } from '../platform/alert-console-vm';
 import type { PageStateKind, ScreenDataState } from '../platform/screen-state';
 
 interface WorkspaceHostProps {
@@ -23,6 +33,11 @@ interface WorkspaceHostProps {
    * When omitted, foundation uses a non-Normal placeholder independent of capability status.
    */
   dataState?: ScreenDataState;
+  /**
+   * Injected authenticated transport. Never derived from FOUNDATION_ACCESS.
+   * When absent, UI-010 keeps the foundation placeholder and issues no inventory calls.
+   */
+  monitoringSession?: MonitoringSession | null;
 }
 
 /**
@@ -34,6 +49,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
   access,
   onNavigate,
   dataState,
+  monitoringSession = null,
 }) => {
   // Tab selection is indexed (not label-keyed) and remounted via key={workspace.id} from the parent.
   const [activeTabIndex, setActiveTabIndex] = useState(0);
@@ -60,10 +76,83 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
 
   const capabilityPending = workspace.backendCapability === 'PENDING_BACKEND';
   const isHealthOverview = workspace.id === 'ui-009' || workspace.id === 'ui-029';
+  const isAlertConsole = workspace.id === 'ui-055';
+  const [liveHealthBinding, setLiveHealthBinding] = useState<HealthOverviewBinding | null>(null);
+  const [healthLoadState, setHealthLoadState] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
+  const [alertModel, setAlertModel] = useState<AlertConsoleVm | null>(null);
+  const [alertFilters, setAlertFilters] = useState<{ state: string; severity: string }>({
+    state: '',
+    severity: '',
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!isHealthOverview || !monitoringSession) {
+      setLiveHealthBinding(null);
+      setHealthLoadState('idle');
+      return () => {
+        cancelled = true;
+      };
+    }
+    const domain = workspace.id === 'ui-009' ? 'network' as const : 'infra' as const;
+    setHealthLoadState('loading');
+    setLiveHealthBinding(null);
+    loadHealthOverviewBinding(monitoringSession, domain).then((binding) => {
+      if (cancelled) {
+        return;
+      }
+      setLiveHealthBinding(binding);
+      setHealthLoadState(binding ? 'ready' : 'failed');
+    }).catch(() => {
+      if (!cancelled) {
+        setLiveHealthBinding(null);
+        setHealthLoadState('failed');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHealthOverview, monitoringSession, workspace.id]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!isAlertConsole || !monitoringSession) {
+      setAlertModel(null);
+      return () => {
+        cancelled = true;
+      };
+    }
+    loadAlertConsoleBinding(monitoringSession, {
+      state: alertFilters.state || undefined,
+      severity: alertFilters.severity || undefined,
+      limit: 50,
+    }).then((result) => {
+      if (!cancelled) {
+        setAlertModel(result.model);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAlertConsole, monitoringSession, alertFilters.state, alertFilters.severity]);
+
+  const injectedBinding = isHealthOverview ? readHealthOverviewBinding() : null;
+  const healthBinding = liveHealthBinding ?? injectedBinding;
+  // In-flight live bind must present loading — not a false "source unavailable / not bound".
+  const overviewDataState =
+    healthLoadState === 'loading' && !healthBinding
+      ? 'loading'
+      : (healthBinding?.dataState ?? dataState);
+  const healthDataBound =
+    Boolean(healthBinding)
+    || healthLoadState === 'loading'
+    || dataState !== undefined;
   // UI-009/UI-029 unbound preview is Source Unavailable; other workspaces keep foundation empty.
   const resolvedDataState: PageStateKind = isHealthOverview
-    ? resolveHealthOverviewHostDataState(dataState)
-    : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
+    ? resolveHealthOverviewHostDataState(overviewDataState)
+    : isAlertConsole
+      ? (alertModel?.presentationState ?? (dataState ?? foundationDataStateForCapability(workspace.backendCapability)))
+      : (dataState ?? foundationDataStateForCapability(workspace.backendCapability));
 
   return (
     <div className="workspace-host" data-workspace-id={workspace.id} data-ui-code={workspace.uiCode}>
@@ -153,14 +242,17 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
         <section className="workspace-filters" aria-label="Workspace filters and time context">
           <p className="workspace-filters__note">
             Filter and time-context controls are declared by the workspace contract. Live query execution
-            remains server-side and is not fabricated in this foundation.
+            remains server-side and is not fabricated in this foundation. Chips below are declaration-only
+            labels, not interactive query controls.
           </p>
-          <ul className="workspace-filter-chips">
+          <ul className="workspace-filter-chips" data-filter-kind="declaration-only">
             {(workspace.supportsTimeContext ? ['Time range', 'Timezone', 'Auto-refresh'] : [])
               .concat(workspace.filters.filter((filter) => !['Time range', 'Timezone', 'Auto-refresh'].includes(filter)).slice(0, 8))
               .map((filter) => (
                 <li key={filter}>
-                  <span className="filter-chip">{filter}</span>
+                  <span className="filter-chip" data-filter-kind="declaration-only" aria-disabled="true">
+                    {filter}
+                  </span>
                 </li>
               ))}
           </ul>
@@ -179,15 +271,39 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
           <NetworkHealthOverview
             workspace={workspace}
             activeTab={activeTabLabel}
-            dataState={dataState}
-            dataBound={dataState !== undefined}
+            dataState={overviewDataState}
+            dataBound={healthDataBound}
+            panels={healthBinding?.panels}
+            rows={healthBinding?.rows}
+            evidenceLabel={healthBinding?.evidenceLabel}
+            qualityReason={healthBinding?.qualityReason}
+            coverage={healthBinding?.coverage}
+            freshness={healthBinding?.freshness}
+            semanticState={healthBinding?.semanticState}
           />
         ) : workspace.id === 'ui-029' ? (
           <InfrastructureHealthOverview
             workspace={workspace}
             activeTab={activeTabLabel}
-            dataState={dataState}
-            dataBound={dataState !== undefined}
+            dataState={overviewDataState}
+            dataBound={healthDataBound}
+            panels={healthBinding?.panels}
+            rows={healthBinding?.rows}
+            evidenceLabel={healthBinding?.evidenceLabel}
+            qualityReason={healthBinding?.qualityReason}
+            coverage={healthBinding?.coverage}
+            freshness={healthBinding?.freshness}
+            semanticState={healthBinding?.semanticState}
+          />
+        ) : workspace.id === 'ui-010'
+          && monitoringSession
+          && (activeTabLabel === 'Overview' || activeTabLabel === 'Monitoring') ? (
+          <EntityMonitoringWorkflow session={monitoringSession} />
+        ) : workspace.id === 'ui-055' ? (
+          <AlertConsole
+            workspace={workspace}
+            model={alertModel}
+            onApplyFilters={(next) => setAlertFilters(next)}
           />
         ) : (
           <PageState

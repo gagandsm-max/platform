@@ -23,6 +23,9 @@ interface AppShellProps {
   onThemeChange: (theme: ThemeMode) => void;
   density: DensityMode;
   onDensityChange: (density: DensityMode) => void;
+  browserSession?: 'unavailable' | 'anonymous' | 'authenticated';
+  onBrowserLogin?: () => void;
+  onBrowserLogout?: () => void;
   children: React.ReactNode;
 }
 
@@ -51,6 +54,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   onThemeChange,
   density,
   onDensityChange,
+  browserSession = 'unavailable',
+  onBrowserLogin,
+  onBrowserLogout,
   children,
 }) => {
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -207,11 +213,30 @@ export const AppShell: React.FC<AppShellProps> = ({
           <button
             type="button"
             className="user-menu"
-            aria-label="Account menu not yet connected"
-            disabled
-            title="Identity session UI is not wired yet"
+            aria-label={
+              browserSession === 'authenticated'
+                ? 'Sign out'
+                : browserSession === 'anonymous'
+                  ? 'Sign in'
+                  : 'Account menu not yet connected'
+            }
+            disabled={browserSession === 'unavailable'}
+            title={
+              browserSession === 'authenticated'
+                ? 'End the Platform browser session'
+                : browserSession === 'anonymous'
+                  ? 'Sign in through the identity provider'
+                  : 'Identity session is not available'
+            }
+            onClick={
+              browserSession === 'authenticated'
+                ? onBrowserLogout
+                : browserSession === 'anonymous'
+                  ? onBrowserLogin
+                  : undefined
+            }
           >
-            Account
+            {browserSession === 'authenticated' ? 'Sign out' : browserSession === 'anonymous' ? 'Sign in' : 'Account'}
           </button>
         </div>
       </header>
