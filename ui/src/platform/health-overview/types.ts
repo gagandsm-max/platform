@@ -129,6 +129,11 @@ export interface HealthOverviewBuildInput {
   readonly errorId?: string;
   readonly affectedSource?: string;
   readonly rows?: readonly HealthOverviewRowPlaceholder[];
+  /**
+   * Explicit panel values for a trusted bound provider / non-production fixture.
+   * Ignored on the unbound path so production never invents KPI numbers.
+   */
+  readonly panels?: readonly HealthOverviewPanelDescriptor[];
 }
 
 /** Maps a Platform_09 screen data state into health-overview presentation when bound. */

@@ -280,6 +280,15 @@ test('path normalization supports trailing slash without inventing aliases', () 
   assert.equal(findPrimaryNavByPath('/inventory/')?.id, 'inventory');
 });
 
+test('inventory primary nav is INTEGRATED for entity API binding without implying Normal data', () => {
+  const inventory = findPrimaryNavByPath('/inventory');
+  assert.ok(inventory);
+  assert.equal(inventory.id, 'inventory');
+  assert.equal(inventory.backendCapability, 'INTEGRATED');
+  assert.equal(foundationDataStateForCapability(inventory.backendCapability), 'empty');
+  assert.equal(capabilityImpliesNormalDataState(inventory.backendCapability), false);
+});
+
 test('required UI state contract contains every governed state name exactly once', () => {
   assert.equal(REQUIRED_SCREEN_STATES.length, 10);
   assert.equal(new Set(REQUIRED_SCREEN_STATES).size, 10);

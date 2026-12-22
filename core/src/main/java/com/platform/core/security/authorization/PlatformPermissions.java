@@ -43,6 +43,12 @@ public final class PlatformPermissions {
     public static final Permission CAPABILITY_PACK_READ = Permission.of("capability_pack.read");
     public static final Permission CAPABILITY_PACK_MANAGE = Permission.of("capability_pack.manage");
 
+    /** DAF-HLT shared query reads (Platform_17 OP-DAF-HLT-SUMMARY / OP-DAF-HLT-GRID). */
+    public static final Permission HEALTH_READ = Permission.of("health.read");
+
+    /** Platform_17 OP-ALERT-LIST/GET (journey 119.4). */
+    public static final Permission ALERTS_READ = Permission.of("alerts.read");
+
     private PlatformPermissions() {
     }
 }
