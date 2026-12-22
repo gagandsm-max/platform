@@ -9,6 +9,11 @@ import java.util.Objects;
  */
 public final class PermissionResourceBindings {
     private static final Map<Permission, ResourceType> BINDINGS = Map.ofEntries(
+            Map.entry(PlatformPermissions.LICENCE_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.LICENCE_MANAGE, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.PROFILE_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.PROFILE_MANAGE, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.PROFILE_ASSIGN, ResourceType.TENANT),
             Map.entry(PlatformPermissions.TENANT_READ, ResourceType.TENANT),
             Map.entry(PlatformPermissions.TENANT_CREATE, ResourceType.TENANT),
             Map.entry(PlatformPermissions.TENANT_UPDATE, ResourceType.TENANT),
@@ -23,8 +28,6 @@ public final class PermissionResourceBindings {
             Map.entry(PlatformPermissions.ENTITY_READ, ResourceType.ENTITY),
             Map.entry(PlatformPermissions.ENTITY_CREATE, ResourceType.ENTITY),
             Map.entry(PlatformPermissions.ENTITY_UPDATE, ResourceType.ENTITY),
-            // Collection/create under an entity authorize the parent ENTITY (same pattern as
-            // entity.group.* / entity.tag.*). REMOVE targets a specific identifier identity.
             Map.entry(PlatformPermissions.ENTITY_IDENTIFIER_READ, ResourceType.ENTITY),
             Map.entry(PlatformPermissions.ENTITY_IDENTIFIER_CREATE, ResourceType.ENTITY),
             Map.entry(PlatformPermissions.ENTITY_IDENTIFIER_REMOVE, ResourceType.ENTITY_IDENTIFIER),
@@ -38,7 +41,32 @@ public final class PermissionResourceBindings {
             Map.entry(PlatformPermissions.CREDENTIAL_EDIT, ResourceType.CREDENTIAL),
             Map.entry(PlatformPermissions.CREDENTIAL_REVEAL, ResourceType.CREDENTIAL),
             Map.entry(PlatformPermissions.CAPABILITY_PACK_READ, ResourceType.TENANT),
-            Map.entry(PlatformPermissions.CAPABILITY_PACK_MANAGE, ResourceType.TENANT)
+            Map.entry(PlatformPermissions.CAPABILITY_PACK_MANAGE, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.HEALTH_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.DISCOVERY_RUN, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.ONBOARDING_REVIEW, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.EXCLUSION_REOPEN, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.MONITORING_SCHEDULE_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.AGENT_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.MONITORING_SCHEDULE_ASSIGN, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.ALERTS_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.ALERTS_ACK, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.ALERTS_ASSIGN, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.ALERTS_NOTE, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.ALERTS_CLOSE, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.ALERTS_MUTE, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.POLICY_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.POLICY_MANAGE, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.MAINTENANCE_MANAGE, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.INCIDENTS_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.INCIDENTS_MANAGE, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.INCIDENTS_REOPEN, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.RCA_VIEW, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.RCA_FEEDBACK, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.TOPOLOGY_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.REPORTS_MANAGE, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.REPORTS_RUN, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.REPORTS_DOWNLOAD, ResourceType.TENANT)
     );
 
     private PermissionResourceBindings() {
