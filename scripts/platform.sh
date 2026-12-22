@@ -12,6 +12,19 @@ cd "${ROOT_DIR}"
 COMMAND="${1:-help}"
 shift || true
 
+# Runtime commands participate in an already supervised campaign, never a nested lock.
+# Ordinary read-only commands retain their original behavior.
+if [[ $COMMAND == runtime ]]; then
+    exec python3 "$SCRIPT_DIR/runtime_owner.py" "$@"
+fi
+case "$COMMAND" in
+    certs|dev-build|dev-up|dev-down|dev-restart|test-unit|test-integration|test|dev-reset)
+        python3 "$SCRIPT_DIR/runtime_owner.py" --check-context --root "$ROOT_DIR"
+        # Keep Make/.env overrides from changing the admitted project/Compose binding.
+        set -- "$@" "COMPOSE_PROJECT_NAME=$COMPOSE_PROJECT_NAME" "COMPOSE_FILE=$COMPOSE_FILE"
+        ;;
+esac
+
 case "${COMMAND}" in
     help)
         make help
