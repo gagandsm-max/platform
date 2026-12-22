@@ -72,7 +72,7 @@ class AgentIngestionValidatorTest {
     ) throws Exception {
         String payload = """
                 {"hostId":"host-abc","collectedAt":"2026-09-11T10:00:00Z","observations":[{
-                  "observationId":"obs-1","metricKey":"cpu.util","value":42.5,
+                  "observationId":"obs-1","metricKey":"cpu.util","value":42.5,"unit":"%",
                   "observedAt":"2026-09-11T10:00:00Z","hostId":"host-abc"
                 }]}
                 """;
@@ -138,7 +138,7 @@ class AgentIngestionValidatorTest {
     void nestedDeliveryGapDuplicateAndNonIntegralRejected() throws Exception {
         String payload = """
                 {"hostId":"host-abc","collectedAt":"2026-09-11T10:00:00Z","observations":[{
-                  "observationId":"obs-1","metricKey":"cpu.util","value":42.5,
+                  "observationId":"obs-1","metricKey":"cpu.util","value":42.5,"unit":"%",
                   "observedAt":"2026-09-11T10:00:00Z","hostId":"host-abc"
                 }]}
                 """;
@@ -187,7 +187,7 @@ class AgentIngestionValidatorTest {
     void nestedDeliveryContiguousMultiRecordAccepted() throws Exception {
         String payload = """
                 {"hostId":"host-abc","collectedAt":"2026-09-11T10:00:00Z","observations":[{
-                  "observationId":"obs-1","metricKey":"cpu.util","value":42.5,
+                  "observationId":"obs-1","metricKey":"cpu.util","value":42.5,"unit":"%",
                   "observedAt":"2026-09-11T10:00:00Z","hostId":"host-abc"
                 }]}
                 """;
@@ -1220,6 +1220,70 @@ class AgentIngestionValidatorTest {
         assertEquals("18446744073709551615", result.counterObservations().get(0).counterValue());
     }
 
+
+    @Test
+    void producerUnitIsPreservedOnValidatedObservation() throws Exception {
+        AgentIngressRecord record = sampleRecord(1, "sensor-infra-01", 1);
+        AgentTelemetryBatchRequest batch = batchWith(record, "sensor-infra-01");
+        stubAssignment(1, "sensor-infra-01");
+        stubEntity();
+        var result = validator.validateAndSnapshot(batch, scope);
+        assertEquals(1, result.observations().size());
+        assertEquals("%", result.observations().get(0).unit());
+        assertEquals(42.5, result.observations().get(0).value());
+    }
+
+    @Test
+    void absentUnitRemainsNullForHistoricalCompatibility() throws Exception {
+        AgentIngressRecord record = sampleRecord(1, "sensor-infra-01", 1);
+        JsonNode payload = record.records().get(0).path("payload").deepCopy();
+        ((ObjectNode) payload.path("observations").get(0)).remove("unit");
+        AgentTelemetryBatchRequest batch = batchWith(withPayload(record, payload), "sensor-infra-01");
+        stubAssignment(1, "sensor-infra-01");
+        stubEntity();
+        var result = validator.validateAndSnapshot(batch, scope);
+        assertNull(result.observations().get(0).unit());
+    }
+
+    @Test
+    void blankUnitIsRejectedNotSilentlyConverted() throws Exception {
+        AgentIngressRecord record = sampleRecord(1, "sensor-infra-01", 1);
+        JsonNode payload = record.records().get(0).path("payload").deepCopy();
+        ((ObjectNode) payload.path("observations").get(0)).put("unit", "   ");
+        AgentTelemetryBatchRequest batch = batchWith(withPayload(record, payload), "sensor-infra-01");
+        stubAssignment(1, "sensor-infra-01");
+        stubEntity();
+        IngestionException ex = assertThrows(IngestionException.class,
+                () -> validator.validateAndSnapshot(batch, scope));
+        assertEquals("ERR_INVALID_UNIT", ex.getCode());
+    }
+
+    @Test
+    void overlongUnitIsRejectedNotTruncated() throws Exception {
+        AgentIngressRecord record = sampleRecord(1, "sensor-infra-01", 1);
+        JsonNode payload = record.records().get(0).path("payload").deepCopy();
+        ((ObjectNode) payload.path("observations").get(0)).put("unit", "x".repeat(33));
+        AgentTelemetryBatchRequest batch = batchWith(withPayload(record, payload), "sensor-infra-01");
+        stubAssignment(1, "sensor-infra-01");
+        stubEntity();
+        IngestionException ex = assertThrows(IngestionException.class,
+                () -> validator.validateAndSnapshot(batch, scope));
+        assertEquals("ERR_INVALID_UNIT", ex.getCode());
+    }
+
+    @Test
+    void nonTextUnitIsRejected() throws Exception {
+        AgentIngressRecord record = sampleRecord(1, "sensor-infra-01", 1);
+        JsonNode payload = record.records().get(0).path("payload").deepCopy();
+        ((ObjectNode) payload.path("observations").get(0)).put("unit", 12);
+        AgentTelemetryBatchRequest batch = batchWith(withPayload(record, payload), "sensor-infra-01");
+        stubAssignment(1, "sensor-infra-01");
+        stubEntity();
+        IngestionException ex = assertThrows(IngestionException.class,
+                () -> validator.validateAndSnapshot(batch, scope));
+        assertEquals("ERR_INVALID_UNIT", ex.getCode());
+    }
+
     @Test
     void partialDiskAndNetworkDiagnosticsDoNotRejectLegitimateBatch() throws Exception {
         AgentIngressRecord record = sampleRecord(1, "sensor-infra-01", 1);
@@ -1238,4 +1302,5 @@ class AgentIngestionValidatorTest {
         assertEquals(5, result.size());
         assertEquals(4, result.stream().filter(o -> "PARTIAL".equals(o.labels().get("quality"))).count());
     }
+
 }
