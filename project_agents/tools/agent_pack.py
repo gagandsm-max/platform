@@ -29,6 +29,13 @@ from skill_resources import (
     validate_skill_resources,
 )
 from skill_structure import format_structure_errors, validate_skill_structure
+from authority_drift import (
+    check_poc_scope_registry,
+    load_overlay,
+    overlay_block,
+    overlay_presence_errors,
+    validate_authority_drift,
+)
 
 # Active Capability Pack inventory ceiling (bounded; not unlimited growth).
 ACTIVE_SKILL_INVENTORY = 63
@@ -144,7 +151,8 @@ def render_cursor(entry: dict[str, Any], body: str, sha: str, canonical: Path, r
     return (
         f"---\nname: {entry['name']}\n"
         f"description: {entry['description']}\n---\n\n"
-        f"<!-- generated from project_agents/{source_ref(repo, canonical)} sha256:{sha} -->\n\n{body}"
+        f"<!-- generated from project_agents/{source_ref(repo, canonical)} sha256:{sha} -->\n\n"
+        f"{overlay_block(repo)}{body}"
     )
 
 
@@ -158,12 +166,17 @@ def render_antigravity(entry: dict[str, Any], body: str, sha: str, canonical: Pa
         f"description: {entry['description']}\n"
         f"tools:\n{tool_yaml}\n"
         "mainAgent: false\nsubagent: true\nmodel: inherit\ncommandExecutionPolicy: sandbox\n---\n\n"
-        f"<!-- generated from project_agents/{source_ref(repo, canonical)} sha256:{sha} -->\n\n{body}"
+        f"<!-- generated from project_agents/{source_ref(repo, canonical)} sha256:{sha} -->\n\n"
+        f"{overlay_block(repo)}{body}"
     )
 
 
+TRIPLE_QUOTE = '"""'
+ESCAPED_TRIPLE_QUOTE = '\\"\\"\\"'
+
+
 def render_codex(entry: dict[str, Any], body: str, sha: str, canonical: Path, repo: Path) -> str:
-    escaped_body = body.replace('"""', '\\"\\"\\"')
+    escaped_body = body.replace(TRIPLE_QUOTE, ESCAPED_TRIPLE_QUOTE)
     # Canonical read agents stay read-only. Canonical write agents receive only
     # workspace-scoped writes: never unrestricted host access or implied network.
     sandbox = "workspace-write" if entry.get("mode") == "write" else "read-only"
@@ -179,13 +192,14 @@ def render_codex(entry: dict[str, Any], body: str, sha: str, canonical: Path, re
         f"sandbox_mode = {json.dumps(sandbox)}\n"
         'developer_instructions = """\n'
         f"Generated from project_agents/{source_ref(repo, canonical)} sha256:{sha}\n\n"
+        f"{overlay_block(repo).replace(TRIPLE_QUOTE, ESCAPED_TRIPLE_QUOTE)}"
         f"{write_boundary}"
         f"{escaped_body}\n"
         '"""\n'
     )
 
 
-def render_generated_skill(name: str, body: str) -> str:
+def render_generated_skill(name: str, body: str, overlay: str | None = None) -> str:
     """Project a canonical skill into generated mirrors.
 
     Codex skill discovery requires YAML frontmatter at byte 0 of SKILL.md.
@@ -201,6 +215,9 @@ def render_generated_skill(name: str, body: str) -> str:
         raise AgentPackError(f"canonical skill {name} frontmatter is not terminated")
     front = body[: end + 5]
     rest = body[end + 5 :]
+    if overlay:
+        # PACK-2: versioned POC authority overlay directly after the provenance marker.
+        return f"{front}\n{marker}\n\n{overlay}\n{rest}"
     return f"{front}\n{marker}\n{rest}"
 
 
@@ -503,7 +520,9 @@ def sync_agent_pack(repo: Path) -> str:
         canonical_dir = canonical_skill.parent
         if not canonical_skill.is_file() or canonical_skill.is_symlink():
             raise AgentPackError(f"missing canonical skill: {canonical_skill.relative_to(repo)}")
-        rendered = render_generated_skill(name, canonical_skill.read_text(encoding="utf-8"))
+        rendered = render_generated_skill(
+            name, canonical_skill.read_text(encoding="utf-8"), load_overlay(repo)
+        )
         for generated_root in generated_roots:
             destination = owned_path(generated_root, name, SKILL_NAME_RE, "skill") / "SKILL.md"
             atomic_write(destination, rendered, repo)
@@ -631,8 +650,15 @@ def validate_agent_pack(repo: Path) -> list[str]:
                 errors.append(f"adapter missing: {path.relative_to(repo)}")
             elif path.is_symlink():
                 errors.append(f"adapter is a symlink and was not followed: {path.relative_to(repo)}")
-            elif path.read_text(encoding="utf-8") != expected_content:
-                errors.append(f"adapter drift: {path.relative_to(repo)}")
+            else:
+                adapter_text = path.read_text(encoding="utf-8")
+                errors.extend(
+                    overlay_presence_errors(
+                        path.relative_to(repo).as_posix(), adapter_text, load_overlay(repo)
+                    )
+                )
+                if adapter_text != expected_content:
+                    errors.append(f"adapter drift: {path.relative_to(repo)}")
 
     skill_manifest_path = pa / "skills" / "manifest.json"
     skill_manifest: list[dict[str, Any]] = []
@@ -742,7 +768,8 @@ def validate_agent_pack(repo: Path) -> list[str]:
                 errors.extend(
                     validate_generated_skill_mirror(rel, name, generated_text, canonical_meta)
                 )
-                expected = render_generated_skill(name, canonical_text)
+                errors.extend(overlay_presence_errors(rel, generated_text, load_overlay(repo)))
+                expected = render_generated_skill(name, canonical_text, load_overlay(repo))
                 if generated_text != expected:
                     errors.append(f"generated skill drift: {rel}")
 
@@ -967,6 +994,8 @@ def validate_agent_pack(repo: Path) -> list[str]:
             errors.append("codex clientInterfaces must declare CLI and Desktop Codex mode")
         if tools.get("codex", {}).get("defaultWriter") is not False:
             errors.append("codex defaultWriter must remain false")
+        # PACK-2: POC-scope tools (Claude POC Lead, Claude CLI) hold no authority.
+        errors.extend(check_poc_scope_registry(authority))
     except (OSError, json.JSONDecodeError, ControlPlaneError) as exc:
         errors.append(f"tool authority validation failed: {exc}")
 
@@ -1027,6 +1056,12 @@ def validate_agent_pack(repo: Path) -> list[str]:
             errors.append(f"control-plane schema/state-machine check failed: {exc}")
 
     errors.extend(validate_mother_reference_coverage(repo, pa, manifest))
+
+    # PACK-2 authority-drift checks (active when the pack carries the overlay;
+    # the full repository must carry it).
+    if load_overlay(repo) is None and len(manifest) >= ACTIVE_AGENT_INVENTORY:
+        errors.append("missing PACK-2 POC authority overlay: project_agents/POC_AUTHORITY_OVERLAY.md")
+    errors.extend(validate_authority_drift(repo))
 
     return errors
 
