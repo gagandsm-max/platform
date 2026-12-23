@@ -54,14 +54,15 @@ class ProvisioningCapacityIntegrationTest {
         String version="jdbc-time-"+UUID.randomUUID();
         var calibration=new QualifiedWorkloadModelService.Calibration(version,c.controlConfiguration(),
                 c.executionCapacity(),c.baselineUnits(),c.activeJobUnits(),c.queuedJobUnits(),
-                c.trackedAssignmentUnits(),c.plans(),expiry,true);
+                c.trackedAssignmentUnits(),c.plans(),expiry,false);
         byte[] original=json.writeValueAsBytes(calibration);
         String digest=QualifiedWorkloadModelService.sha(original);
-        String approval="TEST_ONLY_EXPLICIT_SYNTHETIC_QUALIFICATION";
+        String approval="TEST_ONLY_SIMULATED_ORDINARY_QUALIFICATION";
         postgres.tx().executeWithoutResult(tx->{
             models.importQualified(original,digest,approval);
             models.importQualified(original,digest,approval);
             assertEquals(expiry,models.locked(version).calibration().validUntil());
+            assertFalse(models.locked(version).calibration().synthetic());
         });
         assertEquals(expiry,postgres.jdbc().queryForObject(
                 "SELECT valid_until FROM platform.qualified_workload_model WHERE model_version=?",
@@ -72,6 +73,8 @@ class ProvisioningCapacityIntegrationTest {
         assertEquals(digest,postgres.jdbc().queryForObject(
                 "SELECT artifact_sha256 FROM platform.qualified_workload_model WHERE model_version=?",
                 String.class,version));
+        assertFalse(postgres.jdbc().queryForObject(
+                "SELECT synthetic FROM platform.qualified_workload_model WHERE model_version=?",Boolean.class,version));
         assertEquals(1,postgres.jdbc().queryForObject(
                 "SELECT count(*) FROM platform.qualified_workload_model WHERE model_version=?",
                 Integer.class,version));

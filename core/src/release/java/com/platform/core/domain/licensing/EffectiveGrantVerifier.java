@@ -30,17 +30,14 @@ public final class EffectiveGrantVerifier {
         public boolean pollingPermitted(Instant now){return !now.isBefore(validFrom)&&(expiresAt==null||now.isBefore(expiresAt.plus(Duration.ofDays(15))));}
         public boolean newActivationPermitted(Instant now){return !now.isBefore(validFrom)&&(expiresAt==null||now.isBefore(expiresAt));}
     }
-    private final boolean engineering;
-    public EffectiveGrantVerifier(){this(false);}
-    // Package-private, tests only. Ordinary production construction always rejects synthetic roots.
-    EffectiveGrantVerifier(boolean engineering){this.engineering=engineering;}
+    public EffectiveGrantVerifier(){}
     public String keyId(String compact){try{return text(header(segments(compact)[0]),"kid");}catch(DomainException ex){throw ex;}catch(Exception ex){throw denied("LICENCE_FORMAT_INVALID");}}
     public Grant verify(String compact,Installation installation,TrustedKey key,Instant now){
         try {
             if(installation==null||!PROFILE.equals(installation.wireProfile())||!now.isBefore(installation.clockVerifiedUntil()))throw denied("LICENCE_TRUST_UNAVAILABLE");
             String[] parts=segments(compact);JsonNode h=header(parts[0]);
             if(key==null||!key.kid().equals(text(h,"kid"))||!"issuer.grant".equals(key.purpose())||key.revoked()
-                ||key.revision()!=installation.trustRevision()||(!engineering&&key.synthetic())
+                ||key.revision()!=installation.trustRevision()||key.synthetic()
                 ||now.isBefore(key.validFrom())||!now.isBefore(key.validUntil()))throw denied("LICENCE_TRUST_INVALID");
             byte[] payload=decode(parts[1],131072),sig=decode(parts[2],64);
             if(sig.length!=64)throw denied("LICENCE_SIGNATURE_INVALID");

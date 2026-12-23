@@ -73,8 +73,8 @@ class ProvisioningResourceBudgetIntegrationTest {
             return q;
         });
         service=new ProvisioningResourceBudgetService(pg.namedJdbc(),sensors,Duration.ofMinutes(1));
-        // Test-only engineering reader permits the explicitly synthetic calibration above.
-        // No production constructor, configuration, API, or trust bypass is added. SQL is real.
+        // Test-only simulated ordinary fixture; the service is the unmodified strict reader.
+        // No measured/runtime qualification is claimed. SQL and denial assertions remain real.
         ReflectionTestUtils.setField(service,"workload",models);
     }
 
@@ -149,16 +149,39 @@ class ProvisioningResourceBudgetIntegrationTest {
                         qualified.calibration().executionCapacity(),reference,envelopeExpiry.plusSeconds(1)))).getCode());
     }
 
-    @Test void ordinaryProductionReaderStillRejectsSyntheticCalibration(){
+    @Test void ordinaryProductionReaderStillRejectsSyntheticCalibration() throws Exception {
+        var json=new ObjectMapper().findAndRegisterModules();
+        var c=qualified.calibration();
+        // Distinct immutable row: never mutate the ordinary fixture or bypass V036.
+        String model="jdbc-synthetic-"+UUID.randomUUID();
+        var synthetic=new QualifiedWorkloadModelService.Calibration(model,c.controlConfiguration(),
+                c.executionCapacity(),c.baselineUnits(),c.activeJobUnits(),c.queuedJobUnits(),
+                c.trackedAssignmentUnits(),c.plans(),c.validUntil(),true);
+        byte[] bytes=json.writeValueAsBytes(synthetic);
+        String sha=QualifiedWorkloadModelService.sha(bytes);
+        pg.jdbc().update("INSERT INTO platform.qualified_workload_model(model_version,artifact,artifact_bytes,artifact_sha256,approval_reference,valid_until,synthetic) VALUES(?,CAST(? AS jsonb),?,?,?,?,true)",
+                model,new String(bytes,java.nio.charset.StandardCharsets.UTF_8),bytes,sha,
+                "TEST_ONLY_REJECTED_SYNTHETIC_QUALIFICATION",Timestamp.from(c.validUntil()));
+        assertTrue(pg.jdbc().queryForObject(
+                "SELECT synthetic FROM platform.qualified_workload_model WHERE model_version=?",Boolean.class,model));
+        assertArrayEquals(bytes,pg.jdbc().queryForObject(
+                "SELECT artifact_bytes FROM platform.qualified_workload_model WHERE model_version=?",byte[].class,model));
+        assertEquals(sha,pg.jdbc().queryForObject(
+                "SELECT artifact_sha256 FROM platform.qualified_workload_model WHERE model_version=?",String.class,model));
+        var strict=new QualifiedWorkloadModelService(pg.namedJdbc(),json);
+        var ordinary=pg.tx().execute(tx->strict.locked(c.modelVersion()));
+        assertFalse(ordinary.calibration().synthetic());
+        assertEquals(qualified.artifactSha256(),ordinary.artifactSha256());
         var production=new ProvisioningResourceBudgetService(pg.namedJdbc(),sensors,Duration.ofMinutes(1));
-        String model=qualified.calibration().modelVersion();
         assertEquals("WORKLOAD_QUALIFICATION_INVALID",assertThrows(DomainException.class,
                 ()->pg.tx().executeWithoutResult(tx->production.configureSensorEnvelope(tenant,sensor,model,
-                        qualified.calibration().executionCapacity(),"sha256:"+qualified.artifactSha256(),
+                        c.executionCapacity(),"sha256:"+sha,
                         databaseNow().plusSeconds(60)))).getCode());
         assertEquals(0,pg.jdbc().queryForObject(
                 "SELECT count(*) FROM platform.provisioning_sensor_envelope WHERE tenant_id=? AND sensor_id=?",
                 Integer.class,tenant,sensor));
+        assertEquals(qualified.artifactSha256(),pg.jdbc().queryForObject(
+                "SELECT artifact_sha256 FROM platform.qualified_workload_model WHERE model_version=?",String.class,c.modelVersion()));
     }
 
     private Instant databaseNow(){return pg.jdbc().queryForObject("SELECT clock_timestamp()",Timestamp.class)

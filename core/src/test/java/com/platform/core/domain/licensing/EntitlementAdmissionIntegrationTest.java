@@ -21,7 +21,7 @@ class EntitlementAdmissionIntegrationTest {
   pg.jdbc().update("INSERT INTO platform.tenant VALUES (?,'Licence fixture','SINGLE','ACTIVE','UTC',now(),now())",f.tenant);
   entity(entity,f.tenant);
   pg.jdbc().update("INSERT INTO platform.licence_deployment VALUES (?,1,?,'1.0.0',?,1,now()+interval '1 hour','isolated-engineering-fixture',true)",f.deployment,"a".repeat(64),EffectiveGrantVerifier.PROFILE);
-  pg.jdbc().update("INSERT INTO platform.licence_trust_key VALUES (?,'fixture-only','fixture-issuer','issuer.grant',?,1,false,now()-interval '1 hour',now()+interval '1 hour',false,'isolated-engineering-fixture')",f.deployment,f.keys.getPublic().getEncoded());
+  pg.jdbc().update("INSERT INTO platform.licence_trust_key VALUES (?,'fixture-only','fixture-issuer','issuer.grant',?,1,?,now()-interval '1 hour',now()+interval '1 hour',false,'isolated-engineering-fixture')",f.deployment,f.keys.getPublic().getEncoded(),EffectiveGrantVerifier.TYPE.equals("application/vnd.amrudai.licence.engineering.grant.v2+jws"));
   pg.jdbc().update("INSERT INTO platform.licence_catalogue VALUES (?,?,'COUNT','CANONICAL_ENTITY_COUNT',1,true,'isolated-engineering-fixture')",LicenceFixtures.MODULE,LicenceFixtures.METER);
   pg.tx().executeWithoutResult(tx->{service.importEffective(f.sign(f.payload(null,1)),"fixture-operator");service.importEffective(f.sign(f.payload(f.tenant,1)),"fixture-operator");});
  }

@@ -17,7 +17,7 @@ import java.util.*;
  */
 @Service
 @Transactional(value="transactionManager",propagation=Propagation.MANDATORY,noRollbackFor=DomainException.class)
-public class QualifiedWorkloadModelService {
+public class QualifiedWorkloadModelService implements WorkloadCapacityAuthority {
     public record PlanCalibration(String planSha256,long coreBytes,long sensorBytes,BigDecimal sensorUnits,Map<String,String> evidence,
             List<MonitoringProfileService.MonitorTemplate> monitors,String coreResourceId,String sensorStorageResourceId) {
         public PlanCalibration {evidence=evidence==null?Map.of():Map.copyOf(evidence);monitors=monitors==null?List.of():List.copyOf(monitors);}
@@ -32,11 +32,10 @@ public class QualifiedWorkloadModelService {
     public record SchedulerObservation(String state,int activeWorkers,int queueDepth,int trackedAssignments,
                                        int trackedJobs,int configuredWorkers,int queueCapacity) {}
     private static final Set<String> EVIDENCE=Set.of("hardwareProfile","rttLoss","metricEncodingRetention","worstCaseRetries","snmpSecurity","workingSetRecovery","nonRecurringWorkload");
-    private final NamedParameterJdbcTemplate jdbc;private final ObjectMapper json;private final boolean engineering;
+    private final NamedParameterJdbcTemplate jdbc;private final ObjectMapper json;
     @org.springframework.beans.factory.annotation.Autowired
-    public QualifiedWorkloadModelService(NamedParameterJdbcTemplate jdbc,ObjectMapper json){this(jdbc,json,false);}
-    QualifiedWorkloadModelService(NamedParameterJdbcTemplate jdbc,ObjectMapper json,boolean engineering){
-        this.jdbc=jdbc;this.json=json.copy().findAndRegisterModules().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);this.engineering=engineering;
+    public QualifiedWorkloadModelService(NamedParameterJdbcTemplate jdbc,ObjectMapper json){
+        this.jdbc=jdbc;this.json=json.copy().findAndRegisterModules().enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION).enable(SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
     }
     /** Import authority supplies an independently accepted artifact fingerprint and approval reference.
      * Verifies original bytes BEFORE parsing; caller must not derive the expected pin from this payload.
@@ -117,7 +116,7 @@ public class QualifiedWorkloadModelService {
     }
     private Calibration parse(byte[] bytes){try{return json.readValue(bytes,Calibration.class);}catch(Exception ex){throw deny("WORKLOAD_QUALIFICATION_INVALID");}}
     private void validate(Calibration model){
-        if(model==null||(!engineering&&model.synthetic())||model.validUntil()==null||!model.validUntil().isAfter(now())||model.plans().isEmpty()||model.plans().size()>512)throw deny("WORKLOAD_QUALIFICATION_INVALID");
+        if(model==null||model.synthetic()||model.validUntil()==null||!model.validUntil().isAfter(now())||model.plans().isEmpty()||model.plans().size()>512)throw deny("WORKLOAD_QUALIFICATION_INVALID");
         MonitoringProfileService.text(model.modelVersion());SensorControlDesiredConfigValidator.validate(model.controlConfiguration());
         for(var n:new BigDecimal[]{model.executionCapacity(),model.baselineUnits(),model.activeJobUnits(),model.queuedJobUnits(),model.trackedAssignmentUnits()})if(n==null||n.signum()<=0||n.precision()>30||n.precision()-n.scale()>29||n.scale()>9)throw deny("WORKLOAD_QUALIFICATION_INVALID");
         var limits=model.controlConfiguration().scheduler();
