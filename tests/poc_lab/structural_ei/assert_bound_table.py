@@ -76,6 +76,73 @@ assert "first nil-error" in retry["domain_method"] or "first_nil_error" in retry
 assert any(r["field"].startswith("value.kind=") for r in tbl["rows"])
 assert any(r["field"] == "packetLossPct float lexical" for r in tbl["rows"])
 assert any(r["field"] == "protocol" for r in tbl["rows"])
+# R489-23: unquoted ASCII content; JSON quotes are framing and are not counted.
+assert tbl.get("string_content_byte_convention") == (
+    "unquoted_ascii_content_json_quotes_are_framing"
+)
+assert sum(1 for r in tbl["rows"] if r["bound_status"] == "BLOCKED") == 40
+_F1_QUALITY = ("GOOD", "PARTIAL", "UNKNOWN")
+_SNMP_QUALITY = ("GOOD", "DEGRADED", "UNKNOWN")
+_SNMP_STATUS = ("COLLECTED", "COLLECTED_WITH_EXCEPTIONS")
+_SNMP_EXC = ("SNMP_NO_SUCH_OBJECT", "SNMP_NO_SUCH_INSTANCE", "SNMP_END_OF_MIB_VIEW")
+_ICMP_EVIDENCE_CODES = (
+    "ICMP_PERMISSION_DENIED",
+    "ICMP_TIMEOUT",
+    "ICMP_UNREACHABLE",
+    "ICMP_TRANSPORT",
+    "ICMP_PROTOCOL",
+    "ICMP_CANCELLED",
+    "ICMP_DEADLINE_EXCEEDED",
+)
+def _max_ascii(vals):
+    widths = {s: len(s.encode("ascii")) for s in vals}
+    return max(widths.values()), widths
+f1_quality = next(r for r in tbl["rows"] if r["family_id"] == "F1_ICMPv4" and r["field"] == "quality")
+_f1_q_max, _f1_q_w = _max_ascii(_F1_QUALITY)
+assert _f1_q_max == 7, _f1_q_w
+assert f1_quality["E_or_M_bytes"] == _f1_q_max
+assert "DEGRADED" not in f1_quality["source_lines"]
+assert "DEGRADED" not in f1_quality["domain_method"]
+assert "DEGRADED is not emitted on this F1 path" in f1_quality["notes"]
+for fam in ("F2_SNMPv2c_GET", "F3_SNMPv3_GET", "F4_SNMPv2c_BULKWALK", "F5_SNMPv3_BULKWALK"):
+    q = next(r for r in tbl["rows"] if r["family_id"] == fam and r["field"] == "quality")
+    _sq_max, _sq_w = _max_ascii(_SNMP_QUALITY)
+    assert _sq_max == 8 and _sq_w["DEGRADED"] == 8, _sq_w
+    assert q["E_or_M_bytes"] == _sq_max, (fam, q["E_or_M_bytes"], _sq_max)
+    assert "DEGRADED" in q["domain_method"]
+    st = next(r for r in tbl["rows"] if r["family_id"] == fam and r["field"] == "status")
+    _ss_max, _ss_w = _max_ascii(_SNMP_STATUS)
+    assert _ss_max == 25 and _ss_w["COLLECTED_WITH_EXCEPTIONS"] == 25, _ss_w
+    assert st["E_or_M_bytes"] == _ss_max, (fam, st["E_or_M_bytes"], _ss_max)
+    rt = next(r for r in tbl["rows"] if r["family_id"] == fam and r["field"] == "recordType")
+    assert rt["E_or_M_bytes"] == len("SNMP_OBSERVATION_BATCH".encode("ascii")) == 22
+    assert "SNMP_OBSERVATION_BATCH" in rt["domain_method"]
+    err = next(
+        r for r in tbl["rows"]
+        if r["family_id"] == fam and r["field"] == "observation.errorCode enums (persisted exceptions)"
+    )
+    _se_max, _se_w = _max_ascii(_SNMP_EXC)
+    assert _se_max == 21 and _se_w["SNMP_NO_SUCH_INSTANCE"] == 21, _se_w
+    assert err["E_or_M_bytes"] == _se_max, (fam, err["E_or_M_bytes"], _se_max)
+f1_err = next(r for r in tbl["rows"] if r["family_id"] == "F1_ICMPv4" and r["field"] == "evidence.errorCode (COLLECTION_FAILED)")
+_ie_max, _ie_w = _max_ascii(_ICMP_EVIDENCE_CODES)
+assert _ie_max == 22, _ie_w
+assert f1_err["E_or_M_bytes"] == _ie_max, (f1_err["E_or_M_bytes"], _ie_max)
+rtt = next(r for r in tbl["rows"] if r["field"] == "evidence.samples[].rttMicros")
+assert "int64" in rtt["domain_method"] and "omitempty" in rtt["domain_method"]
+assert "*int64" not in rtt["domain_method"]
+ipver = next(r for r in tbl["rows"] if r["field"] == "evidence.ipVersion")
+assert ipver["E_or_M_bytes"] == 1
+ev_schema = next(r for r in tbl["rows"] if r["field"] == "evidence.schemaVersion")
+assert ev_schema["family_id"] == "F1_ICMPv4"
+assert ev_schema["bound_status"] == "PROVEN"
+assert ev_schema["E_or_M_bytes"] == 1
+for field in (
+    "record_count.scheduler_retry_after_durable_ICMP_failure",
+    "record_count.upload_replay",
+):
+    row = next(r for r in tbl["rows"] if r["field"] == field)
+    assert row.get("control_coverage") == "NOT_RUN", field
 print(
     "CONTROL_PASS bound_table_structure rows=%d blocked=%d proven=%d roots=%d id_bytes=41"
     % (

@@ -905,8 +905,8 @@
       "domain_method": "SNMP_NO_SUCH_OBJECT|SNMP_NO_SUCH_INSTANCE|SNMP_END_OF_MIB_VIEW (omit empty)",
       "write_branch": "normalizePDU exception branches",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 22,
-      "notes": "Longest enum SNMP_NO_SUCH_INSTANCE=22 chars. omitempty when empty."
+      "E_or_M_bytes": 21,
+      "notes": "R489-23-02: longest persisted exception enum SNMP_NO_SUCH_INSTANCE=21 unquoted ASCII (SNMP_NO_SUCH_OBJECT=19, SNMP_END_OF_MIB_VIEW=20). omitempty when empty. JSON quotes are framing."
     },
     {
       "family_id": "F2_SNMPv2c_GET",
@@ -1048,8 +1048,8 @@
       "domain_method": "SNMP_NO_SUCH_OBJECT|SNMP_NO_SUCH_INSTANCE|SNMP_END_OF_MIB_VIEW (omit empty)",
       "write_branch": "normalizePDU exception branches",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 22,
-      "notes": "Longest enum SNMP_NO_SUCH_INSTANCE=22 chars. omitempty when empty."
+      "E_or_M_bytes": 21,
+      "notes": "R489-23-02: longest persisted exception enum SNMP_NO_SUCH_INSTANCE=21 unquoted ASCII (SNMP_NO_SUCH_OBJECT=19, SNMP_END_OF_MIB_VIEW=20). omitempty when empty. JSON quotes are framing."
     },
     {
       "family_id": "F3_SNMPv3_GET",
@@ -1191,8 +1191,8 @@
       "domain_method": "SNMP_NO_SUCH_OBJECT|SNMP_NO_SUCH_INSTANCE|SNMP_END_OF_MIB_VIEW (omit empty)",
       "write_branch": "normalizePDU exception branches",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 22,
-      "notes": "Longest enum SNMP_NO_SUCH_INSTANCE=22 chars. omitempty when empty."
+      "E_or_M_bytes": 21,
+      "notes": "R489-23-02: longest persisted exception enum SNMP_NO_SUCH_INSTANCE=21 unquoted ASCII (SNMP_NO_SUCH_OBJECT=19, SNMP_END_OF_MIB_VIEW=20). omitempty when empty. JSON quotes are framing."
     },
     {
       "family_id": "F4_SNMPv2c_BULKWALK",
@@ -1334,8 +1334,8 @@
       "domain_method": "SNMP_NO_SUCH_OBJECT|SNMP_NO_SUCH_INSTANCE|SNMP_END_OF_MIB_VIEW (omit empty)",
       "write_branch": "normalizePDU exception branches",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 22,
-      "notes": "Longest enum SNMP_NO_SUCH_INSTANCE=22 chars. omitempty when empty."
+      "E_or_M_bytes": 21,
+      "notes": "R489-23-02: longest persisted exception enum SNMP_NO_SUCH_INSTANCE=21 unquoted ASCII (SNMP_NO_SUCH_OBJECT=19, SNMP_END_OF_MIB_VIEW=20). omitempty when empty. JSON quotes are framing."
     },
     {
       "family_id": "F5_SNMPv3_BULKWALK",
@@ -1397,11 +1397,11 @@
       "field": "evidence.errorCode (COLLECTION_FAILED)",
       "source_file": "sensor/internal/protocol/icmp/icmp.go + executor.go",
       "source_lines": "30-38,122,258",
-      "domain_method": "stableErrorCode maps to ICMP_* enums; present on failure path; omitempty",
+      "domain_method": "stableErrorCode maps to ICMP_* enums written on the COLLECTION_FAILED evidence path; CodeInvalidRequest and CodeResourceLimit return before durable evidence; omitempty",
       "write_branch": "ProtocolPayload",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 24,
-      "notes": "Longest ICMP_DEADLINE_EXCEEDED=24; COLLECTION_FAILED durable before error return"
+      "E_or_M_bytes": 22,
+      "notes": "R489-23-02: longest reachable evidence codes ICMP_DEADLINE_EXCEEDED=22 and ICMP_PERMISSION_DENIED=22 unquoted ASCII. Prior declared 24 counted JSON quotes. JSON quotes are framing. COLLECTION_FAILED durable before error return."
     },
     {
       "family_id": "F1_ICMPv4",
@@ -1628,7 +1628,8 @@
       "write_branch": "ICMP failure + scheduler Transient/Permanent classification",
       "bound_status": "PROVEN",
       "E_or_M_bytes": null,
-      "notes": "Assertion IDs: E3-RC-ICMP-01 durable failure evidence present (files/sequence/readback); E3-RC-ICMP-02 scheduler retry after durable failure yields N_obs<=1+remaining_attempts with distinct Attempt; E3-RC-ICMP-03 Permanent path => no further attempts; zero unexpected failures."
+      "notes": "Assertion IDs: E3-RC-ICMP-01 durable failure evidence present (files/sequence/readback); E3-RC-ICMP-02 scheduler retry after durable failure yields N_obs<=1+remaining_attempts with distinct Attempt; E3-RC-ICMP-03 Permanent path => no further attempts; zero unexpected failures. control_coverage NOT_RUN: assertion IDs are planned, not measured.",
+      "control_coverage": "NOT_RUN"
     },
     {
       "family_id": "ALL",
@@ -1639,7 +1640,8 @@
       "write_branch": "uploader retry",
       "bound_status": "PROVEN",
       "E_or_M_bytes": null,
-      "notes": "Assertion IDs: E3-RC-UPL-01 replay same sequences (no new Append); E3-RC-UPL-02 window retains First/Last/StreamID; E3-RC-UPL-03 zero unexpected failures. Count contract independent of E_i."
+      "notes": "Assertion IDs: E3-RC-UPL-01 replay same sequences (no new Append); E3-RC-UPL-02 window retains First/Last/StreamID; E3-RC-UPL-03 zero unexpected failures. Count contract independent of E_i. control_coverage NOT_RUN: assertion IDs are planned, not measured.",
+      "control_coverage": "NOT_RUN"
     },
     {
       "family_id": "F1_ICMPv4",
@@ -1710,13 +1712,13 @@
     {
       "family_id": "F1_ICMPv4",
       "field": "quality",
-      "source_file": "family executor",
-      "source_lines": "GOOD|DEGRADED|UNKNOWN|PARTIAL",
-      "domain_method": "closed enum",
+      "source_file": "sensor/internal/integration/icmp/executor.go",
+      "source_lines": "101,121,137,143",
+      "domain_method": "closed enum from icmp executor.go: GOOD (default), PARTIAL on COLLECTED_WITH_LOSS, UNKNOWN on COLLECTION_FAILED or ICMP_UNREACHABLE sample",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
       "E_or_M_bytes": 7,
-      "notes": "DEGRADED/UNKNOWN/PARTIAL"
+      "notes": "R489-23-01: reachable F1 quality literals GOOD=4, PARTIAL=7, UNKNOWN=7 (unquoted ASCII). DEGRADED is not emitted on this F1 path. Max content width=7. JSON quotes are framing."
     },
     {
       "family_id": "F1_ICMPv4",
@@ -1743,13 +1745,13 @@
     {
       "family_id": "F2_SNMPv2c_GET",
       "field": "recordType",
-      "source_file": "sensor/internal/observation/envelope.go + family executor",
-      "source_lines": "RecordType const",
-      "domain_method": "family-specific closed string",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "25",
+      "domain_method": "const durableRecordType = \"SNMP_OBSERVATION_BATCH\"",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": null,
-      "notes": "SNMP family RecordType product literal from SNMP executor (SNMP_OBSERVATION_BATCH or current const). Do not use ICMP_OBSERVATION for SNMP rows. Absolute string must match the family executor const."
+      "E_or_M_bytes": 22,
+      "notes": "R489-23-02: product const SNMP_OBSERVATION_BATCH is 22 unquoted ASCII bytes. JSON quotes are framing."
     },
     {
       "family_id": "F2_SNMPv2c_GET",
@@ -1787,24 +1789,24 @@
     {
       "family_id": "F2_SNMPv2c_GET",
       "field": "status",
-      "source_file": "family executor",
-      "source_lines": "COLLECTED|COLLECTED_WITH_EXCEPTIONS|COLLECTION_FAILED",
-      "domain_method": "closed enum",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "609,613",
+      "domain_method": "closed enum from snmp executor.go buildEnvelope: COLLECTED, COLLECTED_WITH_EXCEPTIONS",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 26,
-      "notes": "COLLECTED_WITH_EXCEPTIONS=26"
+      "E_or_M_bytes": 25,
+      "notes": "R489-23-02: COLLECTED=9, COLLECTED_WITH_EXCEPTIONS=25 unquoted ASCII. Max content width=25. JSON quotes are framing. COLLECTION_FAILED is not assigned on this SNMP buildEnvelope path."
     },
     {
       "family_id": "F2_SNMPv2c_GET",
       "field": "quality",
-      "source_file": "family executor",
-      "source_lines": "GOOD|DEGRADED|UNKNOWN|PARTIAL",
-      "domain_method": "closed enum",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "610-622",
+      "domain_method": "closed enum from snmp executor.go buildEnvelope: GOOD, DEGRADED, UNKNOWN",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 7,
-      "notes": "DEGRADED/UNKNOWN/PARTIAL"
+      "E_or_M_bytes": 8,
+      "notes": "R489-23-01: DEGRADED is reachable at executor.go:615 and :621. Unquoted widths GOOD=4, UNKNOWN=7, DEGRADED=8. Max content width=8. JSON quotes are framing. PARTIAL is not emitted on this SNMP path."
     },
     {
       "family_id": "F2_SNMPv2c_GET",
@@ -1831,13 +1833,13 @@
     {
       "family_id": "F3_SNMPv3_GET",
       "field": "recordType",
-      "source_file": "sensor/internal/observation/envelope.go + family executor",
-      "source_lines": "RecordType const",
-      "domain_method": "family-specific closed string",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "25",
+      "domain_method": "const durableRecordType = \"SNMP_OBSERVATION_BATCH\"",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": null,
-      "notes": "SNMP family RecordType product literal from SNMP executor (SNMP_OBSERVATION_BATCH or current const). Do not use ICMP_OBSERVATION for SNMP rows. Absolute string must match the family executor const."
+      "E_or_M_bytes": 22,
+      "notes": "R489-23-02: product const SNMP_OBSERVATION_BATCH is 22 unquoted ASCII bytes. JSON quotes are framing."
     },
     {
       "family_id": "F3_SNMPv3_GET",
@@ -1875,24 +1877,24 @@
     {
       "family_id": "F3_SNMPv3_GET",
       "field": "status",
-      "source_file": "family executor",
-      "source_lines": "COLLECTED|COLLECTED_WITH_EXCEPTIONS|COLLECTION_FAILED",
-      "domain_method": "closed enum",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "609,613",
+      "domain_method": "closed enum from snmp executor.go buildEnvelope: COLLECTED, COLLECTED_WITH_EXCEPTIONS",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 26,
-      "notes": "COLLECTED_WITH_EXCEPTIONS=26"
+      "E_or_M_bytes": 25,
+      "notes": "R489-23-02: COLLECTED=9, COLLECTED_WITH_EXCEPTIONS=25 unquoted ASCII. Max content width=25. JSON quotes are framing. COLLECTION_FAILED is not assigned on this SNMP buildEnvelope path."
     },
     {
       "family_id": "F3_SNMPv3_GET",
       "field": "quality",
-      "source_file": "family executor",
-      "source_lines": "GOOD|DEGRADED|UNKNOWN|PARTIAL",
-      "domain_method": "closed enum",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "610-622",
+      "domain_method": "closed enum from snmp executor.go buildEnvelope: GOOD, DEGRADED, UNKNOWN",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 7,
-      "notes": "DEGRADED/UNKNOWN/PARTIAL"
+      "E_or_M_bytes": 8,
+      "notes": "R489-23-01: DEGRADED is reachable at executor.go:615 and :621. Unquoted widths GOOD=4, UNKNOWN=7, DEGRADED=8. Max content width=8. JSON quotes are framing. PARTIAL is not emitted on this SNMP path."
     },
     {
       "family_id": "F3_SNMPv3_GET",
@@ -1919,13 +1921,13 @@
     {
       "family_id": "F4_SNMPv2c_BULKWALK",
       "field": "recordType",
-      "source_file": "sensor/internal/observation/envelope.go + family executor",
-      "source_lines": "RecordType const",
-      "domain_method": "family-specific closed string",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "25",
+      "domain_method": "const durableRecordType = \"SNMP_OBSERVATION_BATCH\"",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": null,
-      "notes": "SNMP family RecordType product literal from SNMP executor (SNMP_OBSERVATION_BATCH or current const). Do not use ICMP_OBSERVATION for SNMP rows. Absolute string must match the family executor const."
+      "E_or_M_bytes": 22,
+      "notes": "R489-23-02: product const SNMP_OBSERVATION_BATCH is 22 unquoted ASCII bytes. JSON quotes are framing."
     },
     {
       "family_id": "F4_SNMPv2c_BULKWALK",
@@ -1963,24 +1965,24 @@
     {
       "family_id": "F4_SNMPv2c_BULKWALK",
       "field": "status",
-      "source_file": "family executor",
-      "source_lines": "COLLECTED|COLLECTED_WITH_EXCEPTIONS|COLLECTION_FAILED",
-      "domain_method": "closed enum",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "609,613",
+      "domain_method": "closed enum from snmp executor.go buildEnvelope: COLLECTED, COLLECTED_WITH_EXCEPTIONS",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 26,
-      "notes": "COLLECTED_WITH_EXCEPTIONS=26"
+      "E_or_M_bytes": 25,
+      "notes": "R489-23-02: COLLECTED=9, COLLECTED_WITH_EXCEPTIONS=25 unquoted ASCII. Max content width=25. JSON quotes are framing. COLLECTION_FAILED is not assigned on this SNMP buildEnvelope path."
     },
     {
       "family_id": "F4_SNMPv2c_BULKWALK",
       "field": "quality",
-      "source_file": "family executor",
-      "source_lines": "GOOD|DEGRADED|UNKNOWN|PARTIAL",
-      "domain_method": "closed enum",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "610-622",
+      "domain_method": "closed enum from snmp executor.go buildEnvelope: GOOD, DEGRADED, UNKNOWN",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 7,
-      "notes": "DEGRADED/UNKNOWN/PARTIAL"
+      "E_or_M_bytes": 8,
+      "notes": "R489-23-01: DEGRADED is reachable at executor.go:615 and :621. Unquoted widths GOOD=4, UNKNOWN=7, DEGRADED=8. Max content width=8. JSON quotes are framing. PARTIAL is not emitted on this SNMP path."
     },
     {
       "family_id": "F4_SNMPv2c_BULKWALK",
@@ -2007,13 +2009,13 @@
     {
       "family_id": "F5_SNMPv3_BULKWALK",
       "field": "recordType",
-      "source_file": "sensor/internal/observation/envelope.go + family executor",
-      "source_lines": "RecordType const",
-      "domain_method": "family-specific closed string",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "25",
+      "domain_method": "const durableRecordType = \"SNMP_OBSERVATION_BATCH\"",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": null,
-      "notes": "SNMP family RecordType product literal from SNMP executor (SNMP_OBSERVATION_BATCH or current const). Do not use ICMP_OBSERVATION for SNMP rows. Absolute string must match the family executor const."
+      "E_or_M_bytes": 22,
+      "notes": "R489-23-02: product const SNMP_OBSERVATION_BATCH is 22 unquoted ASCII bytes. JSON quotes are framing."
     },
     {
       "family_id": "F5_SNMPv3_BULKWALK",
@@ -2051,24 +2053,24 @@
     {
       "family_id": "F5_SNMPv3_BULKWALK",
       "field": "status",
-      "source_file": "family executor",
-      "source_lines": "COLLECTED|COLLECTED_WITH_EXCEPTIONS|COLLECTION_FAILED",
-      "domain_method": "closed enum",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "609,613",
+      "domain_method": "closed enum from snmp executor.go buildEnvelope: COLLECTED, COLLECTED_WITH_EXCEPTIONS",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 26,
-      "notes": "COLLECTED_WITH_EXCEPTIONS=26"
+      "E_or_M_bytes": 25,
+      "notes": "R489-23-02: COLLECTED=9, COLLECTED_WITH_EXCEPTIONS=25 unquoted ASCII. Max content width=25. JSON quotes are framing. COLLECTION_FAILED is not assigned on this SNMP buildEnvelope path."
     },
     {
       "family_id": "F5_SNMPv3_BULKWALK",
       "field": "quality",
-      "source_file": "family executor",
-      "source_lines": "GOOD|DEGRADED|UNKNOWN|PARTIAL",
-      "domain_method": "closed enum",
+      "source_file": "sensor/internal/integration/snmp/executor.go",
+      "source_lines": "610-622",
+      "domain_method": "closed enum from snmp executor.go buildEnvelope: GOOD, DEGRADED, UNKNOWN",
       "write_branch": "EncodeBounded",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 7,
-      "notes": "DEGRADED/UNKNOWN/PARTIAL"
+      "E_or_M_bytes": 8,
+      "notes": "R489-23-01: DEGRADED is reachable at executor.go:615 and :621. Unquoted widths GOOD=4, UNKNOWN=7, DEGRADED=8. Max content width=8. JSON quotes are framing. PARTIAL is not emitted on this SNMP path."
     },
     {
       "family_id": "F5_SNMPv3_BULKWALK",
@@ -2080,6 +2082,17 @@
       "bound_status": "PROVEN",
       "E_or_M_bytes": null,
       "notes": "schemaVersion inside payload also 1"
+    },
+    {
+      "family_id": "F1_ICMPv4",
+      "field": "evidence.schemaVersion",
+      "source_file": "sensor/internal/integration/icmp/executor.go",
+      "source_lines": "62,122,129",
+      "domain_method": "const SchemaVersion written as 1 on both Evidence constructors",
+      "write_branch": "json.Marshal(Evidence) ProtocolPayload",
+      "bound_status": "PROVEN",
+      "E_or_M_bytes": 1,
+      "notes": "R489-23-02: Evidence.schemaVersion is the JSON number 1 (one decimal digit). Distinct from envelope schemaVersion rows."
     },
     {
       "family_id": "F1_ICMPv4",
@@ -2096,12 +2109,12 @@
       "family_id": "F1_ICMPv4",
       "field": "evidence.ipVersion",
       "source_file": "sensor/internal/integration/icmp/executor.go",
-      "source_lines": "62-75,122-151",
-      "domain_method": "int JSON number",
+      "source_lines": "179-181; Evidence.IPVersion",
+      "domain_method": "JSON number; validTarget allows 4 or 6 only",
       "write_branch": "json.Marshal(Evidence) ProtocolPayload",
       "bound_status": "PROVEN",
-      "E_or_M_bytes": 3,
-      "notes": "R489-21-02 missing-inventory fill: small int. Absolute byte sum still MaxResultBytes-parameterized where null."
+      "E_or_M_bytes": 1,
+      "notes": "R489-23-02: validTarget accepts ipVersion 4 or 6, each one decimal digit. Prior 3 was a safe overcount."
     },
     {
       "family_id": "F1_ICMPv4",
@@ -2183,13 +2196,13 @@
     {
       "family_id": "F1_ICMPv4",
       "field": "evidence.samples[].rttMicros",
-      "source_file": "sensor/internal/integration/icmp/executor.go",
-      "source_lines": "62-75,122-151",
-      "domain_method": "*int64",
+      "source_file": "sensor/internal/protocol/icmp/icmp.go",
+      "source_lines": "84",
+      "domain_method": "int64 omitempty; present on success samples",
       "write_branch": "json.Marshal(Evidence) ProtocolPayload",
       "bound_status": "PROVEN",
       "E_or_M_bytes": 20,
-      "notes": "R489-21-02 missing-inventory fill: present on success samples. Absolute byte sum still MaxResultBytes-parameterized where null."
+      "notes": "R489-23-02: Sample.RTTMicros is int64 with json omitempty, not *int64. Decimal width upper 20. Absolute byte sum still MaxResultBytes-parameterized where null."
     }
   ],
   "antigravity_pr489_review": "7764379420",
@@ -2208,5 +2221,13 @@
   "codex_r26_489_review": "POC-CODEX-REVIEW-26",
   "codex_r26_489_findings_folded": [
     "R26-489-01 F1 status E_or_M_bytes understated COLLECTED_WITH_LOSS as 18; corrected to max reachable content width 19; assert_bound_table compares declared bound to all reachable executor literals"
+  ],
+  "string_content_byte_convention": "unquoted_ascii_content_json_quotes_are_framing",
+  "antigravity_r489_23_review": "7982618891",
+  "lead_note_40": "7982831421",
+  "ag_r489_23_findings_folded": [
+    "R489-23-01 F1 status COLLECTED_WITH_LOSS content width 19 (R26-489-01, included in this push)",
+    "R489-23-01 F2-F5 quality DEGRADED content width 8; F1 quality note no longer claims DEGRADED",
+    "R489-23-02 unquoted ASCII convention; SNMP status 25; SNMP_NO_SUCH_INSTANCE 21; ICMP evidence.errorCode 22; samples[].rttMicros int64 omitempty; SNMP recordType SNMP_OBSERVATION_BATCH 22; evidence.schemaVersion row const 1; control_coverage NOT_RUN on scheduler_retry and upload_replay; evidence.ipVersion 1"
   ]
 }
