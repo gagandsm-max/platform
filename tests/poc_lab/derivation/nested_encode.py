@@ -87,6 +87,11 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _reject_nonfinite_constant(name: str) -> Any:
+    """parse_constant hook: refuse JSON NaN / Infinity / -Infinity (#490-21-03)."""
+    raise Report1Error(f"non-finite JSON constant {name} forbidden")
+
+
 def json_loads_strict(raw: bytes) -> Any:
     import json
 
@@ -95,7 +100,11 @@ def json_loads_strict(raw: bytes) -> Any:
     except UnicodeDecodeError as e:
         raise Report1Error(f"utf-8 decode failed: {e}") from e
     try:
-        return json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+        return json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_nonfinite_constant,
+        )
     except Report1Error:
         raise
     except json.JSONDecodeError as e:
