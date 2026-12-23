@@ -17,7 +17,7 @@ import java.util.*;
  */
 @Service
 @Transactional(value="transactionManager",propagation=Propagation.MANDATORY,noRollbackFor=DomainException.class)
-public class QualifiedWorkloadModelService implements WorkloadCapacityAuthority {
+public class QualifiedWorkloadModelService {
     public record PlanCalibration(String planSha256,long coreBytes,long sensorBytes,BigDecimal sensorUnits,Map<String,String> evidence,
             List<MonitoringProfileService.MonitorTemplate> monitors,String coreResourceId,String sensorStorageResourceId) {
         public PlanCalibration {evidence=evidence==null?Map.of():Map.copyOf(evidence);monitors=monitors==null?List.of():List.copyOf(monitors);}

@@ -2,7 +2,7 @@ package com.platform.core.controller;
 
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.provisioningprofile.ProvisioningResourceBudgetService;
-import com.platform.core.domain.provisioningprofile.QualifiedWorkloadModelService.SchedulerObservation;
+import com.platform.core.domain.provisioningprofile.WorkloadCapacityAuthority.SchedulerObservation;
 import com.platform.core.ingestion.IngestionException;
 import com.platform.core.ingestion.authority.*;
 import org.junit.jupiter.api.Test;
