@@ -85,6 +85,42 @@
       "mayCertify": true,
       "defaultWriter": false,
       "status": "authorized"
+    },
+    "claude-poc-lead": {
+      "id": "claude-poc-lead",
+      "displayName": "Claude (POC Lead)",
+      "roles": ["coordination", "poc_documents", "ci_reader"],
+      "mayWriteProductCode": false,
+      "mayVerify": false,
+      "mayMerge": false,
+      "mayCertify": false,
+      "defaultWriter": false,
+      "status": "authorized_poc_scope",
+      "notes": "POC Lead coordination and POC-document authoring for issue #391. Cites POC-05 and POC-17 (11 and 12 Dec 2026 decisions), Founder 12 Dec 2026 14:30 IST \"MAY\" for POC-scope authoring, and POC README decision 1 of 14 Dec 2026 13:42 IST standing ChatGPT and Duet down. Grants no writer, gatekeeper, merge or certification authority."
+    },
+    "claude-cli-poc-builder": {
+      "id": "claude-cli-poc-builder",
+      "displayName": "Claude CLI (POC builder)",
+      "roles": ["poc_builder", "reviewer"],
+      "mayWriteProductCode": false,
+      "mayVerify": false,
+      "mayMerge": false,
+      "mayCertify": false,
+      "defaultWriter": false,
+      "status": "authorized_poc_scope",
+      "notes": "[claude-cli-authored][POC] Claude Code CLI session working under the POC Lead on issue #391, Stage A only. Founder chat decision 23 Dec 2026 12:17 IST (Lead Note 40, #391 comment 7982831421) and POC README decision 1. Authors only on its own Draft PR branches in its own worktree, docs/data/validator/tests scope as each Lead prompt names; reviews are titled CLAUDE CLI REVIEW and end APPROVE or CHANGES_REQUESTED at one exact head. Grants no product-code writer, verifier, gatekeeper, approval, merge or certification authority; it cannot verify its own work."
+    },
+    "duet": {
+      "id": "duet",
+      "displayName": "Duet (stood down)",
+      "roles": [],
+      "mayWriteProductCode": false,
+      "mayVerify": false,
+      "mayMerge": false,
+      "mayCertify": false,
+      "defaultWriter": false,
+      "status": "stood_down",
+      "notes": "[claude-cli-authored][POC] Historical record only. Stood down with ChatGPT for the POC by POC README decision 1 (Founder, 14 Dec 2026 13:42 IST), as POC_20_Operating_Rules.md section 1 (issue #391) records. Holds no writer, verifier, gatekeeper, approval, merge or certification authority."
     }
   },
   "legalCombinations": {
