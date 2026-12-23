@@ -16,6 +16,7 @@ from packet import load
 from runtime import admitted_session
 from guard import Refused
 from clients import Blocked
+from host_controller import SUPPORTED, run_case
 from checks import CHECKS
 from sec03_preparation import preparation_status
 from no_admission import preparation as no_admission_preparation
@@ -74,13 +75,13 @@ def execute(case,session,args,source,defer=False):
     started=utc();out=io.StringIO();err=io.StringIO();actual={};reason=None
     outcome,exit_code='BLOCKED',None
     with redirect_stdout(out),redirect_stderr(err):
-        if case['id'] not in CHECKS:
+        if case['id'] not in SUPPORTED:
             reason='full live adapter not implemented; no control or workbook credit'
         elif session is None:
             reason='Stage B not admitted; no live case executed'
         else:
             try:
-                actual=CHECKS[case['id']](session,args.private_root)
+                actual=run_case(session,case['id'])
                 outcome,exit_code='PASS',0
             except (Blocked,Refused) as exc:
                 # Our exception messages are constant boundary diagnostics, not response bodies.
@@ -165,7 +166,7 @@ def main():
         else:
             if not all((args.run,args.config,args.private_root,args.candidate,args.approval_comment)):
                 raise Blocked('live cases require complete run/config/private-root/candidate/GO binding')
-            if not any(case['id'] in CHECKS for case in cases):
+            if not any(case['id'] in SUPPORTED for case in cases):
                 results=[execute(case,None,args,source) for case in cases]
             else:
                 # Guard startup, typed faults and cleanup use ONE admission/flock.

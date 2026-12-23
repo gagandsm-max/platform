@@ -145,13 +145,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True)
     parser.add_argument("--private-root", type=Path, required=True)
+    parser.add_argument("--product-root", type=Path)
+    parser.add_argument("--harness-root", type=Path)
     parser.add_argument("--identity", action="store_true", help="prepare existing Keycloak overlay with private synthetic identity fixtures")
     parser.add_argument("--subnet", default="172.30.145.0/24")
     args = parser.parse_args()
     require_run(args.run)
-    repo = Path(__file__).resolve().parents[2]
+    executing_harness = Path(__file__).resolve().parents[2]
+    repo = args.product_root.resolve() if args.product_root is not None else executing_harness
+    harness = args.harness_root.resolve() if args.harness_root is not None else executing_harness
+    if harness != executing_harness:
+        parser.error("harness-root must identify the executing reviewed harness")
     root = args.private_root.resolve()
-    if root == repo or root.is_relative_to(repo):
+    if root == repo or root.is_relative_to(repo) or root == harness or root.is_relative_to(harness):
         parser.error("private-root must be outside checkout")
     root.mkdir(mode=0o700, parents=False, exist_ok=False)
     values = {key: secrets.token_hex(24) for key in SECRET_ENV}
@@ -177,16 +183,17 @@ def main():
         # Do not print raw Compose errors; future versions may echo secret data.
         raise SystemExit("Compose rendering failed; no runtime action attempted")
     config = transform(json.loads(result.stdout), args.run, root, repo, values)
-    config = add_simulators(config, args.run, root, repo, args.subnet)
-    config = add_pki_projection(config, args.run, root, repo)
+    config = add_simulators(config, args.run, root, harness, args.subnet)
+    config = add_pki_projection(config, args.run, root, harness)
     if args.identity:
         from identity import prepare_identity
         config = prepare_identity(config, args.run, root, repo, values)
-    validate_config(PROJECT, args.run, config, root, repo)
+    validate_config(PROJECT, args.run, config, root, repo, harness_root=harness)
     private_write(root / "compose.poc-lab.json", json.dumps(config, indent=2) + "\n")
     private_write(root / "source.json", json.dumps({
         "baseline": BASELINE,
         "checkout_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip(),
+        "harness_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=harness, text=True).strip(),
         "run": args.run, "runtime_started": False,
     }, indent=2) + "\n")
     print("Prepared private configuration; Stage B NOT authorised; nothing started.")

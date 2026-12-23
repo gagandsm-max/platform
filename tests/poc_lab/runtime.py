@@ -17,6 +17,8 @@ import subprocess
 import ipaddress
 import re
 import os
+import time
+import datetime
 
 from guard import (CanonicalLock, OWNER, PROJECT, RUN, Refused, require_project,
                    require_run, validate_config, validate_inventory)
@@ -95,6 +97,25 @@ class Docker:
                     consumers.append({"id": c["id"], "labels": c["labels"]})
             resource["consumers"] = consumers
         return resources
+
+    def image_cache(self, config):
+        if not self.approved or self.lease is None or self.lease.fd is None:
+            raise Refused("image metadata collection requires the admitted lease")
+        seen, result = {}, {}
+        for name, definition in config["services"].items():
+            ref = definition.get("image")
+            if not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@+-]{1,255}", ref):
+                result[name] = {"confirmed": False}
+                continue
+            if ref not in seen:
+                read = subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", ref],
+                                      capture_output=True, timeout=5)
+                identifier = read.stdout.decode().strip()
+                seen[ref] = ({"confirmed": True, "image_id": identifier}
+                             if read.returncode == 0 and re.fullmatch(r"sha256:[0-9a-f]{64}", identifier)
+                             else {"confirmed": False})
+            result[name] = dict(seen[ref])
+        return result
 
     def mutate(self, config, args):
         if not self.approved or self.lease is None or self.lease.fd is None:
@@ -229,6 +250,9 @@ class Session:
         return resources, owned
 
     def act(self, action, service=None, argument=None):
+        binding = getattr(self, "source_binding", None)
+        if binding is not None and action != "down":
+            binding.verify()
         _, current = self.inspect()  # Live re-attestation before EACH mutation.
         if action == "up":
             if current:
@@ -275,15 +299,23 @@ class Session:
         print(json.dumps({"guarded_action": args}))
         if action == "up":
             self.startup_attempted = True
+            self.startup_started_monotonic = time.monotonic()
+            self.startup_started_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
         self.backend.mutate(self.config, args)
 
 
 def _session_inputs(args):
     require_project(args.project)  # Wrong project refuses before ANY discovery.
     require_run(args.run)
-    repo = Path(__file__).resolve().parents[2]
+    binding = getattr(args, "source_binding", None)
+    if binding is not None:
+        binding.verify()
+    repo = binding.product_root if binding is not None else Path(__file__).resolve().parents[2]
     config = json.loads(args.config.read_text())
-    summary = validate_config(PROJECT, args.run, config, args.private_root, repo)
+    summary = validate_config(PROJECT, args.run, config, args.private_root, repo,
+                              harness_root=binding.harness_root if binding is not None else None)
+    if binding is not None and args.candidate != binding.manifest["candidate_commit"]:
+        raise Refused("session candidate differs from source manifest")
     if len(args.candidate) != 40 or any(c not in "0123456789abcdef" for c in args.candidate):
         raise Refused("candidate must be a full 40-hex SHA")
     # No changed product/build source can be silently attributed to baseline.
@@ -293,11 +325,13 @@ def _session_inputs(args):
         raise Refused("runtime product/build source differs from candidate")
     backend = Docker()
     session = Session(backend, config, args.run)
+    session.source_binding = binding
+    session.private_root = Path(args.private_root).resolve()
     return repo, config, summary, backend, session
 
 
 @contextmanager
-def admitted_session(*, project, run, config, private_root, candidate, approval_comment):
+def admitted_session(*, project, run, config, private_root, candidate, approval_comment, source_binding=None):
     """One admission and one continuous canonical flock for a complete live batch.
 
     Runners import this context manager and call the yielded Session.act() for
@@ -307,7 +341,7 @@ def admitted_session(*, project, run, config, private_root, candidate, approval_
     """
     args = SimpleNamespace(project=project, run=run, config=Path(config),
                            private_root=Path(private_root), candidate=candidate,
-                           approval_comment=approval_comment)
+                           approval_comment=approval_comment, source_binding=source_binding)
     repo, config, summary, backend, session = _session_inputs(args)
     if not args.approval_comment:
         raise Refused("Stage B GO comment required")
@@ -317,6 +351,8 @@ def admitted_session(*, project, run, config, private_root, candidate, approval_
     if not comment.get("issue_url", "").endswith("/issues/391"):
         raise Refused("approval comment must be on issue 391")
     body = authority(comment, args.candidate, socket.gethostname())
+    if source_binding is not None:
+        source_binding.require_approval(body)
     with CanonicalLock() as lease:
         backend.lease, backend.approved = lease, True
         resources, initial = session.inspect()
@@ -340,6 +376,9 @@ def admitted_session(*, project, run, config, private_root, candidate, approval_
                     raise Refused("lab port conflict: " + str(port)) from exc
         before = foreign_digest(resources, args.run, config)
         try:
+            if source_binding is not None:
+                session.startup_image_cache = backend.image_cache(config)
+                session.startup_initial_owned_count = len(initial)
             session.act("up")
             yield session
         finally:
@@ -350,6 +389,8 @@ def admitted_session(*, project, run, config, private_root, candidate, approval_
                     raise Refused("cleanup residual or foreign inventory changed; preserve evidence and escalate")
             finally:
                 backend.approved, backend.lease = False, None
+    if source_binding is not None:
+        source_binding.verify()
 
 
 def main():
