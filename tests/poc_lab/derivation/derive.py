@@ -27,6 +27,7 @@ from catalogue_math import (
     ceil9_str,
     codex_capacity_vectors,
     core_bytes_equal_bindings,
+    lead_planning_capacity_vector,
     cpu_i,
     floor9_str,
     n_i,
@@ -235,6 +236,13 @@ def run_test_only_arithmetic() -> dict[str, Any]:
     vectors = codex_capacity_vectors()
     if not all(v["match"] for v in vectors):
         raise Blocked("TEST_ONLY vector mismatch against Codex 7764884234")
+    planning = lead_planning_capacity_vector()
+    if planning["binding_count"] != 108:
+        raise Blocked("TEST_ONLY planning vector binding_count mismatch")
+    if planning["walk_e_bytes"] != 16384 + 347 or planning["get_icmp_e_bytes"] != 3072 + 347:
+        raise Blocked("TEST_ONLY planning vector E_i mismatch")
+    if not planning.get("match") or planning["core_bytes_total"] != 197_308_868_232:
+        raise Blocked("TEST_ONLY planning vector mismatch against Lead Note 40")
 
     # §3 cadence fixtures
     pm = p_min_ms(30000)
@@ -364,6 +372,30 @@ def run_test_only_arithmetic() -> dict[str, Any]:
                 for v in vectors
             ],
             "sample_total": _s(sample["core_bytes_total"]),
+            "lead_planning_capacity_vector": {
+                "stamp": STAMP,
+                "case": _s(planning["case"]),
+                "walk_limit_bytes": _s(planning["walk_limit_bytes"]),
+                "get_icmp_limit_bytes": _s(planning["get_icmp_limit_bytes"]),
+                "walk_e_bytes": _s(planning["walk_e_bytes"]),
+                "get_icmp_e_bytes": _s(planning["get_icmp_e_bytes"]),
+                "walk_bindings": _s(planning["walk_bindings"]),
+                "get_icmp_bindings": _s(planning["get_icmp_bindings"]),
+                "binding_count": _s(planning["binding_count"]),
+                "core_bytes_total": _s(planning["core_bytes_total"]),
+                "expected_core_bytes": _s(planning["expected_core_bytes"]),
+                "match": "true" if planning["match"] else "false",
+                "groups": [
+                    {
+                        "binding_count": _s(g["binding_count"]),
+                        "e_bytes": _s(g["e_bytes"]),
+                        "b_core_bytes": _s(g["b_core_bytes"]),
+                        "per_binding_charge_bytes": _s(g["per_binding_charge_bytes"]),
+                        "group_core_bytes": _s(g["group_core_bytes"]),
+                    }
+                    for g in planning["groups"]  # type: ignore[union-attr]
+                ],
+            },
         },
         "u_strict_1": {
             "binding_1_5_global_1_2_projected": _s(u12["projected_bytes"]),

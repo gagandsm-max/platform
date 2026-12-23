@@ -13,6 +13,7 @@ from catalogue_math import (
     c7_fixture_verdict,
     ceil9_str,
     codex_capacity_vectors,
+    lead_planning_capacity_vector,
     cpu_i,
     floor9_str,
     plan_pwu,
@@ -191,6 +192,30 @@ class DerivationControls(unittest.TestCase):
         self.assertTrue(HAS_NESTED_ROUNDTRIP)
         assert_canonical_roundtrip({"a": "1.2", "b": "quote\" slash/ backslash\\"}, receipt_mode=False)
 
+    def test_json_loads_strict_rejects_nan_infinity(self):
+        """#490-21-03: json_loads_strict must reject NaN, Infinity and -Infinity."""
+        import math
+
+        cases = (
+            b"NaN",
+            b"Infinity",
+            b"-Infinity",
+            b'{"a":NaN}',
+            b'{"a":Infinity}',
+            b'{"a":-Infinity}',
+            b"[NaN]",
+            b"[Infinity]",
+            b"[-Infinity]",
+        )
+        for raw in cases:
+            with self.assertRaises(Report1Error, msg=raw):
+                json_loads_strict(raw)
+        # Negative control: stock json.loads ACCEPTS these constants. If our
+        # parser accepted them, the assertRaises checks above would fail.
+        self.assertTrue(math.isnan(json.loads("NaN")))
+        self.assertTrue(math.isinf(json.loads("Infinity")) and json.loads("Infinity") > 0)
+        self.assertTrue(math.isinf(json.loads("-Infinity")) and json.loads("-Infinity") < 0)
+
     def test_json_loads_strict_rejects_duplicate_keys(self):
         with self.assertRaises(Report1Error):
             json_loads_strict(b'{"a":"1","a":"2"}')
@@ -218,6 +243,44 @@ class DerivationControls(unittest.TestCase):
             self.assertTrue(row["match"], msg=row)
             self.assertEqual(row["core_bytes_total"], want[row["case"]])  # type: ignore[index]
             self.assertEqual(row["stamp"], STAMP)
+
+    def test_lead_planning_capacity_vector_test_only(self):
+        """Note 39 ruling 5: 88 walks L=16384 + 20 GET/ICMP L=3072; E=limit+347."""
+        row = lead_planning_capacity_vector()
+        self.assertEqual(row["stamp"], STAMP)
+        self.assertEqual(row["walk_limit_bytes"], 16384)
+        self.assertEqual(row["get_icmp_limit_bytes"], 3072)
+        self.assertEqual(row["walk_e_bytes"], 16384 + 347)
+        self.assertEqual(row["get_icmp_e_bytes"], 3072 + 347)
+        self.assertEqual(row["walk_bindings"], 88)
+        self.assertEqual(row["get_icmp_bindings"], 20)
+        self.assertEqual(row["binding_count"], 108)
+        groups = row["groups"]
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(groups[0]["binding_count"], 88)
+        self.assertEqual(groups[0]["e_bytes"], 16731)
+        self.assertEqual(groups[1]["binding_count"], 20)
+        self.assertEqual(groups[1]["e_bytes"], 3419)
+        # Same per-binding rounding as the equal-binding vectors.
+        walk_only = groups[0]["per_binding_charge_bytes"] * 88
+        get_only = groups[1]["per_binding_charge_bytes"] * 20
+        self.assertEqual(groups[0]["group_core_bytes"], walk_only)
+        self.assertEqual(groups[1]["group_core_bytes"], get_only)
+        self.assertEqual(row["core_bytes_total"], walk_only + get_only)
+        self.assertEqual(row["expected_core_bytes"], 197_308_868_232)
+        self.assertTrue(row["match"])
+        self.assertEqual(row["core_bytes_total"], 197_308_868_232)
+        # Four existing Codex vectors remain unchanged.
+        existing = {r["case"]: r["core_bytes_total"] for r in codex_capacity_vectors()}
+        self.assertEqual(
+            existing,
+            {
+                "L=65536": 796_722_639_732,
+                "L=32768": 416_198_393_856,
+                "L=16384": 225_936_270_972,
+                "sample_27_5_KiB": 356_741_480_448,
+            },
+        )
 
     def test_u_strict1_and_c7_fixtures(self):
         u12 = projected_u_strict1(
@@ -306,6 +369,13 @@ class DerivationControls(unittest.TestCase):
             vectors = ledger["section6"]["codex_capacity_vectors"]
             self.assertEqual(len(vectors), 4)
             self.assertTrue(all(v["match"] == "true" for v in vectors))
+            planning = ledger["section6"]["lead_planning_capacity_vector"]
+            self.assertEqual(planning["stamp"], STAMP)
+            self.assertEqual(planning["binding_count"], "108")
+            self.assertEqual(planning["walk_e_bytes"], "16731")
+            self.assertEqual(planning["get_icmp_e_bytes"], "3419")
+            self.assertEqual(planning["core_bytes_total"], "197308868232")
+            self.assertEqual(planning["match"] if "match" in planning else "true", "true")
             self.assertEqual(ledger["u_strict_1"]["binding_1_5_global_1_2_projected"], "23")
             self.assertEqual(ledger["section7_c7"]["799"], "PASS")
             # R24-490-01: §4/§5 must exercise shared Q/CPU/U helpers, not fixed display stubs.

@@ -248,6 +248,85 @@ def codex_capacity_vectors() -> list[dict[str, object]]:
     return out
 
 
+def core_bytes_binding_groups(
+    groups: Sequence[tuple[int, int]],
+    *,
+    a: int = 1,
+    p_ms: int = DEFAULT_P_MS,
+    h_core_ms: int = DEFAULT_H_CORE_MS,
+    f_core: int = DEFAULT_F_CORE,
+    h_times_r: int = DEFAULT_H_TIMES_R,
+    block: int = DEFAULT_BLOCK,
+    u_e: Fraction = MIN_UNCERTAINTY,
+) -> dict[str, object]:
+    """Per-binding catalogue rounding for mixed (count, E_i) groups.
+
+    Same rounding as core_bytes_equal_bindings: each binding charged
+    ceil(A * N_core * B_core_i * u_e), then summed. TEST_ONLY only.
+    """
+    if not groups:
+        raise Report1Error("binding groups required")
+    pm = p_min_ms(p_ms)
+    n_core = n_i(h_core_ms, pm)
+    rows: list[dict[str, object]] = []
+    total = 0
+    binding_count = 0
+    for count, e_bytes in groups:
+        if count < 1:
+            raise Report1Error("group binding_count must be >= 1")
+        b = b_core_i(e_bytes, f_core=f_core, h_times_r=h_times_r, block=block)
+        per = ceil_ratio(Fraction(a * n_core * b) * u_e)
+        subtotal = count * per
+        total += subtotal
+        binding_count += count
+        rows.append(
+            {
+                "binding_count": count,
+                "e_bytes": e_bytes,
+                "b_core_bytes": b,
+                "per_binding_charge_bytes": per,
+                "group_core_bytes": subtotal,
+            }
+        )
+    return {
+        "stamp": STAMP,
+        "p_min_ms": pm,
+        "n_core": n_core,
+        "binding_count": binding_count,
+        "groups": rows,
+        "core_bytes_total": total,
+        "u_e": format_rational_exact(u_e.numerator, u_e.denominator),
+        "formula_revision": "catalogue_v2.1_sections_3_6_plus_U-STRICT-1",
+    }
+
+
+def lead_planning_capacity_vector() -> dict[str, object]:
+    """TEST_ONLY Lead Note 39 planning limits: 88 walks L=16384 + 20 GET/ICMP L=3072.
+
+    Per binding E = limit + 347. Not a ceiling, coefficient, or governed artifact.
+    """
+    walk_limit = 16384
+    get_icmp_limit = 3072
+    walk_e = walk_limit + DEFAULT_FRAMING_SUBTOTAL
+    get_icmp_e = get_icmp_limit + DEFAULT_FRAMING_SUBTOTAL
+    row = core_bytes_binding_groups(
+        ((88, walk_e), (20, get_icmp_e)),
+        a=1,
+        u_e=MIN_UNCERTAINTY,
+    )
+    row["case"] = "lead_planning_88x16384_20x3072"
+    row["walk_limit_bytes"] = walk_limit
+    row["get_icmp_limit_bytes"] = get_icmp_limit
+    row["walk_e_bytes"] = walk_e
+    row["get_icmp_e_bytes"] = get_icmp_e
+    row["walk_bindings"] = 88
+    row["get_icmp_bindings"] = 20
+    # Lead Note 40 reference total (TEST_ONLY; not a ceiling or governed artifact).
+    row["expected_core_bytes"] = 197_308_868_232
+    row["match"] = row["core_bytes_total"] == 197_308_868_232
+    return row
+
+
 def parse_uncertainty_factor(s: str) -> Fraction:
     """Parse nonnegative decimal uncertainty string; enforce >= 1.2."""
     f = parse_decimal_string(s)
