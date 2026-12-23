@@ -255,7 +255,7 @@ class EngineeringContextPostgresIntegrationTest {
         Object res1 = tx.execute(st -> invokeUnchecked(install, svc, valid.ctx(), Map.of("lab-key-01", spki),
                 List.of("dev", "identity", "poc-engineering"), true, false, proofSha, valid.captured(), meta1));
         assertEquals(1L, res1.getClass().getMethod("contextRevision").invoke(res1));
-        Object bounds1 = res1.getClass().getMethod("bounds").invoke(res1);
+        Object bounds1 = res1.getClass().getMethod("clockBounds").invoke(res1);
         assertNull(bounds1.getClass().getMethod("resourceObservationValidUntil").invoke(bounds1));
         assertEquals(3, jdbc.queryForObject(
                 "SELECT count(*) FROM platform.eng_lab_context_artifact WHERE context_uuid=:cid",
@@ -453,7 +453,7 @@ class EngineeringContextPostgresIntegrationTest {
             invokeUnchecked(recGrant, svc, handle, grantA, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 11L, realPlanSha);
             insertExecutionBinding(grantA, "assign-e1", 11L, realPlanSha);
             invokeUnchecked(recBound, svc, handle, grantA, "bind-e1-01", "assign-e1", 11L, realPlanSha);
-            insertLease(leaseA, entityId, grantA, "mon-snmp-if-in-octets", 1L);
+            insertLease(leaseA, entityId, grantA, "mon-snmp-if-in-octets", 2L);
             invokeUnchecked(recLease, svc, handle, leaseA, grantA);
             invokeUnchecked(reqCurrent, svc, handle, grantA, leaseA, sensorId);
 
@@ -876,6 +876,7 @@ class EngineeringContextPostgresIntegrationTest {
                 "sensorStorageResourceId", def.demand().sensorStorageResourceId()
         ))));
         profileDigest = sha256(profileJson().getBytes(StandardCharsets.UTF_8));
+        UUID credSecretId = UUID.randomUUID();
         tx.execute(st -> {
             jdbc.update("""
                     INSERT INTO platform.monitoring_profile_revision(
@@ -890,8 +891,21 @@ class EngineeringContextPostgresIntegrationTest {
                         :t, :cp, 'SNMP', 'lab-cred', 'ACTIVE', 1,
                         :sec, CAST(:sids AS jsonb), CAST('{}' AS jsonb), 'test', clock_timestamp()
                     )
-                    """, Map.of("t", tenantId, "cp", credProfileId, "sec", UUID.randomUUID(),
+                    """, Map.of("t", tenantId, "cp", credProfileId, "sec", credSecretId,
                     "sids", "[\"" + sensorId + "\"]"));
+            jdbc.update("""
+                    INSERT INTO platform.credential_secret(
+                        tenant_id, profile_id, secret_id, secret_revision, key_id, nonce, ciphertext
+                    ) VALUES (
+                        :t, :cp, :sec, 1, :kid, :nonce, :ct
+                    )
+                    """, Map.of(
+                    "t", tenantId,
+                    "cp", credProfileId,
+                    "sec", credSecretId,
+                    "kid", "a".repeat(64),
+                    "nonce", new byte[12],
+                    "ct", new byte[17]));
             jdbc.update("""
                     INSERT INTO platform.sensor_recurring_state(
                         tenant_id, sensor_id, desired_generation, desired_checksum,
@@ -1005,7 +1019,10 @@ class EngineeringContextPostgresIntegrationTest {
                     grant_id, owner_id, owner_token, fence, slot_due, expires_at, status
                 ) VALUES (
                     :l, :t, :s, :e, :m, 'SNMP',
-                    :g, :o, :ot, :f, clock_timestamp(), clock_timestamp() + interval '5 minutes', 'HELD'
+                    :g, :o, :ot, :f,
+                    (SELECT window_start FROM platform.sensor_poll_grant WHERE grant_id = :g),
+                    (SELECT window_end FROM platform.sensor_poll_grant WHERE grant_id = :g),
+                    'HELD'
                 )
                 """, Map.of("l", lid, "t", tenantId, "s", sensorId, "e", eid, "m", mon, "g", gid,
                 "o", UUID.randomUUID(), "ot", UUID.randomUUID(), "f", fence));
