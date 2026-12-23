@@ -10,7 +10,7 @@ Exit 0 only for fully derived PASS. DENY=2, BLOCKED=3, invalid inputs=4.
 Process exit alone never upgrades a result.
 
 Consumes #490 modules (catalogue_math / nested_encode / vendor_report1) —
-no vendored copies. dependency #490 head fb3b498e1d5b51f1503fde2e19e067a8a0dd6d8e.
+no vendored copies. dependency #490 head eee1c1761ac9aded53f487b77d141f00c0b955f8.
 
 TEST_ONLY dry-run (--test-only): C7 fixtures + synthetic FS recompute +
 nonempty finite-set equality; stamps NOT ADMISSIBLE / TEST_ONLY. Empty or
@@ -47,8 +47,8 @@ from vendor_report1.report1 import Report1Error  # noqa: E402
 SCHEMA_RECEIPT = "POC_TOOL_EXECUTION_RECEIPT_V1.schema.json"
 REQUIRED_RECEIPT_SCHEMA_SHA256 = "46c01f3787e4add3ef0c10f9b210ddffb1b5a15ac6cae3b93f52dc825960bc7a"
 REQUIRED_RECEIPT_SCHEMA_BYTES = 1905
-DEP_490 = "fb3b498e1d5b51f1503fde2e19e067a8a0dd6d8e"
-DEP_490_PRIOR = "cd3e4de310d95e77a2170dff5243a082bc1d9382"
+DEP_490 = "eee1c1761ac9aded53f487b77d141f00c0b955f8"
+DEP_490_PRIOR = "fb3b498e1d5b51f1503fde2e19e067a8a0dd6d8e"
 DEP_488 = "45f50efda3438cc1bd42e9ee0202a72444f0781a"
 HEX = set("0123456789abcdef")
 UTC_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")

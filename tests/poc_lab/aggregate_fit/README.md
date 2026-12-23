@@ -3,7 +3,7 @@
 POC / NOT_CERTIFIED. Consumes **#490** modules under `tests/poc_lab/derivation/`
 (`catalogue_math`, `nested_encode`, `vendor_report1`) — no vendored copies.
 
-dependency #490 head `fb3b498e1d5b51f1503fde2e19e067a8a0dd6d8e` (prior `cd3e4de310d95e77a2170dff5243a082bc1d9382`).
+dependency #490 head `eee1c1761ac9aded53f487b77d141f00c0b955f8` (prior `fb3b498e1d5b51f1503fde2e19e067a8a0dd6d8e`).
 
 ## Modes
 - `--test-only`: C7 fixtures (capacity 1000 / demand 799·800·801 → PASS/DENY/DENY),
