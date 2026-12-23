@@ -1,0 +1,114 @@
+package uploader
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"platform/sensor/internal/spool"
+)
+
+// POC / NOT_CERTIFIED. Real makeBatch + ReadOrReserveOutboundBatch probe (E3-V2-03).
+// SensorID/StreamID remain BLOCKED for absolute M_batch until admission control named.
+// No ceiling chosen.
+
+const mbatchProductHead = "de25af591b50813aff31f8fd2465034cf59d570c"
+
+func TestMBatchMakeBatchReadback(t *testing.T) {
+	out := os.Getenv("STRUCTURAL_EI_OUT")
+	if out == "" {
+		out = t.TempDir()
+	}
+	_ = os.MkdirAll(out, 0o755)
+
+	dir := t.TempDir()
+	sp, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Kind: spool.KindTelemetry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamID := sp.StreamID()
+	if len(streamID) != len("stream-")+32 {
+		t.Fatalf("spool StreamID width=%d want 39 format stream-+32hex got=%q", len(streamID), streamID)
+	}
+
+	payload := []byte(`{"schemaVersion":1,"probe":"m_batch"}`)
+	if _, err := sp.Append(spool.AppendRequest{
+		Class:     spool.ClassMetric,
+		Type:      "SNMP_OBSERVATION_BATCH",
+		Payload:   payload,
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	batch, err := sp.ReadOrReserveOutboundBatch(10, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Records) != 1 {
+		t.Fatalf("reserved records=%d", len(batch.Records))
+	}
+
+	// SensorID deliberately short fixture — absolute width remains BLOCKED (uploader.New nonempty only).
+	u := &Uploader{cfg: Config{
+		SensorID:             "sensor-structural-ei",
+		StreamID:             streamID,
+		MaxBatchRecords:      10,
+		MaxBatchPayloadBytes: 1 << 20,
+		MaxRequestBytes:      1 << 20,
+		MaxAttempts:          3,
+		InitialBackoff:       time.Millisecond,
+		MaxBackoff:           time.Second,
+		IdleInterval:         time.Second,
+	}}
+	coreBatch, err := u.makeBatch(batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(coreBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(encoded)
+
+	// Metadata lower bound excluding embedded record JSON (still not a closed M_batch proof).
+	recJSON, _ := json.Marshal(batch.Records[0])
+	metaLB := len(encoded) - len(recJSON)
+	report := map[string]any{
+		"product_head": mbatchProductHead,
+		"method":       "real ReadOrReserveOutboundBatch + Uploader.makeBatch + json.Marshal(coreclient.Batch)",
+		"ceiling":      "NONE",
+		"stream_id":    streamID,
+		"stream_id_len": len(streamID),
+		"stream_id_note": "spool producer/recovery prove 39; uploader.New does not enforce — M_batch.StreamID BLOCKED for admission",
+		"sensor_id":    u.cfg.SensorID,
+		"sensor_id_len": len(u.cfg.SensorID),
+		"sensor_id_note": "uploader.New nonempty only — M_batch.SensorID BLOCKED",
+		"batch_id":     coreBatch.BatchID,
+		"batch_id_repeats_sensor_and_stream": true,
+		"first_sequence": batch.FirstSequence,
+		"last_sequence":  batch.LastSequence,
+		"encoded_batch_bytes": len(encoded),
+		"embedded_record_json_bytes": len(recJSON),
+		"approx_M_batch_excl_records_lb": metaLB,
+		"encoded_sha256": hex.EncodeToString(sum[:]),
+		"bound_status": "BLOCKED",
+		"proposed_admission_TEXT_FOR_LEAD": "maximum identifier length before Uploader.New; bind StreamID to spool.StreamID()",
+		"assertion_ids": []string{"E3-V2-03"},
+	}
+	b, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(out, "m_batch_makebatch_readback.json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Printf("REPORT name=m_batch_makebatch_readback.json bytes=%d sha256=%x\n", len(b), sha256.Sum256(b))
+	fmt.Println("STRUCTURAL_EI_PROBE_DONE m_batch")
+}
