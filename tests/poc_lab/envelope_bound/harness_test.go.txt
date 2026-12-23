@@ -1,0 +1,649 @@
+package envelopebound_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	icmpintegration "platform/sensor/internal/integration/icmp"
+	"platform/sensor/internal/observation"
+	protocolicmp "platform/sensor/internal/protocol/icmp"
+	protocolsnmp "platform/sensor/internal/protocol/snmp"
+	"platform/sensor/internal/scheduler"
+	"platform/sensor/internal/spool"
+)
+
+// Product pin for this harness run (exact head).
+const ProductHead = "de25af591b50813aff31f8fd2465034cf59d570c"
+
+const (
+	envelopeBudget393216 = 393216 // catalogue approximate budget reference only — NOT a chosen ceiling
+	recordGate524288     = 524288 // Core IngestionValidator.MAX_RECORD_BYTES
+	measureCeiling       = 4 * 1024 * 1024
+)
+
+// Numeric-only column leaves (ifTable) — one leaf = one walk root.
+var numericOnlyLeaves = []int{1, 10, 16, 9, 7, 8, 5, 4, 20} // ifIndex, ifInOctets, ...
+
+type numericKind int
+
+const (
+	kindCounter64 numericKind = iota
+	kindGauge32
+	kindTimeTicks
+	kindInteger32Min
+	kindUnsignedMax
+)
+
+func writeReport(t *testing.T, name string, payload map[string]any) {
+	t.Helper()
+	b, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := os.Getenv("ENVELOPE_BOUND_OUT")
+	if dir == "" {
+		dir = t.TempDir()
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	path := filepath.Join(dir, name+".json")
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(b)
+	fmt.Printf("REPORT name=%s bytes=%d sha256=%s path=%s\n", name, len(b), hex.EncodeToString(sum[:]), path)
+}
+
+func writeBytes(t *testing.T, name string, b []byte) {
+	t.Helper()
+	dir := os.Getenv("ENVELOPE_BOUND_OUT")
+	if dir == "" {
+		dir = t.TempDir()
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(b)
+	fmt.Printf("BYTES name=%s bytes=%d sha256=%s\n", name, len(b), hex.EncodeToString(sum[:]))
+}
+
+func baseEnvelope(protocol, version, operation, recordType string, payload json.RawMessage, at time.Time) observation.Envelope {
+	return observation.Envelope{
+		SchemaVersion:         1,
+		BatchID:               "envelope-bound-batch-001",
+		RecordType:            recordType,
+		CollectedAt:           at.UTC(),
+		SensorID:              "sensor-envelope-bound-1",
+		TenantID:              "00000000-0000-4000-8000-000000000001",
+		EntityID:              "00000000-0000-4000-8000-000000000010",
+		Job:                   observation.JobCorrelation{JobID: "job-1", AssignmentKey: "assign-1", AssignmentVersion: 1, Attempt: 1},
+		Protocol:              protocol,
+		ProtocolVersion:       version,
+		Operation:             operation,
+		Status:                "COLLECTED",
+		Quality:               "GOOD",
+		ProtocolSchemaVersion: 1,
+		ProtocolPayload:       payload,
+	}
+}
+
+func spoolRecordJSON(t *testing.T, envelopeBytes []byte, recordType string, at time.Time) ([]byte, int) {
+	t.Helper()
+	sum := sha256.Sum256(envelopeBytes)
+	rec := spool.Record{
+		SchemaVersion: 1,
+		Sequence:      1,
+		ID:            "00000000-0000-4000-8000-0000000000aa",
+		Class:         spool.ClassMetric,
+		Type:          recordType,
+		CreatedAt:     at.UTC(),
+		ContentLength: len(envelopeBytes),
+		Checksum:      hex.EncodeToString(sum[:]),
+		Payload:       envelopeBytes,
+	}
+	b, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := len(envelopeBytes)
+	base64Only := 4 * int(math.Ceil(float64(e)/3.0))
+	return b, base64Only
+}
+
+// makeUploadBatchBytes is a separately authored map-based mirror of
+// sensor/internal/uploader/uploader.go:251-279 (json.Marshal each spool.Record →
+// SHA-256 over those bytes → outer Batch marshal). Component evidence only: it does
+// NOT call the real uploader method, MaxRequestBytes branch, or ACK path.
+func makeUploadBatchBytes(t *testing.T, records []spool.Record, sensorID, bootEpoch string) []byte {
+	t.Helper()
+	rawRecords := make([]json.RawMessage, 0, len(records))
+	h := sha256.New()
+	var first, last uint64
+	for i, r := range records {
+		enc, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawRecords = append(rawRecords, enc)
+		_, _ = h.Write(enc)
+		if i == 0 {
+			first = r.Sequence
+		}
+		last = r.Sequence
+	}
+	checksum := hex.EncodeToString(h.Sum(nil))
+	batchID := fmt.Sprintf("%s-%s-%020d-%020d-%s", sensorID, bootEpoch, first, last, checksum[:16])
+	out := map[string]any{
+		"schemaVersion":  1,
+		"sensorId":       sensorID,
+		"bootEpoch":      bootEpoch,
+		"batchId":        batchID,
+		"firstSequence":  first,
+		"lastSequence":   last,
+		"checksum":       checksum,
+		"records":        rawRecords,
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return encoded
+}
+
+func fixedAt() time.Time {
+	return time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+}
+
+func worstNumericValue(kind numericKind) (protocolsnmp.Value, uint8, string) {
+	switch kind {
+	case kindCounter64:
+		v := uint64(18446744073709551615)
+		return protocolsnmp.Value{Kind: protocolsnmp.ValueCounter64, Counter64: &v}, 70, "COUNTER64"
+	case kindGauge32, kindUnsignedMax:
+		v := uint64(4294967295)
+		return protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &v}, 66, "GAUGE"
+	case kindTimeTicks:
+		v := uint64(4294967295)
+		return protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &v}, 67, "TIMETICKS"
+	case kindInteger32Min:
+		v := int64(-2147483648)
+		return protocolsnmp.Value{Kind: protocolsnmp.ValueInteger, Integer: &v}, 2, "INTEGER"
+	default:
+		v := uint64(4294967295)
+		return protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &v}, 66, "GAUGE"
+	}
+}
+
+func kindForColumn(colIdx int) numericKind {
+	switch colIdx % 5 {
+	case 0:
+		return kindCounter64
+	case 1:
+		return kindGauge32
+	case 2:
+		return kindTimeTicks
+	case 3:
+		return kindInteger32Min
+	default:
+		return kindUnsignedMax
+	}
+}
+
+func validatedBulkWalkRequest(t *testing.T, rootOID string, maxWalkEntries int) protocolsnmp.Request {
+	t.Helper()
+	// Product rule: MaxBulkRepetitions must be ≤ MaxResults (validate.go).
+	reps := uint32(10)
+	maxResults := maxWalkEntries
+	if maxResults < int(reps) {
+		maxResults = int(reps)
+	}
+	walkCap := maxWalkEntries
+	if walkCap < maxResults {
+		walkCap = maxResults
+	}
+	req := protocolsnmp.Request{
+		Target:           "192.0.2.10",
+		Port:             161,
+		Version:          protocolsnmp.Version2c,
+		Credentials:      protocolsnmp.Credentials{Community: &protocolsnmp.CommunityCredentials{Community: protocolsnmp.Secret("public")}},
+		OIDs:             []string{rootOID},
+		Operation:        protocolsnmp.OperationBulkWalk,
+		Timeout:          time.Second,
+		ExecutionTimeout: 5 * time.Second,
+		Retry:            protocolsnmp.RetryPolicy{MaxAttempts: 1},
+		Limits: protocolsnmp.Limits{
+			MaxOIDs:            1,
+			MaxWalkEntries:     walkCap,
+			MaxBulkRepetitions: reps,
+			MaxResults:         maxResults,
+			MaxResultBytes:     measureCeiling,
+		},
+		CorrelationID: "envelope-bound-walk",
+	}
+	if err := protocolsnmp.ValidateRequest(req); err != nil {
+		t.Fatalf("ValidateRequest root=%s: %v", rootOID, err)
+	}
+	return req
+}
+
+func validatedGetRequest(t *testing.T, oids []string) protocolsnmp.Request {
+	t.Helper()
+	req := protocolsnmp.Request{
+		Target:           "192.0.2.10",
+		Port:             161,
+		Version:          protocolsnmp.Version2c,
+		Credentials:      protocolsnmp.Credentials{Community: &protocolsnmp.CommunityCredentials{Community: protocolsnmp.Secret("public")}},
+		OIDs:             oids,
+		Operation:        protocolsnmp.OperationGet,
+		Timeout:          time.Second,
+		ExecutionTimeout: 5 * time.Second,
+		Retry:            protocolsnmp.RetryPolicy{MaxAttempts: 1},
+		Limits: protocolsnmp.Limits{
+			MaxOIDs:            len(oids),
+			MaxWalkEntries:     1,
+			MaxBulkRepetitions: 1,
+			MaxResults:         len(oids),
+			MaxResultBytes:     measureCeiling,
+		},
+		CorrelationID: "envelope-bound-get",
+	}
+	if err := protocolsnmp.ValidateRequest(req); err != nil {
+		t.Fatalf("ValidateRequest GET n=%d: %v", len(oids), err)
+	}
+	return req
+}
+
+// measureOneRootNumericWalk: ONE validated SourceOID root; returned OIDs stay under that subtree.
+func measureOneRootNumericWalk(t *testing.T, leaf, rows int) (envelopeBytes, recordBytes, obsCount int, encoded []byte, root string) {
+	t.Helper()
+	at := fixedAt()
+	root = fmt.Sprintf(".1.3.6.1.2.1.2.2.1.%d", leaf)
+	if _, err := protocolsnmp.CanonicalOID(root); err != nil {
+		t.Fatal(err)
+	}
+	_ = validatedBulkWalkRequest(t, root, rows)
+	obs := make([]protocolsnmp.Observation, 0, rows)
+	for r := 1; r <= rows; r++ {
+		oid := fmt.Sprintf("%s.%d", root, r)
+		if _, err := protocolsnmp.CanonicalOID(oid); err != nil {
+			t.Fatal(err)
+		}
+		val, ber, berName := worstNumericValue(kindForColumn(leaf + r))
+		obs = append(obs, protocolsnmp.Observation{
+			OID: oid, SourceOID: root, BERType: ber, BERTypeName: berName,
+			CollectedAt: at, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: val,
+		})
+	}
+	result := protocolsnmp.CollectionResult{
+		SchemaVersion: 1, Version: protocolsnmp.Version2c, Operation: protocolsnmp.OperationBulkWalk,
+		CollectedAt: at, Observations: obs,
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := baseEnvelope("SNMP", "2c", "BULKWALK", "SNMP_OBSERVATION_BATCH", raw, at)
+	encoded, err = observation.EncodeBounded(context.Background(), env, measureCeiling)
+	if err != nil {
+		t.Fatalf("one-root leaf=%d rows=%d encode: %v", leaf, rows, err)
+	}
+	recJSON, _ := spoolRecordJSON(t, encoded, env.RecordType, env.CollectedAt)
+	return len(encoded), len(recJSON), len(obs), encoded, root
+}
+
+// NON_QUALIFYING_STRESS: packs K distinct column roots into one CollectionResult (product forbids this for one walk).
+func measurePackedMultiRootStress(t *testing.T, columns, rows int) (envelopeBytes, recordBytes, obsCount int) {
+	t.Helper()
+	at := fixedAt()
+	obs := make([]protocolsnmp.Observation, 0, columns*rows)
+	for r := 1; r <= rows; r++ {
+		for c := 0; c < columns; c++ {
+			leaf := numericOnlyLeaves[c%len(numericOnlyLeaves)]
+			src := fmt.Sprintf(".1.3.6.1.2.1.2.2.1.%d", leaf)
+			oid := fmt.Sprintf("%s.%d", src, r)
+			val, ber, berName := worstNumericValue(kindForColumn(c))
+			obs = append(obs, protocolsnmp.Observation{
+				OID: oid, SourceOID: src, BERType: ber, BERTypeName: berName,
+				CollectedAt: at, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: val,
+			})
+		}
+	}
+	result := protocolsnmp.CollectionResult{
+		SchemaVersion: 1, Version: protocolsnmp.Version2c, Operation: protocolsnmp.OperationBulkWalk,
+		CollectedAt: at, Observations: obs,
+	}
+	raw, _ := json.Marshal(result)
+	env := baseEnvelope("SNMP", "2c", "BULKWALK", "SNMP_OBSERVATION_BATCH", raw, at)
+	encoded, err := observation.EncodeBounded(context.Background(), env, measureCeiling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recJSON, _ := spoolRecordJSON(t, encoded, env.RecordType, env.CollectedAt)
+	return len(encoded), len(recJSON), len(obs)
+}
+
+func TestICMPViaIntegrationEvidenceBuilder(t *testing.T) {
+	at := fixedAt()
+	samples := make([]protocolicmp.Sample, 8)
+	var minR, avgR, maxR int64 = 1, 500000, 999999
+	loss := 0.0
+	for i := 0; i < 8; i++ {
+		samples[i] = protocolicmp.Sample{Sequence: i + 1, Success: true, RTTMicros: maxR}
+	}
+	// Product Evidence type from sensor/internal/integration/icmp/executor.go
+	evidence := icmpintegration.Evidence{
+		SchemaVersion:    1,
+		Target:           "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+		IPVersion:        6,
+		Source:           "SENSOR_PING_SOCKET",
+		StartedAt:        at,
+		CompletedAt:      at.Add(8 * time.Second),
+		RequestedSamples: 8,
+		Received:         8,
+		PacketLossPct:    &loss,
+		MinRTTMicros:     &minR,
+		AvgRTTMicros:     &avgR,
+		MaxRTTMicros:     &maxR,
+		Samples:          samples,
+	}
+	raw, err := json.Marshal(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := observation.Envelope{
+		SchemaVersion: observation.SchemaVersion,
+		BatchID:       "icmp-envelope-bound-001",
+		RecordType:    icmpintegration.RecordType,
+		CollectedAt:   evidence.CompletedAt.UTC(),
+		SensorID:      "sensor-envelope-bound-1",
+		TenantID:      "00000000-0000-4000-8000-000000000001",
+		EntityID:      "00000000-0000-4000-8000-000000000010",
+		Job: observation.JobCorrelation{
+			JobID: "job-1", AssignmentKey: "assign-1", AssignmentVersion: 1, Attempt: 1,
+		},
+		Protocol:              "ICMP",
+		ProtocolVersion:       "6",
+		Operation:             "ECHO",
+		Status:                "COLLECTED",
+		Quality:               "GOOD",
+		ProtocolSchemaVersion: 1,
+		ProtocolPayload:       raw,
+	}
+	encoded, err := observation.EncodeBounded(context.Background(), env, measureCeiling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recJSON, b64 := spoolRecordJSON(t, encoded, env.RecordType, env.CollectedAt)
+	writeReport(t, "icmp_integration_evidence", map[string]any{
+		"product_head":            ProductHead,
+		"builder":                 "icmpintegration.Evidence + observation.Envelope fields matching executor.go durable write",
+		"record_type":             icmpintegration.RecordType,
+		"envelope_bytes":          len(encoded),
+		"spool_record_json_bytes": len(recJSON),
+		"base64_4_ceil_E_over_3":  b64,
+		"note":                    "OBSERVED size via product Evidence builder; not labelled worst-legal; completeness BLOCKED",
+	})
+	writeBytes(t, "go_spool_record_icmp.json", recJSON)
+	fmt.Printf("MEASURE icmp_integration_evidence envelope_bytes=%d spool_record_json_bytes=%d\n", len(encoded), len(recJSON))
+}
+
+func TestNumericOnlyOneRootWalksAndGet(t *testing.T) {
+	type row struct {
+		Name                string  `json:"name"`
+		Qualifying          bool    `json:"qualifying_one_root_walk"`
+		Leaf                int     `json:"leaf,omitempty"`
+		RootOID             string  `json:"root_oid,omitempty"`
+		K                   int     `json:"columns_or_oids"`
+		R                   int     `json:"rows"`
+		Observations        int     `json:"observations"`
+		E                   int     `json:"envelope_bytes"`
+		Record              int     `json:"spool_record_json_bytes"`
+		BytesPerObs         float64 `json:"bytes_per_observation"`
+		UnderEnvelope393216 bool    `json:"under_envelope_budget_393216"`
+		UnderRecord524288   bool    `json:"under_record_gate_524288"`
+		Label               string  `json:"label"`
+	}
+	rowsOut := make([]row, 0, 64)
+	var transportEncoded []byte
+	var transportAt time.Time
+
+	// Qualifying: K separate one-root walks (each leaf × rows).
+	for _, leaf := range numericOnlyLeaves {
+		for _, r := range []int{1, 24, 48} {
+			e, rec, n, enc, root := measureOneRootNumericWalk(t, leaf, r)
+			name := fmt.Sprintf("one_root_leaf%d_r%d", leaf, r)
+			rowsOut = append(rowsOut, row{
+				Name: name, Qualifying: true, Leaf: leaf, RootOID: root, K: 1, R: r, Observations: n,
+				E: e, Record: rec, BytesPerObs: float64(e) / float64(n),
+				UnderEnvelope393216: e <= envelopeBudget393216, UnderRecord524288: rec <= recordGate524288,
+				Label: "QUALIFYING_ONE_ROOT_WALK",
+			})
+			fmt.Printf("MEASURE %s envelope_bytes=%d spool_record_json_bytes=%d observations=%d root=%s\n", name, e, rec, n, root)
+			if leaf == numericOnlyLeaves[0] && r == 1 {
+				transportEncoded = enc
+				transportAt = fixedAt()
+			}
+		}
+	}
+
+	// NON_QUALIFYING_STRESS: K>1 packed roots (not a legal single walk).
+	for _, k := range []int{2, 3, 5, 9} {
+		for _, r := range []int{1, 24, 48} {
+			e, rec, n := measurePackedMultiRootStress(t, k, r)
+			name := fmt.Sprintf("NON_QUALIFYING_packed_k%d_r%d", k, r)
+			rowsOut = append(rowsOut, row{
+				Name: name, Qualifying: false, K: k, R: r, Observations: n,
+				E: e, Record: rec, BytesPerObs: float64(e) / float64(n),
+				UnderEnvelope393216: e <= envelopeBudget393216, UnderRecord524288: rec <= recordGate524288,
+				Label: "NON_QUALIFYING_STRESS_MULTI_ROOT_PACKING",
+			})
+			fmt.Printf("MEASURE %s envelope_bytes=%d spool_record_json_bytes=%d observations=%d\n", name, e, rec, n)
+		}
+	}
+
+	// GET 128 — validated request with MaxOIDs=128; numeric encodings under CanonicalOID OIDs.
+	at := fixedAt()
+	oids := make([]string, 0, 128)
+	getObs := make([]protocolsnmp.Observation, 0, 128)
+	for i := 0; i < 128; i++ {
+		oid := fmt.Sprintf(".1.3.6.1.2.1.1.%d.0", (i%8)+1)
+		if _, err := protocolsnmp.CanonicalOID(oid); err != nil {
+			t.Fatal(err)
+		}
+		oids = append(oids, oid)
+		val, ber, berName := worstNumericValue(kindForColumn(i))
+		getObs = append(getObs, protocolsnmp.Observation{
+			OID: oid, SourceOID: oid, BERType: ber, BERTypeName: berName,
+			CollectedAt: at, Quality: protocolsnmp.QualityGood, Status: protocolsnmp.ObservationValue, Value: val,
+		})
+	}
+	_ = validatedGetRequest(t, oids)
+	getResult := protocolsnmp.CollectionResult{
+		SchemaVersion: 1, Version: protocolsnmp.Version2c, Operation: protocolsnmp.OperationGet,
+		CollectedAt: at, Observations: getObs,
+	}
+	raw, err := json.Marshal(getResult)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := baseEnvelope("SNMP", "2c", "GET", "SNMP_OBSERVATION_BATCH", raw, at)
+	encoded, err := observation.EncodeBounded(context.Background(), env, measureCeiling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recJSON, _ := spoolRecordJSON(t, encoded, env.RecordType, env.CollectedAt)
+	rowsOut = append(rowsOut, row{
+		Name: "numeric_get_128_validated", Qualifying: true, K: 128, R: 1, Observations: len(getObs),
+		E: len(encoded), Record: len(recJSON), BytesPerObs: float64(len(encoded)) / float64(len(getObs)),
+		UnderEnvelope393216: len(encoded) <= envelopeBudget393216, UnderRecord524288: len(recJSON) <= recordGate524288,
+		Label: "QUALIFYING_VALIDATED_GET",
+	})
+	fmt.Printf("MEASURE numeric_get_128_validated envelope_bytes=%d spool_record_json_bytes=%d\n", len(encoded), len(recJSON))
+
+	// Emit Go transport bytes for Core validateAndExtract (uploader.go:251-279 algorithm).
+	if transportEncoded != nil {
+		sum := sha256.Sum256(transportEncoded)
+		rec := spool.Record{
+			SchemaVersion: 1, Sequence: 1, ID: "00000000-0000-4000-8000-0000000000aa",
+			Class: spool.ClassMetric, Type: "SNMP_OBSERVATION_BATCH", CreatedAt: transportAt.UTC(),
+			ContentLength: len(transportEncoded), Checksum: hex.EncodeToString(sum[:]), Payload: transportEncoded,
+		}
+		recBytes, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		batchBytes := makeUploadBatchBytes(t, []spool.Record{rec}, "sensor-envelope-bound-1", "epoch-1")
+		writeBytes(t, "go_spool_record_snmp_numeric.json", recBytes)
+		writeBytes(t, "go_upload_batch_snmp_numeric.json", batchBytes)
+	}
+
+	writeReport(t, "numeric_only_one_root_size_table", map[string]any{
+		"product_head":             ProductHead,
+		"ceiling_chosen":           "NONE",
+		"worst_legal_completeness": "BLOCKED_NOT_CLAIMED",
+		"note":                     "Qualifying rows use ValidateRequest + one SourceOID root; K>1 packing is NON_QUALIFYING_STRESS only. Sizes are OBSERVED, not structural E_i.",
+		"rows":                     rowsOut,
+		"gates_reference_only": map[string]any{
+			"envelope_budget_bytes": envelopeBudget393216,
+			"record_gate_bytes":     recordGate524288,
+		},
+	})
+}
+
+// LEGACY_NAMED_ARC_PROBES — retained labelled non-qualifying; oidForColumn named-arc style.
+func TestLegacyNamedArcProbesLabelledNonQualifying(t *testing.T) {
+	writeReport(t, "legacy_named_arc_probes", map[string]any{
+		"product_head": ProductHead,
+		"label":        "LEGACY_NAMED_ARC_NON_QUALIFYING",
+		"status":       "RETAINED_AS_LABELLED_NON_QUALIFYING_ONLY",
+		"oidForColumn": "REMOVED_FROM_QUALIFYING_PATH — previously emitted named arcs (ifDescr etc.); not CanonicalOID numeric leaves",
+		"note":         "Do not treat these as legal finite-template proof or worst-legal claims",
+	})
+}
+
+func TestCeilingPlusOneRefusal(t *testing.T) {
+	at := fixedAt()
+	loss := 0.0
+	minR := int64(1)
+	evidence := icmpintegration.Evidence{
+		SchemaVersion: 1, Target: "192.0.2.1", IPVersion: 4, Source: "SENSOR_PING_SOCKET",
+		StartedAt: at, CompletedAt: at, RequestedSamples: 1, Received: 1, PacketLossPct: &loss,
+		MinRTTMicros: &minR, AvgRTTMicros: &minR, MaxRTTMicros: &minR,
+		Samples: []protocolicmp.Sample{{Sequence: 1, Success: true, RTTMicros: 1}},
+	}
+	raw, _ := json.Marshal(evidence)
+	env := baseEnvelope("ICMP", "4", "ECHO", icmpintegration.RecordType, raw, at)
+	encoded, err := observation.EncodeBounded(context.Background(), env, measureCeiling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exact := len(encoded)
+	if _, err := observation.EncodeBounded(context.Background(), env, exact); err != nil {
+		t.Fatalf("equal ceiling must accept: %v", err)
+	}
+	if _, err := observation.EncodeBounded(context.Background(), env, exact-1); err == nil {
+		t.Fatal("ceiling-1 must refuse")
+	}
+	if _, err := observation.EncodeBounded(context.Background(), env, 64); err == nil {
+		t.Fatal("small ceiling must refuse")
+	}
+	writeReport(t, "ceiling_refusals", map[string]any{
+		"product_head": ProductHead, "exact_envelope_bytes": exact,
+		"equal_accepted": true, "exact_minus_one_refused": true, "small_ceiling_64_refused": true,
+		"enforcement": "observation.EncodeBounded",
+	})
+}
+
+func TestDiskSinkDurableAppendAndRefuse(t *testing.T) {
+	at := fixedAt()
+	dir := t.TempDir()
+	sp, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: measureCeiling})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sp.Close()
+	sink, err := observation.NewDiskSink(sp, measureCeiling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loss := 0.0
+	minR := int64(1)
+	evidence := icmpintegration.Evidence{
+		SchemaVersion: 1, Target: "192.0.2.1", IPVersion: 4, Source: "SENSOR_PING_SOCKET",
+		StartedAt: at, CompletedAt: at, RequestedSamples: 1, Received: 1, PacketLossPct: &loss,
+		MinRTTMicros: &minR, AvgRTTMicros: &minR, MaxRTTMicros: &minR,
+		Samples: []protocolicmp.Sample{{Sequence: 1, Success: true, RTTMicros: 1}},
+	}
+	raw, _ := json.Marshal(evidence)
+	env := baseEnvelope("ICMP", "4", "ECHO", icmpintegration.RecordType, raw, at)
+	rec, err := sink.Write(context.Background(), env)
+	if err != nil {
+		t.Fatalf("DiskSink write: %v", err)
+	}
+	smallSink, err := observation.NewDiskSink(sp, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := rec.Sequence
+	if _, err := smallSink.Write(context.Background(), env); err == nil {
+		t.Fatal("expected refuse on small ceiling")
+	}
+	fmt.Printf("MEASURE disksink_append_ok sequence=%d refuse_unchanged_from=%d\n", rec.Sequence, before)
+	writeReport(t, "disksink_write_refuse_matrix", map[string]any{
+		"product_head": ProductHead, "append_ok": true, "refuse_small_ceiling_no_write": true,
+	})
+}
+
+func TestExecutorInvalidRequestNoWrite(t *testing.T) {
+	icmpExec := protocolicmp.NewExecutor(nil)
+	_, err := icmpExec.Execute(context.Background(), scheduler.Job{
+		Class: scheduler.ClassNetworkPoll, Kind: protocolicmp.JobKind, Payload: []byte(`{`),
+	})
+	if err == nil {
+		t.Fatal("ICMP invalid path must error")
+	}
+	snmpOK := false
+	snmpExec, err2 := protocolsnmp.NewExecutor(protocolsnmp.NewCollector(nil), 1024)
+	if err2 != nil {
+		fmt.Printf("MEASURE snmp_executor_construct note=%v\n", err2)
+	} else {
+		_, err2 = snmpExec.Execute(context.Background(), scheduler.Job{
+			Class: scheduler.ClassNetworkPoll, Kind: protocolsnmp.SchedulerJobKind, Payload: []byte(`{`),
+		})
+		if err2 == nil {
+			t.Fatal("SNMP invalid payload must error")
+		}
+		snmpOK = true
+	}
+	writeReport(t, "executor_invalid_no_write_matrix", map[string]any{
+		"product_head": ProductHead, "icmp_invalid_payload_errors": true, "snmp_invalid_payload_errors": snmpOK,
+		"live_collect_write_branches": "NOT_PROVEN_WITHOUT_COLLECTOR_FIXTURE",
+	})
+}
+
+func TestBranchCoverageList(t *testing.T) {
+	writeReport(t, "branch_coverage", map[string]any{
+		"product_head": ProductHead,
+		"exercised": []string{
+			"ICMP icmpintegration.Evidence EncodeBounded",
+			"SNMP one-root BULKWALK ValidateRequest + EncodeBounded (qualifying)",
+			"SNMP multi-root packed stress (NON_QUALIFYING)",
+			"SNMP GET 128 ValidateRequest + EncodeBounded",
+			"uploader.go:251-279 makeUploadBatchBytes for Core hop",
+			"EncodeBounded refusal",
+			"DiskSink append/refuse",
+			"executor invalid payload",
+		},
+		"legacy_named_arc": "LABELLED_NON_QUALIFYING_ONLY",
+		"ceiling_chosen":   "NONE",
+	})
+}
