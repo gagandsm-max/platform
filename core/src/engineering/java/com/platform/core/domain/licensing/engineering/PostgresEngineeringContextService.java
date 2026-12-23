@@ -98,7 +98,8 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
     public void assertRevisionStillActive(ContextHandle expectedHandle, Instant now) {
         requireActiveSynchronization();
         Objects.requireNonNull(expectedHandle, "expectedHandle required");
-        Instant pgNow = now != null ? now : dbNow();
+        Instant dbTime = dbNow();
+        Instant pgNow = (now != null && now.isAfter(dbTime)) ? now : dbTime;
         if (!pgNow.isBefore(expectedHandle.clockBounds().effectiveValidUntil())) {
             throw new DomainException("ENG_CONTEXT_EXPIRED", "Engineering context expired");
         }
@@ -1200,7 +1201,7 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
         String lockClause = forMutation ? "FOR UPDATE" : "FOR SHARE";
         String depSql = requestedDeploymentId == null
                 ? "SELECT deployment_id, clock_verified_until FROM platform.licence_deployment WHERE active " + lockClause
-                : "SELECT deployment_id, clock_verified_until FROM platform.licence_deployment WHERE deployment_id=:dep " + lockClause;
+                : "SELECT deployment_id, clock_verified_until FROM platform.licence_deployment WHERE deployment_id=:dep AND active " + lockClause;
         Map<String, Object> depParams = requestedDeploymentId == null ? Map.of() : Map.of("dep", requestedDeploymentId);
         var deps = jdbc.query(depSql, depParams, (rs, n) -> Map.<String, Object>of(
                 "dep", rs.getObject(1, UUID.class),

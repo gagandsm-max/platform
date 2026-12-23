@@ -19,7 +19,7 @@ import java.util.*;
  * 2. Real external proof_key_sha256 check -> refuses LICENCE_DEPLOYMENT_PROOF_KEY_MISSING
  *    when no genuine proof-key writer exists; never fabricates/zeros.
  * 3. P-256 SPKI verification + real DB clock_timestamp() expiry (zero 15-day grace).
- * 4. Acquire locks in global order (licence_deployment -> tenant -> trust_key -> catalogue/profile).
+ * 4. Acquire locks in global order (licence_deployment -> trust_key -> tenant -> head).
  * 5. Complete binding verification against existing rows (never inherit looser expiry or un-revoke).
  */
 @Service

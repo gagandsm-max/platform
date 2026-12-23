@@ -517,14 +517,16 @@ class EngineeringContextPostgresIntegrationTest {
                 boolean.class, boolean.class, String.class, Map.class, metaCls);
 
         Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
-        Instant shortC4ValidUntil = now.plusSeconds(2);
+        Instant shortC4ValidUntil = now.plusSeconds(5);
         FixtureBundle shortFx = createFixture("r4-short-exp", 4L, now, now.plusSeconds(86_400),
                 now.plusSeconds(86_400), shortC4ValidUntil, null, false, C4Mode.NORMAL);
         UUID shortCid = UUID.randomUUID();
+        java.util.concurrent.atomic.AtomicBoolean installReturned = new java.util.concurrent.atomic.AtomicBoolean(false);
         DomainException expCommit = assertThrows(DomainException.class, () -> tx.execute(st -> {
             invokeUnchecked(install, svc, shortFx.ctx(), Map.of("lab-key-01", spki),
                     List.of("dev", "identity", "poc-engineering"), true, false, proofSha, shortFx.captured(),
                     newMeta(shortCid, 3L, 3L, sha256("desired-short".getBytes(StandardCharsets.UTF_8)), null, null, false));
+            installReturned.set(true);
             try {
                 Instant target = shortC4ValidUntil.plusMillis(200);
                 while (Instant.now().isBefore(target)) {
@@ -535,7 +537,10 @@ class EngineeringContextPostgresIntegrationTest {
             }
             return null;
         }));
+        assertTrue(installReturned.get(), "CC484-01: installOrSupersede must return before beforeCommit expiry fires");
         assertEquals("ENG_CONTEXT_EXPIRED", expCommit.getCode());
+        assertTrue(expCommit.getMessage() != null && expCommit.getMessage().contains("prior to commit"),
+                "CC484-01: expected beforeCommit expiry message, got: " + expCommit.getMessage());
         assertEquals(3L, jdbc.queryForObject(
                 "SELECT active_revision FROM platform.eng_lab_context_head WHERE deployment_id=:d AND tenant_id=:t",
                 Map.of("d", depId, "t", tenantId), Long.class));
@@ -889,8 +894,9 @@ class EngineeringContextPostgresIntegrationTest {
                     "sids", "[\"" + sensorId + "\"]"));
             jdbc.update("""
                     INSERT INTO platform.sensor_recurring_state(
-                        tenant_id, sensor_id, desired_generation, desired_checksum, updated_at
-                    ) VALUES (:t, :s, 1, :chk, clock_timestamp()) ON CONFLICT DO NOTHING
+                        tenant_id, sensor_id, desired_generation, desired_checksum,
+                        applied_generation, updated_by, updated_at
+                    ) VALUES (:t, :s, 1, :chk, 0, 'test', clock_timestamp()) ON CONFLICT DO NOTHING
                     """, Map.of("t", tenantId, "s", sensorId, "chk", "a".repeat(64)));
             jdbc.update("""
                     INSERT INTO platform.sensor_recurring_assignment(
@@ -901,10 +907,10 @@ class EngineeringContextPostgresIntegrationTest {
                     ) VALUES (
                         :t, :s, 'tampered-live-60s', :e, 'mon-snmp-if-in-octets',
                         'OPERATIONAL_CRITICAL', 'NETWORK_POLL', 60000, 120000, 1,
-                        5000, :cp, 'SNMP', CAST('{"operation":"GET","oids":[".1.3.6.1.2.1.1.3.0"]}' AS jsonb),
+                        5000, :cp, 'SNMP', '{"operation":"GET","oids":[".1.3.6.1.2.1.1.3.0"]}',
                         'test', clock_timestamp()
                     )
-                    """, Map.of("t", tenantId, "s", sensorId, "e", entityId, "cp", credProfileId.toString()));
+                    """, Map.of("t", tenantId, "s", sensorId, "e", entityId.toString(), "cp", credProfileId.toString()));
             return null;
         });
     }
@@ -919,8 +925,12 @@ class EngineeringContextPostgresIntegrationTest {
             for (UUID eid : List.of(entityId, entityId2)) {
                 jdbc.update("""
                         INSERT INTO platform.entity(
-                            entity_id, tenant_id, entity_type, display_name, lifecycle_state, first_seen_at, last_seen_at
-                        ) VALUES (:e, :t, 'ROUTER', :n, 'MONITORED', clock_timestamp(), clock_timestamp())
+                            entity_id, tenant_id, entity_type, display_name, lifecycle_state,
+                            first_seen_at, last_seen_at, created_at, updated_at
+                        ) VALUES (
+                            :e, :t, 'ROUTER', :n, 'ACTIVE',
+                            now(), now(), now(), now()
+                        )
                         ON CONFLICT DO NOTHING
                         """, Map.of("e", eid, "t", tenantId, "n", "ent-" + eid));
             }
@@ -972,8 +982,8 @@ class EngineeringContextPostgresIntegrationTest {
                 ) VALUES (
                     :g, :t, :s, :e, :ep, :gen, :gen,
                     'SNMP', 'IPV4', :addr, :mon, :chk,
-                    clock_timestamp(), clock_timestamp(), clock_timestamp() + interval '5 minutes',
-                    'test', 'ISSUED', clock_timestamp()
+                    now(), now(), now() + interval '5 minutes',
+                    'test', 'ISSUED', now()
                 )
                 """, Map.of("g", gid, "t", tenantId, "s", sensorId, "e", eid, "ep", ep,
                 "addr", addr, "gen", gen, "mon", mon, "chk", chk));
