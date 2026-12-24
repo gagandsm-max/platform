@@ -27,6 +27,22 @@ public class KafkaTelemetryProducer {
 
     private final KafkaTemplate<String, String> kafkaTemplate;
     private final ObjectMapper objectMapper;
+    @Value("${platform.ingestion.kafka.event-topic:telemetry.event.v1}")
+    private String eventTopic = "telemetry.event.v1";
+    @Value("${platform.ingestion.kafka.flow-topic:telemetry.flow.v1}")
+    private String flowTopic = "telemetry.flow.v1";
+    @Value("${platform.ingestion.kafka.log-topic:telemetry.log.v1}")
+    private String logTopic = "telemetry.log.v1";
+
+    private String typedTopic(com.platform.core.ingestion.typed.CanonicalTypedObservation obs) {
+        return switch(obs.topic()) {
+            case "telemetry.event.v1" -> eventTopic;
+            case "telemetry.flow.v1" -> flowTopic;
+            case "telemetry.log.v1" -> logTopic;
+            default -> throw new IllegalArgumentException("Unsupported typed destination");
+        };
+    }
+
     private final IngestionMetrics metrics;
     private final long batchDeadlineSeconds;
     private final String topic;
@@ -85,6 +101,10 @@ public class KafkaTelemetryProducer {
                     for (CanonicalObservation obs : batch.numericObservations()) {
                         sendOne(operations, obs.sequenceId(), objectMapper.writeValueAsString(obs), deadlineNanos);
                     }
+                    for (com.platform.core.ingestion.typed.CanonicalTypedObservation obs : batch.typedObservations()) {
+                        new com.platform.core.ingestion.typed.TypedEvidenceDecoder(objectMapper).validateStored(obs);
+                        sendOne(operations, typedTopic(obs), obs.sequenceId(), objectMapper.writeValueAsString(obs), deadlineNanos);
+                    }
                     for (CanonicalCounterObservation obs : batch.counterObservations()) {
                         sendOne(operations, obs.sequenceId(), objectMapper.writeValueAsString(obs), deadlineNanos);
                     }
@@ -121,13 +141,18 @@ public class KafkaTelemetryProducer {
             String payload,
             long deadlineNanos
     ) {
+        sendOne(operations,topic,key,payload,deadlineNanos);
+    }
+
+    private void sendOne(org.springframework.kafka.core.KafkaOperations<String,String> operations,
+            String destination, String key, String payload, long deadlineNanos) {
         long remainingNanos = deadlineNanos - System.nanoTime();
         if (remainingNanos <= 0) {
             throw new RuntimeException("Kafka batch publication exceeded whole-batch deadline of "
                     + batchDeadlineSeconds + "s");
         }
         try {
-            CompletableFuture<?> future = operations.send(topic, key, payload);
+            CompletableFuture<?> future = operations.send(destination, key, payload);
             future.get(remainingNanos, TimeUnit.NANOSECONDS);
         } catch (Exception e) {
             throw new RuntimeException(
