@@ -5,15 +5,15 @@ POC / NOT_CERTIFIED. Exercises the real Stage 1 product chain end-to-end against
 ## Safety & Isolation Rules
 - Holds `/home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock` via `flock -n` before starting containers (do **not** run live until `SMOKE GO` is issued by the Lead).
 - Runs `tests/poc_lab_isolated/check_isolation.py` and `docker compose config` offline first; fails closed on any collision or unpinned image digest.
-- Uses project `-p poc-lab`, loopback ports (`41432`, `41123`, `41900`, `41379`, `41443`, `41300`, `41205/udp`), per-run random passwords and ephemeral PKI under `/tmp/poc-lab-stage1-smoke-*` (never committed), and project-scoped `docker compose -p poc-lab ... down --remove-orphans` teardown (never `docker system prune` or `volume rm`).
+- Uses project `-p poc-lab` and bridge network `poc-lab-net` (zero `--network host` probes), loopback ports (`41432`, `41123`, `41900`, `41379`, `41443`, `41300`, `41205/udp`), per-run random passwords and ephemeral PKI under `/tmp/poc-lab-stage1-smoke-*` (never committed), and project-scoped `docker compose -p poc-lab ... down --remove-orphans` teardown (never `docker system prune` or `volume rm`).
 
 ## Usage
 ```bash
 # Offline preflight check only (safe before SMOKE GO; starts zero containers):
 ./tests/stage1_smoke/run_smoke.sh --preflight-only
 
-# Full live isolated smoke run (ONLY after Lead posts SMOKE GO):
-./tests/stage1_smoke/run_smoke.sh
+# Full live isolated smoke run (ONLY after Lead posts SMOKE GO; refuses to start otherwise):
+./tests/stage1_smoke/run_smoke.sh --smoke-go <lead_comment_id>
 ```
 
 ## Steps & Failure Attribution

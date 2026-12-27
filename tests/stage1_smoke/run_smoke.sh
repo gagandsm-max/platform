@@ -24,20 +24,26 @@ WAIT_HEALTH_SECONDS="${STAGE1_WAIT_HEALTH_SECONDS:-120}"
 WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-35}"
 WAIT_FLOW_SECONDS="${STAGE1_WAIT_FLOW_SECONDS:-15}"
 KEEP_UP="${STAGE1_KEEP_UP:-0}"
+SMOKE_GO_ID="${STAGE1_SMOKE_GO_COMMENT:-}"
 MODE="run"
 
-for arg in "$@"; do
-  case "$arg" in
-    --preflight-only) MODE="preflight" ;;
+while (( $# > 0 )); do
+  case "$1" in
+    --preflight-only) MODE="preflight"; shift ;;
+    --smoke-go)
+      [[ $# -ge 2 ]] || { echo "ERROR: --smoke-go requires a #391 Lead comment id" >&2; exit 2; }
+      SMOKE_GO_ID="$2"; shift 2 ;;
     --help|-h)
       cat <<'EOF'
-Usage: tests/stage1_smoke/run_smoke.sh [--preflight-only] [--help]
+Usage: tests/stage1_smoke/run_smoke.sh [--preflight-only | --smoke-go <comment_id>] [--help]
 
 Stage 1 end-to-end smoke check against the isolated poc-lab compose.
-Requires canonical lab lock and SMOKE GO before live execution.
-  --preflight-only   Validate isolation, image pins, compose config, and flow builders offline (no containers started).
+Requires canonical lab lock and Lead SMOKE GO comment on #391 before live execution.
+  --preflight-only       Validate isolation, image pins, compose config, and flow builders offline (no containers started).
+  --smoke-go <id>        Explicit Lead SMOKE GO comment ID on issue #391 (or set STAGE1_SMOKE_GO_COMMENT=<id>).
 Environment:
   STAGE1_LOCK_FILE           Override lock file path (default: /home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock)
+  STAGE1_SMOKE_GO_COMMENT    Lead SMOKE GO comment ID on issue #391 (verified via gh api when gh is available)
   STAGE1_KEEP_UP=1           Keep poc-lab containers running on exit instead of running project-scoped down
   STAGE1_WAIT_HEALTH_SECONDS Bounded wait for service health (default: 120)
   STAGE1_WAIT_METRICS_SECONDS Bounded wait for polled metrics (default: 35)
@@ -45,7 +51,7 @@ EOF
       exit 0
       ;;
     *)
-      echo "ERROR: unknown argument: $arg" >&2
+      echo "ERROR: unknown argument: $1" >&2
       exit 2
       ;;
   esac
@@ -290,7 +296,19 @@ if [[ "$MODE" == "preflight" ]]; then
   exit 0
 fi
 
-# Live execution mode requires canonical lab lock
+# Live execution mode requires explicit Lead SMOKE GO authorization and canonical lab lock
+if [[ ! "$SMOKE_GO_ID" =~ ^[0-9]{6,15}$ ]]; then
+  echo "FATAL: live smoke run refused without explicit Lead SMOKE GO comment id (--smoke-go <id> or STAGE1_SMOKE_GO_COMMENT)" >&2
+  exit 2
+fi
+if command -v gh >/dev/null 2>&1; then
+  go_body="$(gh api "repos/gagandsm-max/platform/issues/comments/${SMOKE_GO_ID}" --jq '.body // ""' 2>/dev/null || true)"
+  if ! printf '%s\n' "$go_body" | grep -Eq '^(#+[[:space:]]*)?SMOKE GO([[:space:][:punct:]]|$)'; then
+    echo "FATAL: #391 comment ${SMOKE_GO_ID} does not contain standalone SMOKE GO directive (refusing live start)" >&2
+    exit 2
+  fi
+fi
+
 mkdir -p "$(dirname "$LOCK_FILE")"
 exec {poc_lock_fd}>"$LOCK_FILE"
 if ! flock -n "$poc_lock_fd"; then
@@ -348,10 +366,11 @@ else
   fi
 fi
 
-# STEP 2: Core health/version probe & licence enforcement check
-core_ver_resp="$(docker run --rm --pull=never --network "host" \
+# STEP 2: Core health/version probe & licence enforcement check (inside poc-lab-net)
+core_ver_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+  -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
   "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
-  -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://127.0.0.1:${CORE_PORT}/api/v1/version" 2>&1 || true)"
+  -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://core:8443/api/v1/version" 2>&1 || true)"
 core_http="$(printf '%s\n' "$core_ver_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 if [[ "$core_http" == "200" ]]; then
   record_pass "step2_core_probe" "Core HTTPS /api/v1/version returned 200 (no runtime licence blocker on main; LicenceController absent in core/src/main)"
@@ -360,13 +379,13 @@ else
   record_fail "step2_core_probe" "Core /api/v1/version HTTP=${core_http:-err}" "${core_ver_resp}"$'\n'"${core_logs}"
 fi
 
-# STEP 3: UI HTTPS & Nginx proxy check
-ui_root_resp="$(docker run --rm --pull=never --network "host" \
+# STEP 3: UI HTTPS & Nginx proxy check (inside poc-lab-net)
+ui_root_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
-  -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://127.0.0.1:${UI_PORT}/" 2>&1 || true)"
-ui_api_resp="$(docker run --rm --pull=never --network "host" \
+  -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://ui:443/" 2>&1 || true)"
+ui_api_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
-  -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://127.0.0.1:${UI_PORT}/api/v1/version" 2>&1 || true)"
+  -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://ui:443/api/v1/version" 2>&1 || true)"
 ui_root_code="$(printf '%s\n' "$ui_root_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 ui_api_code="$(printf '%s\n' "$ui_api_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 if [[ "$ui_root_code" == "200" && "$ui_api_code" == "200" ]]; then
@@ -381,20 +400,20 @@ else
   fi
 fi
 
-# STEP 4: Sensor mTLS enrolment & desired-state check
-sensor_status_resp="$(docker run --rm --pull=never --network "host" \
+# STEP 4: Sensor mTLS enrolment & desired-state check (inside poc-lab-net)
+sensor_status_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/sensor-net:/certs:ro" \
   "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
   --cert /certs/sensor-net.crt --key /certs/sensor-net.key \
-  "https://127.0.0.1:${CORE_PORT}/api/v1/sensor/status" 2>&1 || true)"
+  "https://core:8443/api/v1/sensor/status" 2>&1 || true)"
 sensor_status_code="$(printf '%s\n' "$sensor_status_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-sensor_ds_resp="$(docker run --rm --pull=never --network "host" \
+sensor_ds_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/sensor-net:/certs:ro" \
   "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
   --cert /certs/sensor-net.crt --key /certs/sensor-net.key \
-  "https://127.0.0.1:${CORE_PORT}/api/v1/sensor/control/desired-state" 2>&1 || true)"
+  "https://core:8443/api/v1/sensor/control/desired-state" 2>&1 || true)"
 sensor_ds_code="$(printf '%s\n' "$sensor_ds_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 sensor_net_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
 if [[ "$sensor_status_code" == "200" ]]; then
@@ -413,18 +432,18 @@ else
 fi
 
 # STEP 5: Register simulated SNMP device (D01) & ICMP target through Core API
-reg_snmp_resp="$(docker run --rm --pull=never --network "host" \
+reg_snmp_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' -k -X POST \
   -H 'Content-Type: application/json' \
   -d '{"entityType":"NETWORK_DEVICE","displayName":"poc-sim-d01","lifecycleState":"ACTIVE"}' \
-  "https://127.0.0.1:${CORE_PORT}/api/v1/tenants/${DEFAULT_TENANT_ID}/entities" 2>&1 || true)"
-reg_icmp_resp="$(docker run --rm --pull=never --network "host" \
+  "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities" 2>&1 || true)"
+reg_icmp_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' -k -X POST \
   -H 'Content-Type: application/json' \
   -d '{"entityType":"HOST","displayName":"poc-icmp-d10","lifecycleState":"ACTIVE"}' \
-  "https://127.0.0.1:${CORE_PORT}/api/v1/tenants/${DEFAULT_TENANT_ID}/entities" 2>&1 || true)"
+  "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities" 2>&1 || true)"
 reg_code="$(printf '%s\n' "$reg_snmp_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 reg_icmp_code="$(printf '%s\n' "$reg_icmp_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 if [[ ( "$reg_code" == "201" || "$reg_code" == "200" ) && ( "$reg_icmp_code" == "201" || "$reg_icmp_code" == "200" ) ]]; then
@@ -440,10 +459,10 @@ else
 fi
 
 # STEP 6: Wait for SNMP/ICMP polled metrics in Core / ClickHouse
-obs_resp="$(docker run --rm --pull=never --network "host" \
+obs_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' -k \
-  "https://127.0.0.1:${CORE_PORT}/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/00000000-0000-0000-0000-000000000001/metric-observations?metricId=ifInOctets&valueKind=COUNTER&from=2026-01-01T00:00:00Z&to=2027-01-01T00:00:00Z" 2>&1 || true)"
+  "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/00000000-0000-0000-0000-000000000001/metric-observations?metricId=ifInOctets&valueKind=COUNTER&from=2026-01-01T00:00:00Z&to=2027-01-01T00:00:00Z" 2>&1 || true)"
 obs_code="$(printf '%s\n' "$obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 ch_metrics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
   clickhouse-client --query "SELECT (SELECT count() FROM platform.metric_numeric_raw), (SELECT count() FROM platform.metric_counter_raw)" 2>&1 || true)"
@@ -454,10 +473,10 @@ else
 fi
 
 # STEP 7: Send NetFlow v5 + IPFIX + sFlow datagrams to Sensor flow port and check Core ingest + query
-flow_send_out="$(docker run -i --rm --pull=never --network "host" "$PY_IMAGE" python3 - "$FLOW_PORT" <<'PY' 2>&1 || true
+flow_send_out="$(docker run -i --rm --pull=never --network "${PROJECT_NAME}-net" "$PY_IMAGE" python3 - "sensor-net" 2055 <<'PY' 2>&1 || true
 import socket, struct, sys
 
-port = int(sys.argv[1])
+target_host, port = sys.argv[1], int(sys.argv[2])
 def build_netflow_v5():
     hdr = struct.pack("!HHIIIIBBH", 5, 1, 1000, 1766832000, 0, 1, 0, 0, 0)
     rec = (socket.inet_aton("198.51.100.10") + socket.inet_aton("203.0.113.20") + socket.inet_aton("198.51.100.1") +
@@ -481,20 +500,20 @@ def build_sflow_v5():
     return struct.pack("!II", 5, 1) + socket.inet_aton("192.0.2.7") + struct.pack("!IIII", 0, 1, 1000, 1) + tlv
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-n1 = sock.sendto(build_netflow_v5(), ("127.0.0.1", port))
-n2 = sock.sendto(build_ipfix(), ("127.0.0.1", port))
-n3 = sock.sendto(build_sflow_v5(), ("127.0.0.1", port))
-print(f"SENT_FLOW_UDP port={port} v5={n1} ipfix={n2} sflow={n3}")
+n1 = sock.sendto(build_netflow_v5(), (target_host, port))
+n2 = sock.sendto(build_ipfix(), (target_host, port))
+n3 = sock.sendto(build_sflow_v5(), (target_host, port))
+print(f"SENT_FLOW_UDP host={target_host} port={port} v5={n1} ipfix={n2} sflow={n3}")
 PY
 )"
 sleep 5
 sensor_flow_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
 ch_tables="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
   clickhouse-client --query "SHOW TABLES FROM platform" 2>&1 || true)"
-flow_query_resp="$(docker run --rm --pull=never --network "host" \
+flow_query_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' -k \
-  "https://127.0.0.1:${CORE_PORT}/api/v1/tenants/${DEFAULT_TENANT_ID}/flows/top-talkers" 2>&1 || true)"
+  "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/flows/top-talkers" 2>&1 || true)"
 flow_query_code="$(printf '%s\n' "$flow_query_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 
 if printf '%s\n' "$ch_tables" | grep -qi 'flow' && [[ "$flow_query_code" == "200" ]]; then
