@@ -65,7 +65,10 @@ public class SensorPollExecutionService {
   var verified=authorize(authority,row.grantId(),leaseId,proof);Instant now=leases.now();Instant expiry=now.plusMillis(verified.bound().assignment().executionTimeoutMs());if(verified.bound().grant().windowEnd().isBefore(expiry))expiry=verified.bound().grant().windowEnd();
   // Renewal never shrinks or revives expired authority and never crosses its Core-issued slot.
   if(!row.authorizes(proof.ownerId(),proof.token(),now))throw refused();if(expiry.isBefore(row.expiresAt()))expiry=row.expiresAt();
-  // A1b: never shrink, and never keep or set a deadline past the context.
+  // A1b: never shrink, and never keep or set a deadline past the current commercial bound or the context.
+  Instant commercialUntil=licensing.requirePolling(s.tenantId(),row.entityId());
+  if(row.expiresAt().isAfter(commercialUntil))throw refused();
+  if(commercialUntil.isBefore(expiry))expiry=commercialUntil;
   if(row.expiresAt().isAfter(context.clockBounds().effectiveValidUntil()))throw new com.platform.core.domain.DomainException("ENG_CONTEXT_EXPIRED","Lease outlives the active context");
   expiry=context.clampDeadline(expiry,now);
   var credential=sensors.lockCredentialForShare(authority.credentialId());if(credential.notAfter().isBefore(expiry))expiry=credential.notAfter();if(!expiry.isAfter(now))throw refused();
