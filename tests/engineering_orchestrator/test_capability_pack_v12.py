@@ -547,7 +547,10 @@ class CapabilityPackInventoryTests(unittest.TestCase):
             canonical = (
                 REPO_ROOT / "project_agents" / "skills" / name / "SKILL.md"
             ).read_text(encoding="utf-8")
-            expected = agent_pack.render_generated_skill(name, canonical)
+            # PACK-2: real-repository projections carry the POC authority overlay.
+            expected = agent_pack.render_generated_skill(
+                name, canonical, agent_pack.load_overlay(REPO_ROOT)
+            )
             self.assertTrue(expected.startswith("---\n"), name)
             for generated in (
                 REPO_ROOT / ".agents" / "skills" / name / "SKILL.md",
