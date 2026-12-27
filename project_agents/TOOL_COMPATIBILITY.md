@@ -1,3 +1,5 @@
+POC override: for POC work (issue #391) the rules in project_documentation/poc/POC_20_Operating_Rules.md apply; where this file names ChatGPT as control plane, CTO, orchestrator or certifier, read it as in that file, section 1.
+
 # Platform Tool Compatibility — Capability Pack v1.3
 
 Record of **verified** mechanisms only. Unverified surfaces are labelled as such.
