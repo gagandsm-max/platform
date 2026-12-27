@@ -1062,6 +1062,16 @@ kbd {
   line-height: 1.45;
 }
 
+.device-list__status,
+.device-list__tenant {
+  display: block;
+  margin: 0 0 0.75rem;
+}
+
+.device-list__tenant select {
+  margin-left: 0.5rem;
+}
+
 .health-overview__table-region {
   min-width: 0;
   padding: var(--density-surface-padding);
