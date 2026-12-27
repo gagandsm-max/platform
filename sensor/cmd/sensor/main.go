@@ -20,7 +20,6 @@ import (
 	"platform/sensor/internal/health"
 	"platform/sensor/internal/observation"
 	"platform/sensor/internal/packsync"
-	sensorruntime "platform/sensor/internal/runtime"
 	"platform/sensor/internal/scheduler"
 	"platform/sensor/internal/spool"
 	"platform/sensor/internal/supportability"
@@ -30,7 +29,7 @@ import (
 // newProductionScheduler constructs the single production-owned scheduler.
 // The caller supplies the registry shared with the Universal Sensor runtime
 // (NETWORK bootstrap registers real SNMP/ICMP routes; other roles remain empty).
-func newProductionScheduler(rt config.RuntimeConfig, registry *sensorruntime.ExecutorRegistry, logger *slog.Logger) (*scheduler.Scheduler, error) {
+func newProductionScheduler(rt config.RuntimeConfig, registry scheduler.Executor, logger *slog.Logger) (*scheduler.Scheduler, error) {
 	if registry == nil {
 		return nil, fmt.Errorf("SENSOR_RUNTIME_INVALID_CONFIG: executor registry is required")
 	}
@@ -51,6 +50,11 @@ func coreClientConfigFromRuntime(rt config.RuntimeConfig, logger *slog.Logger) c
 		MaxResponseBytes: rt.Transport.MaxResponseBytes,
 		Logger:           logger,
 	}
+}
+
+// Discovery results have their own stream and ACK watermark; telemetry/Agent records are never consumed as results.
+func openDiscoveryResultSpool(rt config.RuntimeConfig, logger *slog.Logger) (*spool.DiskSpool, error) {
+	return spool.Open(spool.Config{Dir: filepath.Join(rt.SpoolPath, "discovery-results"), MaxRecordBytes: 1024 * 1024, Kind: spool.KindTelemetry, Logger: logger})
 }
 
 func uploaderConfigFromRuntime(rt config.RuntimeConfig, streamID string) uploader.Config {
@@ -114,6 +118,17 @@ func main() {
 			"safe_context", map[string]any{"reason_class": "initialization_failed"})
 		os.Exit(1)
 	}
+
+	discoveryResults, err := openDiscoveryResultSpool(rt, logger)
+	if err != nil {
+		logger.Error("Discovery result spool initialization refused", "error_code", "SENSOR_DISCOVERY_RESULT_SPOOL_INIT_FAILED")
+		os.Exit(1)
+	}
+	defer func() {
+		if err := discoveryResults.Close(); err != nil {
+			logger.Warn("Discovery result spool close failed", "error_code", "SENSOR_DISCOVERY_RESULT_SPOOL_CLOSE_FAILED")
+		}
+	}()
 
 	controlStorePath, err := prepareControlStorePath(rt.SpoolPath)
 	if err != nil {
@@ -207,8 +222,23 @@ func main() {
 	}
 
 	discoveryExecutor := discovery.NewExecutor(rt.SensorID, discovery.DefaultMaxConcurrent, logger)
-	discoveryService := discovery.NewService(rt.SensorID, client, discoveryExecutor, cfg.PollInterval, logger)
+	discoveryExecutor.SetCredentialResolver(discovery.NewCoreCredentialResolver(client))
+	discoveryService, err := discovery.NewDurableService(rt.SensorID, client, discoveryExecutor, cfg.PollInterval, logger, discoveryResults)
+	if err != nil {
+		logger.Error("Durable discovery initialization refused", "error_code", "SENSOR_DISCOVERY_INIT_FAILED")
+		cancel()
+		_ = shutdownBootstrap(bootstrap, rt.Scheduler.ShutdownGracePeriod)
+		os.Exit(1)
+	}
 	discoveryService.Start(ctx)
+	recurringRuntime, err := startRecurringRuntime(ctx, rt, cfg.PollInterval, bootstrap, client, logger)
+	if err != nil {
+		logger.Error("Recurring schedule initialization refused", "error_code", "SENSOR_RECURRING_INIT_FAILED")
+		cancel()
+		discoveryService.Stop()
+		_ = shutdownBootstrap(bootstrap, rt.Scheduler.ShutdownGracePeriod)
+		os.Exit(1)
+	}
 
 	var packSyncer *packsync.Syncer
 	packDir, packDirErr := packsync.ResolveCapabilityPackDir(cfg.CapabilityPackDir, rt.SpoolPath)
@@ -294,7 +324,16 @@ func main() {
 	}
 
 	controlLoopDone := make(chan struct{})
-	go runControlReconcileLoop(ctx, controlReconciler, controlStatus, cfg.ControlReconcileInterval, logger, controlLoopDone)
+	storageObservation := storageObservationIteration(cfg.ProvisioningStorageResourceID, diskSpool, client, logger)
+    if storageObservation == nil {
+        logger.Info("Provisioning storage observation unavailable: no physical resource binding",
+            "event_code", "SENSOR_PROVISIONING_STORAGE_UNCONFIGURED")
+    }
+    var schedulerObservation func(context.Context)
+    if recurringRuntime != nil {
+        schedulerObservation = schedulerObservationIteration(cfg.ProvisioningWorkloadModelVersion,prodScheduler,recurringRuntime.syncer,controlStore,runtimeState,client,logger)
+    }
+    go runControlReconcileLoop(ctx, controlReconciler, controlStatus, cfg.ControlReconcileInterval, logger, controlLoopDone, storageObservation,schedulerObservation)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -337,6 +376,13 @@ func main() {
 		}
 	}
 	discoveryService.Stop()
+	if recurringRuntime != nil {
+		recurringCtx, recurringCancel := context.WithTimeout(context.Background(), rt.Scheduler.ShutdownGracePeriod)
+		if err := recurringRuntime.Shutdown(recurringCtx); err != nil {
+			logger.Warn("Recurring schedule shutdown incomplete", "error_code", "SENSOR_RECURRING_SHUTDOWN_FAILED")
+		}
+		recurringCancel()
+	}
 	if packSyncer != nil {
 		packCtx, packCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer packCancel()
@@ -425,6 +471,7 @@ func runControlReconcileLoop(
 	interval time.Duration,
 	logger *slog.Logger,
 	done chan struct{},
+	iterationHooks ...func(context.Context),
 ) {
 	defer close(done)
 	if interval <= 0 {
@@ -434,7 +481,11 @@ func runControlReconcileLoop(
 		if ctx.Err() != nil {
 			return
 		}
-		res, err := rec.RunOnce(ctx)
+		for _, hook := range iterationHooks {
+            if hook != nil && ctx.Err() == nil { hook(ctx) }
+        }
+        if ctx.Err() != nil { return }
+        res, err := rec.RunOnce(ctx)
 		status.Observe(res, err)
 		if err != nil {
 			eventCode := controlReconcileEventCode(res, err)
