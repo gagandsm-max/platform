@@ -39,6 +39,19 @@ public class DiscoveryService {
         this.tenantService = tenantService;
     }
 
+    Instant currentTime() {return repository.currentTime();}
+
+    /** Runs inside the existing transaction, after normal work but before any durable authority commits. */
+    private void guardLeaseAtCommit(Instant expiry) {
+        if(expiry==null)throw new DomainException("DISCOVERY_LEASE_EXPIRED","Current discovery execution lease is required");
+        if(org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive())
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(new org.springframework.transaction.support.TransactionSynchronization(){
+                @Override public void beforeCommit(boolean readOnly){
+                    if(!expiry.isAfter(currentTime()))throw new DomainException("DISCOVERY_LEASE_EXPIRED","Discovery execution lease expired before commit");
+                }
+            });
+    }
+
     @Transactional("transactionManager")
     public DiscoveryRequest createDiscovery(
             UUID tenantId,
@@ -81,7 +94,7 @@ public class DiscoveryService {
 
         UUID requestId = UuidV7.generate();
         String corrId = corr != null ? corr : requestId.toString();
-        Instant now = Instant.now();
+        Instant now = currentTime();
         List<DiscoveryTarget> discoveryTargets = new ArrayList<>(targets.size());
         for (String targetAddr : targets) {
             discoveryTargets.add(new DiscoveryTarget(
@@ -100,6 +113,18 @@ public class DiscoveryService {
         log.info("Discovery request created: requestId={}, tenantId={}, targetCount={}, status=PENDING",
                 requestId, tenantId, targets.size());
         return request;
+    }
+
+    /** A deferred placement is visible and never overwrites a concurrent assignment. */
+    @Transactional("transactionManager")
+    public DiscoveryRequest recordPlacementDeferred(UUID tenantId, UUID requestId, String reason) {
+        DiscoveryRequest current = getRequestForUpdate(tenantId, requestId);
+        if (current.status() == DiscoveryStatus.PENDING && current.assignedSensorId() == null) {
+            repository.updateStatus(tenantId, requestId, DiscoveryStatus.PENDING, null, null,
+                    boundedRequired(reason, 512, "Placement reason"), current.summary());
+            return getRequest(tenantId, requestId);
+        }
+        return current;
     }
 
     public DiscoveryRequest getRequest(UUID tenantId, UUID requestId) {
@@ -167,7 +192,7 @@ public class DiscoveryService {
                 .orElseThrow(() -> new DomainException("RESOURCE_NOT_FOUND", "Discovery request not found"));
         long assignmentVersion = repository.findAssignmentVersion(tenantId, requestId)
                 .orElseThrow(() -> new DomainException("RESOURCE_NOT_FOUND", "Discovery request not found"));
-        if ((locked.status() == DiscoveryStatus.PENDING || locked.status() == DiscoveryStatus.ASSIGNED)
+        if ((locked.status() == DiscoveryStatus.PENDING || locked.status() == DiscoveryStatus.ASSIGNED || locked.status()==DiscoveryStatus.RUNNING)
                 && !ControlGenerationLimits.canIncrement(assignmentVersion)) {
             throw new DomainException(
                     ControlGenerationLimits.ERR_CONTROL_GENERATION_EXHAUSTED,
@@ -190,11 +215,23 @@ public class DiscoveryService {
             throw new DomainException("INVALID_STATE_TRANSITION", "Terminal discovery request cannot be cancelled");
         }
         if (request.status() != DiscoveryStatus.CANCELLED) {
-            repository.updateStatus(tenantId, requestId, DiscoveryStatus.CANCELLED, null, Instant.now(),
+            repository.updateStatus(tenantId, requestId, DiscoveryStatus.CANCELLED, null, currentTime(),
                     "Cancelled by user", null);
             log.info("Discovery request cancelled: requestId={}, tenantId={}", requestId, tenantId);
         }
         return repository.findById(tenantId, requestId).orElseThrow();
+    }
+
+    @Transactional("transactionManager")
+    public DiscoveryRequest cancelRequest(UUID tenant,UUID id,String reason,String actor) {
+        String clean=boundedRequired(reason,1000,"Cancellation reason");
+        String subject=boundedRequired(actor,256,"Authenticated cancellation actor");
+        DiscoveryLimits.validateNoSecrets(clean);
+        tenantService.get(tenant);
+        var current=repository.findByIdForUpdate(tenant,id).orElseThrow(()->new DomainException("RESOURCE_NOT_FOUND","Discovery request not found"));
+        if(current.status()==DiscoveryStatus.COMPLETED||current.status()==DiscoveryStatus.FAILED)throw new DomainException("INVALID_STATE_TRANSITION","Terminal discovery request cannot be cancelled");
+        if(current.status()!=DiscoveryStatus.CANCELLED)repository.updateStatus(tenant,id,DiscoveryStatus.CANCELLED,null,currentTime(),clean,Map.of("cancellationReason",clean,"cancelledBy",subject));
+        return repository.findById(tenant,id).orElseThrow();
     }
 
     public PageResult<DiscoveryCandidate> listCandidates(UUID tenantId, UUID requestId, int page, int limit) {
@@ -209,21 +246,55 @@ public class DiscoveryService {
 
     @Transactional("transactionManager")
     public Optional<DiscoveryTaskPayload> fetchTaskForSensor(String authenticatedSensorId) {
+        return fetchTaskForSensor(null,authenticatedSensorId);
+    }
+    @Transactional("transactionManager")
+    public Optional<DiscoveryTaskPayload> fetchTaskForSensor(UUID tenant,String authenticatedSensorId) {
+        return fetchTaskForSensor(tenant,authenticatedSensorId,null);
+    }
+    @Transactional("transactionManager")
+    public Optional<DiscoveryTaskPayload> fetchTaskForSensor(UUID tenant,String authenticatedSensorId,Instant certificateExpiry) {
         String sensorId = boundedRequired(authenticatedSensorId, 128, "Authenticated Sensor identity");
-        Optional<AssignedRequest> claimed = repository.claimAssignedRequestForSensor(sensorId, Instant.now());
+        Optional<AssignedRequest> claimed = tenant==null ? repository.claimAssignedRequestForSensor(sensorId, currentTime()) : repository.claimAssignedRequestForSensor(tenant,sensorId,currentTime());
         if (claimed.isEmpty()) return Optional.empty();
 
         AssignedRequest assignment = claimed.get();
         DiscoveryRequest req = assignment.request();
+        if(certificateExpiry!=null){
+            if(!certificateExpiry.isAfter(currentTime()))throw new DomainException("SCOPE_NOT_AUTHORIZED","Discovery credential expired before claim");
+            Instant expiry=capLease(req.tenantId(),req.requestId(),assignment.assignmentVersion(),certificateExpiry);
+            assignment=new AssignedRequest(req,assignment.assignmentVersion(),expiry);
+        }
         List<DiscoveryTarget> targets = repository.listTargets(req.tenantId(), req.requestId());
+        repository.recordClaim(assignment,targets);
+        guardLeaseAtCommit(assignment.leaseExpiresAt());
         log.info("Discovery task claimed: requestId={}, tenantId={}, sensorId={}, assignmentVersion={}, targetCount={}",
                 req.requestId(), req.tenantId(), sensorId, assignment.assignmentVersion(), targets.size());
         return Optional.of(new DiscoveryTaskPayload(
                 req.requestId().toString(), req.tenantId().toString(), req.correlationId(), assignment.assignmentVersion(),
                 targets.stream().map(DiscoveryTarget::targetAddress).toList(),
                 req.requestedMethods().stream().map(Enum::name).toList(), req.credentialProfileRef(),
-                req.snmpPort(), req.timeoutMs(), req.maxRetries()
+                req.snmpPort(), req.timeoutMs(), req.maxRetries(), assignment.leaseExpiresAt()
         ));
+    }
+
+    @Transactional("transactionManager")
+    public ResultIngestOutcome ingestResultsFromSensor(UUID tenant,String sensor,UUID request,long generation,List<SensorEvidenceItem> items,String status,String reason) {
+        if(!ControlGenerationLimits.isPositiveJsonSafe(generation))throw new DomainException("VALIDATION_FAILED","Invalid discovery generation");
+        var current=repository.findByIdForUpdate(tenant,request).orElseThrow(()->new DomainException("RESOURCE_NOT_FOUND","Discovery request not found"));
+        String hash=resultHash(items,status,reason);
+        var previous=repository.findReceipt(tenant,sensor,request,generation);
+        if(previous.isPresent()){
+            if(!hash.equals(previous.get().hash()))throw new DomainException("IDEMPOTENCY_CONFLICT","Discovery result differs from immutable receipt");
+            return new ResultIngestOutcome(current.status(),true,tenant,previous.get().disposition(),previous.get().receiptId(),generation,hash);
+        }
+        var assigned=repository.findAssignedForUpdate(tenant,sensor,request);
+        if(assigned.isPresent()&&assigned.get().assignmentVersion()==generation&&current.status()==DiscoveryStatus.RUNNING&&assigned.get().leaseExpiresAt()!=null&&assigned.get().leaseExpiresAt().isAfter(currentTime()))
+            return ingestResultsFromSensor(sensor,request,generation,items,status,reason);
+        var claim=repository.findClaim(tenant,sensor,request,generation).orElseThrow(()->new DomainException("SCOPE_NOT_AUTHORIZED","No original discovery claim authorizes this evidence"));
+        validateHistoricalEvidence(claim,items,status,reason);
+        var receipt=repository.recordReceipt(tenant,sensor,request,generation,hash,resultPayload(items,status,reason),"STALE_EVIDENCE_RECORDED");
+        return new ResultIngestOutcome(current.status(),false,tenant,receipt.disposition(),receipt.receiptId(),generation,hash);
     }
 
     @Transactional("transactionManager")
@@ -248,8 +319,10 @@ public class DiscoveryService {
         if (locked.assignmentVersion() != assignmentVersion) {
             throw new DomainException("STALE_ASSIGNMENT", "Discovery result assignment version is stale");
         }
+        String resultHash=resultHash(evidenceItems,overallStatus,failureReason);
         if (request.status() == DiscoveryStatus.COMPLETED || request.status() == DiscoveryStatus.FAILED) {
-            // Transport retry after the authoritative transaction committed: do not duplicate evidence/candidates.
+            if(!repository.findResultHash(tenantId,requestId).filter(resultHash::equals).isPresent())
+                throw new DomainException("IDEMPOTENCY_CONFLICT","Completed discovery result differs or historical result identity is unavailable");
             return new ResultIngestOutcome(request.status(), true, tenantId);
         }
         if (request.status() == DiscoveryStatus.CANCELLED) {
@@ -259,6 +332,7 @@ public class DiscoveryService {
             throw new DomainException("INVALID_STATE_TRANSITION", "Discovery results are accepted only for RUNNING requests");
         }
 
+        requireLiveLease(locked,currentTime());
         DiscoveryStatus finalStatus = parseFinalStatus(overallStatus);
         String boundedFailure = boundedOptional(failureReason, 512, "Failure reason");
         DiscoveryLimits.validateNoSecrets(boundedFailure);
@@ -277,7 +351,7 @@ public class DiscoveryService {
         Set<String> evidenceKeys = new HashSet<>();
         List<DiscoveryEvidence> evidenceList = new ArrayList<>(items.size());
         Map<String, List<SensorEvidenceItem>> perTarget = new HashMap<>();
-        Instant now = Instant.now();
+        Instant now = currentTime();
 
         for (SensorEvidenceItem item : items) {
             if (item == null) throw new DomainException("VALIDATION_FAILED", "Discovery evidence item cannot be null");
@@ -310,20 +384,78 @@ public class DiscoveryService {
             perTarget.computeIfAbsent(target, ignored -> new ArrayList<>()).add(item);
         }
 
+        // Revalidate after parsing before any durable result/candidate writes.
+        requireLiveLease(locked,currentTime());
+        repository.recordResultHash(tenantId,requestId,resultHash);
         repository.recordEvidence(tenantId, requestId, evidenceList);
         int candidateCount = aggregateCandidates(request, perTarget, now);
         int reachedCount = (int) perTarget.values().stream().filter(DiscoveryService::hasSuccessfulReachabilityEvidence).count();
-        Instant completedAt = Instant.now();
+        Instant completedAt = currentTime();
         long durationMs = request.startedAt() == null ? 0 : Math.max(0, Duration.between(request.startedAt(), completedAt).toMillis());
         Map<String, Object> summary = Map.of(
                 "targetCount", targets.size(), "probedCount", perTarget.size(), "reachedCount", reachedCount,
                 "candidateCount", candidateCount, "evidenceCount", evidenceList.size(), "durationMs", durationMs,
                 "sensorId", sensorId, "assignmentVersion", assignmentVersion
         );
+        requireLiveLease(locked,currentTime());
         repository.updateStatus(tenantId, requestId, finalStatus, null, completedAt, boundedFailure, summary);
         log.info("Discovery result accepted: requestId={}, tenantId={}, sensorId={}, status={}, evidenceCount={}, candidateCount={}",
                 requestId, tenantId, sensorId, finalStatus, evidenceList.size(), candidateCount);
-        return new ResultIngestOutcome(finalStatus, false, tenantId);
+        var receipt=repository.recordReceipt(tenantId,sensorId,requestId,assignmentVersion,resultHash,resultPayload(evidenceItems,overallStatus,failureReason),"ACCEPTED");
+        if(receipt==null)throw new DomainException("DATABASE_UNAVAILABLE","Durable discovery result receipt is unavailable");
+        guardLeaseAtCommit(locked.leaseExpiresAt());
+        return new ResultIngestOutcome(finalStatus,false,tenantId,"ACCEPTED",receipt.receiptId(),assignmentVersion,resultHash);
+    }
+
+    public static void requireLiveLease(AssignedRequest assignment,Instant now) {
+        if(assignment.leaseExpiresAt()==null||!assignment.leaseExpiresAt().isAfter(now))
+            throw new DomainException("DISCOVERY_LEASE_EXPIRED","Discovery execution lease expired; reclaim a current assignment");
+    }
+    @Transactional("transactionManager")
+    public Instant renewLease(UUID tenant,String sensor,UUID request,long generation) {
+        if(!ControlGenerationLimits.isPositiveJsonSafe(generation))throw new DomainException("VALIDATION_FAILED","Invalid discovery assignment generation");
+        // Acquire the existing request row before observing authority time. A blocked UPDATE must
+        // not evaluate eligibility before waiting and then revive an expired unchanged row.
+        var assignment=repository.findAssignedForUpdate(tenant,sensor,request)
+                .filter(a->a.assignmentVersion()==generation&&a.request().status()==DiscoveryStatus.RUNNING)
+                .orElseThrow(()->new DomainException("DISCOVERY_LEASE_EXPIRED","Current discovery execution lease is unavailable"));
+        requireLiveLease(assignment,currentTime());
+        Instant expiry=repository.renewLease(tenant,sensor,request,generation,currentTime()).orElseThrow(()->
+            new DomainException("DISCOVERY_LEASE_EXPIRED","Current discovery execution lease is unavailable"));
+        guardLeaseAtCommit(expiry);
+        return expiry;
+    }
+    public Instant capLease(UUID tenant,UUID request,long generation,Instant maximum) {
+        return repository.capLease(tenant,request,generation,maximum).orElseThrow(()->new DomainException("DISCOVERY_LEASE_EXPIRED","Discovery execution lease unavailable"));
+    }
+    private static String resultPayload(List<SensorEvidenceItem> evidence,String status,String reason) {
+        try {
+            var object=new java.util.LinkedHashMap<String,Object>();object.put("evidence",evidence==null?List.of():evidence);object.put("status",status);object.put("reason",reason);
+            var mapper=new com.fasterxml.jackson.databind.ObjectMapper().enable(com.fasterxml.jackson.databind.SerializationFeature.ORDER_MAP_ENTRIES_BY_KEYS);
+            String payload=mapper.writeValueAsString(object);
+            if(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>1024*1024)throw new DomainException("QUERY_LIMIT_EXCEEDED","Discovery result exceeds durable evidence bound");
+            return payload;
+        } catch(com.fasterxml.jackson.core.JsonProcessingException ex){throw new DomainException("VALIDATION_FAILED","Discovery result identity cannot be encoded");}
+    }
+    private static String resultHash(List<SensorEvidenceItem> evidence,String status,String reason) {
+        try{return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(resultPayload(evidence,status,reason).getBytes(java.nio.charset.StandardCharsets.UTF_8)));}
+        catch(java.security.NoSuchAlgorithmException ex){throw new IllegalStateException(ex);}
+    }
+    private static void validateHistoricalEvidence(DiscoveryRepository.ClaimScope scope,List<SensorEvidenceItem> evidence,String status,String reason) {
+        parseFinalStatus(status);DiscoveryLimits.validateNoSecrets(boundedOptional(reason,512,"Failure reason"));
+        var items=evidence==null?List.<SensorEvidenceItem>of():evidence;
+        if(items.size()>DiscoveryLimits.MAX_EVIDENCE_ITEMS)throw new DomainException("QUERY_LIMIT_EXCEEDED","Too much historical evidence");
+        var keys=new HashSet<String>();
+        for(var item:items){
+            if(item==null)throw new DomainException("VALIDATION_FAILED","Null evidence item");
+            String target=boundedRequired(item.targetAddress(),512,"Evidence target");var protocol=parseProtocol(item.protocol());
+            if(!scope.targets().contains(target)||!scope.methods().contains(protocol.name()))throw new DomainException("SCOPE_NOT_AUTHORIZED","Evidence differs from original claimed scope");
+            String method=boundedRequired(item.method(),32,"Evidence method");
+            validateEvidenceSemantics(protocol,parseEvidenceStatus(item.status()),parseReachability(item.reachabilityKind()),boundedOptional(item.technicalCode(),128,"Technical code"));
+            if(item.durationMs()<0||!keys.add(target+"|"+protocol+"|"+method))throw new DomainException("VALIDATION_FAILED","Invalid historical evidence identity");
+            var attrs=item.attributes()==null?Map.<String,Object>of():item.attributes();var raw=item.rawEvidence()==null?Map.<String,Object>of():item.rawEvidence();
+            DiscoveryLimits.validateEvidenceValue(attrs);DiscoveryLimits.validateEvidenceValue(raw);validateIdentityAttributeBounds(attrs);
+        }
     }
 
     private int aggregateCandidates(DiscoveryRequest request, Map<String, List<SensorEvidenceItem>> perTarget, Instant now) {
@@ -502,8 +634,11 @@ public class DiscoveryService {
             String credentialProfileRef,
             int snmpPort,
             int timeoutMs,
-            int maxRetries
-    ) {}
+            int maxRetries,
+            Instant leaseExpiresAt
+    ) {
+        public DiscoveryTaskPayload(String requestId,String tenantId,String correlationId,long assignmentVersion,List<String> targets,List<String> methods,String profile,int port,int timeout,int retries){this(requestId,tenantId,correlationId,assignmentVersion,targets,methods,profile,port,timeout,retries,null);}
+    }
 
     public record SensorEvidenceItem(
             String targetAddress,
@@ -517,5 +652,7 @@ public class DiscoveryService {
             long durationMs
     ) {}
 
-    public record ResultIngestOutcome(DiscoveryStatus status, boolean replay, UUID tenantId) {}
+    public record ResultIngestOutcome(DiscoveryStatus status,boolean replay,UUID tenantId,String custodyDisposition,UUID receiptId,long assignmentVersion,String resultHash) {
+        public ResultIngestOutcome(DiscoveryStatus status,boolean replay,UUID tenantId){this(status,replay,tenantId,null,null,0,null);}
+    }
 }

@@ -65,3 +65,20 @@ func (s *DiskSpool) ListPendingFiles(limit int) ([]string, error) {
 func (s *DiskSpool) Remove(string) error {
 	return newError(CodeUnsafeLegacyAPI, "path-based spool deletion is disabled; acknowledge an authoritative sequence watermark instead", nil)
 }
+
+// StorageCapacity reports actual physical filesystem occupancy without scanning,
+// deleting, reclaiming or acknowledging any spool records. Unknown/integrity-failed
+// storage never becomes a positive provisioning observation.
+func (s *DiskSpool) StorageCapacity() (totalBytes int64, usedBytes int64, err error) {
+    s.mu.Lock()
+    defer s.mu.Unlock()
+    if s.closed { return 0, 0, newError(CodeClosed, "spool is closed", nil) }
+    if s.degraded || s.cleanupUnresolved { return 0, 0, newError(CodeIO, "spool storage integrity is unresolved", nil) }
+    st, err := s.space(0)
+    if err != nil { return 0, 0, newError(CodeIO, "filesystem capacity unavailable", err) }
+    const maxSigned = uint64(1<<63-1)
+    if st.totalBytes == 0 || st.totalBytes > maxSigned || st.usedBytes > st.totalBytes {
+        return 0, 0, newError(CodeIO, "filesystem capacity is inconsistent", nil)
+    }
+    return int64(st.totalBytes), int64(st.usedBytes), nil
+}
