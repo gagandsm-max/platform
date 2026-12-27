@@ -1,5 +1,7 @@
 package com.platform.core.security.http;
 
+import jakarta.servlet.DispatcherType;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -25,8 +27,9 @@ import org.springframework.boot.web.servlet.FilterRegistrationBean;
  *   <li>Sensor transport — not bearer-JWT; controller/Tomcat mTLS remains authoritative.</li>
  *   <li>Health/version — unauthenticated probes.</li>
  *   <li>Business APIs — authenticated OIDC bearer JWT + Platform authorization.</li>
+ *   <li>Browser session, when enabled, is a separate chain and does not replace this bearer chain.</li>
  * </ul>
- * Stateless bearer API: CSRF disabled deliberately (no cookie session login).
+ * Stateless bearer API: CSRF disabled deliberately (no cookie session on {@code /api/**}).
  */
 @Configuration
 @EnableWebSecurity
@@ -61,7 +64,7 @@ public class HttpSecurityConfiguration {
     }
 
     @Bean
-    @Order(3)
+    @Order(4)
     SecurityFilterChain apiSecurityFilterChain(
             HttpSecurity http,
             PlatformJwtAuthenticationConverter jwtAuthenticationConverter,
@@ -73,7 +76,7 @@ public class HttpSecurityConfiguration {
             auditEmitter.authenticationFailure("AUTH_TOKEN_INVALID");
             errorWriter.writeUnauthorized(request, response, "AUTH_TOKEN_INVALID");
         };
-        http.securityMatcher("/api/**")
+        http.securityMatcher(HttpSecurityConfiguration::apiRequest)
                 .csrf(AbstractHttpConfigurer::disable)
                 .cors(AbstractHttpConfigurer::disable)
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
@@ -124,9 +127,9 @@ public class HttpSecurityConfiguration {
     }
 
     @Bean
-    @Order(4)
+    @Order(5)
     SecurityFilterChain defaultDenySecurityFilterChain(HttpSecurity http) throws Exception {
-        http.securityMatcher("/**")
+        http.securityMatcher(HttpSecurityConfiguration::defaultDenyRequest)
                 .csrf(AbstractHttpConfigurer::disable)
                 .cors(AbstractHttpConfigurer::disable)
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
@@ -138,6 +141,26 @@ public class HttpSecurityConfiguration {
                 .formLogin(AbstractHttpConfigurer::disable)
                 .logout(AbstractHttpConfigurer::disable);
         return http.build();
+    }
+
+    private static final RequestMatcher API_PATH = new AntPathRequestMatcher("/api/**");
+
+    /**
+     * External API calls remain bearer-authenticated. A server forward is not a new client request;
+     * the browser gateway authorizes its allowlist before forwarding, and that forward must not be
+     * rejected for lack of a browser-held bearer token.
+     */
+    private static boolean apiRequest(HttpServletRequest request) {
+        return request.getDispatcherType() != DispatcherType.FORWARD && API_PATH.matches(request);
+    }
+
+    /**
+     * Deny every request that no earlier chain claims, except the gateway's already authorized
+     * monitoring forward. Clients cannot choose the forward dispatcher.
+     */
+    private static boolean defaultDenyRequest(HttpServletRequest request) {
+        return !(request.getDispatcherType() == DispatcherType.FORWARD
+                && BrowserApiPaths.coreRead(request.getMethod(), request.getRequestURI(), request.getQueryString()));
     }
 
     private static RequestMatcher sensorMatchers() {

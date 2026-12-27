@@ -13,9 +13,10 @@ import (
 )
 
 type lifecycleCoreClient struct {
-	fetches atomic.Int64
-	blockCh chan struct{}
-	unblock chan struct{}
+	fetches            atomic.Int64
+	blockCh            chan struct{}
+	unblock            chan struct{}
+	ignoreCancellation bool
 }
 
 func (c *lifecycleCoreClient) FetchDiscoveryTask(ctx context.Context) (coreclient.DiscoveryTaskResponse, error) {
@@ -27,6 +28,10 @@ func (c *lifecycleCoreClient) FetchDiscoveryTask(ctx context.Context) (coreclien
 		}
 	}
 	if c.unblock != nil {
+		if c.ignoreCancellation {
+			<-c.unblock
+			return coreclient.DiscoveryTaskResponse{Status: "OK"}, nil
+		}
 		select {
 		case <-c.unblock:
 		case <-ctx.Done():
@@ -128,7 +133,7 @@ func TestServiceLifecycle_ConcurrentStartStopNoOrphanWorker(t *testing.T) {
 func TestServiceLifecycle_StopWaitsForInflightPoll(t *testing.T) {
 	unblock := make(chan struct{})
 	entered := make(chan struct{}, 1)
-	client := &lifecycleCoreClient{blockCh: entered, unblock: unblock}
+	client := &lifecycleCoreClient{blockCh: entered, unblock: unblock, ignoreCancellation: true}
 	svc := newLifecycleService(t, client, 5*time.Millisecond)
 	svc.Start(context.Background())
 
@@ -161,5 +166,65 @@ func TestServiceLifecycle_StopWaitsForInflightPoll(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 	if client.fetches.Load() != stable {
 		t.Fatalf("polls continued after Stop returned: before=%d after=%d", stable, client.fetches.Load())
+	}
+}
+
+func TestServiceLifecycle_StopCancelsInflightPoll(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	unblock := make(chan struct{})
+	client := &lifecycleCoreClient{blockCh: entered, unblock: unblock}
+	svc := newLifecycleService(t, client, time.Millisecond)
+	svc.Start(context.Background())
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("poll did not start")
+	}
+	done := make(chan struct{})
+	go func() { svc.Stop(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(150 * time.Millisecond):
+		close(unblock)
+		<-done
+		t.Fatal("Stop did not cancel its in-flight Core request")
+	}
+}
+
+func TestServiceLifecycle_ConcurrentStopsBothWaitForInflightExit(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	unblock := make(chan struct{})
+	client := &lifecycleCoreClient{blockCh: entered, unblock: unblock, ignoreCancellation: true}
+	svc := newLifecycleService(t, client, time.Millisecond)
+	svc.Start(context.Background())
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("poll did not start")
+	}
+	done1, done2 := make(chan struct{}), make(chan struct{})
+	go func() { svc.Stop(); close(done1) }()
+	// The service state handshake is deterministic; no readiness sleep.
+	for {
+		svc.mu.Lock()
+		stopped := svc.state == lifecycleStopped
+		svc.mu.Unlock()
+		if stopped {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	go func() { svc.Stop(); close(done2) }()
+	early := false
+	select {
+	case <-done2:
+		early = true
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(unblock)
+	<-done1
+	<-done2
+	if early {
+		t.Fatal("concurrent Stop returned while in-flight worker remained")
 	}
 }
