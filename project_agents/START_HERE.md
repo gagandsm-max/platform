@@ -1,3 +1,5 @@
+POC override: for POC work (issue #391) the rules in project_documentation/poc/POC_20_Operating_Rules.md apply; where this file names ChatGPT as control plane, CTO, orchestrator or certifier, read it as in that file, section 1.
+
 # Start Here — Using Platform Agents
 
 You do not need to memorize the current agent inventory or invoke agents manually every time. The authoritative inventory is `project_agents/manifest.json`; routing should remain manifest-derived so future additions or removals do not require policy rewrites.
