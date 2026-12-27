@@ -101,6 +101,7 @@ services:
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=64m
       - /var/log/clickhouse-server:rw,nosuid,nodev,size=64m
+      - /etc/clickhouse-server/users.d:rw,nosuid,nodev,mode=1777,size=16m
     networks:
       - poc-lab-net
     healthcheck:
@@ -173,12 +174,17 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
       KAFKA_NUM_PARTITIONS: "3"
+      KAFKA_CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
     volumes:
       - poc-lab-kafka-data:/var/lib/kafka/data
     tmpfs:
-      - /tmp:rw,nosuid,nodev,size=64m
-      - /etc/kafka/secrets:rw,nosuid,nodev,size=16m
-      - /mnt/shared/config:rw,nosuid,nodev,size=16m
+      - /tmp:rw,nosuid,nodev,exec,mode=1777,size=64m
+      - /etc/kafka/secrets:rw,nosuid,nodev,mode=1777,size=16m
+      - /mnt/shared/config:rw,nosuid,nodev,mode=1777,size=16m
+      - /opt/kafka/config:rw,nosuid,nodev,mode=1777,size=16m
+      - /opt/kafka/logs:rw,nosuid,nodev,mode=1777,size=32m
     networks:
       - poc-lab-net
     healthcheck:
@@ -347,10 +353,28 @@ services:
       PLATFORM_SENSOR_LOG_LEVEL: INFO
       PLATFORM_SENSOR_ENABLED_CAPABILITIES: SNMP,ICMP
       PLATFORM_SENSOR_STORAGE_WATERMARK_PERCENT: "80"
+      PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS: "8"
+      PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH: "16"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS: "64"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS: "24"
+      PLATFORM_SENSOR_SCHEDULER_MAX_PAYLOAD_BYTES: "1048576"
+      PLATFORM_SENSOR_SCHEDULER_DEFAULT_EXECUTION_TIMEOUT: 10s
+      PLATFORM_SENSOR_SCHEDULER_SHUTDOWN_GRACE: 5s
+      PLATFORM_SENSOR_SCHEDULER_RETRY_MAX_ATTEMPTS: "3"
+      PLATFORM_SENSOR_SCHEDULER_RETRY_INITIAL_BACKOFF: 100ms
+      PLATFORM_SENSOR_SCHEDULER_RETRY_MAX_BACKOFF: 2s
+      PLATFORM_SENSOR_SCHEDULER_RETRY_JITTER: "0.2"
+      PLATFORM_SENSOR_SCHEDULER_POOLS_JSON: '{"NETWORK_POLL":{"workers":4,"queueDepth":8},"STREAMING":{"workers":2,"queueDepth":4}}'
+      PLATFORM_SENSOR_TRANSPORT_REQUEST_TIMEOUT: 10s
+      PLATFORM_SENSOR_TRANSPORT_MAX_REQUEST_BYTES: "2097152"
+      PLATFORM_SENSOR_TRANSPORT_MAX_RESPONSE_BYTES: "2097152"
+      PLATFORM_SENSOR_UPLOAD_BATCH_RECORDS: "100"
+      PLATFORM_SENSOR_UPLOAD_BATCH_BYTES: "1048576"
     volumes:
       - poc-lab-sensor-net-spool:/var/lib/platform/sensor/spool
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=32m
+      - /var/lib/platform/sensor/capability-packs:rw,nosuid,nodev,mode=1777,size=32m
     depends_on:
       core:
         condition: service_healthy
@@ -393,10 +417,28 @@ services:
       PLATFORM_SENSOR_LOG_LEVEL: INFO
       PLATFORM_SENSOR_ENABLED_CAPABILITIES: INFRA,AGENT_INGRESS
       PLATFORM_SENSOR_STORAGE_WATERMARK_PERCENT: "80"
+      PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS: "8"
+      PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH: "16"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS: "64"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS: "24"
+      PLATFORM_SENSOR_SCHEDULER_MAX_PAYLOAD_BYTES: "1048576"
+      PLATFORM_SENSOR_SCHEDULER_DEFAULT_EXECUTION_TIMEOUT: 10s
+      PLATFORM_SENSOR_SCHEDULER_SHUTDOWN_GRACE: 5s
+      PLATFORM_SENSOR_SCHEDULER_RETRY_MAX_ATTEMPTS: "3"
+      PLATFORM_SENSOR_SCHEDULER_RETRY_INITIAL_BACKOFF: 100ms
+      PLATFORM_SENSOR_SCHEDULER_RETRY_MAX_BACKOFF: 2s
+      PLATFORM_SENSOR_SCHEDULER_RETRY_JITTER: "0.2"
+      PLATFORM_SENSOR_SCHEDULER_POOLS_JSON: '{"INFRA":{"workers":4,"queueDepth":8},"STREAMING":{"workers":2,"queueDepth":4}}'
+      PLATFORM_SENSOR_TRANSPORT_REQUEST_TIMEOUT: 10s
+      PLATFORM_SENSOR_TRANSPORT_MAX_REQUEST_BYTES: "2097152"
+      PLATFORM_SENSOR_TRANSPORT_MAX_RESPONSE_BYTES: "2097152"
+      PLATFORM_SENSOR_UPLOAD_BATCH_RECORDS: "100"
+      PLATFORM_SENSOR_UPLOAD_BATCH_BYTES: "1048576"
     volumes:
       - poc-lab-sensor-infra-spool:/var/lib/platform/sensor/spool
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=32m
+      - /var/lib/platform/sensor/capability-packs:rw,nosuid,nodev,mode=1777,size=32m
     depends_on:
       core:
         condition: service_healthy
@@ -463,6 +505,7 @@ services:
       - no-new-privileges:true
     environment:
       PYTHONDONTWRITEBYTECODE: "1"
+      POC_DEVICE_ID: D10
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=32m
     networks:
