@@ -135,9 +135,9 @@ test-clickhouse-replay-migration: ## Prove legacy ClickHouse upgrade and replay-
 	@bash tests/run-clickhouse-replay-migration-test.sh
 
 test-agent-runtime-e2e: ## Real Agent→Sensor Receiver→Agent spool→Core→Kafka path (test-only overlay)
-	@echo "==> Running Agent runtime E2E (does not change SENSOR_AGENT_RECEIVER_ENABLED compose default)..."
+	@echo "==> Running isolated Agent runtime E2E (requires PLATFORM_E2E_RUN_DIR; does not flip SENSOR_AGENT_RECEIVER_ENABLED default)..."
 	@echo "==> Does not regenerate development PKI; run 'make certs' only on a stopped stack if CA files are missing."
-	@bash tests/agent-runtime-e2e/run.sh
+	@bash tests/agent-runtime-e2e/run-isolated.sh
 
 evidence: test test-contract test-security-smoke ## Run full regression and generate engineering evidence
 	@echo "==> Capturing complete GA engineering evidence..."

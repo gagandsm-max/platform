@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS platform.metric_numeric_raw (
     flags UInt32,
     sequence_id String,
     source_protocol LowCardinality(String),
-    labels Map(String, String) DEFAULT map()
+    labels Map(String, String) DEFAULT map(),
+    unit LowCardinality(Nullable(String))
 ) ENGINE = ReplacingMergeTree()
 ORDER BY (tenant_id, entity_id, metric_id, ts, sensor_id, sequence_id);
 
@@ -45,7 +46,8 @@ SELECT
     flags,
     sequence_id,
     source_protocol,
-    labels
+    labels,
+    unit
 FROM platform.metric_numeric_raw FINAL;
 
 -- Exact raw Counter64 storage. Replays may create duplicate physical rows; readers use
