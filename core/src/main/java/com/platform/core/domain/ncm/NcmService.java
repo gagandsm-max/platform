@@ -183,6 +183,10 @@ public class NcmService {
             throw new DomainException("VALIDATION_FAILED", "Captured configuration has no content");
         }
         byte[] plain = text.getBytes(StandardCharsets.UTF_8);
+        // Invalid input bytes grow when decoded; a version larger than the limit could never be read back.
+        if (plain.length > MAX_CONFIG_BYTES + 1) {
+            throw new DomainException("VALIDATION_FAILED", "Captured configuration is larger than 4 MiB as text");
+        }
         String hash = sha256Hex(plain);
         ConfigVersion latest = repository.listVersions(tenantId, entityId, 1).stream().findFirst().orElse(null);
         if (latest != null && latest.contentSha256().equals(hash)) {

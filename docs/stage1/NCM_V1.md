@@ -71,3 +71,9 @@ The device address is the entity's primary management endpoint.
 | Interval | default 24 h, minimum 5 min |
 | Versions kept per device | 100 |
 | Diff | 40,000 lines per side |
+
+## Known limits of v1
+
+- No key rotation: stored values are sealed with one key, and replacing the key file makes them unreadable. A re-encryption step is needed before rotation.
+- The key file's permissions are not checked (mounted secrets are often broadly readable inside a container). Whoever can read it can open a database backup's sealed values.
+- NCM audit events go through the platform's audit emitter, which writes structured logs only; there is no durable audit store on `main`.

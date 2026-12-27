@@ -4,6 +4,8 @@ import com.platform.core.domain.ncm.NcmModels.ConfigVersion;
 import com.platform.core.domain.ncm.NcmModels.CredentialProfile;
 import com.platform.core.domain.ncm.NcmModels.Device;
 import com.platform.core.domain.ncm.NcmModels.Job;
+import com.platform.core.sensorcontrol.SensorCapability;
+import com.platform.core.sensorcontrol.SensorRole;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -11,6 +13,7 @@ import org.springframework.stereotype.Repository;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
@@ -116,15 +119,22 @@ public class NcmRepository {
                 tenant(tenantId).addValue("entityId", entityId), DEVICE).stream().findFirst();
     }
 
-    /** Active Sensor of this tenant that is allowed to serve the entity. */
+    private static final List<String> SSH_ROLES = Arrays.stream(SensorRole.values())
+            .filter(role -> SensorCapability.roleAllows(role, SensorCapability.SSH))
+            .map(Enum::name)
+            .toList();
+
+    /** Active Sensor of this tenant whose role permits SSH and that is allowed to serve the entity. */
     public boolean sensorMayServe(UUID tenantId, String sensorId, UUID entityId) {
         return !jdbc.queryForList("""
                 SELECT 1 FROM platform.sensor s
                  WHERE s.tenant_id = :tenantId AND s.sensor_id = :sensorId AND s.status = 'ACTIVE'
+                   AND s.role IN (:sshRoles)
                    AND (s.allow_all_tenant_entities OR EXISTS (
                         SELECT 1 FROM platform.sensor_allowed_entity a
                          WHERE a.tenant_id = s.tenant_id AND a.sensor_id = s.sensor_id AND a.entity_id = :entityId))
-                """, tenant(tenantId).addValue("sensorId", sensorId).addValue("entityId", entityId)).isEmpty();
+                """, tenant(tenantId).addValue("sensorId", sensorId).addValue("entityId", entityId)
+                        .addValue("sshRoles", SSH_ROLES)).isEmpty();
     }
 
     /** Serialises captures of one device. */

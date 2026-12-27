@@ -250,6 +250,30 @@ class NcmIntegrationTest {
     }
 
     @Test
+    void sensorWithoutSshInItsRoleIsRefused() {
+        UUID profileId = profile(tenantA).profileId();
+        pg.jdbc().update("UPDATE platform.sensor SET role = 'SYNTHETIC' WHERE sensor_id = 'sensor-a'");
+        assertThrows(DomainException.class, () -> configure(tenantA, deviceA, profileId, "sensor-a"));
+        pg.jdbc().update("UPDATE platform.sensor SET role = 'INFRASTRUCTURE' WHERE sensor_id = 'sensor-a'");
+        configure(tenantA, deviceA, profileId, "sensor-a");
+    }
+
+    @Test
+    void sizeLimitAppliesToTheDecodedText() {
+        configure(tenantA, deviceA, profile(tenantA).profileId(), "sensor-a");
+        byte[] invalid = new byte[NcmService.MAX_CONFIG_BYTES / 2];
+        java.util.Arrays.fill(invalid, (byte) 0xff);
+        assertThrows(DomainException.class, () -> ncm.recordCapture(tenantA.tenantId(), deviceA.entityId(),
+                invalid, "sensor-a", null));
+
+        byte[] atLimit = new byte[NcmService.MAX_CONFIG_BYTES];
+        java.util.Arrays.fill(atLimit, (byte) 'a');
+        CaptureResult stored = ncm.recordCapture(tenantA.tenantId(), deviceA.entityId(), atLimit, "sensor-a", null);
+        assertTrue(ncm.getContent(tenantA.tenantId(), deviceA.entityId(), stored.configVersionId())
+                .redactedContent().startsWith("aaaa"));
+    }
+
+    @Test
     void schemaRefusesStrictPolicyWithoutFingerprint() {
         configure(tenantA, deviceA, profile(tenantA).profileId(), "sensor-a");
         assertThrows(DataIntegrityViolationException.class,
