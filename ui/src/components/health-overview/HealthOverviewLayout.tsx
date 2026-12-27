@@ -13,6 +13,8 @@ interface HealthOverviewLayoutProps {
   readonly model: HealthOverviewVm;
   readonly onRetry?: () => void;
   readonly onDiagnostic?: () => void;
+  /** When set, replaces the placeholder entity table with a live read view. */
+  readonly tableOverride?: React.ReactNode;
 }
 
 const toPageStateKind = (kind: HealthOverviewVm['presentationState']): PageStateKind => kind;
@@ -52,6 +54,7 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
   model,
   onRetry,
   onDiagnostic,
+  tableOverride,
 }) => {
   const stateLabel = HEALTH_OVERVIEW_STATE_LABELS[model.presentationState];
   const showTable = model.rows.length > 0;
@@ -112,6 +115,11 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
         ))}
       </section>
 
+      {tableOverride ? (
+        <section className="health-overview__table-region" aria-label="Device list">
+          {tableOverride}
+        </section>
+      ) : (
       <section className="health-overview__table-region" aria-label={`${model.label} entity table`}>
         <div className="health-overview__table-header">
           <h3>{model.domain === 'Network' ? 'Network entities' : 'Infrastructure hosts'}</h3>
@@ -164,6 +172,7 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
           </table>
         </div>
       </section>
+      )}
 
       <section
         className="health-overview__safeguards notice notice--info"
