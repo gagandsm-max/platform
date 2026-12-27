@@ -85,6 +85,18 @@
       "mayCertify": true,
       "defaultWriter": false,
       "status": "authorized"
+    },
+    "claude-poc-lead": {
+      "id": "claude-poc-lead",
+      "displayName": "Claude (POC Lead)",
+      "roles": ["coordination", "poc_documents", "ci_reader"],
+      "mayWriteProductCode": false,
+      "mayVerify": false,
+      "mayMerge": false,
+      "mayCertify": false,
+      "defaultWriter": false,
+      "status": "authorized_poc_scope",
+      "notes": "POC Lead coordination and POC-document authoring for issue #391. Cites POC-05 and POC-17 (11 and 12 Dec 2026 decisions), Founder 12 Dec 2026 14:30 IST \"MAY\" for POC-scope authoring, and POC README decision 1 of 14 Dec 2026 13:42 IST standing ChatGPT and Duet down. Grants no writer, gatekeeper, merge or certification authority."
     }
   },
   "legalCombinations": {
