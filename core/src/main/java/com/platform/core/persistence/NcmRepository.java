@@ -160,6 +160,128 @@ public class NcmRepository {
                 """, tenant(tenantId).addValue("limit", limit), JOB);
     }
 
+    public record ClaimedTarget(UUID jobId, UUID entityId, long leaseGeneration) {
+    }
+
+    public record TargetState(String state, String sensorId, long leaseGeneration, Instant leaseExpiresAt,
+                              String errorCode) {
+    }
+
+    /** Leases that were never answered end as failures, so the entity can be backed up again. */
+    public void expireLeases(UUID tenantId, Instant now) {
+        List<UUID> jobs = jdbc.queryForList("""
+                UPDATE platform.ncm_job_target
+                   SET state = 'FAILED', error_code = 'NCM_LEASE_EXPIRED', updated_at = :now
+                 WHERE tenant_id = :tenantId AND state = 'CAPTURING' AND lease_expires_at < :now
+                RETURNING job_id
+                """, tenant(tenantId).addValue("now", time(now)), UUID.class);
+        jobs.forEach(jobId -> setJobState(tenantId, jobId, "TIMED_OUT", now));
+    }
+
+    /** Pending work of a disabled device is dropped rather than left open for ever. */
+    public void skipDisabled(UUID tenantId, Instant now) {
+        List<UUID> jobs = jdbc.queryForList("""
+                UPDATE platform.ncm_job_target t SET state = 'SKIPPED', updated_at = :now
+                  FROM platform.ncm_device d
+                 WHERE t.tenant_id = :tenantId AND t.state = 'PENDING'
+                   AND d.tenant_id = t.tenant_id AND d.entity_id = t.entity_id AND NOT d.enabled
+                RETURNING t.job_id
+                """, tenant(tenantId).addValue("now", time(now)), UUID.class);
+        jobs.forEach(jobId -> setJobState(tenantId, jobId, "CANCELLED", now));
+    }
+
+    /** Devices of this Sensor that are due and have no open job; their next run moves one interval on. */
+    public List<UUID> takeDueDevices(UUID tenantId, String sensorId, Instant now, int limit) {
+        return jdbc.queryForList("""
+                UPDATE platform.ncm_device
+                   SET next_run_at = CAST(:now AS TIMESTAMPTZ) + make_interval(secs => interval_seconds)
+                 WHERE tenant_id = :tenantId AND entity_id IN (
+                    SELECT d.entity_id FROM platform.ncm_device d
+                     WHERE d.tenant_id = :tenantId AND d.sensor_id = :sensorId AND d.enabled
+                       AND d.next_run_at <= :now
+                       AND NOT EXISTS (SELECT 1 FROM platform.ncm_job_target t
+                                        WHERE t.tenant_id = d.tenant_id AND t.entity_id = d.entity_id
+                                          AND t.state IN ('PENDING', 'CAPTURING'))
+                     ORDER BY d.next_run_at LIMIT :limit FOR UPDATE SKIP LOCKED)
+                RETURNING entity_id
+                """, tenant(tenantId).addValue("sensorId", sensorId).addValue("now", time(now))
+                .addValue("limit", limit), UUID.class);
+    }
+
+    public Optional<ClaimedTarget> claimTarget(UUID tenantId, String sensorId, Instant now, Instant leaseExpires) {
+        List<ClaimedTarget> claimed = jdbc.query("""
+                WITH next AS (
+                    SELECT t.job_id, t.entity_id FROM platform.ncm_job_target t
+                      JOIN platform.ncm_device d ON d.tenant_id = t.tenant_id AND d.entity_id = t.entity_id
+                     WHERE t.tenant_id = :tenantId AND t.state = 'PENDING' AND d.sensor_id = :sensorId AND d.enabled
+                     ORDER BY t.updated_at, t.job_id LIMIT 1 FOR UPDATE OF t SKIP LOCKED)
+                UPDATE platform.ncm_job_target u
+                   SET state = 'CAPTURING', sensor_id = :sensorId, lease_generation = u.lease_generation + 1,
+                       lease_expires_at = :expires, updated_at = :now
+                  FROM next
+                 WHERE u.job_id = next.job_id AND u.entity_id = next.entity_id
+                RETURNING u.job_id, u.entity_id, u.lease_generation
+                """, tenant(tenantId).addValue("sensorId", sensorId).addValue("now", time(now))
+                .addValue("expires", time(leaseExpires)),
+                (rs, n) -> new ClaimedTarget(rs.getObject("job_id", UUID.class),
+                        rs.getObject("entity_id", UUID.class), rs.getLong("lease_generation")));
+        claimed.forEach(target -> setJobState(tenantId, target.jobId(), "RUNNING", now));
+        return claimed.stream().findFirst();
+    }
+
+    public Optional<TargetState> lockTarget(UUID tenantId, UUID jobId, UUID entityId) {
+        return jdbc.query("""
+                SELECT state, sensor_id, lease_generation, lease_expires_at, error_code
+                  FROM platform.ncm_job_target
+                 WHERE tenant_id = :tenantId AND job_id = :jobId AND entity_id = :entityId FOR UPDATE
+                """, tenant(tenantId).addValue("jobId", jobId).addValue("entityId", entityId),
+                (rs, n) -> new TargetState(rs.getString("state"), rs.getString("sensor_id"),
+                        rs.getLong("lease_generation"), JdbcTime.instant(rs.getTimestamp("lease_expires_at")),
+                        rs.getString("error_code"))).stream().findFirst();
+    }
+
+    public void finishTarget(UUID tenantId, UUID jobId, UUID entityId, String targetState, String errorCode,
+                             UUID versionId, Instant now) {
+        jdbc.update("""
+                UPDATE platform.ncm_job_target
+                   SET state = :state, error_code = :error, result_config_version_id = :versionId, updated_at = :now
+                 WHERE tenant_id = :tenantId AND job_id = :jobId AND entity_id = :entityId
+                """, tenant(tenantId).addValue("jobId", jobId).addValue("entityId", entityId)
+                .addValue("state", targetState).addValue("error", errorCode)
+                .addValue("versionId", versionId, java.sql.Types.OTHER).addValue("now", time(now)));
+        setJobState(tenantId, jobId, "FAILED".equals(targetState) ? "FAILED" : "SUCCEEDED", now);
+    }
+
+    /** Records the key seen on first contact; an already recorded fingerprint is never replaced. */
+    public void rememberHostKey(UUID tenantId, UUID entityId, String fingerprint) {
+        jdbc.update("""
+                UPDATE platform.ncm_device SET host_key_sha256 = :fingerprint
+                 WHERE tenant_id = :tenantId AND entity_id = :entityId
+                   AND host_key_policy = 'ACCEPT_NEW' AND host_key_sha256 IS NULL
+                """, tenant(tenantId).addValue("entityId", entityId).addValue("fingerprint", fingerprint));
+    }
+
+    public record SealedProfile(UUID profileId, String username, String authKind, byte[] nonce, byte[] ciphertext,
+                                String keyId) {
+    }
+
+    public Optional<SealedProfile> findSealedProfile(UUID tenantId, UUID profileId) {
+        return jdbc.query("""
+                SELECT profile_id, username, auth_kind, secret_nonce, secret_ciphertext, key_id
+                  FROM platform.credential_profile WHERE tenant_id = :tenantId AND profile_id = :profileId
+                """, tenant(tenantId).addValue("profileId", profileId),
+                (rs, n) -> new SealedProfile(rs.getObject("profile_id", UUID.class), rs.getString("username"),
+                        rs.getString("auth_kind"), rs.getBytes("secret_nonce"), rs.getBytes("secret_ciphertext"),
+                        rs.getString("key_id"))).stream().findFirst();
+    }
+
+    private void setJobState(UUID tenantId, UUID jobId, String state, Instant now) {
+        jdbc.update("""
+                UPDATE platform.ncm_job SET state = :state, updated_at = :now
+                 WHERE tenant_id = :tenantId AND job_id = :jobId
+                """, tenant(tenantId).addValue("jobId", jobId).addValue("state", state).addValue("now", time(now)));
+    }
+
     private static final String VERSION_COLUMNS = """
             SELECT config_version_id, tenant_id, entity_id, scope, content_hash, size_bytes, diff_base_id,
                    captured_at, capture_job_id, sensor_id

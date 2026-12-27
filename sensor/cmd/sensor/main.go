@@ -17,6 +17,7 @@ import (
 	"platform/sensor/internal/control"
 	"platform/sensor/internal/coreclient"
 	"platform/sensor/internal/discovery"
+	"platform/sensor/internal/ncm"
 	"platform/sensor/internal/health"
 	"platform/sensor/internal/observation"
 	"platform/sensor/internal/packsync"
@@ -209,6 +210,8 @@ func main() {
 	discoveryExecutor := discovery.NewExecutor(rt.SensorID, discovery.DefaultMaxConcurrent, logger)
 	discoveryService := discovery.NewService(rt.SensorID, client, discoveryExecutor, cfg.PollInterval, logger)
 	discoveryService.Start(ctx)
+	ncmService := ncm.NewService(client, cfg.PollInterval, logger)
+	ncmService.Start(ctx)
 
 	var packSyncer *packsync.Syncer
 	packDir, packDirErr := packsync.ResolveCapabilityPackDir(cfg.CapabilityPackDir, rt.SpoolPath)
@@ -337,6 +340,7 @@ func main() {
 		}
 	}
 	discoveryService.Stop()
+	ncmService.Stop()
 	if packSyncer != nil {
 		packCtx, packCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer packCancel()

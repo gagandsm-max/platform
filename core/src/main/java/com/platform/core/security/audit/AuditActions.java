@@ -45,6 +45,7 @@ public final class AuditActions {
     public static final AuditAction NCM_CREDENTIAL_PROFILE_CREATE = new AuditAction("ncm.credential_profile.create");
     public static final AuditAction NCM_DEVICE_CONFIGURE = new AuditAction("ncm.device.configure");
     public static final AuditAction NCM_JOB_CREATE = new AuditAction("ncm.job.create");
+    public static final AuditAction NCM_CREDENTIAL_RELEASE = new AuditAction("ncm.credential.release");
     public static final AuditAction NCM_CONFIG_READ = new AuditAction("ncm.config.read");
     public static final AuditAction ENTITY_MANAGEMENT_ENDPOINT_CREATE =
             new AuditAction("entity.management_endpoint.create");
