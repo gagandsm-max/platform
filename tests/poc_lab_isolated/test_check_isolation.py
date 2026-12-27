@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Failing-first unit tests for tests/poc_lab_isolated/check_isolation.py."""
+
+from __future__ import annotations
+
+import ast
+import copy
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import check_isolation as ci  # noqa: E402
+
+PINNED_DIGEST = "sha256:" + ("a" * 64)
+
+
+def make_clean_pinned_compose() -> dict:
+    """Return a minimal valid, fully digest-pinned poc-lab compose structure."""
+    def res(cpus: str, mem: str, r_cpus: str, r_mem: str) -> dict:
+        return {
+            "resources": {
+                "limits": {"cpus": cpus, "memory": mem},
+                "reservations": {"cpus": r_cpus, "memory": r_mem},
+            }
+        }
+
+    return {
+        "name": "poc-lab",
+        "networks": {
+            "poc-lab-net": {"name": "poc-lab-net", "driver": "bridge"},
+        },
+        "volumes": {
+            "poc-lab-pg-data": {"name": "poc-lab-pg-data"},
+            "poc-lab-sensor-net-spool": {"name": "poc-lab-sensor-net-spool"},
+        },
+        "services": {
+            "postgres": {
+                "image": f"postgres:16-alpine@{PINNED_DIGEST}",
+                "restart": "no",
+                "privileged": False,
+                "read_only": True,
+                "ports": ["127.0.0.1:41432:5432"],
+                "volumes": ["poc-lab-pg-data:/var/lib/postgresql/data"],
+                "networks": ["poc-lab-net"],
+                "deploy": res("1.0", "512M", "0.25", "256M"),
+            },
+            "sensor-net": {
+                "image": f"platform-sensor:poc@{PINNED_DIGEST}",
+                "restart": "no",
+                "privileged": False,
+                "read_only": True,
+                "volumes": ["poc-lab-sensor-net-spool:/var/lib/platform/sensor/spool"],
+                "networks": ["poc-lab-net"],
+                "deploy": res("0.5", "256M", "0.15", "128M"),
+            },
+            "simulator": {
+                "image": f"poc-simulator:poc@{PINNED_DIGEST}",
+                "restart": "no",
+                "privileged": False,
+                "read_only": True,
+                "networks": ["poc-lab-net"],
+                "deploy": res("0.25", "256M", "0.1", "128M"),
+            },
+        },
+    }
+
+
+class IsolationCheckerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.protected = json.loads((HERE / "protected_stack.json").read_text(encoding="utf-8"))
+
+    def test_clean_pinned_compose_passes(self) -> None:
+        errors = ci.check_isolation(make_clean_pinned_compose(), self.protected)
+        self.assertEqual(errors, [])
+
+    def test_repo_compose_fails_closed_only_on_not_pinned_digests(self) -> None:
+        parsed = ci.parse_compose_yaml((HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8"))
+        errors = ci.check_isolation(parsed, self.protected)
+        self.assertTrue(errors, "Expected NOT_PINNED services to fail closed")
+        self.assertTrue(
+            all(e.startswith("MISSING_DIGEST_PIN:") for e in errors),
+            f"Unexpected non-digest isolation errors: {errors}",
+        )
+        # kafka is pinned from main repo; the other 10 services carry NOT_PINNED
+        self.assertEqual(len(errors), 10)
+        self.assertFalse(any("'kafka'" in e for e in errors))
+
+    def test_refuses_project_name_collision_with_protected(self) -> None:
+        cfg = make_clean_pinned_compose()
+        cfg["name"] = "platform"
+        errors = ci.check_isolation(cfg, self.protected)
+        self.assertTrue(any(e.startswith("PROJECT_NAME:") for e in errors))
+        self.assertTrue(any(e.startswith("COLLISION_PROJECT:") for e in errors))
+
+    def test_refuses_fixed_container_name_and_protected_collision(self) -> None:
+        cfg = make_clean_pinned_compose()
+        cfg["services"]["postgres"]["container_name"] = "poc-lab-postgres"
+        errors = ci.check_isolation(cfg, self.protected)
+        self.assertTrue(any(e.startswith("FIXED_CONTAINER_NAME:") for e in errors))
+
+        cfg2 = make_clean_pinned_compose()
+        cfg2["services"]["postgres"]["container_name"] = "platform-postgres"
+        errors2 = ci.check_isolation(cfg2, self.protected)
+        self.assertTrue(any(e.startswith("COLLISION_CONTAINER:") for e in errors2))
+
+    def test_refuses_external_volume_and_protected_volume_collision(self) -> None:
+        cfg = make_clean_pinned_compose()
+        cfg["volumes"]["poc-lab-pg-data"]["external"] = True
+        errors = ci.check_isolation(cfg, self.protected)
+        self.assertTrue(any(e.startswith("EXTERNAL_VOLUME:") for e in errors))
+
+        cfg2 = make_clean_pinned_compose()
+        cfg2["volumes"]["platform_pg_data"] = {"name": "platform_pg_data"}
+        cfg2["services"]["postgres"]["volumes"] = ["platform_pg_data:/var/lib/postgresql/data"]
+        errors2 = ci.check_isolation(cfg2, self.protected)
+        self.assertTrue(any(e.startswith("COLLISION_VOLUME:") for e in errors2))
+        self.assertTrue(any(e.startswith("VOLUME_PREFIX:") for e in errors2))
+
+    def test_refuses_external_network_and_protected_network_collision(self) -> None:
+        cfg = make_clean_pinned_compose()
+        cfg["networks"]["poc-lab-net"]["external"] = True
+        errors = ci.check_isolation(cfg, self.protected)
+        self.assertTrue(any(e.startswith("EXTERNAL_NETWORK:") for e in errors))
+
+        cfg2 = make_clean_pinned_compose()
+        cfg2["networks"]["platform_net"] = {"name": "platform_net"}
+        cfg2["services"]["postgres"]["networks"] = ["platform_net"]
+        errors2 = ci.check_isolation(cfg2, self.protected)
+        self.assertTrue(any(e.startswith("COLLISION_NETWORK:") for e in errors2))
+        self.assertTrue(any(e.startswith("NETWORK_PREFIX:") for e in errors2))
+
+    def test_refuses_port_bound_to_0_0_0_0_and_unbound_host_ip(self) -> None:
+        for bad_port in (
+            "0.0.0.0:41432:5432",
+            "41432:5432",
+            {"host_ip": "0.0.0.0", "published": 41432, "target": 5432},
+            {"published": 41432, "target": 5432},
+        ):
+            cfg = make_clean_pinned_compose()
+            cfg["services"]["postgres"]["ports"] = [bad_port]
+            errors = ci.check_isolation(cfg, self.protected)
+            self.assertTrue(any(e.startswith("PORT_BIND_NOT_LOOPBACK:") for e in errors), f"{bad_port} -> {errors}")
+
+    def test_imports_stdlib_only(self) -> None:
+        tree = ast.parse((HERE / "check_isolation.py").read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name.split(".")[0], sys.stdlib_module_names)
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                self.assertIn(node.module.split(".")[0], sys.stdlib_module_names)
+
+    def test_refuses_all_six_protected_ports(self) -> None:
+        for protected_port in self.protected["protected_ports"]:
+            cfg = make_clean_pinned_compose()
+            cfg["services"]["postgres"]["ports"] = [f"127.0.0.1:{protected_port}:5432"]
+            errors = ci.check_isolation(cfg, self.protected)
+            self.assertTrue(any(e.startswith("COLLISION_PORT:") for e in errors), f"{protected_port} -> {errors}")
+
+    def test_refuses_missing_or_unpinned_digest(self) -> None:
+        for bad_image in ("NOT_PINNED", "postgres:16-alpine", "", None):
+            cfg = make_clean_pinned_compose()
+            if bad_image is None:
+                del cfg["services"]["postgres"]["image"]
+            else:
+                cfg["services"]["postgres"]["image"] = bad_image
+            errors = ci.check_isolation(cfg, self.protected)
+            self.assertTrue(any(e.startswith("MISSING_DIGEST_PIN:") for e in errors), f"{bad_image!r} -> {errors}")
+
+    def test_refuses_cpu_and_memory_limit_sum_above_budget(self) -> None:
+        cfg_cpu = make_clean_pinned_compose()
+        cfg_cpu["services"]["postgres"]["deploy"]["resources"]["limits"]["cpus"] = "8.0"
+        errors_cpu = ci.check_isolation(cfg_cpu, self.protected)
+        self.assertTrue(any(e.startswith("CPU_BUDGET_EXCEEDED:") for e in errors_cpu))
+
+        cfg_mem = make_clean_pinned_compose()
+        cfg_mem["services"]["postgres"]["deploy"]["resources"]["limits"]["memory"] = "24G"
+        errors_mem = ci.check_isolation(cfg_mem, self.protected)
+        self.assertTrue(any(e.startswith("MEMORY_BUDGET_EXCEEDED:") for e in errors_mem))
+
+    def test_refuses_restart_privileged_host_network_and_docker_socket(self) -> None:
+        cfg_restart = make_clean_pinned_compose()
+        cfg_restart["services"]["postgres"]["restart"] = "unless-stopped"
+        self.assertTrue(any(e.startswith("RESTART_POLICY:") for e in ci.check_isolation(cfg_restart, self.protected)))
+
+        cfg_priv = make_clean_pinned_compose()
+        cfg_priv["services"]["postgres"]["privileged"] = True
+        self.assertTrue(any(e.startswith("PRIVILEGED:") for e in ci.check_isolation(cfg_priv, self.protected)))
+
+        cfg_net = make_clean_pinned_compose()
+        cfg_net["services"]["postgres"]["network_mode"] = "host"
+        self.assertTrue(any(e.startswith("HOST_NETWORK:") for e in ci.check_isolation(cfg_net, self.protected)))
+
+        cfg_sock = make_clean_pinned_compose()
+        cfg_sock["services"]["postgres"]["volumes"].append("/var/run/docker.sock:/var/run/docker.sock:ro")
+        self.assertTrue(any(e.startswith("DOCKER_SOCKET_MOUNT:") for e in ci.check_isolation(cfg_sock, self.protected)))
+
+    def test_refuses_sensor_simulator_not_on_shared_network(self) -> None:
+        cfg = make_clean_pinned_compose()
+        cfg["networks"]["poc-lab-sim-net"] = {"name": "poc-lab-sim-net", "driver": "bridge"}
+        cfg["services"]["simulator"]["networks"] = ["poc-lab-sim-net"]
+        errors = ci.check_isolation(cfg, self.protected)
+        self.assertTrue(any(e.startswith("SENSOR_SIMULATOR_SEPARATION:") for e in errors))
+
+    def test_cli_exit_codes_and_yaml_parser(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            clean_yaml = (HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8")
+            # Pin all NOT_PINNED lines in a temporary copy to verify end-to-end CLI PASS
+            pinned_yaml = clean_yaml.replace("image: NOT_PINNED", f"image: example/pinned@{PINNED_DIGEST}")
+            pinned_path = tmp / "clean.yaml"
+            pinned_path.write_text(pinned_yaml, encoding="utf-8")
+            pass_proc = subprocess.run(
+                [sys.executable, str(HERE / "check_isolation.py"), "--compose", str(pinned_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(pass_proc.returncode, 0, pass_proc.stderr)
+            self.assertIn("PASS:", pass_proc.stdout)
+
+            # Mutate port to 0.0.0.0 and verify CLI exits non-zero
+            mutated_path = tmp / "mutated.yaml"
+            mutated_path.write_text(
+                pinned_yaml.replace("127.0.0.1:41432:5432", "0.0.0.0:41432:5432"),
+                encoding="utf-8",
+            )
+            fail_proc = subprocess.run(
+                [sys.executable, str(HERE / "check_isolation.py"), "--compose", str(mutated_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(fail_proc.returncode, 1)
+            self.assertIn("PORT_BIND_NOT_LOOPBACK", fail_proc.stderr)
+
+            # Verify repo compose.poc-lab.yaml fails closed due to NOT_PINNED
+            repo_proc = subprocess.run(
+                [sys.executable, str(HERE / "check_isolation.py")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(repo_proc.returncode, 1)
+            self.assertIn("MISSING_DIGEST_PIN", repo_proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
