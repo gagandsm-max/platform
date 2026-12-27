@@ -6,6 +6,7 @@ import {
 } from '../../platform/health-overview';
 import type { ScreenDataState } from '../../platform/screen-state';
 import type { WorkspaceDefinition } from '../../platform/navigation';
+import { DeviceList } from '../DeviceList';
 import { HealthOverviewLayout } from './HealthOverviewLayout';
 
 interface NetworkHealthOverviewProps {
@@ -46,5 +47,6 @@ export const NetworkHealthOverview: React.FC<NetworkHealthOverviewProps> = ({
     workspace.tabs,
   ]);
 
-  return <HealthOverviewLayout model={model} />;
+  const devicesTab = (activeTab ?? workspace.tabs[0]) === 'Devices';
+  return <HealthOverviewLayout model={model} tableOverride={devicesTab ? <DeviceList /> : undefined} />;
 };
