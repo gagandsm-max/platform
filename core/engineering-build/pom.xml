@@ -1,0 +1,192 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  WO-A1b engineering-only build descriptor (route a). core/pom.xml is NOT changed and stays the only
+  release descriptor. This file selects src/main minus the replaced classes, plus src/engineering/java
+  and src/engineering/selected-java. Dependencies and parent are copies of core/pom.xml; the
+  A1bDescriptorTest fails if they drift.
+
+  Run from core/:  mvn -f engineering-build/pom.xml test
+  Failing-first control only:  add -Pa1b-unwired-control (same tests, no hooks).
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.3.4</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.platform</groupId>
+    <artifactId>platform-core</artifactId>
+    <version>0.1.0-dev</version>
+    <name>platform-core-engineering-a1b</name>
+    <description>Platform Core, engineering-only A1b hook selection</description>
+
+    <properties>
+        <java.version>21</java.version>
+        <maven.compiler.source>21</maven.compiler.source>
+        <maven.compiler.target>21</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <logstash.version>7.4</logstash.version>
+        <project.build.outputTimestamp>2026-12-15T00:00:00Z</project.build.outputTimestamp>
+        <core.root>${project.basedir}/..</core.root>
+        <a1b.output.directory>${project.basedir}/../target-engineering-a1b</a1b.output.directory>
+        <a1b.hooks.include>engineering/selected-java/**/*.java</a1b.hooks.include>
+        <a1b.replaced.1>main/java/com/platform/core/sensorcontrol/pollgrant/SensorPollGrantIssuer.java</a1b.replaced.1>
+        <a1b.replaced.2>main/java/com/platform/core/sensorcontrol/pollgrant/SensorBoundPollGrantService.java</a1b.replaced.2>
+        <a1b.replaced.3>main/java/com/platform/core/sensorcontrol/pollgrant/SensorBoundPollGrantConfiguration.java</a1b.replaced.3>
+        <a1b.replaced.4>main/java/com/platform/core/sensorcontrol/pollgrant/SensorPollExecutionService.java</a1b.replaced.4>
+        <a1b.replaced.5>main/java/com/platform/core/sensorcontrol/pollgrant/SensorPollExecutionConfiguration.java</a1b.replaced.5>
+    </properties>
+
+    <dependencies>
+        <!-- Web & Actuator -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-web</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+
+        <!-- Relational Database: PostgreSQL -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-jdbc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- Messaging: Kafka -->
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka</artifactId>
+        </dependency>
+
+        <!-- Caching: Valkey (via Lettuce / Redis protocol) -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+
+        <!-- Structured JSON Logging -->
+        <dependency>
+            <groupId>net.logstash.logback</groupId>
+            <artifactId>logstash-logback-encoder</artifactId>
+            <version>${logstash.version}</version>
+        </dependency>
+
+        <!--
+          HTTP authentication/authorization enforcement (OSS-001 Spring Boot security integration).
+          Identity federation remains Keycloak/OIDC (OSS-010); Platform owns resource authorization.
+          Versions are governed by spring-boot-starter-parent; no standalone JWT crypto libraries.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-oauth2-resource-server</artifactId>
+        </dependency>
+        <!--
+          OSS-001 Spring Security OAuth2 client, version managed by spring-boot-starter-parent 3.3.4.
+          Apache-2.0. Required for the browser authorization-code + PKCE login. Tokens stay server-side.
+          This does not add a Keycloak adapter or replace the resource-server bearer chain.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-oauth2-client</artifactId>
+        </dependency>
+
+        <!-- Test -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.security</groupId>
+            <artifactId>spring-security-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.kafka</groupId>
+            <artifactId>spring-kafka-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
+    <profiles>
+        <profile>
+            <id>a1b-unwired-control</id>
+            <properties>
+                <a1b.output.directory>${project.basedir}/../target-engineering-a1b-unwired</a1b.output.directory>
+                <a1b.hooks.include>none/none.java</a1b.hooks.include>
+                <a1b.replaced.1>none/none.java</a1b.replaced.1>
+                <a1b.replaced.2>none/none.java</a1b.replaced.2>
+                <a1b.replaced.3>none/none.java</a1b.replaced.3>
+                <a1b.replaced.4>none/none.java</a1b.replaced.4>
+                <a1b.replaced.5>none/none.java</a1b.replaced.5>
+            </properties>
+        </profile>
+    </profiles>
+
+    <build>
+        <!-- One source root with exact includes, as core/pom.xml does. -->
+        <sourceDirectory>${project.basedir}/../src</sourceDirectory>
+        <testSourceDirectory>${project.basedir}/../src</testSourceDirectory>
+        <resources><resource><directory>${project.basedir}/../src/main/resources</directory></resource></resources>
+        <testResources>
+            <testResource><directory>${project.basedir}/../src/test/resources</directory></testResource>
+            <testResource><directory>${project.basedir}/../src/engineering-test/resources</directory></testResource>
+        </testResources>
+        <directory>${a1b.output.directory}</directory>
+        <finalName>platform-core-engineering</finalName>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <includes>
+                        <include>main/java/**/*.java</include>
+                        <include>engineering/java/**/*.java</include>
+                        <include>${a1b.hooks.include}</include>
+                    </includes>
+                    <excludes>
+                        <exclude>${a1b.replaced.1}</exclude>
+                        <exclude>${a1b.replaced.2}</exclude>
+                        <exclude>${a1b.replaced.3}</exclude>
+                        <exclude>${a1b.replaced.4}</exclude>
+                        <exclude>${a1b.replaced.5}</exclude>
+                    </excludes>
+                    <testIncludes>
+                        <testInclude>engineering-test/java/**/*.java</testInclude>
+                        <testInclude>test/java/com/platform/core/support/PostgresTestSupport.java</testInclude>
+                        <testInclude>test/java/com/platform/core/domain/licensing/engineering/**/*.java</testInclude>
+                        <testInclude>test/java/com/platform/core/domain/provisioningprofile/QualifiedWorkloadFixtures.java</testInclude>
+                    </testIncludes>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId><artifactId>maven-surefire-plugin</artifactId>
+                <configuration><workingDirectory>${core.root}</workingDirectory></configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId>
+                <configuration><archive><manifestEntries><Platform-Build-Variant>engineering</Platform-Build-Variant></manifestEntries></archive></configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+            </plugin>
+        </plugins>
+    </build>
+</project>
