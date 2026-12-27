@@ -6,6 +6,7 @@ import {
   loadTenants,
   parseEntityPage,
   parseTenantPage,
+  tenantOptionLabel,
 } from '../.test-dist/platform/entity-read.js';
 
 const tenantId = '11111111-1111-4111-8111-111111111111';
@@ -78,6 +79,47 @@ test('a missing tenant-list route is unavailable, not an empty estate', async ()
   const result = await loadTenants(new AbortController().signal, async () => new Response('', { status: 404 }));
   assert.equal(result.ok, false);
   if (!result.ok) assert.equal(result.kind, 'unavailable');
+});
+
+test('a body read failure after headers is unavailable, not an unhandled rejection', async () => {
+  const result = await loadDevices(tenantId, new AbortController().signal, async () => ({
+    status: 200,
+    headers: { get: (name) => (name.toLowerCase() === 'content-type' ? 'application/json' : null) },
+    text: async () => {
+      throw new Error('body dropped');
+    },
+  }));
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.kind, 'unavailable');
+});
+
+test('an abort while the body is read stays an unavailable cancellation', async () => {
+  const controller = new AbortController();
+  const result = await loadDevices(tenantId, controller.signal, async () => ({
+    status: 200,
+    headers: { get: (name) => (name.toLowerCase() === 'content-type' ? 'application/json' : null) },
+    text: async () => {
+      controller.abort();
+      const error = new Error('aborted');
+      error.name = 'AbortError';
+      throw error;
+    },
+  }));
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.kind, 'unavailable');
+    assert.match(result.message, /cancelled/);
+  }
+});
+
+test('duplicate tenant names include a short tenant id', () => {
+  const tenants = [
+    { tenantId, name: 'pilot' },
+    { tenantId: '33333333-3333-4333-8333-333333333333', name: 'pilot' },
+    { tenantId: '44444444-4444-4444-8444-444444444444', name: 'other' },
+  ];
+  assert.equal(tenantOptionLabel(tenants, tenants[0]), 'pilot (11111111)');
+  assert.equal(tenantOptionLabel(tenants, tenants[2]), 'other');
 });
 
 test('a non-JSON success body is unavailable, not an empty device list', async () => {

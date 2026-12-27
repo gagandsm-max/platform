@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import {
+  failureMessage,
   loadDevices,
   loadTenants,
+  tenantOptionLabel,
   type DeviceRow,
   type ReadFailureKind,
   type TenantChoice,
@@ -9,7 +11,14 @@ import {
 
 type ListState =
   | { readonly kind: 'loading' }
-  | { readonly kind: 'failed'; readonly failure: ReadFailureKind; readonly message: string }
+  | {
+      readonly kind: 'failed';
+      readonly failure: ReadFailureKind;
+      readonly message: string;
+      readonly tenants: readonly TenantChoice[];
+      readonly tenantId: string;
+      readonly tenantsTruncated: boolean;
+    }
   | {
       readonly kind: 'ready';
       readonly tenants: readonly TenantChoice[];
@@ -19,6 +28,26 @@ type ListState =
       readonly hasMore: boolean;
       readonly tenantsTruncated: boolean;
     };
+
+const TenantSelector: React.FC<{
+  readonly tenants: readonly TenantChoice[];
+  readonly tenantId: string;
+  readonly onTenant: (tenantId: string) => void;
+}> = ({ tenants, tenantId, onTenant }) => {
+  if (tenants.length <= 1) return null;
+  return (
+    <label className="device-list__tenant">
+      Tenant
+      <select value={tenantId} onChange={(event) => onTenant(event.target.value)}>
+        {tenants.map((tenant) => (
+          <option key={tenant.tenantId} value={tenant.tenantId}>
+            {tenantOptionLabel(tenants, tenant)}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+};
 
 export const DeviceList: React.FC = () => {
   const [tenantId, setTenantId] = useState<string>('');
@@ -32,7 +61,14 @@ export const DeviceList: React.FC = () => {
       const tenants = await loadTenants(controller.signal);
       if (controller.signal.aborted) return;
       if (!tenants.ok) {
-        setState({ kind: 'failed', failure: tenants.kind, message: tenants.message });
+        setState({
+          kind: 'failed',
+          failure: tenants.kind,
+          message: tenants.message,
+          tenants: [],
+          tenantId: '',
+          tenantsTruncated: false,
+        });
         return;
       }
       if (tenants.value.items.length === 0) {
@@ -56,7 +92,14 @@ export const DeviceList: React.FC = () => {
       const devices = await loadDevices(selected, controller.signal);
       if (controller.signal.aborted) return;
       if (!devices.ok) {
-        setState({ kind: 'failed', failure: devices.kind, message: devices.message });
+        setState({
+          kind: 'failed',
+          failure: devices.kind,
+          message: devices.message,
+          tenants: tenants.value.items,
+          tenantId: selected,
+          tenantsTruncated: tenants.value.hasMore,
+        });
         return;
       }
       setState({
@@ -70,7 +113,17 @@ export const DeviceList: React.FC = () => {
       });
     };
 
-    void run();
+    void run().catch(() => {
+      if (controller.signal.aborted) return;
+      setState({
+        kind: 'failed',
+        failure: 'unavailable',
+        message: failureMessage('unavailable'),
+        tenants: [],
+        tenantId: '',
+        tenantsTruncated: false,
+      });
+    });
     return () => controller.abort();
   }, [tenantId]);
 
@@ -85,6 +138,10 @@ export const DeviceList: React.FC = () => {
   if (state.kind === 'failed') {
     return (
       <div className="device-list__status" role="alert" data-device-list-state={state.failure}>
+        <TenantSelector tenants={state.tenants} tenantId={state.tenantId} onTenant={setTenantId} />
+        {state.tenantsTruncated ? (
+          <p role="status">Only the first page of authorized tenants is listed.</p>
+        ) : null}
         <p>{state.message}</p>
         <p>No device rows are shown. This is not a healthy empty estate.</p>
       </div>
@@ -96,21 +153,7 @@ export const DeviceList: React.FC = () => {
       <p className="device-list__status" role="status">
         Rows below are the authorized Core entity list. Health panels on this page stay unbound.
       </p>
-      {state.tenants.length > 1 ? (
-        <label className="device-list__tenant">
-          Tenant
-          <select
-            value={state.tenantId}
-            onChange={(event) => setTenantId(event.target.value)}
-          >
-            {state.tenants.map((tenant) => (
-              <option key={tenant.tenantId} value={tenant.tenantId}>
-                {tenant.name}
-              </option>
-            ))}
-          </select>
-        </label>
-      ) : null}
+      <TenantSelector tenants={state.tenants} tenantId={state.tenantId} onTenant={setTenantId} />
       {state.tenantsTruncated ? (
         <p role="status">Only the first page of authorized tenants is listed.</p>
       ) : null}

@@ -99,6 +99,16 @@ export const parseTenantPage = (payload: unknown): PageSlice<TenantChoice> | nul
     return { tenantId, name };
   });
 
+export const tenantOptionLabel = (
+  tenants: readonly TenantChoice[],
+  tenant: TenantChoice,
+): string => {
+  const duplicate = tenants.some(
+    (other) => other.tenantId !== tenant.tenantId && other.name === tenant.name,
+  );
+  return duplicate ? `${tenant.name} (${tenant.tenantId.slice(0, 8)})` : tenant.name;
+};
+
 export const parseEntityPage = (payload: unknown): PageSlice<DeviceRow> | null =>
   parsePage(payload, (item) => {
     if (!isRecord(item)) return null;
@@ -161,7 +171,15 @@ export const getJson = async (
   if (!contentType.toLowerCase().includes('application/json')) {
     return { ok: false, kind: 'unavailable', message: failureMessage('unavailable') };
   }
-  const payload = await readJson(response);
+  let payload: unknown;
+  try {
+    payload = await readJson(response);
+  } catch {
+    if (signal.aborted) {
+      return { ok: false, kind: 'unavailable', message: 'Device-list read was cancelled.' };
+    }
+    return { ok: false, kind: 'unavailable', message: failureMessage('unavailable') };
+  }
   if (payload == null) {
     return { ok: false, kind: 'invalid', message: failureMessage('invalid') };
   }
