@@ -6,6 +6,7 @@ import com.nimbusds.jose.crypto.MACSigner;
 import com.nimbusds.jose.crypto.RSASSASigner;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
+import com.platform.core.api.MeController;
 import com.platform.core.api.TenantController;
 import com.platform.core.api.error.ApiExceptionHandler;
 import com.platform.core.controller.SensorIngestionController;
@@ -90,6 +91,9 @@ class CoreHttpSecurityWebTest {
 
     @MockBean
     private DiscoveryService discoveryService;
+
+    @MockBean
+    private com.platform.core.domain.discovery.DiscoveryExecutionService discoveryExecutionService;
 
     @MockBean
     private SensorAuthorityResolver sensorAuthorityResolver;
@@ -227,6 +231,23 @@ class CoreHttpSecurityWebTest {
                         .header("Authorization", "Bearer " + token))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.name").value("Tenant A"));
+    }
+
+    @Test
+    void validPrincipalCanReadMeWithoutSecretMaterial() throws Exception {
+        String token = signedJwt((RSAPrivateKey) KEY_PAIR.getPrivate(), ISSUER, AUDIENCE, "user-a",
+                Instant.now().minusSeconds(60), Instant.now().plusSeconds(600));
+        mockMvc.perform(get("/api/v1/me")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.authenticated").value(true))
+                .andExpect(jsonPath("$.subjectId").value(SUBJECT_A.toString()))
+                .andExpect(jsonPath("$.tenantScopes[0]").value(TENANT_A.toString()));
+        mockMvc.perform(get("/api/v1/me"))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/v1/me")
+                        .header("Authorization", "Bearer " + token))
+                .andExpect(status().isNotFound());
     }
 
     @Test
@@ -475,6 +496,7 @@ class CoreHttpSecurityWebTest {
             ApiExceptionHandler.class,
             CorrelationIdFilter.class,
             TenantController.class,
+            MeController.class,
             SensorIngestionController.class,
             VersionController.class,
             TestSecurityBeans.class
