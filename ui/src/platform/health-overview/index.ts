@@ -40,3 +40,10 @@ export {
   INFRASTRUCTURE_HEALTH_COLUMNS,
   buildInfrastructureHealthOverviewVm,
 } from './infrastructure-health-vm.js';
+
+export {
+  healthOverviewTabMode,
+  healthSpecializedTabUnavailableCopy,
+  isHealthOverviewEstateTab,
+  type HealthOverviewTabMode,
+} from './tab-mode.js';

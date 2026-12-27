@@ -1,0 +1,16 @@
+# Test-only closure; snmpsim 1.2.1 requires the compatible 7.1.22 AES API.
+snmpsim==1.2.1
+pysnmp==7.1.22
+pysmi==1.6.2
+cryptography==46.0.3
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+idna==3.22
+ply==3.11
+pyasn1==0.6.5
+pycparser==3.12
+requests==2.34.2
+urllib3==2.8.0
