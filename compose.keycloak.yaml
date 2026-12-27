@@ -1,0 +1,179 @@
+# ==============================================================================
+# Isolated Keycloak identity provider overlay (OSS-010)
+# Campaign: CUR-LIVE-IDENTITY-CLOSURE-11
+#
+# Usage (when the canonical runtime lease is free):
+#   docker compose -f compose.yaml -f compose.keycloak.yaml --profile identity up -d
+#
+# Does not share the Core PostgreSQL database or credentials.
+# Does not stop or modify foreign product stacks.
+# Pin is exact: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e...
+# ==============================================================================
+
+x-logging: &platform-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+volumes:
+  platform_keycloak_pg_data:
+    name: ${PLATFORM_KEYCLOAK_PG_DATA_VOLUME:-platform_keycloak_pg_data}
+
+services:
+  keycloak-postgres:
+    profiles: ["identity"]
+    image: postgres:16-alpine
+    container_name: platform-keycloak-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${KEYCLOAK_POSTGRES_DB:-keycloak}
+      POSTGRES_USER: ${KEYCLOAK_POSTGRES_USER:-keycloak_app}
+      # Synthetic/dev only. Production must supply a secret reference, never a committed secret.
+      POSTGRES_PASSWORD: ${KEYCLOAK_POSTGRES_PASSWORD:-synthetic_keycloak_pg_password_change_in_prod}
+    volumes:
+      - platform_keycloak_pg_data:/var/lib/postgresql/data
+      - ./deploy/docker/keycloak/sql/01-init-roles.sql:/docker-entrypoint-initdb.d/01-init-roles.sql:ro
+    networks:
+      - platform_net
+    ports:
+      - "127.0.0.1:${PLATFORM_KEYCLOAK_POSTGRES_HOST_PORT:-25433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-keycloak_app} -d $${POSTGRES_DB:-keycloak}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    cpus: 0.5
+    mem_limit: 512m
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+    logging: *platform-logging
+
+  keycloak:
+    profiles: ["identity"]
+    # Official Quay distribution. Multi-arch index digest pinned; do not use :latest.
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+    container_name: platform-keycloak
+    restart: unless-stopped
+    command:
+      - start
+      - --import-realm
+      - --http-enabled=true
+      # Use auth.platform.test (NOT *.localhost). Java 21 resolves *.localhost to
+      # loopback inside containers, which breaks Core issuer discovery.
+      - --hostname=https://auth.platform.test:${PLATFORM_KEYCLOAK_HTTPS_HOST_PORT:-28445}
+      - --hostname-backchannel-dynamic=true
+      - --proxy-headers=xforwarded
+      - --health-enabled=true
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://keycloak-postgres:5432/${KEYCLOAK_POSTGRES_DB:-keycloak}
+      KC_DB_USERNAME: ${KEYCLOAK_POSTGRES_USER:-keycloak_app}
+      KC_DB_PASSWORD: ${KEYCLOAK_POSTGRES_PASSWORD:-synthetic_keycloak_pg_password_change_in_prod}
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USERNAME:-synthetic-keycloak-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-synthetic_keycloak_admin_password_change_in_prod}
+      KC_HEALTH_ENABLED: "true"
+      KC_METRICS_ENABLED: "false"
+      # TLS termination for the published hostname is provided by the local TLS sidecar below.
+      KC_HTTP_PORT: "8080"
+    volumes:
+      - ./deploy/docker/keycloak/import:/opt/keycloak/data/import:ro
+    depends_on:
+      keycloak-postgres:
+        condition: service_healthy
+    networks:
+      - platform_net
+    expose:
+      - "8080"
+      - "9000"
+    healthcheck:
+      # Ready only after realm bootstrap; TCP-open on :9000 is too early (503 during import).
+      test:
+        [
+          "CMD-SHELL",
+          "exec 3<>/dev/tcp/127.0.0.1/9000; printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3; cat <&3 | grep -q '200 OK'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 120s
+    cpus: 1.0
+    mem_limit: 1024m
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 1024M
+    logging: *platform-logging
+
+  # TLS edge for Keycloak. Keeps Keycloak itself HTTP on the internal network while
+  # the browser and Core discovery URL remain HTTPS-only on the host port.
+  keycloak-proxy:
+    profiles: ["identity"]
+    image: nginx:1.27-alpine
+    container_name: platform-keycloak-proxy
+    restart: unless-stopped
+    volumes:
+      - ./deploy/docker/keycloak/nginx.conf:/etc/nginx/nginx.conf:ro
+      # AUD-CUR-016 cert-mount boundary: align with CI readers projection
+      # (same material as ui TLS edge). Do not bind the whole certs tree (exposes CA key).
+      - ./deploy/docker/certs/readers/ui/platform-dev.crt:/etc/nginx/certs/platform-dev.crt:ro
+      - ./deploy/docker/certs/readers/ui/platform-dev.key:/etc/nginx/certs/platform-dev.key:ro
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    networks:
+      platform_net:
+        aliases:
+          - auth.platform.test
+    # P2-A': loopback-only browser publication. Core uses internal JWKS/token URIs
+    # (keycloak-proxy:8443) and does not require host-gateway reachability.
+    ports:
+      - "127.0.0.1:${PLATFORM_KEYCLOAK_HTTPS_HOST_PORT:-28445}:8443"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider --no-check-certificate https://127.0.0.1:8443/realms/platform/.well-known/openid-configuration || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    cpus: 0.25
+    mem_limit: 128m
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 128M
+    logging: *platform-logging
+
+  # Extends Core when this overlay file is included. Does not replace Core's
+  # existing profile membership. P2-A' keeps public issuer for iss validation and
+  # browser redirects; Core fetches JWKS/token/userinfo via compose DNS.
+  # Browser session remains disabled unless the operator keeps the overlay and
+  # supplies or accepts the synthetic defaults below.
+  core:
+    depends_on:
+      keycloak-proxy:
+        condition: service_healthy
+    environment:
+      PLATFORM_OIDC_ISSUER_URI: ${PLATFORM_OIDC_ISSUER_URI:-https://auth.platform.test:28445/realms/platform}
+      PLATFORM_OIDC_AUDIENCE: ${PLATFORM_OIDC_AUDIENCE:-platform-core-api}
+      PLATFORM_OIDC_PROVIDER_INSTANCE_ID: ${PLATFORM_OIDC_PROVIDER_INSTANCE_ID:-platform-keycloak-synthetic}
+      PLATFORM_OIDC_JWK_SET_URI: ${PLATFORM_OIDC_JWK_SET_URI:-https://keycloak-proxy:8443/realms/platform/protocol/openid-connect/certs}
+      PLATFORM_OIDC_INTERNAL_BASE_URI: ${PLATFORM_OIDC_INTERNAL_BASE_URI:-https://keycloak-proxy:8443/realms/platform}
+      PLATFORM_BROWSER_SESSION_ENABLED: ${PLATFORM_BROWSER_SESSION_ENABLED:-true}
+      PLATFORM_BROWSER_OIDC_CLIENT_ID: ${PLATFORM_BROWSER_OIDC_CLIENT_ID:-platform-ui}
+      PLATFORM_BROWSER_OIDC_CLIENT_SECRET: ${PLATFORM_BROWSER_OIDC_CLIENT_SECRET:-synthetic-platform-ui-client-secret}
+      PLATFORM_BROWSER_COOKIE_SECURE: ${PLATFORM_BROWSER_COOKIE_SECURE:-true}
+      PLATFORM_BROWSER_SESSION_TIMEOUT_MINUTES: ${PLATFORM_BROWSER_SESSION_TIMEOUT_MINUTES:-30}
+      PLATFORM_SECURITY_DIRECTORIES_PERSISTENCE_ENABLED: ${PLATFORM_SECURITY_DIRECTORIES_PERSISTENCE_ENABLED:-true}
+      # Issuer discovery/JWKS trust the Platform CA via Core reader projection
+      # (compose.yaml: ./deploy/docker/certs/readers/core/core-truststore.p12 → /certs/...).
+      # Requires generate-dev-certs SANs including auth.platform.test (AUD-CUR-016 merge).
+      JAVA_TOOL_OPTIONS: >-
+        -Djavax.net.ssl.trustStore=/certs/core-truststore.p12
+        -Djavax.net.ssl.trustStorePassword=${CORE_TRUSTSTORE_PASSWORD:-platform_dev_truststore_pass}
+        -Djavax.net.ssl.trustStoreType=PKCS12

@@ -351,7 +351,11 @@ func (s *DiskSpool) filesystemStatus(int64) (spaceStatus, error) {
 	if err := syscall.Statfs(s.dir, &stat); err != nil {
 		return spaceStatus{}, err
 	}
-	total := stat.Blocks * uint64(stat.Bsize)
+	// Avoid manufacturing a small apparent capacity through unsigned multiplication overflow.
+    if stat.Bsize <= 0 || stat.Blocks == 0 || stat.Bavail > stat.Blocks || stat.Blocks > uint64(1<<63-1)/uint64(stat.Bsize) {
+        return spaceStatus{}, newError(CodeIO, "filesystem capacity counters are inconsistent", nil)
+    }
+    total := stat.Blocks * uint64(stat.Bsize)
 	available := stat.Bavail * uint64(stat.Bsize)
 	used := total - available
 	pct := 0.0

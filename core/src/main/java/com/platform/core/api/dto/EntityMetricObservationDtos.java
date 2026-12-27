@@ -20,7 +20,8 @@ public final class EntityMetricObservationDtos {
             String sensorId,
             String sequenceId,
             String sourceProtocol,
-            Map<String, String> labels
+            Map<String, String> labels,
+            String unit
     ) {
     }
 
