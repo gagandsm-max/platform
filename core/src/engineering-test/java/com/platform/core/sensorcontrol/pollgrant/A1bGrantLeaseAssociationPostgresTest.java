@@ -118,6 +118,7 @@ class A1bGrantLeaseAssociationPostgresTest {
     private String fingerprint;
     private Instant trustValidFrom;
     private long contextLifetimeSeconds;
+    private volatile Instant commercialLimit;
 
     @Configuration
     @EnableTransactionManagement
@@ -133,7 +134,7 @@ class A1bGrantLeaseAssociationPostgresTest {
         EngineeringContextSchema.ensureSchema(jdbc);
 
         var licensing = mock(EntitlementAdmissionService.class);
-        when(licensing.requirePolling(any(), any())).thenAnswer(call -> Instant.now().plus(1, ChronoUnit.DAYS));
+        when(licensing.requirePolling(any(), any())).thenAnswer(call -> commercialLimit);
 
         spring = new AnnotationConfigApplicationContext();
         spring.registerBean(NamedParameterJdbcTemplate.class, () -> jdbc);
@@ -224,6 +225,7 @@ class A1bGrantLeaseAssociationPostgresTest {
         desiredChecksum(planSha);
         contextUuid = null;
         contextLifetimeSeconds = 4 * 86_400;
+        commercialLimit = Instant.now().plus(1, ChronoUnit.DAYS);
     }
 
     // ---- API-R2-02 ----
@@ -400,6 +402,22 @@ class A1bGrantLeaseAssociationPostgresTest {
         assertNoGrantOrLease();
     }
 
+    @Test
+    void renewalNeverPassesTheCommercialBoundThatAppliesNow() throws Exception {
+        install(1L, null, planSha, null);
+        SensorPollLease lease = claim(planSha);
+        var proof = new SensorPollExecutionService.Proof(lease.ownerId(), lease.token());
+
+        commercialLimit = lease.expiresAt();
+        assertEquals(lease.expiresAt(), execution.renew(authority(), lease.leaseId(), proof).expiresAt(),
+                "renewal must not extend past the current commercial bound");
+
+        commercialLimit = lease.expiresAt().minusSeconds(10);
+        var refused = assertThrows(com.platform.core.sensorcontrol.SensorControlException.class,
+                () -> execution.renew(authority(), lease.leaseId(), proof));
+        assertEquals("ERR_POLL_LEASE_UNAVAILABLE", refused.getCode());
+    }
+
     // ---- API-R2-05: the context boundary comes before any tenant or Sensor lock ----
 
     @Test
@@ -461,6 +479,30 @@ class A1bGrantLeaseAssociationPostgresTest {
             var failure = assertThrows(ExecutionException.class, () -> claiming.get(20, TimeUnit.SECONDS));
             assertEquals("ENG_CONTEXT_REVOKED", ((DomainException) failure.getCause()).getCode());
             assertNoGrantOrLease();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void aClaimWaitingBehindASupersedeRunsUnderTheNewRevision() throws Exception {
+        install(1L, null, planSha, null);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<SensorPollLease> claiming = tx.execute(status -> {
+                try {
+                    install(2L, 1L, planSha, null);
+                } catch (Exception ex) {
+                    throw new IllegalStateException(ex);
+                }
+                Future<SensorPollLease> waiting = pool.submit(() -> claim(planSha));
+                awaitLockWaiter();
+                return waiting;
+            });
+            SensorPollLease lease = claiming.get(20, TimeUnit.SECONDS);
+            var row = one("SELECT * FROM platform.eng_lab_poll_lease_context WHERE grant_id=:g", lease.grantId());
+            assertEquals(2L, row.get("context_revision"));
+            assertEquals(contextUuid, row.get("context_uuid"));
         } finally {
             pool.shutdownNow();
         }
