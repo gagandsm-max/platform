@@ -443,8 +443,8 @@ class IngestionValidatorTest {
         IngestionException ex = assertThrows(IngestionException.class, () ->
                 validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
         assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
-        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", ex.getCode());
-        assertTrue(ex.getMessage().contains("FLOW") || ex.getMessage().contains("NETFLOW_V5_PACKET"));
+        assertEquals("ERR_TYPED_EVIDENCE_INVALID", ex.getCode());
+        assertTrue(ex.getMessage().contains("exporterEntityId"), "Missing exporter provenance must remain rejected");
     }
 
     @Test
@@ -1175,7 +1175,7 @@ class IngestionValidatorTest {
 
     @Test
     void issue218_sourceFaithfulIcmpObservationRejectedByNumericOnlyCore() throws Exception {
-        // CURRENT CHARACTERIZATION: valid Go-wire BUILD-020 icmp_observation_v1 is rejected today.
+        // Typed acceptance preserves the original valid Go-wire BUILD-020 evidence.
         String icmp = build020IcmpSpoolRecordJson(1);
         assertTrue(icmp.contains("\"payload\":\""), "payload must be textual/base64 on the wire");
         assertFalse(icmp.contains("\"payload\":{"), "must not embed JSON object under payload");
@@ -1185,14 +1185,18 @@ class IngestionValidatorTest {
                 + checksum + "\",\"records\":[" + icmp + "]}";
         TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
 
-        IngestionException ex = assertThrows(IngestionException.class, () ->
-                validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
-        assertUnsupportedIcmpCharacterization(ex);
+        // Historical method name retained; approved typed acceptance closes the temporary numeric-only gap.
+        TelemetryObservationBatch accepted = validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope);
+        assertEquals(1, accepted.typedObservations().size());
+        assertEquals(req.records().size()-1, accepted.numericObservations().size());
+        assertEquals(req.records().size(), accepted.size());
+        assertEquals("icmp_observation_v1", accepted.typedObservations().getFirst().recordType());
+        assertEquals(objectMapper.readTree(build020IcmpObservationEnvelopePayload()), objectMapper.readTree(accepted.typedObservations().getFirst().payloadJson()));
     }
 
     @Test
     void issue218_mixedNumericSnmpThenIcmpBatchRejectedWithoutPartialSiblingPublish() throws Exception {
-        // CURRENT CHARACTERIZATION: mixed SNMP + ICMP rejects the whole batch (no sibling leak).
+        // Both typed and numeric siblings must be completely accounted for.
         String snmp = validSnmpNumericGoStyleSpoolRecordJson(1, 12345);
         String icmp = build020IcmpSpoolRecordJson(2);
         String checksum = checksumOfRecords(snmp, icmp);
@@ -1201,14 +1205,18 @@ class IngestionValidatorTest {
                 + checksum + "\",\"records\":[" + snmp + "," + icmp + "]}";
         TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
 
-        IngestionException ex = assertThrows(IngestionException.class, () ->
-                validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
-        assertUnsupportedIcmpCharacterization(ex);
+        // Historical method name retained; approved typed acceptance closes the temporary numeric-only gap.
+        TelemetryObservationBatch accepted = validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope);
+        assertEquals(1, accepted.typedObservations().size());
+        assertEquals(req.records().size()-1, accepted.numericObservations().size());
+        assertEquals(req.records().size(), accepted.size());
+        assertEquals("icmp_observation_v1", accepted.typedObservations().getFirst().recordType());
+        assertEquals(objectMapper.readTree(build020IcmpObservationEnvelopePayload()), objectMapper.readTree(accepted.typedObservations().getFirst().payloadJson()));
     }
 
     @Test
     void issue218_reverseOrderIcmpThenNumericBatchRejectedEquivalently() throws Exception {
-        // CURRENT CHARACTERIZATION: reverse-order ICMP + SNMP exhibits equivalent atomic rejection.
+        // Reversing source ordering preserves complete typed and numeric accounting.
         String icmp = build020IcmpSpoolRecordJson(1);
         String snmp = validSnmpNumericGoStyleSpoolRecordJson(2, 67890);
         String checksum = checksumOfRecords(icmp, snmp);
@@ -1217,8 +1225,12 @@ class IngestionValidatorTest {
                 + checksum + "\",\"records\":[" + icmp + "," + snmp + "]}";
         TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
 
-        IngestionException ex = assertThrows(IngestionException.class, () ->
-                validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
-        assertUnsupportedIcmpCharacterization(ex);
+        // Historical method name retained; approved typed acceptance closes the temporary numeric-only gap.
+        TelemetryObservationBatch accepted = validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope);
+        assertEquals(1, accepted.typedObservations().size());
+        assertEquals(req.records().size()-1, accepted.numericObservations().size());
+        assertEquals(req.records().size(), accepted.size());
+        assertEquals("icmp_observation_v1", accepted.typedObservations().getFirst().recordType());
+        assertEquals(objectMapper.readTree(build020IcmpObservationEnvelopePayload()), objectMapper.readTree(accepted.typedObservations().getFirst().payloadJson()));
     }
 }

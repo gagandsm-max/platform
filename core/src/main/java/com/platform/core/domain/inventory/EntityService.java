@@ -118,11 +118,58 @@ public class EntityService {
     }
 
     public PageResult<Entity> list(UUID tenantId, int page, int limit) {
+        return list(tenantId, page, limit, null, null, null);
+    }
+
+    /**
+     * Bounded inventory list with optional display-name search and lifecycle/site filters.
+     * {@code q} is a contains match on display_name/discovered_name — not full-text search.
+     */
+    public PageResult<Entity> list(
+            UUID tenantId,
+            int page,
+            int limit,
+            String q,
+            LifecycleState lifecycleState,
+            UUID siteId
+    ) {
         tenants.requireExists(tenantId);
         int p = PageResult.normalizePage(page);
         int l = PageResult.normalizeLimit(limit);
-        long total = entities.countByTenant(tenantId);
-        return new PageResult<>(entities.listByTenant(tenantId, l, PageResult.offset(p, l)), p, l, total, (long) p * l < total);
+        String like = normalizeContainsQuery(q);
+        if (siteId != null) {
+            sites.findByTenantAndId(tenantId, siteId)
+                    .orElseThrow(() -> new DomainException("SITE_NOT_FOUND", "Site not found"));
+        }
+        long total = entities.countByTenantFiltered(tenantId, like, lifecycleState, siteId);
+        return new PageResult<>(
+                entities.listByTenantFiltered(tenantId, like, lifecycleState, siteId, l, PageResult.offset(p, l)),
+                p,
+                l,
+                total,
+                (long) p * l < total
+        );
+    }
+
+    public static final int ENTITY_LIST_Q_MAX = 128;
+
+    static String normalizeContainsQuery(String q) {
+        if (q == null || q.isBlank()) {
+            return null;
+        }
+        String trimmed = q.strip();
+        if (trimmed.length() > ENTITY_LIST_Q_MAX) {
+            throw new DomainException("QUERY_LIMIT_EXCEEDED", "q must be <= " + ENTITY_LIST_Q_MAX + " characters");
+        }
+        if (trimmed.codePoints().anyMatch(code -> Character.isISOControl(code) || code == 0x7f)) {
+            throw new DomainException("VALIDATION_FAILED", "q must not contain control characters");
+        }
+        // Escape LIKE metacharacters so operator input cannot widen the match unexpectedly.
+        String escaped = trimmed
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
+        return "%" + escaped + "%";
     }
 
     @Transactional
