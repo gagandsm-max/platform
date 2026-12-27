@@ -1,0 +1,102 @@
+name: Kafka snapshot qualification (synthetic only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_harness_sha:
+        description: Exact independently reviewed qualification commit, separately authorized for this run
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kafka-snapshot-qualification-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  synthetic-vendor-recovery:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'gagandsm-max/platform' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      Q_REVIEWED_PRODUCT_COMMIT: ea4f80353bf329fb0f817bf381dd8f8d62adc08e
+      Q_REVIEWED_HARNESS_SHA: ${{ inputs.reviewed_harness_sha }}
+    steps:
+      - name: Establish existing 44 minute work cutoff and six minute cleanup reserve
+        shell: bash
+        run: |
+          set -euo pipefail
+          now=$(date +%s)
+          echo "Q_WORK_DEADLINE=$((now + 2640))" >> "$GITHUB_ENV"
+          echo "Q_JOB_DEADLINE=$((now + 3000))" >> "$GITHUB_ENV"
+
+      - name: Checkout exact qualification harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # same pinned checkout as current Platform CI
+        with:
+          ref: ${{ inputs.reviewed_harness_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify public hosted eligibility and exact source binding
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = Linux
+          test "$GITHUB_REPOSITORY" = gagandsm-max/platform
+          test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" = false
+          [[ "$Q_REVIEWED_HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$Q_REVIEWED_HARNESS_SHA"
+          test "$GITHUB_SHA" = "$Q_REVIEWED_HARNESS_SHA"
+          test -z "${DOCKER_HOST:-}${DOCKER_CONTEXT:-}"
+          git fetch --no-tags --depth=1 origin "$Q_REVIEWED_PRODUCT_COMMIT"
+          git fetch --no-tags --depth=1 origin 155e766919476af57e8976f33040e999db4d8f3b
+          staged="$RUNNER_TEMP/qs-reviewed-source"
+          mkdir -m 0755 "$staged" "$staged/candidate" "$staged/baseline"
+          git show "$Q_REVIEWED_PRODUCT_COMMIT:deploy/docker/kafka/guarded-start.sh" > "$staged/candidate/guarded-start.sh"
+          git show "$Q_REVIEWED_PRODUCT_COMMIT:deploy/docker/kafka/provision-fresh.sh" > "$staged/candidate/provision-fresh.sh"
+          git show '155e766919476af57e8976f33040e999db4d8f3b:deploy/docker/kafka/guarded-start.sh' > "$staged/baseline/guarded-start.sh"
+          printf '%s  %s\n' d825e51660b9ea2d6d766fae7e440de66bf9f64170e64375f293ac101d6b6932 "$staged/candidate/guarded-start.sh" \
+            067b0159281b5482874c7710b8d841bf386afb0b7eed5bc6c5889069004235aa "$staged/candidate/provision-fresh.sh" \
+            bc6f09c276145dd6318c2de6cde3c0eceed78b22383b7fecae08d17350edf2f7 "$staged/baseline/guarded-start.sh" | sha256sum --check --strict
+          chmod 0444 "$staged"/candidate/* "$staged"/baseline/*
+          echo "Q_CANDIDATE=$staged/candidate" >> "$GITHUB_ENV"
+          echo "Q_BASELINE=$staged/baseline" >> "$GITHUB_ENV"
+
+      - name: Prepare existing approved job-local Compose and pinned images
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$EPOCHSECONDS" -lt "$Q_WORK_DEADLINE"
+          plugin_dir="$RUNNER_TEMP/platform-ci-docker-cli/cli-plugins"
+          mkdir -p "$plugin_dir"
+          curl --fail --location --retry 2 --silent --show-error https://github.com/docker/compose/releases/download/v5.5.0/docker-compose-linux-x86_64 --output "$plugin_dir/docker-compose"
+          printf '%s  %s\n' c57ab918abd5b05ca7e7d0f275875dd1330a695074f309dc9eab1b49efafcd4b "$plugin_dir/docker-compose" | sha256sum --check --strict
+          chmod 0755 "$plugin_dir/docker-compose"
+          export DOCKER_CONFIG="$RUNNER_TEMP/platform-ci-docker-cli"
+          test "$(docker compose version --short)" = 5.5.0
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          timeout 300 docker pull apache/kafka@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
+          timeout 300 docker pull maven@sha256:5a8b906c4faa11d33f6c74758f67db8eac25441e14b0729f6d50ff78992be58a
+
+      - name: Execute sequential synthetic qualification
+        shell: bash
+        run: python3 -I -B tests/kafka-snapshot-qualification/run.py
+
+      - name: Verify owned cancellation cleanup
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/qs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          if [[ -d "$root" ]]; then
+            python3 -B tests/kafka-snapshot-qualification/cleanup.py
+          else
+            echo 'Qualification never acquired a fixture namespace; cleanup NOT_APPLICABLE.'
+          fi
+      # Deliberately no actions/cache or upload-artifact. Recover bounded, hashed evidence
+      # envelopes from ordinary job logs; avoid artifact/cache storage expenditure.
