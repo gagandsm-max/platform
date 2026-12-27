@@ -1,5 +1,7 @@
 package com.platform.core.domain.ncm;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
 import java.time.Instant;
 import java.util.UUID;
 
@@ -24,10 +26,11 @@ public final class NcmModels {
     }
 
     public record ConfigVersion(UUID configVersionId, UUID tenantId, UUID entityId, String scope,
-                                String contentSha256, long sizeBytes, UUID previousVersionId, Instant capturedAt,
+                                @JsonIgnore String contentDigest, long sizeBytes, UUID previousVersionId, Instant capturedAt,
                                 UUID captureJobId, String sensorId) {
     }
 
+    /** A null version id means nothing was stored because the tenant's storage limit is reached. */
     public record CaptureResult(boolean changed, UUID configVersionId) {
     }
 }

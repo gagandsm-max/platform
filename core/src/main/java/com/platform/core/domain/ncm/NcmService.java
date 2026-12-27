@@ -15,6 +15,7 @@ import com.platform.core.security.audit.AuditCategory;
 import com.platform.core.security.audit.AuditOutcome;
 import com.platform.core.security.http.PlatformSecurityContext;
 import com.platform.core.security.http.SecurityAuditEmitter;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -23,11 +24,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -61,6 +59,13 @@ public class NcmService {
         this.entities = Objects.requireNonNull(entities, "entities");
         this.sealer = Objects.requireNonNull(sealer, "sealer");
         this.audit = Objects.requireNonNull(audit, "audit");
+    }
+
+    @Value("${platform.ncm.max-stored-bytes:5368709120}")
+    private long maxStoredBytes = 5L * 1024 * 1024 * 1024;
+
+    void setMaxStoredBytes(long bytes) {
+        this.maxStoredBytes = bytes;
     }
 
     public static String secretAssociatedData(UUID tenantId, UUID profileId) {
@@ -187,9 +192,9 @@ public class NcmService {
         if (plain.length > MAX_CONFIG_BYTES + 1) {
             throw new DomainException("VALIDATION_FAILED", "Captured configuration is larger than 4 MiB as text");
         }
-        String hash = sha256Hex(plain);
+        String digest = sealer.contentDigest(plain);
         ConfigVersion latest = repository.listVersions(tenantId, entityId, 1).stream().findFirst().orElse(null);
-        if (latest != null && latest.contentSha256().equals(hash)) {
+        if (latest != null && latest.contentDigest().equals(digest)) {
             return new CaptureResult(false, latest.configVersionId());
         }
         Instant capturedAt = now();
@@ -198,7 +203,13 @@ public class NcmService {
         }
         UUID contentId = UuidV7.generate();
         SecretSealer.Sealed sealed = sealer.seal(gzip(plain), contentAssociatedData(tenantId, contentId));
-        ConfigVersion version = new ConfigVersion(UuidV7.generate(), tenantId, entityId, SCOPE_RUNNING, hash,
+        // Core has no volume watermark yet, so configuration storage carries its own bound per tenant.
+        if (repository.storedContentBytes(tenantId) + sealed.ciphertext().length > maxStoredBytes) {
+            emit(tenantId, AuditActions.NCM_CONFIG_STORE_REFUSED, "NCM_STORAGE_LIMIT",
+                    Map.of("entity_id", entityId.toString()));
+            return new CaptureResult(false, null);
+        }
+        ConfigVersion version = new ConfigVersion(UuidV7.generate(), tenantId, entityId, SCOPE_RUNNING, digest,
                 plain.length, latest == null ? null : latest.configVersionId(), capturedAt, jobId, sensorId);
         repository.insertVersion(version, new NcmRepository.SealedContent(
                 contentId, sealed.nonce(), sealed.ciphertext(), sealed.keyId()));
@@ -289,14 +300,6 @@ public class NcmService {
     private void emit(UUID tenantId, AuditAction action, String reason, Map<String, String> metadata) {
         audit.emitControlEvent(AuditCategory.SECURITY_ADMINISTRATION, action, AuditOutcome.SUCCESS, tenantId,
                 reason, metadata);
-    }
-
-    private static String sha256Hex(byte[] bytes) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
     }
 
     private static byte[] gzip(byte[] plain) {

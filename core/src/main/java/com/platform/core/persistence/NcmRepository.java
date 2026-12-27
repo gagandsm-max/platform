@@ -306,6 +306,14 @@ public class NcmRepository {
     }
 
     /** Versions that differ from an earlier one, newest first. */
+    public long storedContentBytes(UUID tenantId) {
+        Long total = jdbc.queryForObject("""
+                SELECT COALESCE(SUM(OCTET_LENGTH(ciphertext)), 0) FROM platform.ncm_config_content
+                 WHERE tenant_id = :tenantId
+                """, tenant(tenantId), Long.class);
+        return total == null ? 0 : total;
+    }
+
     public List<ConfigVersion> listChanges(UUID tenantId, int limit) {
         return jdbc.query(VERSION_COLUMNS + """
                  WHERE tenant_id = :tenantId AND diff_base_id IS NOT NULL
@@ -347,7 +355,7 @@ public class NcmRepository {
                         'UNREDACTED_RESTRICTED', :baseId, :capturedAt, :jobId, :sensorId)
                 """, tenant(version.tenantId()).addValue("versionId", version.configVersionId())
                 .addValue("entityId", version.entityId()).addValue("scope", version.scope())
-                .addValue("hash", HexFormat.of().parseHex(version.contentSha256()))
+                .addValue("hash", HexFormat.of().parseHex(version.contentDigest()))
                 .addValue("contentId", content.contentId()).addValue("size", version.sizeBytes())
                 .addValue("baseId", version.previousVersionId()).addValue("capturedAt", time(version.capturedAt()))
                 .addValue("jobId", version.captureJobId()).addValue("sensorId", version.sensorId()));
