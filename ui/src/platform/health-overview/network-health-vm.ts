@@ -113,6 +113,12 @@ export const buildNetworkHealthOverviewVm = (
     : resolveUnboundHealthPresentation(capabilityStatus, input.presentationState);
   const activeTab = input.activeTab ?? 'Overview';
   const rows = input.rows ?? [];
+  // Bound callers may supply explicit panel labels (fixture/provider). Unbound
+  // production always keeps non-numeric placeholder panels.
+  const panels =
+    dataBound && input.panels !== undefined && input.panels.length > 0
+      ? input.panels
+      : unboundPanels();
 
   return {
     uiCode: 'UI-009',
@@ -124,7 +130,7 @@ export const buildNetworkHealthOverviewVm = (
     stateCopy: buildHealthOverviewStateCopy('Network', presentationState, input),
     capabilityStatus,
     dataBound,
-    panels: unboundPanels(),
+    panels,
     columns: NETWORK_HEALTH_COLUMNS,
     rows,
     safeguardingNotes: DEFAULT_SAFEGUARDS,
