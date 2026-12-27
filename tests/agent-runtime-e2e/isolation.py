@@ -7,6 +7,26 @@ from pathlib import Path
 import re
 import sys
 
+# Identity-profile services publish fixed loopback host ports that must match
+# issuer/UI/Core endpoint configuration (not ephemeral "0").
+IDENTITY_HOST_PORT_SERVICES = frozenset({"ui", "core", "keycloak-proxy"})
+
+
+def _identity_enabled() -> bool:
+    return os.environ.get("PLATFORM_E2E_IDENTITY", "0") == "1"
+
+
+def _validate_port(name: str, port: dict) -> None:
+    if port.get("host_ip") != "127.0.0.1":
+        raise ValueError("port is not loopback")
+    published = str(port.get("published"))
+    if published == "0":
+        return
+    if _identity_enabled() and name in IDENTITY_HOST_PORT_SERVICES and published.isdigit():
+        # Fixed exclusive-lease publish required for issuer/UI/Core consistency.
+        return
+    raise ValueError("port is not ephemeral loopback")
+
 
 def verify(config, prefix):
     if not re.fullmatch(r"agent-e2e-[a-z0-9-]{8,80}", prefix):
@@ -19,8 +39,7 @@ def verify(config, prefix):
         if service.get("network_mode") or service.get("privileged"):
             raise ValueError("host namespace or privileged service")
         for port in service.get("ports", []):
-            if port.get("host_ip") != "127.0.0.1" or str(port.get("published")) != "0":
-                raise ValueError("port is not ephemeral loopback")
+            _validate_port(name, port)
         for mount in service.get("volumes", []):
             if mount["type"] == "bind" and not mount.get("read_only"):
                 raise ValueError("writable host bind")
@@ -36,9 +55,29 @@ def verify(config, prefix):
                 raise ValueError("unexpected external resource")
 
 
+def _preserve_identity_host_ports(name: str, service: dict) -> None:
+    """Keep rendered 127.0.0.1:<configured> publishes for identity endpoints."""
+    ports = service.get("ports") or []
+    if not ports:
+        raise ValueError(f"identity service {name} missing host port mapping")
+    kept = []
+    for port in ports:
+        if port.get("host_ip") != "127.0.0.1":
+            raise ValueError(f"identity service {name} host port must be 127.0.0.1")
+        published = str(port.get("published"))
+        if published == "0" or not published.isdigit():
+            raise ValueError(
+                f"identity service {name} must retain configured host publish "
+                f"(not ephemeral); got {published!r}"
+            )
+        kept.append(port)
+    service["ports"] = kept
+
+
 def isolate(config, prefix, root, evidence):
     c = copy.deepcopy(config)
     c["name"] = prefix
+    identity = _identity_enabled()
     if os.environ.get("PLATFORM_E2E_REAL_SENSOR_GAP") == "1":
         # E2E-only clock fixture: the production Linux clock sampler still
         # supplies kernel max-error and samples acceptedAt after spool fsync.
@@ -78,9 +117,15 @@ def isolate(config, prefix, root, evidence):
             service.update(cpus=0.25, mem_limit="128m", pids_limit=64)
         if "build" in service:
             service["image"] = prefix + ":" + name
-        # Only the receiver needs a host port; all other probes run via exec.
-        service["ports"] = ([{"target": 8444, "published": "0", "host_ip": "127.0.0.1", "protocol": "tcp"}]
-                            if name == "sensor-infra" else [])
+        # Default profile: only sensor receiver needs a host port (CI contract).
+        # Identity profile: also preserve UI/Core/Keycloak-proxy configured
+        # loopback publishes so issuer/UI_BASE/Core endpoints stay consistent.
+        if name == "sensor-infra":
+            service["ports"] = [{"target": 8444, "published": "0", "host_ip": "127.0.0.1", "protocol": "tcp"}]
+        elif identity and name in IDENTITY_HOST_PORT_SERVICES:
+            _preserve_identity_host_ports(name, service)
+        else:
+            service["ports"] = []
         for mount in service.get("volumes", []):
             if mount["type"] != "bind":
                 continue

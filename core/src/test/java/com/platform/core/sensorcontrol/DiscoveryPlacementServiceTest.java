@@ -61,6 +61,19 @@ class DiscoveryPlacementServiceTest {
     }
 
     @Test
+    void requestedPoolCannotSilentlyUseAnUnrelatedSensor() {
+        var old = pending(null);
+        var scoped = new DiscoveryRequest(old.requestId(), old.tenantId(), old.name(), old.status(),
+            old.correlationId(), old.idempotencyKey(), null, UUID.randomUUID(), null, old.requestedMethods(),
+            old.credentialProfileRef(), old.snmpPort(), old.timeoutMs(), old.maxRetries(), old.createdBy(),
+            old.createdAt(), null, null, old.summary(), null);
+        when(discoveryService.getRequestForUpdate(TENANT, REQUEST)).thenReturn(scoped);
+        when(sensorRepository.listActivePrincipalsByTenant(TENANT)).thenReturn(List.of(sensor("sensor-a", SensorRole.NETWORK, null)));
+        assertThrows(DomainException.class, () -> placement.placePendingRequest(TENANT, REQUEST));
+        verify(discoveryService, never()).assignSensorFirstPlacementFromControlPlane(any(), any(), any());
+    }
+
+    @Test
     void placesLexicographicallyFirstDiscoveryCapableSensor() {
         when(discoveryService.getRequestForUpdate(TENANT, REQUEST)).thenReturn(pending(null));
         when(sensorRepository.listActivePrincipalsByTenant(TENANT)).thenReturn(List.of(
