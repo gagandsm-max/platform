@@ -3,13 +3,13 @@
 POC / NOT_CERTIFIED. Stage A only. Nothing is started, pulled, or stopped.
 
 > **Stage A vs Stage B boundary:** `compose.poc-lab.yaml` is a **Stage A isolation template / skeleton**, not a runnable Stage B compose file yet. Before Stage B (`STAGE B GO`), all of the following runtime prerequisites must be completed and reviewed:
-> 1. Replace all 10 `NOT_PINNED` service images with verified `@sha256:<64-hex>` digests (`kafka` is already pinned from `main`).
+> 1. Pin `simulator` with a verified `@sha256:<64-hex>` digest once `#468` builds (the other 10 services now carry `@sha256:` pins: `kafka` from `main` plus the 9 local host digests reported by Cursor in issue `#391` comment `8117520692`).
 > 2. Supply a generated gitignored `lab.env` (never committed) and private mode-`0700` PKI cert mounts matching the final `poc-lab` CA.
 > 3. Wire the `#468` `simulator` entrypoint/command and artifact digest once `#468` lands.
 > 4. Re-verify `apache/kafka` under `read_only: true` at Stage B startup (`apache/kafka` image config/startup scripts may require an extra bounded `tmpfs` or writable sub-path).
 
 ## Files in This Folder
-- `compose.poc-lab.yaml`: Project-local (`name: poc-lab`) Stage A isolation skeleton with no fixed `container_name`, project-local `poc-lab-*` volumes/networks, loopback-only host ports (`41432`, `41123`, `41900`, `41379`, `41443`, `41300`), `restart: "no"`, no `privileged`/host-network/`docker.sock`, `read_only: true` with bounded `tmpfs` where needed, allowlisted read-only config/migration mounts (`init.sql`, `migrations`), separate `sensor-*` and `simulator` services on `poc-lab-net`, and `NOT_PINNED` markers where `main` (`3df9b2d1e0548aabd31f5ec23a6a47b3ed342e59`) lacks an existing `@sha256:` image digest (`kafka` uses the existing `main` digest from `.github/workflows/kafka-snapshot-qualification.yml` and `deploy/docker/kafka/STORAGE_MIGRATION.md`).
+- `compose.poc-lab.yaml`: Project-local (`name: poc-lab`) Stage A isolation skeleton with no fixed `container_name`, project-local `poc-lab-*` volumes/networks, loopback-only host ports (`41432`, `41123`, `41900`, `41379`, `41443`, `41300`), `restart: "no"`, no `privileged`/host-network/`docker.sock`, `read_only: true` with bounded `tmpfs` where needed, allowlisted read-only config/migration mounts (`init.sql`, `migrations`), separate `sensor-*` and `simulator` services on `poc-lab-net`, `apache/kafka` digest from `main` (`.github/workflows/kafka-snapshot-qualification.yml` and `deploy/docker/kafka/STORAGE_MIGRATION.md`), 9 local service digests from Cursor `8117520692`, and `NOT_PINNED` retained only on `simulator` (`NOT_LOCAL` until `#468`).
 - `protected_stack.json`: Protected `platform` names, six default ports (`25432, 28123, 29000, 26379, 28443, 23000`) from `main:compose.yaml`, allowlisted read-only repo bind paths (`deploy/docker/postgres/init.sql`, `deploy/docker/clickhouse/migrations`), and host capacity budget (`8` CPU, `32 GiB` RAM, `~23 GiB` free; limit sum `7.25 CPU` / `6144 MiB` RAM, reservations `2.55 CPU` / `2496 MiB` RAM). Contains no host names, IP addresses, MAC addresses, or account names.
 - `check_isolation.py`: Stdlib-only fail-closed static checker with top-level/network/volume/service/deploy allow-lists. Fails closed on any non-allowlisted key (`include`, `extends`, `cgroup`, `device_cgroup_rules`, `deploy.replicas`, volume `driver`/`driver_opts`, network `driver_opts`), any `privileged` value other than absent/`false`, unallowlisted or writable bind mounts (e.g. `/:/host`, `/var/run:/h`, `/var/lib/docker/volumes/platform_pg_data/_data`), collisions, fixed `container_name`, external volumes/networks, non-`127.0.0.1` ports, missing `@sha256:` digest pins (`NOT_PINNED`), or resource limit sums exceeding budget.
 - `test_check_isolation.py`: Unit tests with failing-first controls covering every rule and C1 escape vector (each mutated compose is refused).
@@ -24,7 +24,7 @@ docker compose -f tests/poc_lab_isolated/compose.poc-lab.yaml config
 # 2. Offline JSON render and static checker verification
 docker compose -f tests/poc_lab_isolated/compose.poc-lab.yaml config --format json > /tmp/poc-lab-rendered.json
 python3 tests/poc_lab_isolated/check_isolation.py --compose /tmp/poc-lab-rendered.json
-# Expected exit 1 today: fails closed ONLY on MISSING_DIGEST_PIN (NOT_PINNED) for the 10 unpinned services.
+# Expected exit 1 today: fails closed ONLY on MISSING_DIGEST_PIN (NOT_PINNED) for 'simulator' (NOT_LOCAL).
 
 # 3. Direct YAML check and failing-first test suite
 python3 tests/poc_lab_isolated/check_isolation.py

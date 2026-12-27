@@ -83,14 +83,14 @@ class IsolationCheckerTests(unittest.TestCase):
     def test_repo_compose_fails_closed_only_on_not_pinned_digests(self) -> None:
         parsed = ci.parse_compose_yaml((HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8"))
         errors = ci.check_isolation(parsed, self.protected)
-        self.assertTrue(errors, "Expected NOT_PINNED services to fail closed")
+        self.assertTrue(errors, "Expected NOT_PINNED simulator service to fail closed")
         self.assertTrue(
             all(e.startswith("MISSING_DIGEST_PIN:") for e in errors),
             f"Unexpected non-digest isolation errors: {errors}",
         )
-        # kafka is pinned from main repo; the other 10 services carry NOT_PINNED
-        self.assertEqual(len(errors), 10)
-        self.assertFalse(any("'kafka'" in e for e in errors))
+        # kafka is pinned from main and 9 local images are pinned from Cursor (8117520692); only simulator stays NOT_PINNED
+        self.assertEqual(len(errors), 1)
+        self.assertIn("'simulator'", errors[0])
 
     def test_refuses_project_name_collision_with_protected(self) -> None:
         cfg = make_clean_pinned_compose()

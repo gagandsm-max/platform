@@ -10,7 +10,9 @@
 # pin carry NOT_PINNED and must be rejected by check_isolation.py until pinned.
 #
 # Stage A skeleton boundaries (must be supplied before any Stage B start):
-#   1. Replace NOT_PINNED on the 10 unpinned services with reviewed @sha256 digests.
+#   1. Only 'simulator' remains NOT_PINNED (no local image yet until #468 builds).
+#      The other 10 services carry verified @sha256 digests (kafka from main;
+#      9 local host digests from Cursor read-only inspect, issue #391 cmt 8117520692).
 #   2. Supply per-run generated lab.env credentials (no change_in_prod defaults)
 #      and mode-0700 private PKI cert mounts outside Git (core, ui, sensor-*).
 #   3. Supply simulator build/command once #468 (tests/poc_lab/simulator/) lands.
@@ -42,8 +44,8 @@ volumes:
 
 services:
   postgres:
-    # main compose.yaml uses postgres:16-alpine without a sha256 digest pin.
-    image: NOT_PINNED
+    # Local host image digest verified by Cursor (issue #391 comment 8117520692).
+    image: postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
     restart: "no"
     privileged: false
     read_only: true
@@ -79,8 +81,8 @@ services:
           memory: 256M
 
   clickhouse:
-    # main compose.yaml uses clickhouse/clickhouse-server:24.8-alpine without a sha256 digest pin.
-    image: NOT_PINNED
+    # Local host image digest verified by Cursor (issue #391 comment 8117520692).
+    image: clickhouse/clickhouse-server:24.8-alpine@sha256:b002e56ed5c16e224c312527f6fcba7e77216fec5d7a88a7828f59efc614feb5
     restart: "no"
     privileged: false
     read_only: true
@@ -118,8 +120,8 @@ services:
           memory: 512M
 
   clickhouse-migrate:
-    # main compose.yaml uses clickhouse/clickhouse-server:24.8-alpine without a sha256 digest pin.
-    image: NOT_PINNED
+    # Local host image digest verified by Cursor (issue #391 comment 8117520692).
+    image: clickhouse/clickhouse-server:24.8-alpine@sha256:b002e56ed5c16e224c312527f6fcba7e77216fec5d7a88a7828f59efc614feb5
     restart: "no"
     privileged: false
     read_only: true
@@ -196,8 +198,8 @@ services:
           memory: 512M
 
   valkey:
-    # main compose.yaml uses valkey/valkey:7.2-alpine without a sha256 digest pin.
-    image: NOT_PINNED
+    # Local host image digest verified by Cursor (issue #391 comment 8117520692).
+    image: valkey/valkey:7.2-alpine@sha256:7436ad9c95f743c8eb82f551366ca89b2e04cfa01f7cb4431919baeac2a9cfb9
     restart: "no"
     privileged: false
     read_only: true
@@ -230,8 +232,8 @@ services:
           memory: 64M
 
   core:
-    # main compose.yaml builds platform-core:dev without a sha256 digest pin.
-    image: NOT_PINNED
+    # Local host image id/RepoDigest verified by Cursor (issue #391 comment 8117520692).
+    image: platform-core:dev@sha256:8c4cf7ddc08021961cc5927a0986827f13817c67d8d0bfe4a81c8d40a8c9ec54
     restart: "no"
     privileged: false
     read_only: true
@@ -291,8 +293,8 @@ services:
           memory: 512M
 
   ui:
-    # main compose.yaml builds platform-ui:dev without a sha256 digest pin.
-    image: NOT_PINNED
+    # Local host image id/RepoDigest verified by Cursor (issue #391 comment 8117520692).
+    image: platform-ui:dev@sha256:6c37f628cdd982825758d0f019614d9027766b8271febfa97e94705011a98519
     restart: "no"
     privileged: false
     read_only: true
@@ -325,8 +327,8 @@ services:
           memory: 64M
 
   sensor-net:
-    # main compose.yaml builds platform-sensor:dev without a sha256 digest pin.
-    image: NOT_PINNED
+    # Local host image id/RepoDigest verified by Cursor (issue #391 comment 8117520692).
+    image: platform-sensor:dev@sha256:83ad49603c3a2449abc0dff22462b133dfbd562ef4dc6d65240410ca8fa98392
     restart: "no"
     privileged: false
     read_only: true
@@ -371,8 +373,8 @@ services:
           memory: 128M
 
   sensor-infra:
-    # main compose.yaml builds platform-sensor:dev without a sha256 digest pin.
-    image: NOT_PINNED
+    # Local host image id/RepoDigest verified by Cursor (issue #391 comment 8117520692).
+    image: platform-sensor:dev@sha256:83ad49603c3a2449abc0dff22462b133dfbd562ef4dc6d65240410ca8fa98392
     restart: "no"
     privileged: false
     read_only: true
@@ -417,8 +419,8 @@ services:
           memory: 128M
 
   analytics:
-    # main compose.yaml builds platform-analytics:dev without a sha256 digest pin.
-    image: NOT_PINNED
+    # Local host image id/RepoDigest verified by Cursor (issue #391 comment 8117520692).
+    image: platform-analytics:dev@sha256:9d01a80ef19ae6c70a6f4a7884a51d8b8e6d6bc2930590c3c111455c901bb83d
     restart: "no"
     privileged: false
     read_only: true
