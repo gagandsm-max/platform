@@ -138,19 +138,28 @@ public class NcmSensorService {
         if (target.leaseExpiresAt().isBefore(now)) {
             throw stale();
         }
+        // The device may have been reassigned or disabled since this lease was taken.
+        repository.lockDevice(tenantId, submission.entityId());
+        Device device = repository.findDevice(tenantId, submission.entityId()).orElseThrow();
+        if (!device.enabled() || !scope.sensorId().equals(device.sensorId())) {
+            throw stale();
+        }
         if (!submission.succeeded()) {
             String code = submission.errorCode();
             if (code == null || !ERROR_CODE.matcher(code).matches()) {
                 throw new DomainException("VALIDATION_FAILED", "error_code is not a recognised NCM code");
             }
             finishFailed(tenantId, submission.jobId(), submission.entityId(), code, now);
+            // As SSH clients do, a first key is pinned once seen, even if login or the command then fails.
+            if (!"NCM_HOST_KEY_MISMATCH".equals(code)) {
+                pinFirstHostKey(tenantId, submission);
+            }
             return "ACCEPTED";
         }
         byte[] content = submission.content();
         if (content == null || content.length == 0 || content.length > NcmService.MAX_CONFIG_BYTES) {
             throw new DomainException("VALIDATION_FAILED", "Captured configuration is empty or larger than 4 MiB");
         }
-        Device device = repository.findDevice(tenantId, submission.entityId()).orElseThrow();
         String text = NcmVendor.fromId(device.vendor()).normalise(new String(content, StandardCharsets.UTF_8));
         String unusable = text.isEmpty() ? "NCM_OUTPUT_EMPTY"
                 : text.getBytes(StandardCharsets.UTF_8).length > NcmService.MAX_CONFIG_BYTES + 1
@@ -161,14 +170,23 @@ public class NcmSensorService {
         }
         CaptureResult result = ncm.recordCapture(tenantId, submission.entityId(), content, scope.sensorId(),
                 submission.jobId());
+        pinFirstHostKey(tenantId, submission);
+        if (result.configVersionId() == null) {
+            finishFailed(tenantId, submission.jobId(), submission.entityId(), "NCM_STORAGE_LIMIT", now);
+            return "ACCEPTED";
+        }
         boolean unchanged = !result.changed() && !isFirstVersion(tenantId, submission, result);
         repository.finishTarget(tenantId, submission.jobId(), submission.entityId(),
                 unchanged ? "UNCHANGED" : "STORED", null, result.configVersionId(), now);
+        return "ACCEPTED";
+    }
+
+    /** Records the key only for ACCEPT_NEW devices that have none yet. */
+    private void pinFirstHostKey(UUID tenantId, Submission submission) {
         String fingerprint = submission.hostKeySha256();
         if (fingerprint != null && FINGERPRINT.matcher(fingerprint).matches()) {
             repository.rememberHostKey(tenantId, submission.entityId(), fingerprint);
         }
-        return "ACCEPTED";
     }
 
     /** A first backup stores a version although nothing "changed". */

@@ -240,6 +240,49 @@ class NcmSensorHandoffIntegrationTest {
         assertEquals("NCM_SENSOR_NOT_ALLOWED", latestJob().errorCode());
     }
 
+    private String failed(JsonNode task, String code) {
+        return "{\"job_id\":\"" + task.get("job_id").asText() + "\",\"entity_id\":\""
+                + task.get("entity_id").asText() + "\",\"lease_generation\":" + task.get("lease_generation").asLong()
+                + ",\"status\":\"FAILED\",\"error_code\":\"" + code + "\",\"host_key_sha256\":\"SHA256:"
+                + "C".repeat(43) + "\"}";
+    }
+
+    private String pinnedKey() {
+        return ncm.getDevice(tenant.tenantId(), device.entityId()).hostKeySha256();
+    }
+
+    @Test
+    void firstKeyIsPinnedWhenLoginFailsButNotOnAMismatch() throws Exception {
+        assertEquals(200, call("results", failed(claim(), "NCM_HOST_KEY_MISMATCH")).getResponse().getStatus());
+        assertEquals(null, pinnedKey());
+        ncm.requestBackup(tenant.tenantId(), device.entityId(), null);
+        assertEquals(200, call("results", failed(claim(), "NCM_AUTH_FAILED")).getResponse().getStatus());
+        assertEquals("SHA256:" + "C".repeat(43), pinnedKey());
+        ncm.requestBackup(tenant.tenantId(), device.entityId(), null);
+        assertEquals(pinnedKey(), claim().get("host_key_sha256").asText());
+    }
+
+    @Test
+    void resultIsRefusedAfterTheDeviceIsReassigned() throws Exception {
+        JsonNode task = claim();
+        pg.jdbc().update("""
+                INSERT INTO platform.sensor
+                    (sensor_id, tenant_id, role, status, allow_all_tenant_entities, created_at, updated_at)
+                VALUES ('sensor-new', ?, 'NETWORK', 'ACTIVE', TRUE, NOW(), NOW())
+                """, tenant.tenantId());
+        pg.jdbc().update("UPDATE platform.ncm_device SET sensor_id = 'sensor-new'");
+        assertEquals(409, call("results", succeeded(task, "hostname a\nend\n")).getResponse().getStatus());
+        assertTrue(ncm.listVersions(tenant.tenantId(), device.entityId()).isEmpty());
+        assertEquals(null, pinnedKey());
+    }
+
+    @Test
+    void storageLimitFailsTheJob() throws Exception {
+        ncm.setMaxStoredBytes(1);
+        assertEquals(200, call("results", succeeded(claim(), "hostname a\nend\n")).getResponse().getStatus());
+        assertEquals("NCM_STORAGE_LIMIT", latestJob().errorCode());
+    }
+
     @Test
     void noCertificateIsUnauthorized() throws Exception {
         mvc.perform(post("/api/v1/sensor/ncm/tasks"))
