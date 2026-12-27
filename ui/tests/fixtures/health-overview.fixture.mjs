@@ -71,4 +71,37 @@ export const ALL_PRESENTATION_STATES = Object.freeze([
   'normal',
   'source-unavailable',
   'unknown',
+  'no-data',
+]);
+
+/** Explicit bound-provider panel values — fixture only; not live estate KPIs. */
+export const NETWORK_BOUND_NUMERIC_PANELS = Object.freeze([
+  Object.freeze({
+    id: 'devices',
+    title: 'Network devices',
+    purpose: 'Estate device count for the authorized scope.',
+    valueLabel: '12',
+    evidenceNote: 'TEST FIXTURE count — not live inventory.',
+  }),
+  Object.freeze({
+    id: 'interfaces',
+    title: 'Interfaces',
+    purpose: 'Interface operational evidence coverage.',
+    valueLabel: '48',
+    evidenceNote: 'TEST FIXTURE count — not live interface evidence.',
+  }),
+  Object.freeze({
+    id: 'freshness',
+    title: 'Telemetry freshness',
+    purpose: 'Collector freshness and quality for network monitors.',
+    valueLabel: '97%',
+    evidenceNote: 'TEST FIXTURE freshness — not live collector metadata.',
+  }),
+  Object.freeze({
+    id: 'collector',
+    title: 'Collector health',
+    purpose: 'Sensor reachability and collection quality, separate from target DOWN.',
+    valueLabel: '2 degraded',
+    evidenceNote: 'TEST FIXTURE collector summary — not live Sensor health.',
+  }),
 ]);

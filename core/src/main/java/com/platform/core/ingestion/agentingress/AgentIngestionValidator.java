@@ -738,7 +738,7 @@ public class AgentIngestionValidator {
                     o.value(), o.quality(), o.flags(), o.sequenceId(), o.sourceProtocol(),
                     o.sourceType(), o.agentId(), o.assignmentGeneration(), o.agentObservationId(),
                     o.agentSourceSequence(), o.agentSourceRecordId(), o.correlationId(), null,
-                    o.labels())).toList();
+                    o.labels(), o.unit())).toList();
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                     .digest(objectMapper.writeValueAsBytes(stable)));
         } catch (Exception e) {
@@ -763,7 +763,7 @@ public class AgentIngestionValidator {
                     o.value(), o.quality(), o.flags(), o.sequenceId(), o.sourceProtocol(),
                     o.sourceType(), o.agentId(), o.assignmentGeneration(), o.agentObservationId(),
                     o.agentSourceSequence(), o.agentSourceRecordId(), o.correlationId(), null,
-                    o.labels())).toList();
+                    o.labels(), o.unit())).toList();
             // LinkedHashMap keeps mixed-payload key order stable across JVMs (HashMap does not).
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("numericObservations", stableNumeric);
@@ -1089,6 +1089,7 @@ public class AgentIngestionValidator {
                 );
             }
 
+            String unit = normalizeOptionalUnit(obs);
             out.add(new CanonicalObservation(
                     tenantId.toString(),
                     entityId,
@@ -1108,11 +1109,50 @@ public class AgentIngestionValidator {
                     agentRecordId.isBlank() ? null : agentRecordId,
                     correlation,
                     ingestTime,
-                    labels
+                    labels,
+                    unit
             ));
             ordinal++;
         }
         return new ExtractedDelivery(List.copyOf(out), List.copyOf(counters));
+    }
+
+    /**
+     * Preserve producer unit when present and well-formed.
+     * Absent/null → null (historical unknown). Present but blank, overlong, non-text,
+     * or otherwise malformed → reject (never silently convert to valid/unknown).
+     */
+    static String normalizeOptionalUnit(JsonNode obs) {
+        if (obs == null || !obs.has("unit") || obs.get("unit").isNull()) {
+            return null;
+        }
+        JsonNode unitNode = obs.get("unit");
+        if (!unitNode.isTextual()) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_INVALID_UNIT",
+                    "Agent observation unit must be a string when present");
+        }
+        String unit = unitNode.asText();
+        if (unit.isEmpty() || unit.trim().isEmpty()) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_INVALID_UNIT",
+                    "Agent observation unit is blank");
+        }
+        unit = unit.trim();
+        if (unit.length() > 32) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST,
+                    "ERR_INVALID_UNIT",
+                    "Agent observation unit exceeds 32 characters");
+        }
+        for (int i = 0; i < unit.length(); i++) {
+            char c = unit.charAt(i);
+            if (Character.isISOControl(c)) {
+                throw new IngestionException(HttpStatus.BAD_REQUEST,
+                        "ERR_INVALID_UNIT",
+                        "Agent observation unit contains control characters");
+            }
+        }
+        return unit;
     }
 
     /**
