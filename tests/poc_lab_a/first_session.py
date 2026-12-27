@@ -34,7 +34,7 @@ def assert_transport(session, private_root):
     return actual
 
 
-def prepared_session(binding, run, config, private_root, approval_comment, case_ids=()):
+def prepared_session(binding, run, config, private_root, approval_comment, case_ids=(), *, output_dir=None):
     """Only a reviewed enabled successor may call this with real sources/runtime.
 
     Test fixtures may call it with a fake context manager. This function writes no
@@ -46,7 +46,7 @@ def prepared_session(binding, run, config, private_root, approval_comment, case_
     binding.verify()
     with admitted_session(project="poc-lab", run=run, config=config, private_root=private_root,
                           candidate=binding.manifest["candidate_commit"], approval_comment=approval_comment,
-                          source_binding=binding) as session:
+                          source_binding=binding, output_dir=output_dir) as session:
         binding.verify()
         ready = wait_for(session, "initial-ready", 300)
         session.first_ready_monotonic = time.monotonic()
@@ -76,6 +76,7 @@ def main(argv=None):
     parser.add_argument("--run")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--private-root", type=Path)
+    parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--approval-comment", type=int)
     parser.add_argument("--cases", nargs="*", default=())
     args = parser.parse_args(argv)
@@ -106,7 +107,7 @@ def main(argv=None):
             return 0
         if not all((args.run, args.config, args.private_root, args.approval_comment)):
             raise Blocked("full run/config/private-root/approval binding required")
-        print(json.dumps(prepared_session(binding, args.run, args.config, args.private_root, args.approval_comment, args.cases)))
+        print(json.dumps(prepared_session(binding, args.run, args.config, args.private_root, args.approval_comment, args.cases, output_dir=args.output_dir)))
         return 0
     except (Blocked, Refused, OSError, ValueError, KeyError, TypeError):
         print("BLOCKED: first-session source/admission/callback failed; private details suppressed", file=sys.stderr)
