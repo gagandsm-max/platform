@@ -27,9 +27,8 @@ public class AuthorizationRouteMapper {
             "^/api/v1/tenants/([0-9a-fA-F-]{36})(/.*)?$"
     );
 
-    private static final Pattern NCM_ENTITY_ROUTE = Pattern.compile(
-            "^/entities/[0-9a-fA-F-]{36}/(ncm|configs)(/[0-9a-fA-F-]{36})?/?$"
-    );
+    // Any id segment: UUID parsing downstream also accepts short forms, which must not fall through to entity.read.
+    private static final Pattern NCM_ENTITY_ROUTE = Pattern.compile("^/entities/[^/]+/(ncm|configs)(/[^/]+)?/?$");
 
     private final AuthorizationEvaluator evaluator = new AuthorizationEvaluator();
 

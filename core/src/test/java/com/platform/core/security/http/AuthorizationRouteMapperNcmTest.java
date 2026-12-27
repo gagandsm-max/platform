@@ -32,6 +32,8 @@ class AuthorizationRouteMapperNcmTest {
             route("GET", "/entities/" + ENTITY + "/ncm", PlatformPermissions.NCM_READ, ResourceType.TENANT),
             route("PUT", "/entities/" + ENTITY + "/ncm", PlatformPermissions.NCM_BACKUP, ResourceType.TENANT),
             route("GET", "/entities/" + ENTITY + "/configs", PlatformPermissions.NCM_READ, ResourceType.TENANT),
+            route("GET", "/entities/1-1-1-1-1/configs/1-1-1-1-1", PlatformPermissions.NCM_READ, ResourceType.TENANT),
+            route("PUT", "/entities/1-1-1-1-1/ncm", PlatformPermissions.NCM_BACKUP, ResourceType.TENANT),
             route("GET", "/entities/" + ENTITY + "/configs/" + ENTITY, PlatformPermissions.NCM_READ,
                     ResourceType.TENANT),
             route("POST", "/ncm/jobs", PlatformPermissions.NCM_BACKUP, ResourceType.TENANT),
