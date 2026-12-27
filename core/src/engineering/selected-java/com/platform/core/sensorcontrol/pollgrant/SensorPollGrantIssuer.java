@@ -150,6 +150,10 @@ public final class SensorPollGrantIssuer {
 
         // A1b: context boundary before any tenant or Sensor lock.
         var context = associations.enter(validated.tenantId(), validated.sensorId());
+        if (validated.windowEnd().isAfter(context.clockBounds().effectiveValidUntil())) {
+            throw new com.platform.core.domain.DomainException("ENG_CONTEXT_EXPIRED",
+                    "Grant window outlives the active context");
+        }
 
         SensorPrincipal principal = sensors.lockPrincipalForShare(
                 validated.tenantId(), validated.sensorId());

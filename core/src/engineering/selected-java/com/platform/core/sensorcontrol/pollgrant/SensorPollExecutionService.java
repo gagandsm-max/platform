@@ -45,6 +45,7 @@ public class SensorPollExecutionService {
   if(previous.isPresent()&&(previous.get().excludesReplacement(now)||!due.isAfter(previous.get().slotDue())))throw busy();
   long fence=previous.isEmpty()?1:Math.addExact(previous.get().fence(),1);if(fence>9007199254740991L)throw refused();
   Instant end=due.plusMillis(assignment.cadenceMs());if(commercialUntil.isBefore(end))end=commercialUntil;if(!end.isAfter(now))throw refused();
+  end=context.clampDeadline(end,now);
   Instant expires=now.plusMillis(assignment.executionTimeoutMs());if(end.isBefore(expires))expires=end;
   if(credential.notAfter().isBefore(expires))expires=credential.notAfter();if(!expires.isAfter(now))throw refused();
   var grant=issuer.issue(new SensorPollGrantIssuer.IssueRequest(s.tenantId(),s.sensorId(),entity,endpoint.endpointId(),protocol,fence,input.assignmentGeneration(),assignment.monitorDefinitionId(),input.planChecksum(),now,end,"core-recurring-scheduler"));
@@ -60,10 +61,13 @@ public class SensorPollExecutionService {
   var current=bound.requireBoundGrant(authority,grantId);associations.requireCurrent(context,grantId,leaseId,s.sensorId());if(!lease.authorizes(proof.ownerId(),proof.token(),leases.now()))throw refused();return new Authorized(lease,current);
  }
  @Transactional("transactionManager") public SensorPollLease renew(ResolvedSensorAuthority authority,UUID leaseId,Proof proof){
-  if(authority==null||leaseId==null)throw refused();var s=authority.scope();licensing.lockAuthority();associations.enter(s.tenantId(),s.sensorId());leases.lockTenant(s.tenantId());var row=leases.find(s.tenantId(),s.sensorId(),leaseId).orElseThrow(SensorPollExecutionService::refused);
+  if(authority==null||leaseId==null)throw refused();var s=authority.scope();licensing.lockAuthority();var context=associations.enter(s.tenantId(),s.sensorId());leases.lockTenant(s.tenantId());var row=leases.find(s.tenantId(),s.sensorId(),leaseId).orElseThrow(SensorPollExecutionService::refused);
   var verified=authorize(authority,row.grantId(),leaseId,proof);Instant now=leases.now();Instant expiry=now.plusMillis(verified.bound().assignment().executionTimeoutMs());if(verified.bound().grant().windowEnd().isBefore(expiry))expiry=verified.bound().grant().windowEnd();
   // Renewal never shrinks or revives expired authority and never crosses its Core-issued slot.
   if(!row.authorizes(proof.ownerId(),proof.token(),now))throw refused();if(expiry.isBefore(row.expiresAt()))expiry=row.expiresAt();
+  // A1b: never shrink, and never keep or set a deadline past the context.
+  if(row.expiresAt().isAfter(context.clockBounds().effectiveValidUntil()))throw new com.platform.core.domain.DomainException("ENG_CONTEXT_EXPIRED","Lease outlives the active context");
+  expiry=context.clampDeadline(expiry,now);
   var credential=sensors.lockCredentialForShare(authority.credentialId());if(credential.notAfter().isBefore(expiry))expiry=credential.notAfter();if(!expiry.isAfter(now))throw refused();
   var renewed=new SensorPollLease(row.leaseId(),row.tenantId(),row.sensorId(),row.entityId(),row.monitorId(),row.protocol(),row.grantId(),row.ownerId(),row.token(),row.fence(),row.slotDue(),expiry,row.status());leases.update(renewed);return renewed;
  }
