@@ -91,8 +91,8 @@ type Result struct {
 	// Delta is the exact unsigned increment when derivation succeeded.
 	Delta *uint64
 	// RatePerSecond is derived only after a valid exact Delta and a strictly
-	// increasing observation timestamp pair whose elapsed interval is
-	// representable by this package's rate contract. It may use floating-point.
+	// increasing observation timestamp pair whose elapsed interval is at least
+	// one second and representable by this package's rate contract. It may use floating-point.
 	RatePerSecond *float64
 	Continuity    Continuity
 	Quality       Quality

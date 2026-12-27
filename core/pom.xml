@@ -79,6 +79,15 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-oauth2-resource-server</artifactId>
         </dependency>
+        <!--
+          OSS-001 Spring Security OAuth2 client, version managed by spring-boot-starter-parent 3.3.4.
+          Apache-2.0. Required for the browser authorization-code + PKCE login. Tokens stay server-side.
+          This does not add a Keycloak adapter or replace the resource-server bearer chain.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-oauth2-client</artifactId>
+        </dependency>
 
         <!-- Test -->
         <dependency>

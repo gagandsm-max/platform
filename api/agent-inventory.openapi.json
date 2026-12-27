@@ -1,0 +1,288 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Platform Agent Inventory read contract",
+    "version": "1.0.0",
+    "description": "UI-077 / Platform_20 persisted control inventory only; implementation candidate, not runtime or certification evidence."
+  },
+  "paths": {
+    "/api/v1/tenants/{tenantId}/agents": {
+      "parameters": [
+        {
+          "name": "tenantId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "get": {
+        "x-platform-permission": "agent.read",
+        "description": "Requires explicit tenant-scoped agent.read; no automatic grants. Tenant/resource denial and missing Agent are concealed as404. Read-only projection excludes credentials, raw OS payloads and unreported runtime metrics. Browser sessions use the existing /browser proxy of these exact Core GET paths.",
+        "security": [
+          {
+            "oidcBearer": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "description": "Invalid identity or bounded pagination"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Resource missing or not authorized"
+          },
+          "503": {
+            "description": "Authoritative data source unavailable; no empty estate fabricated"
+          },
+          "200": {
+            "description": "Authorized persisted control inventory; Cache-Control: no-store.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentInventoryPage"
+                }
+              }
+            }
+          }
+        },
+        "operationId": "listAgentInventory",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 50
+            }
+          },
+          {
+            "name": "agentId",
+            "in": "query",
+            "description": "Optional exact trimmed opaque Agent identity; normal PageResult has total0or1. Query value is parameter-bound and never changes tenant authority.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          }
+        ]
+      }
+    },
+    "/api/v1/tenants/{tenantId}/agents/{agentId}": {
+      "parameters": [
+        {
+          "name": "tenantId",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "get": {
+        "x-platform-permission": "agent.read",
+        "description": "Requires explicit tenant-scoped agent.read; no automatic grants. Tenant/resource denial and missing Agent are concealed as404. Read-only projection excludes credentials, raw OS payloads and unreported runtime metrics. Browser sessions use the existing /browser proxy of these exact Core GET paths.",
+        "security": [
+          {
+            "oidcBearer": []
+          }
+        ],
+        "responses": {
+          "400": {
+            "description": "Invalid identity or bounded pagination"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Resource missing or not authorized"
+          },
+          "503": {
+            "description": "Authoritative data source unavailable; no empty estate fabricated"
+          },
+          "200": {
+            "description": "Authorized persisted control inventory; Cache-Control: no-store.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "enum": [
+                    "no-store"
+                  ]
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentInventoryRecord"
+                }
+              }
+            }
+          }
+        },
+        "operationId": "getAgentInventory",
+        "parameters": [
+          {
+            "name": "agentId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"
+            },
+            "description": "Convenience read for safe path IDs; use the exact list filter for other enrolled opaque identities."
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "oidcBearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
+      }
+    },
+    "schemas": {
+      "AgentInventoryRecord": {
+        "type": "object",
+        "required": [
+          "agentId",
+          "tenantId",
+          "controlStatus"
+        ],
+        "properties": {
+          "siteId": {
+            "type": "string",
+            "nullable": true,
+            "format": "uuid"
+          },
+          "entityId": {
+            "type": "string",
+            "nullable": true,
+            "format": "uuid"
+          },
+          "bindingState": {
+            "type": "string",
+            "nullable": true
+          },
+          "systemName": {
+            "type": "string",
+            "nullable": true
+          },
+          "sensorId": {
+            "type": "string",
+            "nullable": true
+          },
+          "assignmentStatus": {
+            "type": "string",
+            "nullable": true
+          },
+          "agentId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "Opaque enrolled control identity. Use the exact agentId list filter when it is not safe in a URL path."
+          },
+          "tenantId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "controlStatus": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "DISABLED",
+              "REVOKED"
+            ],
+            "description": "Persisted control identity status; does not assert endpoint health, licence admission or monitoring activation."
+          },
+          "assignmentGeneration": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true,
+            "minimum": 1
+          },
+          "firstEnrolledAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Persisted observation timestamp; absence or staleness does not assert device failure."
+          },
+          "lastHeartbeatAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Persisted observation timestamp; absence or staleness does not assert device failure."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AgentInventoryPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "page",
+          "limit",
+          "total",
+          "hasMore"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "$ref": "#/components/schemas/AgentInventoryRecord"
+            }
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "hasMore": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}

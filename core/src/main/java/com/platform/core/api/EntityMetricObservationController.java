@@ -83,7 +83,8 @@ public class EntityMetricObservationController {
                     row.sensorId(),
                     row.sequenceId(),
                     row.sourceProtocol(),
-                    labels
+                    labels,
+                    row.unit()
             );
         }
         return new ObservationItem(
@@ -95,7 +96,8 @@ public class EntityMetricObservationController {
                 row.sensorId(),
                 row.sequenceId(),
                 row.sourceProtocol(),
-                labels
+                labels,
+                row.unit()
         );
     }
 }
