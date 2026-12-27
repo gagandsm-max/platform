@@ -1072,6 +1072,19 @@ kbd {
   margin-left: 0.5rem;
 }
 
+.device-charts,
+.device-chart {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0 0 1rem;
+}
+
+.device-chart__svg {
+  width: min(100%, 320px);
+  height: 80px;
+  color: var(--accent);
+}
+
 .health-overview__table-region {
   min-width: 0;
   padding: var(--density-surface-padding);

@@ -33,6 +33,8 @@ export type ReadResult<T> =
   | { readonly ok: false; readonly kind: ReadFailureKind; readonly message: string };
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const isUuid = (value: string): boolean => UUID_RE.test(value);
 const PAGE_LIMIT = 50;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
