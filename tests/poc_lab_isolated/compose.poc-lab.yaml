@@ -1,21 +1,20 @@
-# Isolated POC-Lab Compose Definition (Stage A Isolation Template — Nothing Started)
+# Isolated POC-Lab Compose Definition (Isolated Stack Definition — All 11 Digests Pinned)
 #
-# Base main SHA: 3df9b2d1e0548aabd31f5ec23a6a47b3ed342e59
+# Merged main SHA: 93cef1a2e796affe62cec035bc710431b894a5b0
 # Port check (read-only ss -ltun): chosen ports 41432, 41123, 41900, 41379,
 # 41443, 41300 in 41000-41999 were unused (avoiding protected 25432, 28123,
 # 29000, 26379, 28443, 23000 and existing local listener 41281).
 #
 # Image digest rule: copy only digests already pinned in main compose.yaml
-# and repo lab files; invent none. Services without an existing repo digest
-# pin carry NOT_PINNED and must be rejected by check_isolation.py until pinned.
+# and verified local host images; invent none. Services without a valid
+# @sha256 digest pin must be rejected by check_isolation.py.
 #
-# Stage A skeleton boundaries (must be supplied before any Stage B start):
-#   1. Only 'simulator' remains NOT_PINNED (no local image yet until #468 builds).
-#      The other 10 services carry verified @sha256 digests (kafka from main;
-#      9 local host digests from Cursor read-only inspect, issue #391 cmt 8117520692).
-#   2. Supply per-run generated lab.env credentials (no change_in_prod defaults)
-#      and mode-0700 private PKI cert mounts outside Git (core, ui, sensor-*).
-#   3. Supply simulator build/command once #468 (tests/poc_lab/simulator/) lands.
+# Runtime boundaries (supplied via per-run Stage 1 smoke override outside Git):
+#   1. All 11 services carry verified @sha256 digests (`kafka` from main; 9 local
+#      host digests from Cursor 8117520692; `simulator` built offline from pinned
+#      SNMP/device simulator sources + SHA-256 verified wheels).
+#   2. Supply per-run generated lab.env credentials (no change_in_prod defaults),
+#      mode-0700 private PKI cert mounts, and simulator device/credential mounts.
 #
 # Capacity budget (host 8 CPU, 32 GiB RAM, ~23 GiB free):
 #   Sum of limits:       7.25 CPU, 6144 MiB (6.00 GiB) RAM (< 23 GiB free)
@@ -454,9 +453,9 @@ services:
           memory: 128M
 
   simulator:
-    # Separate service on poc-lab-net; no prebuilt simulator image digest exists on main.
-    # PR #468 simulator/Dockerfile pins base python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1.
-    image: NOT_PINNED
+    # Separate service on poc-lab-net; locally built offline from PR #487/#498 simulator sources + SHA-256 verified wheels.
+    # Base image: python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1.
+    image: platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674
     restart: "no"
     privileged: false
     read_only: true

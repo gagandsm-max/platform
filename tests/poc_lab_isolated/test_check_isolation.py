@@ -80,17 +80,14 @@ class IsolationCheckerTests(unittest.TestCase):
         errors = ci.check_isolation(make_clean_pinned_compose(), self.protected)
         self.assertEqual(errors, [])
 
-    def test_repo_compose_fails_closed_only_on_not_pinned_digests(self) -> None:
+    def test_repo_compose_passes_with_all_services_pinned(self) -> None:
         parsed = ci.parse_compose_yaml((HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8"))
         errors = ci.check_isolation(parsed, self.protected)
-        self.assertTrue(errors, "Expected NOT_PINNED simulator service to fail closed")
-        self.assertTrue(
-            all(e.startswith("MISSING_DIGEST_PIN:") for e in errors),
-            f"Unexpected non-digest isolation errors: {errors}",
+        self.assertEqual(
+            errors,
+            [],
+            f"Expected all 11 services pinned and compliant, got: {errors}",
         )
-        # kafka is pinned from main and 9 local images are pinned from Cursor (8117520692); only simulator stays NOT_PINNED
-        self.assertEqual(len(errors), 1)
-        self.assertIn("'simulator'", errors[0])
 
     def test_refuses_project_name_collision_with_protected(self) -> None:
         cfg = make_clean_pinned_compose()
@@ -360,14 +357,31 @@ class IsolationCheckerTests(unittest.TestCase):
             self.assertEqual(fail_proc.returncode, 1)
             self.assertIn("PORT_BIND_NOT_LOOPBACK", fail_proc.stderr)
 
-            # Verify repo compose.poc-lab.yaml fails closed due to NOT_PINNED
+            # Mutate simulator back to NOT_PINNED and verify CLI refuses
+            unpinned_path = tmp / "unpinned.yaml"
+            unpinned_path.write_text(
+                clean_yaml.replace(
+                    f"image: platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674",
+                    "image: NOT_PINNED",
+                ).replace("../../deploy/", f"{HERE.parents[1].as_posix()}/deploy/"),
+                encoding="utf-8",
+            )
+            unpinned_proc = subprocess.run(
+                [sys.executable, str(HERE / "check_isolation.py"), "--compose", str(unpinned_path)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(unpinned_proc.returncode, 1)
+            self.assertIn("MISSING_DIGEST_PIN", unpinned_proc.stderr)
+
+            # Verify repo compose.poc-lab.yaml passes cleanly (exit 0)
             repo_proc = subprocess.run(
                 [sys.executable, str(HERE / "check_isolation.py")],
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(repo_proc.returncode, 1)
-            self.assertIn("MISSING_DIGEST_PIN", repo_proc.stderr)
+            self.assertEqual(repo_proc.returncode, 0, repo_proc.stderr)
+            self.assertIn("PASS:", repo_proc.stdout)
 
 
 if __name__ == "__main__":
