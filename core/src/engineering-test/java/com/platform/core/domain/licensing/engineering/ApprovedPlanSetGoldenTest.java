@@ -56,4 +56,21 @@ class ApprovedPlanSetGoldenTest {
         refused(json.replace("," + schema, ""));
         refused(json.replace("12:34:56.78912Z", "12:34:56.7891201Z"));
     }
+
+    /** The codec parses these; the consumer refuses them because they are not the canonical bytes. */
+    @Test
+    void theConsumerAcceptsOnlyCanonicalBytes() throws Exception {
+        String json = new String(golden(), StandardCharsets.UTF_8);
+        assertEquals(GOLDEN_SHA256, ApprovedPlanSetConsumer.readCanonical(golden()).canonicalSha256());
+        String schema = "\"schema\":\"POC_APPROVED_PLAN_SET_V1\"";
+        String sensor = "\"sensor_id\":";
+        String reordered = json.replace(schema + ",", "").replaceFirst("\\{", "{" + schema + ",");
+        assertNotEquals(json, reordered);
+        for (String variant : new String[] {json + "\n", json.replace(sensor, " " + sensor), reordered}) {
+            byte[] bytes = variant.getBytes(StandardCharsets.UTF_8);
+            ApprovedPlanSetCanonicalCodec.fromCanonicalUtf8Bytes(bytes);
+            var ex = assertThrows(DomainException.class, () -> ApprovedPlanSetConsumer.readCanonical(bytes));
+            assertEquals("ENG_EXPORT_INVALID", ex.getCode());
+        }
+    }
 }
