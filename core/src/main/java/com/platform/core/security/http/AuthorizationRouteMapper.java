@@ -27,6 +27,10 @@ public class AuthorizationRouteMapper {
             "^/api/v1/tenants/([0-9a-fA-F-]{36})(/.*)?$"
     );
 
+    private static final Pattern NCM_ENTITY_ROUTE = Pattern.compile(
+            "^/entities/[0-9a-fA-F-]{36}/(ncm|configs)(/[0-9a-fA-F-]{36})?/?$"
+    );
+
     private final AuthorizationEvaluator evaluator = new AuthorizationEvaluator();
 
     public Optional<AuthorizationDecision> evaluate(PrincipalContext principal, String method, String path) {
@@ -122,6 +126,24 @@ public class AuthorizationRouteMapper {
             }
             if (isPost) {
                 return PlatformPermissions.TAG_CREATE;
+            }
+            return null;
+        }
+        if (NCM_ENTITY_ROUTE.matcher(remainder).matches() || remainder.equals("/ncm") || remainder.startsWith("/ncm/")) {
+            if (isGet) {
+                return PlatformPermissions.NCM_READ;
+            }
+            if (isPost || isPut) {
+                return PlatformPermissions.NCM_BACKUP;
+            }
+            return null;
+        }
+        if (remainder.equals("/credential-profiles")) {
+            if (isGet) {
+                return PlatformPermissions.CREDENTIAL_USE;
+            }
+            if (isPost) {
+                return PlatformPermissions.CREDENTIAL_EDIT;
             }
             return null;
         }
