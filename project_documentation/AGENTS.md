@@ -57,6 +57,19 @@ If documents conflict, stop and resolve through the precedence defined in `Platf
 - No writer may close `REALITY_GATE`, `MERGE_READY`, `POST_MERGE_VERIFY` or `COMPLETE` for its own work.
 - Authoritative machine-readable source: `project_agents/tool_authority.json`.
 
+## POC period — tool authority (dated, temporary)
+
+Issued 27 Dec 2026 (IST) under the Founder delegation of 23 Dec 2026 14:12 IST (Issue #391, comment 7985962975). **Valid from merge until the Founder's 31 Dec 2026 decision or the Founder's earlier written revocation, whichever comes first.** After that this section has no effect and the "Tool authority model" section above applies as written.
+
+During the POC period this section **takes precedence over the "Tool authority model" section above** where the two differ. Everything in that section that is not changed here continues to apply.
+
+- The Founder decides business and financial matters.
+- The Claude POC Lead has operational authority over technical and devops decisions and executes merges that meet the rules: green CI plus an independent verdict. No product-code merge happens without both.
+- No tool approves, certifies or closes `REALITY_GATE`, `MERGE_READY`, `POST_MERGE_VERIFY` or `COMPLETE`.
+- ChatGPT holds no role during the POC. No control-plane, task-authorization, gatekeeper, certification or merge role given to ChatGPT + GitHub above applies during this period.
+- Claude Code CLI is a bounded builder and reviewer under the same rules as Codex and Antigravity: assigned isolated lane, no review or verification of its own work, no merge, approval or certification.
+- Antigravity's authorization no longer depends on ChatGPT. Where the section above requires a Founder/ChatGPT + GitHub authorized task manifest, the Founder or the Claude POC Lead authorizes it. The same bindings (issue number, exact head, assigned branch, isolated worktree, exact allowed file scope) and the same limits on self-elevation, autonomous dispatch, merge and self-review remain.
+
 ## Mother-document change control (READ-MOSTLY)
 
 Mother documents under `project_documentation/` are **READ-MOSTLY** and authoritative.
