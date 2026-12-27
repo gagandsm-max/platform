@@ -283,6 +283,43 @@ class NcmSensorHandoffIntegrationTest {
         assertEquals("NCM_STORAGE_LIMIT", latestJob().errorCode());
     }
 
+    private NcmModels.DeviceStatus status() {
+        NcmModels.DeviceStatusPage page = ncm.listDeviceStatus(tenant.tenantId(), 1, 50);
+        assertEquals(1, page.total());
+        assertFalse(page.hasMore());
+        return page.items().get(0);
+    }
+
+    @Test
+    void deviceStatusFollowsTheBackups() throws Exception {
+        assertEquals("NEVER_BACKED_UP", status().status());
+        assertEquals("edge", status().displayName());
+
+        call("results", succeeded(claim(), "hostname a\nend\n"));
+        assertEquals("CURRENT", status().status());
+        assertEquals(1, status().versionCount());
+        assertEquals(null, status().lastChangeAt(), "a first backup is not a change");
+        assertTrue(status().hostKeyPinned());
+
+        ncm.requestBackup(tenant.tenantId(), device.entityId(), null);
+        call("results", succeeded(claim(), "hostname b\nend\n"));
+        assertEquals(2, status().versionCount());
+        assertTrue(status().lastChangeAt() != null);
+
+        ncm.requestBackup(tenant.tenantId(), device.entityId(), null);
+        call("results", failed(claim(), "NCM_AUTH_FAILED"));
+        assertEquals("FAILING", status().status());
+        assertEquals("NCM_AUTH_FAILED", status().lastErrorCode());
+        assertTrue(status().lastSuccessAt() != null);
+
+        pg.jdbc().update("DELETE FROM platform.ncm_job_target WHERE state = 'FAILED'");
+        pg.jdbc().update("UPDATE platform.ncm_job_target SET updated_at = NOW() - INTERVAL '40 days'");
+        assertEquals("STALE", status().status());
+        pg.jdbc().update("UPDATE platform.ncm_device SET enabled = FALSE");
+        assertEquals("DISABLED", status().status());
+        assertTrue(ncm.listDeviceStatus(UUID.randomUUID(), 1, 50).items().isEmpty());
+    }
+
     @Test
     void noCertificateIsUnauthorized() throws Exception {
         mvc.perform(post("/api/v1/sensor/ncm/tasks"))

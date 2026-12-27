@@ -1,6 +1,8 @@
 package com.platform.core.domain.ncm;
 
 import com.platform.core.domain.DomainException;
+import com.platform.core.domain.ncm.NcmModels.DeviceStatus;
+import com.platform.core.domain.ncm.NcmModels.DeviceStatusPage;
 import com.platform.core.domain.ncm.NcmModels.CaptureResult;
 import com.platform.core.domain.ncm.NcmModels.ConfigVersion;
 import com.platform.core.domain.ncm.NcmModels.CredentialProfile;
@@ -148,6 +150,17 @@ public class NcmService {
     public Device getDevice(UUID tenantId, UUID entityId) {
         return repository.findDevice(tenantId, entityId)
                 .orElseThrow(() -> new DomainException("NCM_DEVICE_NOT_FOUND", "NCM device not configured"));
+    }
+
+    @Transactional(value = "transactionManager", readOnly = true)
+    public DeviceStatusPage listDeviceStatus(UUID tenantId, int page, int limit) {
+        if (page < 1 || page > 1_000_000 || limit < 1 || limit > 100) {
+            throw new DomainException("VALIDATION_FAILED", "page must be positive and limit between 1 and 100");
+        }
+        long total = repository.countDevices(tenantId);
+        long offset = (page - 1L) * limit;
+        List<DeviceStatus> items = repository.listDeviceStatus(tenantId, now(), limit, offset);
+        return new DeviceStatusPage(items, page, limit, total, offset + items.size() < total);
     }
 
     /** Queues an on-demand backup. A second open request for the same entity is a conflict. */

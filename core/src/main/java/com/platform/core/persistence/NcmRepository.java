@@ -1,5 +1,6 @@
 package com.platform.core.persistence;
 
+import com.platform.core.domain.ncm.NcmModels.DeviceStatus;
 import com.platform.core.domain.ncm.NcmModels.ConfigVersion;
 import com.platform.core.domain.ncm.NcmModels.CredentialProfile;
 import com.platform.core.domain.ncm.NcmModels.Device;
@@ -312,6 +313,56 @@ public class NcmRepository {
                  WHERE tenant_id = :tenantId
                 """, tenant(tenantId), Long.class);
         return total == null ? 0 : total;
+    }
+
+    public long countDevices(UUID tenantId) {
+        Long total = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM platform.ncm_device WHERE tenant_id = :tenantId", tenant(tenantId), Long.class);
+        return total == null ? 0 : total;
+    }
+
+    /** Ordered by entity id, which never changes, so pages stay stable while backups run. */
+    public List<DeviceStatus> listDeviceStatus(UUID tenantId, Instant now, int limit, long offset) {
+        return jdbc.query("""
+                SELECT d.entity_id, e.display_name, d.vendor, d.enabled, d.sensor_id, d.interval_seconds,
+                       d.next_run_at, d.host_key_policy, d.host_key_sha256 IS NOT NULL AS pinned,
+                       last.state AS last_state, last.error_code AS last_error, last.updated_at AS last_at,
+                       ok.updated_at AS success_at, v.versions, v.changed_at
+                  FROM platform.ncm_device d
+                  JOIN platform.entity e ON e.tenant_id = d.tenant_id AND e.entity_id = d.entity_id
+                  LEFT JOIN LATERAL (
+                        SELECT t.state, t.error_code, t.updated_at FROM platform.ncm_job_target t
+                         WHERE t.tenant_id = d.tenant_id AND t.entity_id = d.entity_id
+                           AND t.state IN ('STORED', 'UNCHANGED', 'FAILED')
+                         ORDER BY t.updated_at DESC, t.job_id DESC LIMIT 1) last ON TRUE
+                  LEFT JOIN LATERAL (
+                        SELECT t.updated_at FROM platform.ncm_job_target t
+                         WHERE t.tenant_id = d.tenant_id AND t.entity_id = d.entity_id
+                           AND t.state IN ('STORED', 'UNCHANGED')
+                         ORDER BY t.updated_at DESC, t.job_id DESC LIMIT 1) ok ON TRUE
+                  LEFT JOIN LATERAL (
+                        SELECT COUNT(*) AS versions,
+                               MAX(c.captured_at) FILTER (WHERE c.diff_base_id IS NOT NULL) AS changed_at
+                          FROM platform.ncm_config_version c
+                         WHERE c.tenant_id = d.tenant_id AND c.entity_id = d.entity_id) v ON TRUE
+                 WHERE d.tenant_id = :tenantId
+                 ORDER BY d.entity_id LIMIT :limit OFFSET :offset
+                """, tenant(tenantId).addValue("limit", limit).addValue("offset", offset), (rs, n) -> {
+            boolean enabled = rs.getBoolean("enabled");
+            int interval = rs.getInt("interval_seconds");
+            String lastState = rs.getString("last_state");
+            Instant success = JdbcTime.instant(rs.getTimestamp("success_at"));
+            String status = !enabled ? "DISABLED"
+                    : "FAILED".equals(lastState) ? "FAILING"
+                    : success == null ? "NEVER_BACKED_UP"
+                    : success.isBefore(now.minusSeconds(2L * interval)) ? "STALE" : "CURRENT";
+            return new DeviceStatus(rs.getObject("entity_id", UUID.class), rs.getString("display_name"),
+                    rs.getString("vendor"), enabled, rs.getString("sensor_id"), interval,
+                    JdbcTime.instant(rs.getTimestamp("next_run_at")), rs.getString("host_key_policy"),
+                    rs.getBoolean("pinned"), status, lastState, rs.getString("last_error"),
+                    JdbcTime.instant(rs.getTimestamp("last_at")), success, rs.getInt("versions"),
+                    JdbcTime.instant(rs.getTimestamp("changed_at")));
+        });
     }
 
     public List<ConfigVersion> listChanges(UUID tenantId, int limit) {

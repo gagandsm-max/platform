@@ -1,5 +1,6 @@
 package com.platform.core.api;
 
+import com.platform.core.domain.ncm.NcmModels.DeviceStatusPage;
 import com.platform.core.domain.ncm.NcmModels.ConfigVersion;
 import com.platform.core.domain.ncm.NcmModels.CredentialProfile;
 import com.platform.core.domain.ncm.NcmModels.Device;
@@ -70,6 +71,13 @@ public class NcmController {
     @GetMapping("/entities/{entityId}/ncm")
     public Device device(@PathVariable UUID tenantId, @PathVariable UUID entityId) {
         return ncm.getDevice(tenantId, entityId);
+    }
+
+    @GetMapping("/ncm/devices")
+    public DeviceStatusPage devices(@PathVariable UUID tenantId,
+                                    @RequestParam(name = "page", defaultValue = "1") int page,
+                                    @RequestParam(name = "limit", defaultValue = "50") int limit) {
+        return ncm.listDeviceStatus(tenantId, page, limit);
     }
 
     @PostMapping("/ncm/jobs")
