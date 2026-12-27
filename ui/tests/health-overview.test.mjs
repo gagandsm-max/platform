@@ -4,6 +4,7 @@ import {
   ALL_PRESENTATION_STATES,
   FIXTURE_PROVENANCE,
   INFRA_UNKNOWN_ROWS,
+  NETWORK_BOUND_NUMERIC_PANELS,
   NETWORK_PARTIAL_ROWS,
 } from './fixtures/health-overview.fixture.mjs';
 import {
@@ -14,7 +15,10 @@ import {
   buildHealthOverviewStateCopy,
   buildInfrastructureHealthOverviewVm,
   buildNetworkHealthOverviewVm,
+  healthOverviewTabMode,
+  healthSpecializedTabUnavailableCopy,
   isDeviceDownFabrication,
+  isHealthOverviewEstateTab,
   resolveHealthOverviewHostDataState,
   resolveHealthOverviewProviderBinding,
   resolveUnboundHealthPresentation,
@@ -30,17 +34,17 @@ test('health-overview fixture is explicitly non-production', () => {
   assert.match(FIXTURE_PROVENANCE.path, /tests\/fixtures\//);
 });
 
-test('UI-009 and UI-029 registry routes remain PRESENTATION PENDING_BACKEND', () => {
+test('UI-009 and UI-029 registry routes are source-bound INTEGRATED without implying Normal data', () => {
   const network = findWorkspaceByPath('/network-health-overview');
   const infra = findWorkspaceByPath('/infrastructure-health-overview');
   assert.ok(network);
   assert.ok(infra);
   assert.equal(network.id, 'ui-009');
   assert.equal(network.uiCode, 'UI-009');
-  assert.equal(network.backendCapability, 'PENDING_BACKEND');
+  assert.equal(network.backendCapability, 'INTEGRATED');
   assert.equal(infra.id, 'ui-029');
   assert.equal(infra.uiCode, 'UI-029');
-  assert.equal(infra.backendCapability, 'PENDING_BACKEND');
+  assert.equal(infra.backendCapability, 'INTEGRATED');
 });
 
 test('unbound network health overview defaults to source-unavailable without fabricated rows', () => {
@@ -133,7 +137,7 @@ test('test fixtures may supply structural rows without UP/DOWN fabrication', () 
   assert.equal(infra.presentationState, 'unknown');
   assert.equal(infra.rows[0].status, 'UNKNOWN');
   assert.equal(isDeviceDownFabrication('DEVICE_DOWN'), true);
-  assert.equal(isDeviceDownFabrication('DOWN'), true);
+  assert.equal(isDeviceDownFabrication('DOWN'), false);
   assert.equal(isDeviceDownFabrication('UNKNOWN'), false);
 });
 
@@ -224,14 +228,16 @@ test('unbound path without provider retains Source Unavailable', () => {
 });
 
 test('UI-009/UI-029 host chrome resolves unbound to source-unavailable, not foundation empty', () => {
-  assert.equal(foundationDataStateForCapability('PENDING_BACKEND'), 'empty');
+  // Lead decision 2026-12-07: the shared foundation state is also source-unavailable, never empty.
+  assert.equal(foundationDataStateForCapability('PENDING_BACKEND'), 'source-unavailable');
   assert.equal(resolveHealthOverviewHostDataState(undefined), 'source-unavailable');
   assert.equal(resolveHealthOverviewHostDataState('not-licensed'), 'not-licensed');
   assert.equal(resolveHealthOverviewHostDataState('normal'), 'normal');
-  assert.notEqual(
+  assert.equal(
     resolveHealthOverviewHostDataState(undefined),
     foundationDataStateForCapability('PENDING_BACKEND'),
   );
+  assert.notEqual(resolveHealthOverviewHostDataState(undefined), 'empty');
 });
 
 test('source-unavailable is polite status, not assertive alert', () => {
@@ -270,9 +276,10 @@ test('dataBound without explicit state remains unknown, never Normal', () => {
   assert.notEqual(infra.presentationState, 'normal');
 });
 
-test('operator copy discloses FOUNDATION_ACCESS is not authorization', () => {
+test('operator copy discloses that on-screen filtering is not authorization', () => {
   const copy = buildHealthOverviewStateCopy('Network', 'source-unavailable');
-  assert.ok(copy.evidence.some((item) => /FOUNDATION_ACCESS is not authorization/i.test(item)));
+  assert.ok(copy.evidence.some((item) => /access is enforced by the server/i.test(item)));
+  assert.ok(copy.evidence.some((item) => /on-screen filtering is not access control/i.test(item)));
   assert.equal(isDeviceDownFabrication('HOST_DOWN'), true);
 });
 
@@ -284,6 +291,78 @@ test('active tab metadata flows into the view-model', () => {
   assert.equal(infra.activeTab, 'Servers');
   assert.ok(
     infra.panels.every((panel) =>
+      ['Not connected', 'Unknown', 'Source unavailable'].includes(panel.valueLabel)),
+  );
+});
+
+test('estate Overview is the only OP-DAF-HLT-backed health tab; specialty tabs stay unavailable', () => {
+  assert.equal(isHealthOverviewEstateTab('Overview'), true);
+  assert.equal(isHealthOverviewEstateTab(''), true);
+  assert.equal(isHealthOverviewEstateTab('Devices'), false);
+  assert.equal(isHealthOverviewEstateTab('Servers'), false);
+  assert.equal(healthOverviewTabMode('Overview'), 'estate-overview');
+  assert.equal(healthOverviewTabMode('Interfaces'), 'specialized-unavailable');
+  const copy = healthSpecializedTabUnavailableCopy('Devices', 'Network');
+  assert.match(copy.title, /Devices view is not available/);
+  assert.match(copy.detail, /Overview tab only/);
+  assert.match(copy.detail, /not re-labelled as Devices/);
+  assert.doesNotMatch(copy.detail, /\b0 devices\b|healthy estate/i);
+});
+
+test('wired incident/maintenance/policy workspaces no longer lag as PENDING_BACKEND in the registry', () => {
+  for (const path of [
+    '/incident-console',
+    '/incident-detail',
+    '/rca-investigation-workspace',
+    '/false-alert-qualification',
+    '/maintenance-suppression',
+  ]) {
+    const workspace = findWorkspaceByPath(path);
+    assert.ok(workspace, path);
+    assert.equal(workspace.backendCapability, 'INTEGRATED', path);
+  }
+  // Business Service Health is INTEGRATED for topology/service-impact; Incidents/SLA/Changes stay tab-unavailable.
+  assert.equal(findWorkspaceByPath('/business-service-health')?.backendCapability, 'INTEGRATED');
+  // Network Device Detail must not claim inventory browse as a universal device page.
+  assert.equal(findWorkspaceByPath('/network-device-detail')?.backendCapability, 'PENDING_BACKEND');
+});
+
+test('supplied bound numeric panel values render accurately without fabricating unbound zeros', () => {
+  const ignoredOnUnbound = buildNetworkHealthOverviewVm({
+    panels: NETWORK_BOUND_NUMERIC_PANELS,
+  });
+  assert.equal(ignoredOnUnbound.dataBound, false);
+  assert.ok(
+    ignoredOnUnbound.panels.every((panel) =>
+      ['Not connected', 'Unknown', 'Source unavailable'].includes(panel.valueLabel)),
+  );
+  assert.ok(ignoredOnUnbound.panels.every((panel) => panel.valueLabel !== '0'));
+  assert.ok(ignoredOnUnbound.panels.every((panel) => panel.valueLabel !== '12'));
+
+  const bound = buildNetworkHealthOverviewVm({
+    dataBound: true,
+    presentationState: 'partial',
+    rows: NETWORK_PARTIAL_ROWS,
+    panels: NETWORK_BOUND_NUMERIC_PANELS,
+  });
+  assert.equal(bound.dataBound, true);
+  assert.equal(bound.panels.length, 4);
+  assert.deepEqual(
+    bound.panels.map((panel) => panel.valueLabel),
+    ['12', '48', '97%', '2 degraded'],
+  );
+  assert.equal(bound.panels[0].valueLabel, '12');
+  assert.ok(bound.panels.every((panel) => !['Not connected', 'Unknown', 'Source unavailable'].includes(panel.valueLabel)));
+});
+
+test('bound path without supplied panels keeps placeholder panels (no invented KPIs)', () => {
+  const bound = buildNetworkHealthOverviewVm({
+    dataBound: true,
+    presentationState: 'normal',
+    rows: NETWORK_PARTIAL_ROWS,
+  });
+  assert.ok(
+    bound.panels.every((panel) =>
       ['Not connected', 'Unknown', 'Source unavailable'].includes(panel.valueLabel)),
   );
 });
