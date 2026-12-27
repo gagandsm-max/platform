@@ -187,7 +187,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
         ) : workspace.id === 'ui-010' && (activeTabLabel === 'Overview' || activeTabLabel === 'Hardware') ? (
           <DeviceCharts />
         ) : workspace.id === 'ui-055' ? (
-          <AlertConsole />
+          <AlertConsole activeTab={activeTabLabel} />
         ) : workspace.id === 'ui-029' ? (
           <InfrastructureHealthOverview
             workspace={workspace}

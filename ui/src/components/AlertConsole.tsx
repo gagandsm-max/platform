@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { loadAlerts, type AlertRow } from '../platform/alert-read';
+import { alertTabPlan, loadAlerts, type AlertRow } from '../platform/alert-read';
 import {
   loadTenants,
   tenantOptionLabel,
@@ -9,12 +9,21 @@ import {
 
 const STATES = ['', 'NEW', 'ACKNOWLEDGED', 'ASSIGNED', 'INVESTIGATING', 'MONITORING_RECOVERY', 'RESOLVED', 'CLOSED'] as const;
 const SEVERITY_TOKEN = /^[A-Za-z][A-Za-z0-9_]{0,11}$/;
+const GENERATION_NOTICE =
+  'Alert generation is not connected. This console only reads alerts already stored in Core. An empty list is not an all-clear.';
 
 type ConsoleState =
   | { readonly kind: 'loading' }
   | {
       readonly kind: 'failed';
       readonly failure: ReadFailureKind;
+      readonly message: string;
+      readonly tenants: readonly TenantChoice[];
+      readonly tenantId: string;
+      readonly tenantsTruncated: boolean;
+    }
+  | {
+      readonly kind: 'unavailable-tab';
       readonly message: string;
       readonly tenants: readonly TenantChoice[];
       readonly tenantId: string;
@@ -31,11 +40,13 @@ type ConsoleState =
       readonly tenantReadEmpty: boolean;
     };
 
-export const AlertConsole: React.FC = () => {
+export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ activeTab = 'All' }) => {
   const [tenantId, setTenantId] = useState('');
   const [stateFilter, setStateFilter] = useState('');
   const [severityFilter, setSeverityFilter] = useState('');
   const [state, setState] = useState<ConsoleState>({ kind: 'loading' });
+  const tabPlan = alertTabPlan(activeTab);
+  const tabState = tabPlan.kind === 'query' ? tabPlan.state : undefined;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -55,6 +66,20 @@ export const AlertConsole: React.FC = () => {
         });
         return;
       }
+      const selected = tenants.value.items.some((tenant) => tenant.tenantId === tenantId)
+        ? tenantId
+        : tenants.value.items[0]?.tenantId ?? '';
+      if (selected !== tenantId) setTenantId(selected);
+      if (tabPlan.kind === 'unavailable') {
+        setState({
+          kind: 'unavailable-tab',
+          message: tabPlan.message,
+          tenants: tenants.value.items,
+          tenantId: selected,
+          tenantsTruncated: tenants.value.hasMore,
+        });
+        return;
+      }
       if (tenants.value.items.length === 0) {
         setState({
           kind: 'ready',
@@ -68,10 +93,6 @@ export const AlertConsole: React.FC = () => {
         });
         return;
       }
-      const selected = tenants.value.items.some((tenant) => tenant.tenantId === tenantId)
-        ? tenantId
-        : tenants.value.items[0].tenantId;
-      if (selected !== tenantId) setTenantId(selected);
       const severity = severityFilter.trim();
       if (severity !== '' && !SEVERITY_TOKEN.test(severity)) {
         setState({
@@ -87,7 +108,7 @@ export const AlertConsole: React.FC = () => {
       const alerts = await loadAlerts(
         selected,
         {
-          state: stateFilter || undefined,
+          state: tabState || stateFilter || undefined,
           severity: severity || undefined,
         },
         controller.signal,
@@ -128,27 +149,35 @@ export const AlertConsole: React.FC = () => {
       });
     });
     return () => controller.abort();
-  }, [tenantId, stateFilter, severityFilter]);
+  }, [tenantId, stateFilter, severityFilter, activeTab, tabPlan.kind, tabState, tabPlan.kind === 'unavailable' ? tabPlan.message : '']);
 
-  const selector = (tenants: readonly TenantChoice[], selected: string) =>
-    tenants.length > 1 ? (
-      <label className="device-list__tenant">
-        Tenant
-        <select value={selected} onChange={(event) => setTenantId(event.target.value)}>
-          {tenants.map((tenant) => (
-            <option key={tenant.tenantId} value={tenant.tenantId}>
-              {tenantOptionLabel(tenants, tenant)}
-            </option>
-          ))}
-        </select>
-      </label>
-    ) : null;
+  const tenants = state.kind === 'loading' ? [] : state.tenants;
+  const selectedTenant = state.kind === 'loading' ? tenantId : state.tenantId;
+  const tenantsTruncated = state.kind !== 'loading' && state.tenantsTruncated;
+  const lifecycleValue = tabState ?? stateFilter;
+
+  const selector = tenants.length > 1 ? (
+    <label className="device-list__tenant">
+      Tenant
+      <select value={selectedTenant} onChange={(event) => setTenantId(event.target.value)}>
+        {tenants.map((tenant) => (
+          <option key={tenant.tenantId} value={tenant.tenantId}>
+            {tenantOptionLabel(tenants, tenant)}
+          </option>
+        ))}
+      </select>
+    </label>
+  ) : null;
 
   const filters = (
     <>
       <label className="device-list__tenant">
         Lifecycle state
-        <select value={stateFilter} onChange={(event) => setStateFilter(event.target.value)}>
+        <select
+          value={lifecycleValue}
+          disabled={tabState !== undefined}
+          onChange={(event) => setStateFilter(event.target.value)}
+        >
           {STATES.map((value) => (
             <option key={value || 'any'} value={value}>
               {value || 'Any'}
@@ -169,91 +198,85 @@ export const AlertConsole: React.FC = () => {
     </>
   );
 
-  if (state.kind === 'loading') {
-    return (
+  return (
+    <div className="device-list" data-alert-console-state={state.kind === 'failed' ? state.failure : state.kind}>
       <p className="device-list__status" role="status">
-        Reading the authorized alert list from Core.
+        {GENERATION_NOTICE}
       </p>
-    );
-  }
-
-  if (state.kind === 'failed') {
-    return (
-      <div className="device-list__status" role="alert" data-alert-console-state={state.failure}>
-        {selector(state.tenants, state.tenantId)}
-        {state.tenants.length > 0 ? filters : null}
-        {state.tenantsTruncated ? (
-          <p role="status">Only the first page of authorized tenants is listed.</p>
-        ) : null}
-        <p>{state.message}</p>
-        <p>No alert rows are shown. This is not an empty healthy estate.</p>
-      </div>
-    );
-  }
-
-  if (state.tenantReadEmpty) {
-    return (
-      <div className="device-list" data-alert-console-state="ready">
+      {selector}
+      {filters}
+      {tenantsTruncated ? (
+        <p role="status">Only the first page of authorized tenants is listed.</p>
+      ) : null}
+      {state.kind === 'loading' ? (
+        <p className="device-list__status" role="status">
+          Reading the authorized alert list from Core.
+        </p>
+      ) : null}
+      {state.kind === 'failed' ? (
+        <div role="alert">
+          <p>{state.message}</p>
+          <p>No alert rows are shown. This is not an empty healthy estate.</p>
+        </div>
+      ) : null}
+      {state.kind === 'unavailable-tab' ? (
+        <p className="device-list__status" role="status">
+          {state.message} No alert rows are shown.
+        </p>
+      ) : null}
+      {state.kind === 'ready' && state.tenantReadEmpty ? (
         <p className="device-list__status" role="status">
           Core returned no authorized tenants. No alert list was requested.
         </p>
-        {state.tenantsTruncated ? (
-          <p role="status">Only the first page of authorized tenants is listed.</p>
-        ) : null}
-      </div>
-    );
-  }
-
-  return (
-    <div className="device-list" data-alert-console-state="ready">
-      <p className="device-list__status" role="status">
-        Rows below are the authorized Core alert list. Severity and semantic state stay separate.
-      </p>
-      {selector(state.tenants, state.tenantId)}
-      {state.tenantsTruncated ? (
-        <p role="status">Only the first page of authorized tenants is listed.</p>
       ) : null}
-      {filters}
-      <div className="health-overview__table-scroll" role="region" tabIndex={0} aria-label="Alert list">
-        <table className="health-overview__table">
-          <caption>
-            Alerts returned by Core for the selected tenant. {state.total} total.
-            {state.hasMore ? ' More alerts exist beyond this page.' : ''}
-          </caption>
-          <thead>
-            <tr>
-              <th scope="col">Lifecycle</th>
-              <th scope="col">Severity</th>
-              <th scope="col">Semantic state</th>
-              <th scope="col">Confidence</th>
-              <th scope="col">Entity</th>
-              <th scope="col">Last evaluated</th>
-            </tr>
-          </thead>
-          <tbody>
-            {state.alerts.length === 0 ? (
-              <tr>
-                <td colSpan={6}>
-                  <div className="health-overview__empty-rows" role="status">
-                    Core returned no alerts for this tenant and filter. This is an authorized empty page, not a fabricated console.
-                  </div>
-                </td>
-              </tr>
-            ) : (
-              state.alerts.map((alert) => (
-                <tr key={alert.alertId}>
-                  <td>{alert.lifecycleState}</td>
-                  <td>{alert.severity}</td>
-                  <td>{alert.semanticState}</td>
-                  <td>{alert.confidence}</td>
-                  <td>{alert.entityId}</td>
-                  <td>{alert.lastEvaluatedAt}</td>
+      {state.kind === 'ready' && !state.tenantReadEmpty ? (
+        <>
+          <p className="device-list__status" role="status">
+            Rows below are the authorized Core alert list. Severity and semantic state stay separate.
+            {tabState ? ` The ${activeTab} tab requests lifecycle state ${tabState}.` : ''}
+          </p>
+          <div className="health-overview__table-scroll" role="region" tabIndex={0} aria-label="Alert list">
+            <table className="health-overview__table">
+              <caption>
+                Alerts returned by Core for the selected tenant. {state.total} total.
+                {state.hasMore ? ' More alerts exist beyond this page.' : ''}
+              </caption>
+              <thead>
+                <tr>
+                  <th scope="col">Lifecycle</th>
+                  <th scope="col">Severity</th>
+                  <th scope="col">Semantic state</th>
+                  <th scope="col">Confidence</th>
+                  <th scope="col">Entity</th>
+                  <th scope="col">Last evaluated</th>
                 </tr>
-              ))
-            )}
-          </tbody>
-        </table>
-      </div>
+              </thead>
+              <tbody>
+                {state.alerts.length === 0 ? (
+                  <tr>
+                    <td colSpan={6}>
+                      <div className="health-overview__empty-rows" role="status">
+                        Core returned no alerts for this tenant and filter. This is an authorized empty page, not a fabricated console. Alert generation is not connected.
+                      </div>
+                    </td>
+                  </tr>
+                ) : (
+                  state.alerts.map((alert) => (
+                    <tr key={alert.alertId}>
+                      <td>{alert.lifecycleState}</td>
+                      <td>{alert.severity}</td>
+                      <td>{alert.semanticState}</td>
+                      <td>{alert.confidence}</td>
+                      <td>{alert.entityId}</td>
+                      <td>{alert.lastEvaluatedAt}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : null}
     </div>
   );
 };

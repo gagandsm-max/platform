@@ -27,6 +27,30 @@ export interface AlertQuery {
   readonly severity?: string;
 }
 
+export type AlertTabPlan =
+  | { readonly kind: 'query'; readonly state?: string }
+  | { readonly kind: 'unavailable'; readonly message: string };
+
+/**
+ * Workspace tabs map only to filters the alert list API accepts.
+ * The API filters lifecycle state and severity. It has no acknowledgement,
+ * suppression, or maintenance filter.
+ */
+export const alertTabPlan = (tab: string): AlertTabPlan => {
+  if (tab === '' || tab === 'All') return { kind: 'query' };
+  if (tab === 'Assigned') return { kind: 'query', state: 'ASSIGNED' };
+  if (tab === 'Unacknowledged' || tab === 'Suppressed' || tab === 'Maintenance') {
+    return {
+      kind: 'unavailable',
+      message: `The ${tab} tab is unavailable. The alert read accepts a lifecycle state and a severity token only.`,
+    };
+  }
+  return {
+    kind: 'unavailable',
+    message: 'This alert tab is unavailable. The alert read accepts a lifecycle state and a severity token only.',
+  };
+};
+
 const PAGE_LIMIT = 50;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>

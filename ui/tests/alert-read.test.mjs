@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { alertListPath, loadAlerts, parseAlertPage } from '../.test-dist/platform/alert-read.js';
+import { alertListPath, alertTabPlan, loadAlerts, parseAlertPage } from '../.test-dist/platform/alert-read.js';
 
 const tenantId = '11111111-1111-4111-8111-111111111111';
 const alertId = '22222222-2222-4222-8222-222222222222';
@@ -27,6 +27,16 @@ test('alert page parser keeps severity and semantic state separate', () => {
   assert.equal(page?.items[0].severity, 'CRITICAL');
   assert.equal(page?.items[0].semanticState, 'DOWN');
   assert.equal(parseAlertPage({ items: [{ alertId }], page: 1, limit: 50, total: 1, hasMore: false }), null);
+});
+
+test('alert tabs map to API filters or stay unavailable', () => {
+  assert.deepEqual(alertTabPlan('All'), { kind: 'query' });
+  assert.deepEqual(alertTabPlan('Assigned'), { kind: 'query', state: 'ASSIGNED' });
+  for (const tab of ['Unacknowledged', 'Suppressed', 'Maintenance']) {
+    const plan = alertTabPlan(tab);
+    assert.equal(plan.kind, 'unavailable');
+    if (plan.kind === 'unavailable') assert.match(plan.message, /unavailable/);
+  }
 });
 
 test('alert list path carries state and severity filters', () => {
