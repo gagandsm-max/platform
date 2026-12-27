@@ -24,6 +24,18 @@ public class OidcResourceServerProperties {
      */
     private String providerInstanceId = "platform-oidc";
 
+    /**
+     * Optional JWKS endpoint reachable from Core (compose DNS). When blank, discovery uses
+     * {@link #issuerUri}. Issuer claim validation always uses {@link #issuerUri}.
+     */
+    private String jwkSetUri = "";
+
+    /**
+     * Optional Core-reachable realm base (for token/JWKS/userinfo). Browser authorization
+     * remains on the public issuer URL. Blank preserves issuer-location discovery.
+     */
+    private String internalBaseUri = "";
+
     public String getIssuerUri() {
         return issuerUri;
     }
@@ -48,7 +60,31 @@ public class OidcResourceServerProperties {
         this.providerInstanceId = providerInstanceId == null ? "" : providerInstanceId.trim();
     }
 
+    public String getJwkSetUri() {
+        return jwkSetUri;
+    }
+
+    public void setJwkSetUri(String jwkSetUri) {
+        this.jwkSetUri = jwkSetUri == null ? "" : jwkSetUri.trim();
+    }
+
+    public String getInternalBaseUri() {
+        return internalBaseUri;
+    }
+
+    public void setInternalBaseUri(String internalBaseUri) {
+        this.internalBaseUri = internalBaseUri == null ? "" : internalBaseUri.trim();
+    }
+
     public boolean isConfigured() {
         return !issuerUri.isBlank() && !audience.isBlank() && !providerInstanceId.isBlank();
+    }
+
+    public boolean hasInternalJwks() {
+        return !jwkSetUri.isBlank();
+    }
+
+    public boolean hasInternalBase() {
+        return !internalBaseUri.isBlank();
     }
 }
