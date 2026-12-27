@@ -37,6 +37,11 @@
     28443,
     23000
   ],
+  "allowed_readonly_bind_paths": [
+    "deploy/docker/postgres/init.sql",
+    "deploy/docker/clickhouse/init.sql",
+    "deploy/docker/clickhouse/migrations"
+  ],
   "host_capacity_budget": {
     "host_cpus": 8.0,
     "max_cpu_limit_sum": 7.5,

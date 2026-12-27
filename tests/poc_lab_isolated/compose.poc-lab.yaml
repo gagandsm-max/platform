@@ -1,4 +1,4 @@
-# Isolated POC-Lab Compose Definition (Stage A Artifact — Nothing Started)
+# Isolated POC-Lab Compose Definition (Stage A Isolation Template — Nothing Started)
 #
 # Base main SHA: 3df9b2d1e0548aabd31f5ec23a6a47b3ed342e59
 # Port check (read-only ss -ltun): chosen ports 41432, 41123, 41900, 41379,
@@ -8,6 +8,12 @@
 # Image digest rule: copy only digests already pinned in main compose.yaml
 # and repo lab files; invent none. Services without an existing repo digest
 # pin carry NOT_PINNED and must be rejected by check_isolation.py until pinned.
+#
+# Stage A skeleton boundaries (must be supplied before any Stage B start):
+#   1. Replace NOT_PINNED on the 10 unpinned services with reviewed @sha256 digests.
+#   2. Supply per-run generated lab.env credentials (no change_in_prod defaults)
+#      and mode-0700 private PKI cert mounts outside Git (core, ui, sensor-*).
+#   3. Supply simulator build/command once #468 (tests/poc_lab/simulator/) lands.
 #
 # Capacity budget (host 8 CPU, 32 GiB RAM, ~23 GiB free):
 #   Sum of limits:       7.25 CPU, 6144 MiB (6.00 GiB) RAM (< 23 GiB free)
@@ -43,15 +49,26 @@ services:
     read_only: true
     security_opt:
       - no-new-privileges:true
+    environment:
+      POSTGRES_DB: ${POC_LAB_POSTGRES_DB:-platform}
+      POSTGRES_USER: ${POC_LAB_POSTGRES_USER:-platform_app}
+      POSTGRES_PASSWORD: ${POC_LAB_POSTGRES_PASSWORD:-poc-lab-override-before-up}
     ports:
       - "127.0.0.1:41432:5432"
     volumes:
       - poc-lab-pg-data:/var/lib/postgresql/data
+      - ../../deploy/docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=64m
       - /var/run/postgresql:rw,nosuid,nodev,size=16m
     networks:
       - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-platform_app} -d $${POSTGRES_DB:-platform}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     deploy:
       resources:
         limits:
@@ -69,16 +86,28 @@ services:
     read_only: true
     security_opt:
       - no-new-privileges:true
+    environment:
+      CLICKHOUSE_DB: ${POC_LAB_CLICKHOUSE_DB:-platform}
+      CLICKHOUSE_USER: ${POC_LAB_CLICKHOUSE_USER:-platform_app}
+      CLICKHOUSE_PASSWORD: ${POC_LAB_CLICKHOUSE_PASSWORD:-poc-lab-override-before-up}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     ports:
       - "127.0.0.1:41123:8123"
       - "127.0.0.1:41900:9000"
     volumes:
       - poc-lab-ch-data:/var/lib/clickhouse
+      - ../../deploy/docker/clickhouse/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=64m
       - /var/log/clickhouse-server:rw,nosuid,nodev,size=64m
     networks:
       - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     deploy:
       resources:
         limits:
@@ -96,13 +125,23 @@ services:
     read_only: true
     security_opt:
       - no-new-privileges:true
+    environment:
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_NATIVE_PORT: "9000"
+      CLICKHOUSE_DB: ${POC_LAB_CLICKHOUSE_DB:-platform}
+      CLICKHOUSE_USER: ${POC_LAB_CLICKHOUSE_USER:-platform_app}
+      CLICKHOUSE_PASSWORD: ${POC_LAB_CLICKHOUSE_PASSWORD:-poc-lab-override-before-up}
+    volumes:
+      - ../../deploy/docker/clickhouse/migrations:/migrations:ro
     tmpfs:
       - /var/lib/clickhouse:rw,nosuid,nodev,size=64m
       - /tmp:rw,nosuid,nodev,size=32m
     networks:
       - poc-lab-net
     depends_on:
-      - clickhouse
+      clickhouse:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "/migrations/run-all.sh"]
     deploy:
       resources:
         limits:
@@ -141,6 +180,12 @@ services:
       - /mnt/shared/config:rw,nosuid,nodev,size=16m
     networks:
       - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
     deploy:
       resources:
         limits:
@@ -158,6 +203,9 @@ services:
     read_only: true
     security_opt:
       - no-new-privileges:true
+    environment:
+      VALKEY_PASSWORD: ${POC_LAB_VALKEY_PASSWORD:-poc-lab-override-before-up}
+    command: ["valkey-server", "--requirepass", "${POC_LAB_VALKEY_PASSWORD:-poc-lab-override-before-up}", "--appendonly", "yes"]
     ports:
       - "127.0.0.1:41379:6379"
     volumes:
@@ -166,6 +214,12 @@ services:
       - /tmp:rw,nosuid,nodev,size=32m
     networks:
       - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli -a \"$${VALKEY_PASSWORD}\" ping | grep PONG || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
     deploy:
       resources:
         limits:
@@ -183,18 +237,50 @@ services:
     read_only: true
     security_opt:
       - no-new-privileges:true
+    environment:
+      PLATFORM_ENV: poc-lab
+      PLATFORM_LOG_LEVEL: INFO
+      CORE_NODE_ID: poc-lab-core-01
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POC_LAB_POSTGRES_DB:-platform}
+      POSTGRES_USER: ${POC_LAB_POSTGRES_USER:-platform_app}
+      POSTGRES_PASSWORD: ${POC_LAB_POSTGRES_PASSWORD:-poc-lab-override-before-up}
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_HTTP_PORT: "8123"
+      CLICKHOUSE_USER: ${POC_LAB_CLICKHOUSE_USER:-platform_app}
+      CLICKHOUSE_PASSWORD: ${POC_LAB_CLICKHOUSE_PASSWORD:-poc-lab-override-before-up}
+      VALKEY_HOST: valkey
+      VALKEY_PORT: "6379"
+      VALKEY_PASSWORD: ${POC_LAB_VALKEY_PASSWORD:-poc-lab-override-before-up}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SPRING_KAFKA_LISTENER_AUTO_STARTUP: "true"
+      PLATFORM_TELEMETRY_CONSUMER_ENABLED: "true"
+      PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "true"
+      PLATFORM_SENSOR_CONTROL_DEV_CERT_DIR: /certs
     ports:
       - "127.0.0.1:41443:8443"
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=128m
     depends_on:
-      - postgres
-      - clickhouse
-      - clickhouse-migrate
-      - kafka
-      - valkey
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      clickhouse-migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
     networks:
       - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -k -f https://127.0.0.1:8443/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     deploy:
       resources:
         limits:
@@ -219,9 +305,16 @@ services:
       - /var/cache/nginx:rw,nosuid,nodev,size=32m
       - /var/run:rw,nosuid,nodev,size=16m
     depends_on:
-      - core
+      core:
+        condition: service_healthy
     networks:
       - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -k -f https://127.0.0.1:443/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     deploy:
       resources:
         limits:
@@ -240,17 +333,34 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
+      PLATFORM_ENV: poc-lab
+      PLATFORM_SENSOR_ID: poc-lab-sensor-net-01
       PLATFORM_SENSOR_ROLE: NETWORK
       PLATFORM_SENSOR_CORE_ENDPOINT: https://core:8443
       PLATFORM_SENSOR_SPOOL_PATH: /var/lib/platform/sensor/spool
+      PLATFORM_SENSOR_HEALTH_ADDRESS: ":8088"
+      PLATFORM_SENSOR_TLS_CERT_FILE: /certs/sensor-net.crt
+      PLATFORM_SENSOR_TLS_KEY_FILE: /certs/sensor-net.key
+      PLATFORM_SENSOR_CA_FILE: /certs/ca.crt
+      PLATFORM_SENSOR_CONFIG_VERSION: "1"
+      PLATFORM_SENSOR_LOG_LEVEL: INFO
+      PLATFORM_SENSOR_ENABLED_CAPABILITIES: SNMP,ICMP
+      PLATFORM_SENSOR_STORAGE_WATERMARK_PERCENT: "80"
     volumes:
       - poc-lab-sensor-net-spool:/var/lib/platform/sensor/spool
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=32m
     depends_on:
-      - core
+      core:
+        condition: service_healthy
     networks:
       - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://127.0.0.1:8088/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     deploy:
       resources:
         limits:
@@ -269,17 +379,34 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
+      PLATFORM_ENV: poc-lab
+      PLATFORM_SENSOR_ID: poc-lab-sensor-infra-01
       PLATFORM_SENSOR_ROLE: INFRASTRUCTURE
       PLATFORM_SENSOR_CORE_ENDPOINT: https://core:8443
       PLATFORM_SENSOR_SPOOL_PATH: /var/lib/platform/sensor/spool
+      PLATFORM_SENSOR_HEALTH_ADDRESS: ":8088"
+      PLATFORM_SENSOR_TLS_CERT_FILE: /certs/sensor-infra.crt
+      PLATFORM_SENSOR_TLS_KEY_FILE: /certs/sensor-infra.key
+      PLATFORM_SENSOR_CA_FILE: /certs/ca.crt
+      PLATFORM_SENSOR_CONFIG_VERSION: "1"
+      PLATFORM_SENSOR_LOG_LEVEL: INFO
+      PLATFORM_SENSOR_ENABLED_CAPABILITIES: INFRA,AGENT_INGRESS
+      PLATFORM_SENSOR_STORAGE_WATERMARK_PERCENT: "80"
     volumes:
       - poc-lab-sensor-infra-spool:/var/lib/platform/sensor/spool
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=32m
     depends_on:
-      - core
+      core:
+        condition: service_healthy
     networks:
       - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://127.0.0.1:8088/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     deploy:
       resources:
         limits:
@@ -297,12 +424,24 @@ services:
     read_only: true
     security_opt:
       - no-new-privileges:true
+    environment:
+      PLATFORM_ENV: poc-lab
+      PLATFORM_LOG_LEVEL: INFO
+      CORE_URL: https://core:8443
+      ANALYTICS_HEALTH_PORT: "8090"
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=64m
     depends_on:
-      - core
+      core:
+        condition: service_healthy
     networks:
       - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://127.0.0.1:8090/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     deploy:
       resources:
         limits:

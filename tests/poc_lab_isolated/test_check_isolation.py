@@ -209,12 +209,133 @@ class IsolationCheckerTests(unittest.TestCase):
         errors = ci.check_isolation(cfg, self.protected)
         self.assertTrue(any(e.startswith("SENSOR_SIMULATOR_SEPARATION:") for e in errors))
 
+    def test_refuses_c1_escape_vectors_and_non_allowlisted_keys(self) -> None:
+        # Top-level include
+        cfg_inc = make_clean_pinned_compose()
+        cfg_inc["include"] = ["../../compose.yaml"]
+        self.assertTrue(any(e.startswith("FORBIDDEN_TOP_LEVEL_KEY:") for e in ci.check_isolation(cfg_inc, self.protected)))
+
+        # Non-allowlisted service keys: extends, cgroup, cgroup_parent, device_cgroup_rules
+        for bad_key, bad_val in (
+            ("extends", {"file": "../../compose.yaml", "service": "postgres"}),
+            ("cgroup", "host"),
+            ("cgroup_parent", "/system.slice"),
+            ("device_cgroup_rules", ["c 1:3 mr"]),
+        ):
+            cfg_svc = make_clean_pinned_compose()
+            cfg_svc["services"]["postgres"][bad_key] = bad_val
+            self.assertTrue(
+                any(e.startswith("FORBIDDEN_SERVICE_KEY:") for e in ci.check_isolation(cfg_svc, self.protected)),
+                f"{bad_key} not refused",
+            )
+
+        # deploy.replicas forbidden
+        cfg_rep = make_clean_pinned_compose()
+        cfg_rep["services"]["postgres"]["deploy"]["replicas"] = 8
+        self.assertTrue(any(e.startswith("FORBIDDEN_DEPLOY_KEY:") for e in ci.check_isolation(cfg_rep, self.protected)))
+
+        # Truthy/string privileged values
+        for bad_priv in ("true", "yes", "on", 1):
+            cfg_priv = make_clean_pinned_compose()
+            cfg_priv["services"]["postgres"]["privileged"] = bad_priv
+            self.assertTrue(
+                any(e.startswith("PRIVILEGED:") for e in ci.check_isolation(cfg_priv, self.protected)),
+                f"privileged={bad_priv!r} not refused",
+            )
+
+        # Forbidden host bind mounts and writable allowlisted bind mount
+        for bad_mount in (
+            "/:/host:ro",
+            "/var/run:/h:ro",
+            "/var/lib/docker/volumes/platform_pg_data/_data:/pg:ro",
+            "../../../../etc/passwd:/etc/passwd:ro",
+        ):
+            cfg_bind = make_clean_pinned_compose()
+            cfg_bind["services"]["postgres"]["volumes"].append(bad_mount)
+            self.assertTrue(
+                any(e.startswith("FORBIDDEN_BIND_MOUNT:") for e in ci.check_isolation(cfg_bind, self.protected)),
+                f"{bad_mount} not refused",
+            )
+
+        cfg_rw = make_clean_pinned_compose()
+        cfg_rw["services"]["postgres"]["volumes"].append("../../deploy/docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql")
+        self.assertTrue(any(e.startswith("WRITABLE_BIND_MOUNT:") for e in ci.check_isolation(cfg_rw, self.protected)))
+
+        # Volume driver / driver_opts and network driver_opts
+        cfg_vd = make_clean_pinned_compose()
+        cfg_vd["volumes"]["poc-lab-pg-data"]["driver"] = "local"
+        self.assertTrue(any(e.startswith("VOLUME_DRIVER:") for e in ci.check_isolation(cfg_vd, self.protected)))
+
+        cfg_vdo = make_clean_pinned_compose()
+        cfg_vdo["volumes"]["poc-lab-pg-data"]["driver_opts"] = {"type": "none", "o": "bind", "device": "/tmp"}
+        self.assertTrue(any(e.startswith("VOLUME_DRIVER_OPTS:") for e in ci.check_isolation(cfg_vdo, self.protected)))
+
+        cfg_ndo = make_clean_pinned_compose()
+        cfg_ndo["networks"]["poc-lab-net"]["driver_opts"] = {"com.docker.network.bridge.name": "platform0"}
+        self.assertTrue(any(e.startswith("NETWORK_DRIVER_OPTS:") for e in ci.check_isolation(cfg_ndo, self.protected)))
+
+    def test_refuses_remaining_c3_rules_and_allows_allowlisted_ro_bind(self) -> None:
+        # Allowlisted repo bind mount (:ro) succeeds
+        cfg_ok = make_clean_pinned_compose()
+        cfg_ok["services"]["postgres"]["volumes"].append("../../deploy/docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro")
+        self.assertEqual(ci.check_isolation(cfg_ok, self.protected), [])
+
+        # DUPLICATE_PORT
+        cfg_dup_port = make_clean_pinned_compose()
+        cfg_dup_port["services"]["simulator"]["ports"] = ["127.0.0.1:41432:8080"]
+        self.assertTrue(any(e.startswith("DUPLICATE_PORT:") for e in ci.check_isolation(cfg_dup_port, self.protected)))
+
+        # PORT_RANGE
+        cfg_port_range = make_clean_pinned_compose()
+        cfg_port_range["services"]["postgres"]["ports"] = ["127.0.0.1:80:5432"]
+        self.assertTrue(any(e.startswith("PORT_RANGE:") for e in ci.check_isolation(cfg_port_range, self.protected)))
+
+        # SHARED_SPOOL
+        cfg_spool = make_clean_pinned_compose()
+        cfg_spool["services"]["sensor-flow"] = copy.deepcopy(cfg_spool["services"]["sensor-net"])
+        self.assertTrue(any(e.startswith("SHARED_SPOOL:") for e in ci.check_isolation(cfg_spool, self.protected)))
+
+        # ANONYMOUS_VOLUME & UNDECLARED_VOLUME
+        cfg_anon = make_clean_pinned_compose()
+        cfg_anon["services"]["postgres"]["volumes"].append("/var/lib/postgresql/anon")
+        self.assertTrue(any(e.startswith("ANONYMOUS_VOLUME:") for e in ci.check_isolation(cfg_anon, self.protected)))
+
+        cfg_undec_vol = make_clean_pinned_compose()
+        cfg_undec_vol["services"]["postgres"]["volumes"].append("poc-lab-ghost:/ghost")
+        self.assertTrue(any(e.startswith("UNDECLARED_VOLUME:") for e in ci.check_isolation(cfg_undec_vol, self.protected)))
+
+        # UNDECLARED_NETWORK & IMPLICIT_NETWORK
+        cfg_undec_net = make_clean_pinned_compose()
+        cfg_undec_net["services"]["postgres"]["networks"] = ["poc-lab-ghost-net"]
+        self.assertTrue(any(e.startswith("UNDECLARED_NETWORK:") for e in ci.check_isolation(cfg_undec_net, self.protected)))
+
+        cfg_imp_net = make_clean_pinned_compose()
+        del cfg_imp_net["services"]["postgres"]["networks"]
+        self.assertTrue(any(e.startswith("IMPLICIT_NETWORK:") for e in ci.check_isolation(cfg_imp_net, self.protected)))
+
+        # PRIVILEGE_ESCAPE & UNCONFINED_SECURITY
+        for priv_key, priv_val in (("pid", "host"), ("ipc", "host"), ("cap_add", ["NET_ADMIN"]), ("devices", ["/dev/kmsg:/dev/kmsg"])):
+            cfg_pe = make_clean_pinned_compose()
+            cfg_pe["services"]["postgres"][priv_key] = priv_val
+            self.assertTrue(any(e.startswith("PRIVILEGE_ESCAPE:") for e in ci.check_isolation(cfg_pe, self.protected)), priv_key)
+
+        cfg_sec = make_clean_pinned_compose()
+        cfg_sec["services"]["postgres"]["security_opt"] = ["seccomp:unconfined"]
+        self.assertTrue(any(e.startswith("UNCONFINED_SECURITY:") for e in ci.check_isolation(cfg_sec, self.protected)))
+
+        # RESERVATION_EXCEEDS_LIMIT
+        cfg_res = make_clean_pinned_compose()
+        cfg_res["services"]["postgres"]["deploy"]["resources"]["reservations"]["cpus"] = "2.0"
+        self.assertTrue(any(e.startswith("RESERVATION_EXCEEDS_LIMIT:") for e in ci.check_isolation(cfg_res, self.protected)))
+
     def test_cli_exit_codes_and_yaml_parser(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
             clean_yaml = (HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8")
-            # Pin all NOT_PINNED lines in a temporary copy to verify end-to-end CLI PASS
-            pinned_yaml = clean_yaml.replace("image: NOT_PINNED", f"image: example/pinned@{PINNED_DIGEST}")
+            # Pin all NOT_PINNED lines and materialize repo bind mounts as absolute repo paths for /tmp test copy
+            pinned_yaml = clean_yaml.replace("image: NOT_PINNED", f"image: example/pinned@{PINNED_DIGEST}").replace(
+                "../../deploy/", f"{HERE.parents[1].as_posix()}/deploy/"
+            )
             pinned_path = tmp / "clean.yaml"
             pinned_path.write_text(pinned_yaml, encoding="utf-8")
             pass_proc = subprocess.run(

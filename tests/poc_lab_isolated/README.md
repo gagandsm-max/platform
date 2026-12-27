@@ -1,12 +1,18 @@
-# Isolated POC-Lab Compose & Static Checker (Stage A Only)
+# Isolated POC-Lab Compose & Static Checker (Stage A Isolation Template Only)
 
 POC / NOT_CERTIFIED. Stage A only. Nothing is started, pulled, or stopped.
 
+> **Stage A vs Stage B boundary:** `compose.poc-lab.yaml` is a **Stage A isolation template / skeleton**, not a runnable Stage B compose file yet. Before Stage B (`STAGE B GO`), all of the following runtime prerequisites must be completed and reviewed:
+> 1. Replace all 10 `NOT_PINNED` service images with verified `@sha256:<64-hex>` digests (`kafka` is already pinned from `main`).
+> 2. Supply a generated gitignored `lab.env` (never committed) and private mode-`0700` PKI cert mounts matching the final `poc-lab` CA.
+> 3. Wire the `#468` `simulator` entrypoint/command and artifact digest once `#468` lands.
+> 4. Re-verify `apache/kafka` under `read_only: true` at Stage B startup (`apache/kafka` image config/startup scripts may require an extra bounded `tmpfs` or writable sub-path).
+
 ## Files in This Folder
-- `compose.poc-lab.yaml`: Project-local (`name: poc-lab`) compose definition with no fixed `container_name`, project-local `poc-lab-*` volumes/networks, loopback-only host ports (`41432`, `41123`, `41900`, `41379`, `41443`, `41300`), `restart: "no"`, no `privileged`/host-network/`docker.sock`, `read_only: true` with bounded `tmpfs` where needed, separate `sensor-*` and `simulator` services on `poc-lab-net`, and `NOT_PINNED` markers where `main` (`3df9b2d1e0548aabd31f5ec23a6a47b3ed342e59`) lacks an existing `@sha256:` image digest (`kafka` uses the existing `main` digest from `.github/workflows/kafka-snapshot-qualification.yml` and `deploy/docker/kafka/STORAGE_MIGRATION.md`).
-- `protected_stack.json`: Protected `platform` names and six default ports (`25432, 28123, 29000, 26379, 28443, 23000`) from `main:compose.yaml`, plus the host capacity budget (`8` CPU, `32 GiB` RAM, `~23 GiB` free; limit sum `7.25 CPU` / `6144 MiB` RAM, reservations `2.55 CPU` / `2496 MiB` RAM). Contains no host names, IP addresses, MAC addresses, or account names.
-- `check_isolation.py`: Stdlib-only static checker. Fails closed on collisions, fixed `container_name`, external volumes/networks, non-`127.0.0.1` ports (e.g. `0.0.0.0`), missing `@sha256:` digest pins (`NOT_PINNED`), or resource limit sums exceeding budget.
-- `test_check_isolation.py`: Unit tests with failing-first controls (every rule tested with a mutated compose that is refused).
+- `compose.poc-lab.yaml`: Project-local (`name: poc-lab`) Stage A isolation skeleton with no fixed `container_name`, project-local `poc-lab-*` volumes/networks, loopback-only host ports (`41432`, `41123`, `41900`, `41379`, `41443`, `41300`), `restart: "no"`, no `privileged`/host-network/`docker.sock`, `read_only: true` with bounded `tmpfs` where needed, allowlisted read-only config/migration mounts (`init.sql`, `migrations`), separate `sensor-*` and `simulator` services on `poc-lab-net`, and `NOT_PINNED` markers where `main` (`3df9b2d1e0548aabd31f5ec23a6a47b3ed342e59`) lacks an existing `@sha256:` image digest (`kafka` uses the existing `main` digest from `.github/workflows/kafka-snapshot-qualification.yml` and `deploy/docker/kafka/STORAGE_MIGRATION.md`).
+- `protected_stack.json`: Protected `platform` names, six default ports (`25432, 28123, 29000, 26379, 28443, 23000`) from `main:compose.yaml`, allowlisted read-only repo bind paths (`deploy/docker/postgres/init.sql`, `deploy/docker/clickhouse/migrations`), and host capacity budget (`8` CPU, `32 GiB` RAM, `~23 GiB` free; limit sum `7.25 CPU` / `6144 MiB` RAM, reservations `2.55 CPU` / `2496 MiB` RAM). Contains no host names, IP addresses, MAC addresses, or account names.
+- `check_isolation.py`: Stdlib-only fail-closed static checker with top-level/network/volume/service/deploy allow-lists. Fails closed on any non-allowlisted key (`include`, `extends`, `cgroup`, `device_cgroup_rules`, `deploy.replicas`, volume `driver`/`driver_opts`, network `driver_opts`), any `privileged` value other than absent/`false`, unallowlisted or writable bind mounts (e.g. `/:/host`, `/var/run:/h`, `/var/lib/docker/volumes/platform_pg_data/_data`), collisions, fixed `container_name`, external volumes/networks, non-`127.0.0.1` ports, missing `@sha256:` digest pins (`NOT_PINNED`), or resource limit sums exceeding budget.
+- `test_check_isolation.py`: Unit tests with failing-first controls covering every rule and C1 escape vector (each mutated compose is refused).
 
 ## Exact Offline Commands for Cursor Review (No `up`, `start`, or `pull`)
 Run from repository root (offline only):

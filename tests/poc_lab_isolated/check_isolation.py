@@ -27,6 +27,28 @@ MEM_MULTIPLIERS = {
     "gi": 1024 ** 3,
     "gib": 1024 ** 3,
 }
+ALLOWED_TOP_LEVEL_KEYS = {"name", "networks", "volumes", "services"}
+ALLOWED_NETWORK_KEYS = {"name", "driver", "external", "ipam", "internal", "attachable", "labels"}
+ALLOWED_VOLUME_KEYS = {"name", "external", "labels"}
+ALLOWED_SERVICE_KEYS = {
+    "image",
+    "restart",
+    "privileged",
+    "read_only",
+    "security_opt",
+    "cap_drop",
+    "environment",
+    "ports",
+    "volumes",
+    "tmpfs",
+    "networks",
+    "depends_on",
+    "entrypoint",
+    "command",
+    "healthcheck",
+    "deploy",
+}
+ALLOWED_DEPLOY_KEYS = {"resources", "placement"}
 
 
 class ComposeParseError(ValueError):
@@ -328,22 +350,38 @@ def _parse_port_entry(entry: Any) -> tuple[str | None, int]:
     raise ValueError(f"unsupported port specification: {entry!r}")
 
 
-def _parse_volume_entry(entry: Any) -> tuple[str, str, str]:
-    """Return (kind, source, target) for a compose volume mount."""
+def _parse_volume_entry(entry: Any) -> tuple[str, str, str, bool]:
+    """Return (kind, source, target, read_only) for a compose volume mount."""
     if isinstance(entry, dict):
         vtype = str(entry.get("type", "")).strip() or "volume"
         source = str(entry.get("source", "")).strip()
         target = str(entry.get("target", "")).strip()
-        return (vtype, source, target)
+        read_only = entry.get("read_only") is True
+        return (vtype, source, target, read_only)
     if isinstance(entry, str):
         parts = entry.split(":")
         if len(parts) == 1:
-            return ("anonymous", "", parts[0].strip())
+            return ("anonymous", "", parts[0].strip(), False)
         source = parts[0].strip()
         target = parts[1].strip()
+        opts = [opt.strip().lower() for opt in parts[2].split(",") if opt.strip()] if len(parts) >= 3 else []
+        read_only = ("ro" in opts) and ("rw" not in opts)
         vtype = "bind" if (source.startswith("/") or source.startswith("./") or source.startswith("../")) else "volume"
-        return (vtype, source, target)
+        return (vtype, source, target, read_only)
     raise ValueError(f"unsupported volume entry: {entry!r}")
+
+
+def _normalize_bind_source(source: str, compose_dir: Path, repo_root: Path) -> str | None:
+    """Resolve a bind mount source and return its repo-relative POSIX path, or None if outside repo_root."""
+    if not source:
+        return None
+    src_path = Path(source)
+    candidate = src_path if src_path.is_absolute() else (compose_dir / src_path)
+    resolved = candidate.resolve(strict=False)
+    try:
+        return resolved.relative_to(repo_root).as_posix()
+    except ValueError:
+        return None
 
 
 def _is_external_enabled(resource: dict[str, Any]) -> bool:
@@ -357,18 +395,32 @@ def _is_external_enabled(resource: dict[str, Any]) -> bool:
     return bool(ext)
 
 
-def check_isolation(compose_data: dict[str, Any], protected: dict[str, Any]) -> list[str]:
+def check_isolation(
+    compose_data: dict[str, Any],
+    protected: dict[str, Any],
+    *,
+    compose_dir: Path | None = None,
+    repo_root: Path | None = None,
+) -> list[str]:
     """Return a list of violation strings; empty list means all checks passed."""
     errors: list[str] = []
+
+    resolved_repo_root = (repo_root or Path(__file__).resolve().parents[2]).resolve()
+    resolved_compose_dir = (compose_dir or Path(__file__).resolve().parent).resolve()
 
     protected_projects = set(protected.get("project_names", []))
     protected_containers = set(protected.get("container_names", []))
     protected_volumes = set(protected.get("volume_names", []))
     protected_networks = set(protected.get("network_names", []))
     protected_ports = {int(p) for p in protected.get("protected_ports", [])}
+    allowed_binds = {str(p).strip("/") for p in protected.get("allowed_readonly_bind_paths", [])}
     budget = protected.get("host_capacity_budget", {})
     max_cpu_sum = float(budget.get("max_cpu_limit_sum", 7.5))
     max_mem_sum = int(budget.get("max_memory_limit_sum_bytes", 21474836480))
+
+    for top_key in compose_data:
+        if top_key not in ALLOWED_TOP_LEVEL_KEYS:
+            errors.append(f"FORBIDDEN_TOP_LEVEL_KEY: top-level key {top_key!r} is not allowlisted")
 
     project_name = compose_data.get("name")
     if project_name != "poc-lab":
@@ -384,6 +436,11 @@ def check_isolation(compose_data: dict[str, Any], protected: dict[str, Any]) -> 
         if not isinstance(net_cfg, dict):
             errors.append(f"NETWORK_INVALID: network {net_key!r} must be a mapping")
             continue
+        if "driver_opts" in net_cfg:
+            errors.append(f"NETWORK_DRIVER_OPTS: network {net_key!r} must not set driver_opts")
+        for nk in net_cfg:
+            if nk != "driver_opts" and nk not in ALLOWED_NETWORK_KEYS:
+                errors.append(f"FORBIDDEN_NETWORK_KEY: network {net_key!r} uses non-allowlisted key {nk!r}")
         if _is_external_enabled(net_cfg):
             errors.append(f"EXTERNAL_NETWORK: network {net_key!r} must be project-local (external forbidden)")
         if not str(net_key).startswith("poc-lab"):
@@ -404,6 +461,13 @@ def check_isolation(compose_data: dict[str, Any], protected: dict[str, Any]) -> 
         if not isinstance(vol_cfg, dict):
             errors.append(f"VOLUME_INVALID: volume {vol_key!r} must be a mapping")
             continue
+        if "driver" in vol_cfg:
+            errors.append(f"VOLUME_DRIVER: volume {vol_key!r} must not set custom driver")
+        if "driver_opts" in vol_cfg:
+            errors.append(f"VOLUME_DRIVER_OPTS: volume {vol_key!r} must not set driver_opts")
+        for vk in vol_cfg:
+            if vk not in ("driver", "driver_opts") and vk not in ALLOWED_VOLUME_KEYS:
+                errors.append(f"FORBIDDEN_VOLUME_KEY: volume {vol_key!r} uses non-allowlisted key {vk!r}")
         if _is_external_enabled(vol_cfg):
             errors.append(f"EXTERNAL_VOLUME: volume {vol_key!r} must be project-local (external forbidden)")
         if not str(vol_key).startswith("poc-lab"):
@@ -441,13 +505,19 @@ def check_isolation(compose_data: dict[str, Any], protected: dict[str, Any]) -> 
         if restart != "no":
             errors.append(f"RESTART_POLICY: service {svc_name!r} must set restart: 'no', got {restart!r}")
 
-        if svc.get("privileged") is True:
-            errors.append(f"PRIVILEGED: service {svc_name!r} must not set privileged: true")
+        if "privileged" in svc and svc.get("privileged") is not False:
+            errors.append(f"PRIVILEGED: service {svc_name!r} must set privileged: false or omit it, got {svc.get('privileged')!r}")
         if svc.get("network_mode"):
             errors.append(f"HOST_NETWORK: service {svc_name!r} must not set network_mode ({svc.get('network_mode')!r})")
-        for forbidden_key in ("pid", "ipc", "uts", "userns_mode", "cap_add", "devices", "volumes_from", "external_links"):
-            if svc.get(forbidden_key):
+        priv_escape_keys = ("pid", "ipc", "uts", "userns_mode", "cap_add", "devices", "volumes_from", "external_links")
+        for forbidden_key in priv_escape_keys:
+            if forbidden_key in svc and svc.get(forbidden_key) is not None:
                 errors.append(f"PRIVILEGE_ESCAPE: service {svc_name!r} sets forbidden {forbidden_key}")
+        for svc_key in svc:
+            if svc_key in ("container_name", "network_mode", *priv_escape_keys):
+                continue
+            if svc_key not in ALLOWED_SERVICE_KEYS:
+                errors.append(f"FORBIDDEN_SERVICE_KEY: service {svc_name!r} uses non-allowlisted key {svc_key!r}")
         for opt in svc.get("security_opt") or []:
             if "unconfined" in str(opt).lower():
                 errors.append(f"UNCONFINED_SECURITY: service {svc_name!r} uses unconfined security_opt")
@@ -495,14 +565,22 @@ def check_isolation(compose_data: dict[str, Any], protected: dict[str, Any]) -> 
 
         for vol_entry in svc.get("volumes") or []:
             try:
-                vtype, source, target = _parse_volume_entry(vol_entry)
+                vtype, source, target, read_only = _parse_volume_entry(vol_entry)
             except ValueError as exc:
                 errors.append(f"VOLUME_MOUNT_INVALID: service {svc_name!r} mount {vol_entry!r}: {exc}")
                 continue
             if "docker.sock" in source or "docker.sock" in target:
                 errors.append(f"DOCKER_SOCKET_MOUNT: service {svc_name!r} mounts docker.sock")
+            if vtype == "tmpfs":
+                continue
             if vtype == "anonymous":
                 errors.append(f"ANONYMOUS_VOLUME: service {svc_name!r} uses anonymous volume for {target!r}")
+            elif vtype == "bind":
+                if not read_only:
+                    errors.append(f"WRITABLE_BIND_MOUNT: service {svc_name!r} bind mount {source!r} must be read-only (:ro)")
+                rel_source = _normalize_bind_source(source, resolved_compose_dir, resolved_repo_root)
+                if rel_source is None or rel_source not in allowed_binds:
+                    errors.append(f"FORBIDDEN_BIND_MOUNT: service {svc_name!r} bind mount {source!r} is not an allowlisted read-only repo path")
             elif vtype == "volume":
                 if source not in volumes:
                     errors.append(f"UNDECLARED_VOLUME: service {svc_name!r} mounts undeclared volume {source!r}")
@@ -512,8 +590,15 @@ def check_isolation(compose_data: dict[str, Any], protected: dict[str, Any]) -> 
                     if source in seen_spools:
                         errors.append(f"SHARED_SPOOL: service {svc_name!r} shares sensor spool {source!r}")
                     seen_spools.add(source)
+            else:
+                errors.append(f"VOLUME_MOUNT_INVALID: service {svc_name!r} unsupported volume type {vtype!r}")
 
-        resources = ((svc.get("deploy") or {}).get("resources") or {})
+        deploy = svc.get("deploy")
+        if isinstance(deploy, dict):
+            for dk in deploy:
+                if dk not in ALLOWED_DEPLOY_KEYS:
+                    errors.append(f"FORBIDDEN_DEPLOY_KEY: service {svc_name!r} sets forbidden deploy.{dk}")
+        resources = ((deploy or {}).get("resources") or {}) if isinstance(deploy, dict) else {}
         limits = resources.get("limits") if isinstance(resources, dict) else None
         reservations = resources.get("reservations") if isinstance(resources, dict) else None
         if not isinstance(limits, dict) or not isinstance(reservations, dict):
@@ -557,6 +642,12 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(__file__).resolve().parent / "protected_stack.json",
         help="Path to protected_stack.json",
     )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path(__file__).resolve().parents[2],
+        help="Repository root used to validate allowlisted relative/rendered bind mounts",
+    )
     args = parser.parse_args(argv)
     try:
         protected = json.loads(args.protected.read_text(encoding="utf-8"))
@@ -564,7 +655,12 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, json.JSONDecodeError, ComposeParseError) as exc:
         print(f"FAIL: parse error: {exc}", file=sys.stderr)
         return 2
-    errors = check_isolation(compose_data, protected)
+    errors = check_isolation(
+        compose_data,
+        protected,
+        compose_dir=args.compose.resolve().parent,
+        repo_root=args.repo_root.resolve(),
+    )
     if errors:
         for err in errors:
             print(f"FAIL: {err}", file=sys.stderr)
