@@ -35,9 +35,18 @@ public class JwtDecoderConfiguration {
             };
         }
 
-        NimbusJwtDecoder decoder = NimbusJwtDecoder.withIssuerLocation(properties.getIssuerUri())
-                .jwsAlgorithm(SignatureAlgorithm.RS256)
-                .build();
+        NimbusJwtDecoder decoder;
+        if (properties.hasInternalJwks()) {
+            // P2-A': fetch keys from Core-reachable JWKS while validating iss against public issuer.
+            decoder = NimbusJwtDecoder.withJwkSetUri(properties.getJwkSetUri())
+                    .jwsAlgorithm(SignatureAlgorithm.RS256)
+                    .build();
+            log.info("event_code=PLT-CORE-SEC-0002 OIDC JwtDecoder using configured jwk-set-uri");
+        } else {
+            decoder = NimbusJwtDecoder.withIssuerLocation(properties.getIssuerUri())
+                    .jwsAlgorithm(SignatureAlgorithm.RS256)
+                    .build();
+        }
 
         List<OAuth2TokenValidator<Jwt>> validators = new ArrayList<>();
         validators.add(JwtValidators.createDefaultWithIssuer(properties.getIssuerUri()));

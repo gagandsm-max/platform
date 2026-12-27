@@ -38,6 +38,9 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/v1")
 public class SensorIngestionController {
+    private com.platform.core.sensorcontrol.SensorLivenessService liveness;
+    @Autowired(required=false)
+    public void setLiveness(com.platform.core.sensorcontrol.SensorLivenessService liveness){this.liveness=liveness;}
 
     private static final Logger log = LoggerFactory.getLogger(SensorIngestionController.class);
     private static final Set<String> RESULT_KEYS = Set.of(
@@ -51,7 +54,10 @@ public class SensorIngestionController {
     private final DiscoveryService discoveryService;
     private final SensorAuthorityResolver authorityResolver;
 
+    private com.platform.core.domain.discovery.DiscoveryExecutionService discoveryExecution;
     @Autowired
+    public SensorIngestionController(SensorIngestionService ingestion,ObjectMapper mapper,DiscoveryService discovery,SensorAuthorityResolver resolver,
+            com.platform.core.domain.discovery.DiscoveryExecutionService execution){this(ingestion,mapper,discovery,resolver);this.discoveryExecution=Objects.requireNonNull(execution);}
     public SensorIngestionController(
             SensorIngestionService ingestionService,
             ObjectMapper objectMapper,
@@ -129,15 +135,21 @@ public class SensorIngestionController {
             return ingestionError(e);
         }
 
-        log.info("Authenticated sensor heartbeat: sensorId={}, tenantId={}, remote={}",
-                scope.sensorId(), scope.tenantId(), request.getRemoteAddr());
+        Instant receivedAt=Instant.now();
+        if(liveness!=null)liveness.enqueueAuthenticatedContact(scope.tenantId(),scope.sensorId(),receivedAt);
+        var subject=clientCert.getSubjectX500Principal();
+        String subjectName=subject==null?"[unavailable]":subject.getName(javax.security.auth.x500.X500Principal.RFC2253);
+        subjectName=subjectName.replaceAll("[\\r\\n\\t]","?");
+        if(subjectName.length()>512)subjectName=subjectName.substring(0,512)+"[truncated]";
+        log.info("Authenticated sensor heartbeat: eventCode=SENSOR_HEARTBEAT_AUTHENTICATED, sensorId={}, tenantId={}, certificateSubject={}, remote={}",
+                scope.sensorId(), scope.tenantId(), subjectName, request.getRemoteAddr());
 
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("status", "ACCEPTED");
         resp.put("authenticated", true);
         resp.put("sensor_identity", scope.sensorId());
         resp.put("tenant_id", scope.tenantId().toString());
-        resp.put("received_at", Instant.now().toString());
+        resp.put("received_at", receivedAt.toString());
         return ResponseEntity.ok(resp);
     }
 
@@ -243,16 +255,16 @@ public class SensorIngestionController {
             return clientCertRequired("mTLS client certificate authentication required for discovery task fetch");
         }
 
-        final SensorScope scope;
+        final com.platform.core.ingestion.authority.ResolvedSensorAuthority authority;
         try {
-            scope = resolveDiscoverySensorAuthority(clientCert, "discovery-task-fetch");
+            authority=authorityResolver.resolveAuthority(clientCert);
         } catch (IngestionException e) {
             log.warn("Discovery task fetch rejected: code={}, message={}", e.getCode(), e.getMessage());
             return ingestionError(e);
         }
 
-        String sensorId = scope.sensorId();
-        Optional<DiscoveryTaskPayload> taskOpt = discoveryService.fetchTaskForSensor(sensorId);
+        String sensorId = authority.scope().sensorId();
+        Optional<DiscoveryTaskPayload> taskOpt = execution().fetch(authority);
         Map<String, Object> resp = new LinkedHashMap<>();
         if (taskOpt.isEmpty()) {
             resp.put("status", "NO_TASK");
@@ -266,6 +278,8 @@ public class SensorIngestionController {
         resp.put("tenant_id", task.tenantId());
         resp.put("correlation_id", task.correlationId());
         resp.put("assignment_version", task.assignmentVersion());
+        if(task.leaseExpiresAt()==null)throw new DomainException("DISCOVERY_LEASE_EXPIRED","Discovery claim has no execution deadline");
+        resp.put("lease_expires_at",task.leaseExpiresAt().toString());
         resp.put("targets", task.targets());
         resp.put("requested_methods", task.requestedMethods());
         if (task.credentialProfileRef() != null) {
@@ -275,6 +289,21 @@ public class SensorIngestionController {
         resp.put("timeout_ms", task.timeoutMs());
         resp.put("max_retries", task.maxRetries());
         return ResponseEntity.ok(resp);
+    }
+
+    @PostMapping("/sensor/discovery/lease:renew")
+    public ResponseEntity<Map<String,Object>> renewDiscoveryLease(@RequestBody Map<String,Object> payload,HttpServletRequest request) {
+        X509Certificate cert=extractClientCertificate(request);
+        if(cert==null)return clientCertRequired("mTLS client certificate authentication required");
+        final com.platform.core.ingestion.authority.ResolvedSensorAuthority authority;
+        try {authority=authorityResolver.resolveAuthority(cert);}
+        catch(IngestionException ex){return ingestionError(ex);}
+        if(payload==null)throw new DomainException("VALIDATION_FAILED","Discovery lease identity is required");
+        rejectUnknownKeys(payload,Set.of("request_id","assignment_version"),"discovery lease");
+        UUID id=parseUuid(payload.get("request_id"),"request_id");
+        long generation=parsePositiveLong(payload.get("assignment_version"),"assignment_version");
+        Instant expires=execution().renew(authority,id,generation);
+        return ResponseEntity.ok(Map.of("request_id",id.toString(),"assignment_version",generation,"lease_expires_at",expires.toString()));
     }
 
     @PostMapping("/sensor/discovery/results")
@@ -287,15 +316,15 @@ public class SensorIngestionController {
             return clientCertRequired("mTLS client certificate authentication required for discovery result ingestion");
         }
 
-        final SensorScope scope;
+        final com.platform.core.ingestion.authority.ResolvedSensorAuthority authority;
         try {
-            scope = resolveDiscoverySensorAuthority(clientCert, "discovery-result");
+            authority=authorityResolver.resolveAuthority(clientCert);
         } catch (IngestionException e) {
             log.warn("Discovery result ingestion rejected: code={}, message={}", e.getCode(), e.getMessage());
             return ingestionError(e);
         }
 
-        String sensorId = scope.sensorId();
+        String sensorId = authority.scope().sensorId();
         if (payload == null) {
             throw new DomainException("VALIDATION_FAILED", "Discovery result payload is required");
         }
@@ -337,14 +366,19 @@ public class SensorIngestionController {
             ));
         }
 
-        ResultIngestOutcome outcome = discoveryService.ingestResultsFromSensor(
-                sensorId, requestId, assignmentVersion, items, overallStatus, failureReason);
+        ResultIngestOutcome outcome = execution().submit(authority,requestId,assignmentVersion,items,overallStatus,failureReason);
         Map<String, Object> response = new LinkedHashMap<>();
-        response.put("status", outcome.replay() ? "ALREADY_ACCEPTED" : "ACCEPTED");
+        response.put("status", "STALE_EVIDENCE_RECORDED".equals(outcome.custodyDisposition()) ? "STALE_EVIDENCE_RECORDED" : outcome.replay() ? "ALREADY_ACCEPTED" : "ACCEPTED");
+        if(outcome.receiptId()!=null){response.put("receipt_id",outcome.receiptId().toString());response.put("assignment_version",outcome.assignmentVersion());response.put("result_sha256",outcome.resultHash());}
         response.put("request_id", requestId.toString());
         response.put("sensor_identity", sensorId);
         response.put("received_at", Instant.now().toString());
         return ResponseEntity.ok(response);
+    }
+
+    private com.platform.core.domain.discovery.DiscoveryExecutionService execution(){
+        if(discoveryExecution==null)throw new DomainException("SCOPE_NOT_AUTHORIZED","Credential-aware discovery authority is unavailable");
+        return discoveryExecution;
     }
 
     private static void rejectUnknownKeys(Map<String, Object> map, Set<String> allowed, String label) {
