@@ -226,7 +226,12 @@ class NcmSensorHandoffIntegrationTest {
     @Test
     void roleWithoutSshGetsNoTaskAndOversizedTextFailsTheJob() throws Exception {
         JsonNode task = claim();
-        call("results", succeeded(task, "\u00ff".repeat(1) + "x".repeat(NcmService.MAX_CONFIG_BYTES - 1)));
+        // Within the limit as bytes, but every invalid byte becomes three bytes of text.
+        byte[] invalid = new byte[NcmService.MAX_CONFIG_BYTES / 2];
+        java.util.Arrays.fill(invalid, (byte) 0xff);
+        String body = succeeded(task, "").replace("\"content_b64\":\"\"",
+                "\"content_b64\":\"" + Base64.getEncoder().encodeToString(invalid) + "\"");
+        assertEquals(200, call("results", body).getResponse().getStatus());
         assertEquals("NCM_OUTPUT_TOO_LARGE", latestJob().errorCode());
 
         ncm.requestBackup(tenant.tenantId(), device.entityId(), null);
