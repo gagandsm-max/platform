@@ -50,7 +50,8 @@ public class DevSensorEnrollmentBootstrap implements ApplicationRunner {
     public void run(ApplicationArguments args) {
         List<DevSensor> sensors = List.of(
                 new DevSensor("sensor-net-01", SensorRole.NETWORK, "sensor-net.crt"),
-                new DevSensor("sensor-infra-01", SensorRole.INFRASTRUCTURE, "sensor-infra.crt")
+                new DevSensor("sensor-infra-01", SensorRole.INFRASTRUCTURE, "sensor-infra.crt"),
+                new DevSensor("sensor-net-02", SensorRole.NETWORK, "sensor-net-02.crt")
         );
         for (DevSensor sensor : sensors) {
             try {

@@ -20,6 +20,8 @@ class ClickHouseMetricObservationSqlContractTest {
         assertFalse(sql.contains("ORDER BY ts ASC"));
         assertTrue(sql.contains("LIMIT {row_limit:UInt32}"));
         assertTrue(sql.contains("labels"));
+        assertTrue(sql.contains("unit"));
+        assertFalse(sql.contains("CAST(NULL AS Nullable(String)) AS unit"));
     }
 
     @Test
@@ -29,5 +31,7 @@ class ClickHouseMetricObservationSqlContractTest {
         assertFalse(sql.contains("_raw"));
         assertTrue(sql.contains("ORDER BY ts DESC, sensor_id DESC, sequence_id DESC"));
         assertTrue(sql.contains("labels"));
+        // Counter64 has no unit column; project NULL for uniform parsers.
+        assertTrue(sql.contains("CAST(NULL AS Nullable(String)) AS unit"));
     }
 }

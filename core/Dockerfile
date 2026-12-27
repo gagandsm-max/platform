@@ -11,7 +11,7 @@ RUN mvn dependency:go-offline -B
 
 # Copy source code and build application jar
 COPY src ./src
-RUN mvn clean package -DskipTests -B
+RUN mvn -Prelease clean package -DskipTests -B
 
 # ==============================================================================
 # Runtime Stage
@@ -23,7 +23,7 @@ RUN apk add --no-cache curl tzdata \
     && addgroup -S platform \
     && adduser -S platform -G platform
 
-COPY --from=builder /build/target/platform-core-*.jar /app/platform-core.jar
+COPY --from=builder /build/target/platform-core-release.jar /app/platform-core.jar
 RUN chown -R platform:platform /app
 
 USER platform
