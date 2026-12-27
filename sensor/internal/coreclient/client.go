@@ -96,6 +96,7 @@ type UploadAck struct {
 const MaxSafeSequence = uint64(9007199254740991)
 
 type DiscoveryTaskResponse struct {
+	LeaseExpiresAt time.Time `json:"lease_expires_at,omitempty"`
 	Status               string   `json:"status"`
 	HasTask              bool     `json:"has_task"`
 	RequestID            string   `json:"request_id,omitempty"`
@@ -131,6 +132,9 @@ type DiscoveryResultSubmission struct {
 }
 
 type DiscoveryResultAck struct {
+ AssignmentVersion uint64 `json:"assignment_version"`
+ ReceiptID string `json:"receipt_id"`
+ ResultSHA256 string `json:"result_sha256"`
 	Status         string `json:"status"`
 	RequestID      string `json:"request_id"`
 	SensorIdentity string `json:"sensor_identity"`

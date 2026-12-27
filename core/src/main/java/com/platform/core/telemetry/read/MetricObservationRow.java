@@ -10,6 +10,7 @@ import java.util.TreeMap;
  * {@code platform.metric_counter}. Counter64 values are decimal strings only.
  * Approved DEF-LNX-016 dimension labels are returned when present; label-scoped
  * query selectors remain CORE-X-024 HOLD.
+ * Producer unit when present; null for historical/unknown. Never invent.
  */
 public record MetricObservationRow(
         Instant timestamp,
@@ -20,7 +21,8 @@ public record MetricObservationRow(
         String sensorId,
         String sequenceId,
         String sourceProtocol,
-        Map<String, String> labels
+        Map<String, String> labels,
+        String unit
 ) {
     public MetricObservationRow {
         if (labels == null || labels.isEmpty()) {
@@ -30,7 +32,7 @@ public record MetricObservationRow(
         }
     }
 
-    /** Backward-compatible constructor when labels are absent. */
+    /** Backward-compatible constructor when labels/unit are absent. */
     public MetricObservationRow(
             Instant timestamp,
             Double numericValue,
@@ -41,6 +43,21 @@ public record MetricObservationRow(
             String sequenceId,
             String sourceProtocol
     ) {
-        this(timestamp, numericValue, counterValue, quality, flags, sensorId, sequenceId, sourceProtocol, Map.of());
+        this(timestamp, numericValue, counterValue, quality, flags, sensorId, sequenceId, sourceProtocol, Map.of(), null);
+    }
+
+    /** Labels without unit. */
+    public MetricObservationRow(
+            Instant timestamp,
+            Double numericValue,
+            String counterValue,
+            int quality,
+            long flags,
+            String sensorId,
+            String sequenceId,
+            String sourceProtocol,
+            Map<String, String> labels
+    ) {
+        this(timestamp, numericValue, counterValue, quality, flags, sensorId, sequenceId, sourceProtocol, labels, null);
     }
 }

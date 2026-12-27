@@ -72,4 +72,5 @@ public final class AuditActions {
             new AuditAction("sensor.poll_grant.issue");
 
     private AuditActions() {}
+    public static final AuditAction RECURRING_SCHEDULE_SENSOR_REPLACE = new AuditAction("recurringschedule.sensor.replace");
 }

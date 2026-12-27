@@ -23,6 +23,7 @@ echo "--> [1/3] Running Go Unit Tests (Sensor & Agent)..."
 docker run --rm \
     --tmpfs "${GO_TEST_TMPFS}" \
     -v "${ROOT_DIR}/sensor:/app/sensor:ro" \
+    -v "${ROOT_DIR}/core/src/test/resources/typed-evidence:/app/core/src/test/resources/typed-evidence:ro" \
     -w /app/sensor \
     golang:1.27.1-alpine3.24 \
     go test -v ./...
