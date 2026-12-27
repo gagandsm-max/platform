@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"platform/sensor/internal/integration/typedwire"
 	protocolflow "platform/sensor/internal/protocol/flow"
 	"platform/sensor/internal/spool"
 )
@@ -161,18 +162,18 @@ func (s *DurableSink) quarantine(ctx context.Context, protocol, attemptedType st
 		createdAt = time.Now().UTC()
 	}
 	env := map[string]any{
-		"schemaVersion":    1,
-		"disposition":      "QUARANTINE",
-		"reasonCode":       string(code),
-		"protocol":         protocol,
-		"attemptedType":    attemptedType,
-		"sensorId":         s.cfg.SensorID,
-		"ingressContext":   s.cfg.IngressContext,
-		"receivedAt":       createdAt.UTC().Format(time.RFC3339Nano),
-		"exporterAddr":     lookup.ExporterAddr.String(),
-		"exporterPort":     lookup.ExporterPort,
-		"collectorAddr":    lookup.CollectorAddr.String(),
-		"collectorPort":    lookup.CollectorPort,
+		"schemaVersion":  1,
+		"disposition":    "QUARANTINE",
+		"reasonCode":     string(code),
+		"protocol":       protocol,
+		"attemptedType":  attemptedType,
+		"sensorId":       s.cfg.SensorID,
+		"ingressContext": s.cfg.IngressContext,
+		"receivedAt":     createdAt.UTC().Format(time.RFC3339Nano),
+		"exporterAddr":   lookup.ExporterAddr.String(),
+		"exporterPort":   lookup.ExporterPort,
+		"collectorAddr":  lookup.CollectorAddr.String(),
+		"collectorPort":  lookup.CollectorPort,
 		// Tenant authority is intentionally omitted — unbound traffic must not
 		// be attributed to any customer tenant.
 	}
@@ -234,6 +235,11 @@ func (s *DurableSink) appendNormalized(ctx context.Context, protocol, recordType
 	}
 	if err := contextError(ctx); err != nil {
 		return err
+	}
+	wireSize, wireErr := typedwire.MaximumRecordSize(spool.AppendRequest{Class: spool.ClassFlow, Type: recordType, Payload: encoded, CreatedAt: createdAt})
+	if wireErr != nil || wireSize > typedwire.MaxRecordBytes {
+		s.setFailure(CodeResourceLimit)
+		return &Error{Code: CodeResourceLimit, Message: "typed Flow record exceeds Core serialized wire bound", Cause: wireErr}
 	}
 	_, err = s.spool.Append(spool.AppendRequest{
 		Class:     spool.ClassFlow,
