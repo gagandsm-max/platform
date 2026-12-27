@@ -38,6 +38,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.spec.ECGenParameterSpec;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -49,6 +51,11 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -110,6 +117,7 @@ class A1bGrantLeaseAssociationPostgresTest {
     private String sensor;
     private String fingerprint;
     private Instant trustValidFrom;
+    private long contextLifetimeSeconds;
 
     @Configuration
     @EnableTransactionManagement
@@ -215,6 +223,7 @@ class A1bGrantLeaseAssociationPostgresTest {
         seedAssignment(sensor, ASSIGNMENT, entity);
         desiredChecksum(planSha);
         contextUuid = null;
+        contextLifetimeSeconds = 4 * 86_400;
     }
 
     // ---- API-R2-02 ----
@@ -364,6 +373,166 @@ class A1bGrantLeaseAssociationPostgresTest {
         assertNoGrantOrLease();
     }
 
+    // ---- API-R2-03: the context bound is an earlier cutoff with no grace ----
+
+    @Test
+    void claimAndRenewNeverSetADeadlinePastTheContext() throws Exception {
+        contextLifetimeSeconds = 45;
+        install(1L, null, planSha, null);
+        Instant limit = contextLimit();
+
+        SensorPollLease lease = claim(planSha);
+        var grant = bound.requireBoundGrant(authority(), lease.grantId()).grant();
+        assertEquals(limit, grant.windowEnd());
+        assertEquals(limit, lease.expiresAt(), "the 60 s execution timeout must be cut to the context limit");
+        var renewed = execution.renew(authority(), lease.leaseId(),
+                new SensorPollExecutionService.Proof(lease.ownerId(), lease.token()));
+        assertEquals(limit, renewed.expiresAt());
+    }
+
+    @Test
+    void aStandaloneGrantWindowThatOutlivesTheContextIsRefused() throws Exception {
+        contextLifetimeSeconds = 45;
+        install(1L, null, planSha, null);
+
+        assertCode("ENG_CONTEXT_EXPIRED",
+                () -> tx.execute(status -> issuer.issue(issueRequest(sensor, entity, endpoint))));
+        assertNoGrantOrLease();
+    }
+
+    // ---- API-R2-05: the context boundary comes before any tenant or Sensor lock ----
+
+    @Test
+    void noEntrypointHoldsATenantOrSensorLockWhileWaitingForTheDeployment() throws Exception {
+        install(1L, null, planSha, null);
+        SensorPollLease lease = claim(planSha);
+        var proof = new SensorPollExecutionService.Proof(lease.ownerId(), lease.token());
+        Map<String, org.junit.jupiter.api.function.Executable> entrypoints = new LinkedHashMap<>();
+        entrypoints.put("issue", () -> tx.execute(status -> issuer.issue(issueRequest(sensor, entity, endpoint))));
+        entrypoints.put("bind", () -> bound.bindIssuedGrant(authority(), lease.grantId(), ASSIGNMENT, planSha));
+        entrypoints.put("requireBoundGrant", () -> bound.requireBoundGrant(authority(), lease.grantId()));
+        entrypoints.put("claim", () -> claim(planSha));
+        entrypoints.put("authorize", () -> execution.authorize(authority(), lease.grantId(), lease.leaseId(), proof));
+        entrypoints.put("renew", () -> execution.renew(authority(), lease.leaseId(), proof));
+        entrypoints.put("view", () -> execution.view(authority(), lease.leaseId(), proof));
+
+        var broken = new ArrayList<String>();
+        for (var entrypoint : entrypoints.entrySet()) {
+            var pool = Executors.newSingleThreadExecutor();
+            try (var holder = pg.dataSource().getConnection()) {
+                holder.setAutoCommit(false);
+                lockRow(holder, "SELECT 1 FROM platform.licence_deployment WHERE deployment_id=? FOR UPDATE", deployment);
+                Future<?> call = pool.submit(() -> {
+                    try {
+                        entrypoint.getValue().execute();
+                    } catch (Throwable ignored) {
+                        // The outcome is not under test (bind and claim refuse duplicates); lock order is.
+                    }
+                });
+                awaitLockWaiter();
+                if (!free("SELECT 1 FROM platform.tenant WHERE tenant_id=? FOR UPDATE NOWAIT", tenant)) {
+                    broken.add(entrypoint.getKey() + " holds the tenant row");
+                }
+                if (!free("SELECT 1 FROM platform.sensor WHERE sensor_id=? FOR UPDATE NOWAIT", sensor)) {
+                    broken.add(entrypoint.getKey() + " holds the Sensor row");
+                }
+                holder.rollback();
+                call.get(20, TimeUnit.SECONDS);
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+        assertEquals(List.of(), broken);
+    }
+
+    // ---- O1 / O2 ----
+
+    @Test
+    void aClaimWaitingBehindARevokeIsRefusedAndWritesNothing() throws Exception {
+        install(1L, null, planSha, null);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            Future<SensorPollLease> claiming = tx.execute(status -> {
+                contexts.revokeContext(deployment, tenant, 1L, "a1b-o2", "tester");
+                Future<SensorPollLease> waiting = pool.submit(() -> claim(planSha));
+                awaitLockWaiter();
+                return waiting;
+            });
+            var failure = assertThrows(ExecutionException.class, () -> claiming.get(20, TimeUnit.SECONDS));
+            assertEquals("ENG_CONTEXT_REVOKED", ((DomainException) failure.getCause()).getCode());
+            assertNoGrantOrLease();
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void aRevokeWaitingBehindAnIssueDoesNotUndoItButStopsItsUse() throws Exception {
+        install(1L, null, planSha, null);
+        var pool = Executors.newSingleThreadExecutor();
+        try {
+            var revoke = new AtomicReference<Future<?>>();
+            SensorPollGrant grant = tx.execute(status -> {
+                SensorPollGrant issued = issuer.issue(issueRequest(sensor, entity, endpoint));
+                revoke.set(pool.submit(() -> tx.execute(inner ->
+                        contexts.revokeContext(deployment, tenant, 1L, "a1b-o1", "tester"))));
+                awaitLockWaiter();
+                return issued;
+            });
+            revoke.get().get(20, TimeUnit.SECONDS);
+            assertNotNull(one("SELECT * FROM platform.eng_lab_poll_grant_context WHERE grant_id=:g", grant.grantId()));
+            assertCode("ENG_CONTEXT_REVOKED", () -> bound.requireBoundGrant(authority(), grant.grantId()));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private static void lockRow(Connection connection, String statement, Object key) throws SQLException {
+        try (var prepared = connection.prepareStatement(statement)) {
+            prepared.setObject(1, key);
+            try (var rows = prepared.executeQuery()) {
+                assertTrue(rows.next(), statement);
+            }
+        }
+    }
+
+    /** True when the row can be locked right now, from a fresh autocommit connection. */
+    private boolean free(String statement, Object key) throws SQLException {
+        try (var probe = pg.dataSource().getConnection()) {
+            lockRow(probe, statement, key);
+            return true;
+        } catch (SQLException ex) {
+            if ("55P03".equals(ex.getSQLState())) {
+                return false;
+            }
+            throw ex;
+        }
+    }
+
+    private void awaitLockWaiter() {
+        try (var probe = pg.dataSource().getConnection(); var query = probe.prepareStatement(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'")) {
+            for (int attempt = 0; attempt < 200; attempt++) {
+                try (var rows = query.executeQuery()) {
+                    rows.next();
+                    if (rows.getInt(1) > 0) {
+                        return;
+                    }
+                }
+                Thread.sleep(50);
+            }
+            throw new AssertionError("no session started waiting for a lock");
+        } catch (SQLException | InterruptedException ex) {
+            throw new IllegalStateException(ex);
+        }
+    }
+
+    private Instant contextLimit() {
+        return jdbc.queryForObject(
+                "SELECT effective_valid_until FROM platform.eng_lab_context_revision WHERE context_uuid=:c",
+                Map.of("c", contextUuid), Timestamp.class).toInstant();
+    }
+
     // ---- product calls ----
 
     private ResolvedSensorAuthority authority() {
@@ -418,7 +587,7 @@ class A1bGrantLeaseAssociationPostgresTest {
     @SuppressWarnings("unchecked")
     private Fixture fixture(long revision, String desiredRecurring) throws Exception {
         Instant now = Instant.now().truncatedTo(ChronoUnit.SECONDS);
-        Instant expires = now.plusSeconds(4 * 86_400);
+        Instant expires = now.plusSeconds(contextLifetimeSeconds);
         var definition = json.readValue(PROFILE, MonitoringProfileService.ProfileDefinition.class);
         var c4 = new TreeMap<String, Object>(Map.of("modelVersion", "v1",
                 "controlConfiguration", QualifiedWorkloadFixtures.control(), "executionCapacity", 100,
