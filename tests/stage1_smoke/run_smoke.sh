@@ -15,6 +15,7 @@ PROTECTED_PROJECT="amrudai-dev-20261201-lr02"
 PY_IMAGE="python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1"
 ALPINE_IMAGE="alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
 KEYTOOL_IMAGE="eclipse-temurin:21-jre-alpine@sha256:974b08960c5d96694c780e65b2d5705268ab1e1ca1a0dd0caf4ba6c3fe34d699"
+CURL_IMAGE="curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058"
 
 UI_PORT=41300
 CORE_PORT=41443
@@ -277,13 +278,13 @@ done < <(
   docker run --rm --pull=never --network none --read-only --tmpfs /tmp:rw,size=32m \
     -v "${REPO_ROOT}:/work:ro" -w /work "$PY_IMAGE" \
     python3 -c 'import sys; sys.path.insert(0,"tests/poc_lab_isolated"); import check_isolation as ci; d=ci.parse_compose_yaml(open("tests/poc_lab_isolated/compose.poc-lab.yaml").read()); print("\n".join(s["image"] for s in d["services"].values()))'
-  printf '%s\n%s\n%s\n' "$PY_IMAGE" "$ALPINE_IMAGE" "$KEYTOOL_IMAGE"
+  printf '%s\n%s\n%s\n%s\n' "$PY_IMAGE" "$ALPINE_IMAGE" "$KEYTOOL_IMAGE" "$CURL_IMAGE"
 )
 if (( ${#missing_imgs[@]} > 0 )); then
   record_fail "step0_local_images" "missing local pinned images: ${missing_imgs[*]}"
   exit 1
 fi
-record_pass "step0_local_images" "all 11 service digests + 3 helper digests present locally"
+record_pass "step0_local_images" "all 11 service digests + 4 helper digests present locally"
 
 if [[ "$MODE" == "preflight" ]]; then
   flow_chk="$(check_flow_builders_offline)"
@@ -310,7 +311,8 @@ if command -v gh >/dev/null 2>&1; then
 fi
 
 mkdir -p "$(dirname "$LOCK_FILE")"
-exec {poc_lock_fd}>"$LOCK_FILE"
+[ -e "$LOCK_FILE" ] || : >> "$LOCK_FILE"
+exec {poc_lock_fd}<"$LOCK_FILE"
 if ! flock -n "$poc_lock_fd"; then
   echo "FATAL: canonical lab lock busy: ${LOCK_FILE}" >&2
   exit 2
@@ -369,7 +371,7 @@ fi
 # STEP 2: Core health/version probe & licence enforcement check (inside poc-lab-net)
 core_ver_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
-  "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
+  "$CURL_IMAGE" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://core:8443/api/v1/version" 2>&1 || true)"
 core_http="$(printf '%s\n' "$core_ver_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 if [[ "$core_http" == "200" ]]; then
@@ -381,10 +383,10 @@ fi
 
 # STEP 3: UI HTTPS & Nginx proxy check (inside poc-lab-net)
 ui_root_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
-  "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
+  "$CURL_IMAGE" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://ui:443/" 2>&1 || true)"
 ui_api_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
-  "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
+  "$CURL_IMAGE" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://ui:443/api/v1/version" 2>&1 || true)"
 ui_root_code="$(printf '%s\n' "$ui_root_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 ui_api_code="$(printf '%s\n' "$ui_api_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
@@ -403,14 +405,14 @@ fi
 # STEP 4: Sensor mTLS enrolment & desired-state check (inside poc-lab-net)
 sensor_status_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/sensor-net:/certs:ro" \
-  "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
+  "$CURL_IMAGE" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
   --cert /certs/sensor-net.crt --key /certs/sensor-net.key \
   "https://core:8443/api/v1/sensor/status" 2>&1 || true)"
 sensor_status_code="$(printf '%s\n' "$sensor_status_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 sensor_ds_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/sensor-net:/certs:ro" \
-  "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
+  "$CURL_IMAGE" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
   --cert /certs/sensor-net.crt --key /certs/sensor-net.key \
   "https://core:8443/api/v1/sensor/control/desired-state" 2>&1 || true)"
@@ -433,21 +435,23 @@ fi
 
 # STEP 5: Register simulated SNMP device (D01) & ICMP target through Core API
 reg_snmp_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
-  "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
+  "$CURL_IMAGE" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' -k -X POST \
   -H 'Content-Type: application/json' \
   -d '{"entityType":"NETWORK_DEVICE","displayName":"poc-sim-d01","lifecycleState":"ACTIVE"}' \
   "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities" 2>&1 || true)"
 reg_icmp_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
-  "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
+  "$CURL_IMAGE" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' -k -X POST \
   -H 'Content-Type: application/json' \
   -d '{"entityType":"HOST","displayName":"poc-icmp-d10","lifecycleState":"ACTIVE"}' \
   "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities" 2>&1 || true)"
 reg_code="$(printf '%s\n' "$reg_snmp_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 reg_icmp_code="$(printf '%s\n' "$reg_icmp_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+created_entity_id="$(printf '%s\n' "$reg_snmp_resp" | sed -n 's/.*"entityId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+[[ -n "$created_entity_id" ]] || created_entity_id="00000000-0000-0000-0000-000000000001"
 if [[ ( "$reg_code" == "201" || "$reg_code" == "200" ) && ( "$reg_icmp_code" == "201" || "$reg_icmp_code" == "200" ) ]]; then
-  record_pass "step5_register_targets" "SNMP & ICMP Entity POSTs succeeded (SNMP=${reg_code}, ICMP=${reg_icmp_code})"
+  record_pass "step5_register_targets" "SNMP & ICMP Entity POSTs succeeded (SNMP=${reg_code}, ICMP=${reg_icmp_code}, entityId=${created_entity_id})"
 else
   record_fail "step5_register_targets" "POST /api/v1/tenants/${DEFAULT_TENANT_ID}/entities SNMP=${reg_code:-err} ICMP=${reg_icmp_code:-err} (anonymous/unauthenticated API blocked; OIDC issuer blank)" "$reg_snmp_resp"$'\n'"$reg_icmp_resp"
   record_defect "1" "core/src/main/resources/application.yml:91-101, HttpSecurityConfiguration.java:65-110, SecurityDirectoryConfiguration.java:21-52" \
@@ -459,13 +463,33 @@ else
 fi
 
 # STEP 6: Wait for SNMP/ICMP polled metrics in Core / ClickHouse
-obs_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
-  "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
-  -sS -w '\nHTTP_CODE=%{http_code}\n' -k \
-  "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/00000000-0000-0000-0000-000000000001/metric-observations?metricId=ifInOctets&valueKind=COUNTER&from=2026-01-01T00:00:00Z&to=2027-01-01T00:00:00Z" 2>&1 || true)"
-obs_code="$(printf '%s\n' "$obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-ch_metrics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
-  clickhouse-client --query "SELECT (SELECT count() FROM platform.metric_numeric_raw), (SELECT count() FROM platform.metric_counter_raw)" 2>&1 || true)"
+obs_resp=""
+obs_code=""
+ch_metrics=""
+if [[ "$reg_code" == "201" || "$reg_code" == "200" ]]; then
+  m_deadline=$(( $(date +%s) + WAIT_METRICS_SECONDS ))
+  while (( $(date +%s) < m_deadline )); do
+    obs_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+      "$CURL_IMAGE" \
+      -sS -w '\nHTTP_CODE=%{http_code}\n' -k \
+      "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${created_entity_id}/metric-observations?metricId=ifInOctets&valueKind=COUNTER&from=2026-01-01T00:00:00Z&to=2027-01-01T00:00:00Z" 2>&1 || true)"
+    obs_code="$(printf '%s\n' "$obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+    ch_metrics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+      clickhouse-client --query "SELECT (SELECT count() FROM platform.metric_numeric_raw), (SELECT count() FROM platform.metric_counter_raw)" 2>&1 || true)"
+    if [[ "$obs_code" == "200" && "$ch_metrics" != $'0\t0' && "$ch_metrics" =~ ^[0-9]+[[:space:]]+[0-9]+$ ]]; then
+      break
+    fi
+    sleep 3
+  done
+else
+  obs_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+    "$CURL_IMAGE" \
+    -sS -w '\nHTTP_CODE=%{http_code}\n' -k \
+    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${created_entity_id}/metric-observations?metricId=ifInOctets&valueKind=COUNTER&from=2026-01-01T00:00:00Z&to=2027-01-01T00:00:00Z" 2>&1 || true)"
+  obs_code="$(printf '%s\n' "$obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+  ch_metrics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+    clickhouse-client --query "SELECT (SELECT count() FROM platform.metric_numeric_raw), (SELECT count() FROM platform.metric_counter_raw)" 2>&1 || true)"
+fi
 if [[ "$obs_code" == "200" && "$ch_metrics" != $'0\t0' && "$ch_metrics" =~ ^[0-9]+[[:space:]]+[0-9]+$ ]]; then
   record_pass "step6_polled_metrics" "metric-observations HTTP=200 and ClickHouse rows=${ch_metrics}"
 else
@@ -511,7 +535,7 @@ sensor_flow_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f 
 ch_tables="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
   clickhouse-client --query "SHOW TABLES FROM platform" 2>&1 || true)"
 flow_query_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
-  "curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058" \
+  "$CURL_IMAGE" \
   -sS -w '\nHTTP_CODE=%{http_code}\n' -k \
   "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/flows/top-talkers" 2>&1 || true)"
 flow_query_code="$(printf '%s\n' "$flow_query_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
