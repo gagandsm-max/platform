@@ -41,7 +41,7 @@ public class AuthorizationEnforcementFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        String path = request.getRequestURI();
+        String path = AuthorizationRouteMapper.decodeUnreserved(request.getRequestURI());
         if (path == null) {
             return true;
         }
@@ -60,7 +60,8 @@ public class AuthorizationEnforcementFilter extends OncePerRequestFilter {
         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
         if (!(authentication instanceof PlatformAuthenticationToken token)) {
             // Business APIs require PlatformAuthenticationToken; missing => 401.
-            if (request.getRequestURI() != null && request.getRequestURI().startsWith("/api/")) {
+            String path = AuthorizationRouteMapper.decodeUnreserved(request.getRequestURI());
+            if (path != null && path.startsWith("/api/")) {
                 auditEmitter.authenticationFailure("AUTH_REQUIRED");
                 errorWriter.writeUnauthorized(request, response, "AUTH_REQUIRED");
                 return;
@@ -82,7 +83,7 @@ public class AuthorizationEnforcementFilter extends OncePerRequestFilter {
 
         AuthorizationDecision result = decision.get();
         UUID actorId = token.resolvedIdentity().platformSubject().subjectId();
-        UUID tenantId = extractTenantId(request.getRequestURI());
+        UUID tenantId = extractTenantId(AuthorizationRouteMapper.decodeUnreserved(request.getRequestURI()));
         if (result.allowed()) {
             auditEmitter.authorizationAllow(actorId, tenantId, "AUTHORIZATION_ALLOW");
             filterChain.doFilter(request, response);
