@@ -61,5 +61,9 @@ CREATE INDEX idx_alert_current_tenant_entity
 CREATE INDEX idx_alert_current_tenant_evaluated
     ON platform.alert_current (tenant_id, last_evaluated_at DESC, alert_id DESC);
 
+-- Stable page order. alert_id does not change when last_evaluated_at is updated.
+CREATE INDEX idx_alert_current_tenant_alert
+    ON platform.alert_current (tenant_id, alert_id DESC);
+
 COMMENT ON TABLE platform.alert_current IS
     'Tenant-scoped current alert rows for authorized read. This migration seeds no alerts.';

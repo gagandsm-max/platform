@@ -17,6 +17,13 @@ import java.util.UUID;
 @Repository
 public class AlertCurrentRepository {
 
+    /**
+     * Page order uses the alert primary key. {@code alert_id} does not change when an alert is
+     * re-evaluated, so an offset page cannot skip or repeat a row merely because
+     * {@code last_evaluated_at} moved. {@code last_evaluated_at} remains a filter, not the sort key.
+     */
+    static final String LIST_ORDER_BY = "alert_id DESC";
+
     private static final String COLUMNS = """
             alert_id, tenant_id, alert_key, entity_id, policy_id, policy_version_no,
             semantic_state, severity, confidence, lifecycle_state, assignee_ref, acked_by, acked_at,
@@ -87,7 +94,7 @@ public class AlertCurrentRepository {
         return jdbc.query(
                 "SELECT " + COLUMNS + " FROM platform.alert_current"
                         + where(state, severity, entityId, since)
-                        + " ORDER BY last_evaluated_at DESC, alert_id DESC LIMIT :limit OFFSET :offset",
+                        + " ORDER BY " + LIST_ORDER_BY + " LIMIT :limit OFFSET :offset",
                 params,
                 MAPPER
         );

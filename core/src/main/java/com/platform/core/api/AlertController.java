@@ -15,6 +15,7 @@ import java.util.UUID;
 /**
  * Tenant-scoped current-alert reads. Authorization is alerts.read on the tenant.
  * The tenant path id is a selector, not proof of authority.
+ * List pages are ordered by alert_id descending. That key does not change when an alert is re-evaluated.
  */
 @RestController
 @RequestMapping("/api/v1/tenants/{tenantId}/alerts")
