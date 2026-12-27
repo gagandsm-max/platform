@@ -104,6 +104,7 @@ class A1bGrantLeaseAssociationPostgresTest {
 
     private byte[] spki;
     private String planSha;
+    private String desired;
     private String profileDigest;
 
     private UUID tenant;
@@ -168,6 +169,7 @@ class A1bGrantLeaseAssociationPostgresTest {
                 "schema", 1,
                 "sensorStorageResourceId", definition.demand().sensorStorageResourceId()))));
         profileDigest = sha256(PROFILE.getBytes(StandardCharsets.UTF_8));
+        desired = sha256("desired-recurring-state".getBytes(StandardCharsets.UTF_8));
     }
 
     @AfterAll
@@ -222,7 +224,7 @@ class A1bGrantLeaseAssociationPostgresTest {
                             "n", new byte[12], "x", new byte[17]));
         });
         seedAssignment(sensor, ASSIGNMENT, entity);
-        desiredChecksum(planSha);
+        desiredChecksum(desired);
         contextUuid = null;
         contextLifetimeSeconds = 4 * 86_400;
         commercialLimit = Instant.now().plus(1, ChronoUnit.DAYS);
@@ -232,7 +234,7 @@ class A1bGrantLeaseAssociationPostgresTest {
 
     @Test
     void standaloneIssueRecordsItsAssociationInTheSameTransaction() throws Exception {
-        install(1L, null, planSha, null);
+        install(1L, null, desired, null);
         SensorPollGrant grant = tx.execute(status -> issuer.issue(issueRequest(sensor, entity, endpoint)));
 
         var row = one("SELECT * FROM platform.eng_lab_poll_grant_context WHERE grant_id=:g", grant.grantId());
@@ -246,15 +248,15 @@ class A1bGrantLeaseAssociationPostgresTest {
         assertEquals("SNMP", row.get("protocol"));
         assertEquals(MONITOR, row.get("monitor_definition_id"));
         assertEquals(1L, row.get("assignment_generation"));
-        assertEquals(planSha, row.get("plan_checksum"));
+        assertEquals(desired, row.get("plan_checksum"));
     }
 
     // ---- API-R2-01 ----
 
     @Test
     void claimRecordsIssuedBoundAndLeaseTuplesAndTheLeaseStaysUsable() throws Exception {
-        install(1L, null, planSha, null);
-        SensorPollLease lease = claim(planSha);
+        install(1L, null, desired, null);
+        SensorPollLease lease = claim(desired);
 
         var issued = one("SELECT * FROM platform.eng_lab_poll_grant_context WHERE grant_id=:g", lease.grantId());
         var binding = one("SELECT * FROM platform.eng_lab_poll_grant_binding_context WHERE grant_id=:g", lease.grantId());
@@ -268,7 +270,7 @@ class A1bGrantLeaseAssociationPostgresTest {
         assertEquals(BINDING, issued.get("binding_id"));
         assertEquals(BINDING, binding.get("binding_id"));
         assertEquals(ASSIGNMENT, binding.get("assignment_id"));
-        assertEquals(planSha, binding.get("plan_checksum"));
+        assertEquals(desired, binding.get("plan_checksum"));
         assertEquals(lease.leaseId(), leased.get("lease_id"));
 
         var proof = new SensorPollExecutionService.Proof(lease.ownerId(), lease.token());
@@ -280,10 +282,10 @@ class A1bGrantLeaseAssociationPostgresTest {
 
     @Test
     void supersededContextRefusesEveryLiveUseAndStillAllowsCancel() throws Exception {
-        install(1L, null, planSha, null);
-        SensorPollLease lease = claim(planSha);
+        install(1L, null, desired, null);
+        SensorPollLease lease = claim(desired);
         var proof = new SensorPollExecutionService.Proof(lease.ownerId(), lease.token());
-        install(2L, 1L, planSha, null);
+        install(2L, 1L, desired, null);
 
         assertCode("ENG_CONTEXT_STALE_REVISION", () -> bound.requireBoundGrant(authority(), lease.grantId()));
         assertCode("ENG_CONTEXT_STALE_REVISION",
@@ -296,12 +298,12 @@ class A1bGrantLeaseAssociationPostgresTest {
 
     @Test
     void aLeaseWithoutItsOwnAssociationIsRefused() throws Exception {
-        install(1L, null, planSha, null);
+        install(1L, null, desired, null);
         sql("INSERT INTO platform.sensor_execution_incarnation(incarnation_id,tenant_id,sensor_id,incarnation_generation,"
                 + "status,activated_at,created_at,updated_at) VALUES (:i,:t,:s,1,'ACTIVE',clock_timestamp(),"
                 + "clock_timestamp(),clock_timestamp())", Map.of("i", UUID.randomUUID(), "t", tenant, "s", sensor));
         SensorPollGrant grant = tx.execute(status -> issuer.issue(issueRequest(sensor, entity, endpoint)));
-        bound.bindIssuedGrant(authority(), grant.grantId(), ASSIGNMENT, planSha);
+        bound.bindIssuedGrant(authority(), grant.grantId(), ASSIGNMENT, desired);
         var lease = new SensorPollLease(UUID.randomUUID(), tenant, sensor, entity, MONITOR, "SNMP", grant.grantId(),
                 UUID.randomUUID(), UUID.randomUUID(), 1, grant.windowStart(), grant.windowEnd(), "HELD");
         var leases = spring.getBean(SensorPollLeaseRepository.class);
@@ -316,18 +318,18 @@ class A1bGrantLeaseAssociationPostgresTest {
 
     @Test
     void revokedContextRefusesIssueAndClaimAndLeavesNoRows() throws Exception {
-        install(1L, null, planSha, null);
+        install(1L, null, desired, null);
         tx.executeWithoutResult(status -> contexts.revokeContext(deployment, tenant, 1L, "a1b", "tester"));
 
         assertCode("ENG_CONTEXT_REVOKED",
                 () -> tx.execute(status -> issuer.issue(issueRequest(sensor, entity, endpoint))));
-        assertCode("ENG_CONTEXT_REVOKED", () -> claim(planSha));
+        assertCode("ENG_CONTEXT_REVOKED", () -> claim(desired));
         assertNoGrantOrLease();
     }
 
     @Test
     void anotherSensorOfTheSameTenantIsRefused() throws Exception {
-        install(1L, null, planSha, null);
+        install(1L, null, desired, null);
         String other = sensor + "-x";
         seedSensor(other, UUID.randomUUID(), sha256(other.getBytes(StandardCharsets.UTF_8)));
 
@@ -338,7 +340,7 @@ class A1bGrantLeaseAssociationPostgresTest {
 
     @Test
     void anEntityOutsideTheApprovalIsRefused() throws Exception {
-        install(1L, null, planSha, null);
+        install(1L, null, desired, null);
         UUID outside = UUID.randomUUID();
         UUID outsideEndpoint = seedEntity(outside, "192.0.2.2");
 
@@ -350,28 +352,39 @@ class A1bGrantLeaseAssociationPostgresTest {
     /** CC484-05: a replay does not compare binding pins. The consumer must keep using the stored pin. */
     @Test
     void cc48405ReplayWithADifferentPinIsReportedAsReplayAndTheStoredPinStillGoverns() throws Exception {
-        Fixture approved = fixture(1L, planSha);
-        ContextInstallResult first = install(approved, null, planSha, "assign-other");
+        Fixture approved = fixture(1L, desired);
+        ContextInstallResult first = install(approved, null, desired, "assign-other");
         assertFalse(first.idempotentReplay());
-        ContextInstallResult replay = install(approved, null, planSha, ASSIGNMENT);
+        ContextInstallResult replay = install(approved, null, desired, ASSIGNMENT);
         assertTrue(replay.idempotentReplay());
 
-        assertCode("ENG_CONTEXT_ASSOCIATION_CONFLICT", () -> claim(planSha));
+        assertCode("ENG_CONTEXT_ASSOCIATION_CONFLICT", () -> claim(desired));
         assertNoGrantOrLease();
     }
 
-    /**
-     * Pins finding CC484-08: with the desired-state checksum different from the plan digest, as a real
-     * Sensor sends it, #484 refuses the claim. When #484 is fixed this test must assert success.
-     */
+    /** CC484-08: a claim carries the Sensor's desired-state checksum, never the plan digest. */
     @Test
-    void cc48408ClaimWithARealDesiredStateChecksumIsRefusedToday() throws Exception {
-        String desired = sha256("desired-recurring-state".getBytes(StandardCharsets.UTF_8));
+    void cc48408ClaimCarriesTheDesiredStateChecksumAndThePlanDigestStaysPinned() throws Exception {
         assertNotEquals(planSha, desired);
-        desiredChecksum(desired);
         install(1L, null, desired, null);
+        SensorPollLease lease = claim(desired);
 
-        assertCode("ENG_CONTEXT_ASSOCIATION_CONFLICT", () -> claim(desired));
+        var stored = one("SELECT pb.plan_sha256, pb.desired_recurring_checksum, pgc.plan_checksum "
+                + "FROM platform.eng_lab_poll_grant_context pgc JOIN platform.eng_lab_context_plan_binding pb "
+                + "ON pb.context_uuid=pgc.context_uuid AND pb.binding_id=pgc.binding_id WHERE pgc.grant_id=:g",
+                lease.grantId());
+        assertEquals(planSha, stored.get("plan_sha256"));
+        assertEquals(desired, stored.get("desired_recurring_checksum"));
+        assertEquals(desired, stored.get("plan_checksum"));
+    }
+
+    @Test
+    void cc48408ADesiredStateTheContextDidNotApproveIsRefused() throws Exception {
+        install(1L, null, desired, null);
+        String changed = sha256("changed-recurring-state".getBytes(StandardCharsets.UTF_8));
+        desiredChecksum(changed);
+
+        assertCode("ENG_CONTEXT_ASSOCIATION_CONFLICT", () -> claim(changed));
         assertNoGrantOrLease();
     }
 
@@ -380,10 +393,10 @@ class A1bGrantLeaseAssociationPostgresTest {
     @Test
     void claimAndRenewNeverSetADeadlinePastTheContext() throws Exception {
         contextLifetimeSeconds = 45;
-        install(1L, null, planSha, null);
+        install(1L, null, desired, null);
         Instant limit = contextLimit();
 
-        SensorPollLease lease = claim(planSha);
+        SensorPollLease lease = claim(desired);
         var grant = bound.requireBoundGrant(authority(), lease.grantId()).grant();
         assertEquals(limit, grant.windowEnd());
         assertEquals(limit, lease.expiresAt(), "the 60 s execution timeout must be cut to the context limit");
@@ -395,7 +408,7 @@ class A1bGrantLeaseAssociationPostgresTest {
     @Test
     void aStandaloneGrantWindowThatOutlivesTheContextIsRefused() throws Exception {
         contextLifetimeSeconds = 45;
-        install(1L, null, planSha, null);
+        install(1L, null, desired, null);
 
         assertCode("ENG_CONTEXT_EXPIRED",
                 () -> tx.execute(status -> issuer.issue(issueRequest(sensor, entity, endpoint))));
@@ -404,8 +417,8 @@ class A1bGrantLeaseAssociationPostgresTest {
 
     @Test
     void renewalNeverPassesTheCommercialBoundThatAppliesNow() throws Exception {
-        install(1L, null, planSha, null);
-        SensorPollLease lease = claim(planSha);
+        install(1L, null, desired, null);
+        SensorPollLease lease = claim(desired);
         var proof = new SensorPollExecutionService.Proof(lease.ownerId(), lease.token());
 
         commercialLimit = lease.expiresAt();
@@ -422,14 +435,14 @@ class A1bGrantLeaseAssociationPostgresTest {
 
     @Test
     void noEntrypointHoldsATenantOrSensorLockWhileWaitingForTheDeployment() throws Exception {
-        install(1L, null, planSha, null);
-        SensorPollLease lease = claim(planSha);
+        install(1L, null, desired, null);
+        SensorPollLease lease = claim(desired);
         var proof = new SensorPollExecutionService.Proof(lease.ownerId(), lease.token());
         Map<String, org.junit.jupiter.api.function.Executable> entrypoints = new LinkedHashMap<>();
         entrypoints.put("issue", () -> tx.execute(status -> issuer.issue(issueRequest(sensor, entity, endpoint))));
-        entrypoints.put("bind", () -> bound.bindIssuedGrant(authority(), lease.grantId(), ASSIGNMENT, planSha));
+        entrypoints.put("bind", () -> bound.bindIssuedGrant(authority(), lease.grantId(), ASSIGNMENT, desired));
         entrypoints.put("requireBoundGrant", () -> bound.requireBoundGrant(authority(), lease.grantId()));
-        entrypoints.put("claim", () -> claim(planSha));
+        entrypoints.put("claim", () -> claim(desired));
         entrypoints.put("authorize", () -> execution.authorize(authority(), lease.grantId(), lease.leaseId(), proof));
         entrypoints.put("renew", () -> execution.renew(authority(), lease.leaseId(), proof));
         entrypoints.put("view", () -> execution.view(authority(), lease.leaseId(), proof));
@@ -467,12 +480,12 @@ class A1bGrantLeaseAssociationPostgresTest {
 
     @Test
     void aClaimWaitingBehindARevokeIsRefusedAndWritesNothing() throws Exception {
-        install(1L, null, planSha, null);
+        install(1L, null, desired, null);
         var pool = Executors.newSingleThreadExecutor();
         try {
             Future<SensorPollLease> claiming = tx.execute(status -> {
                 contexts.revokeContext(deployment, tenant, 1L, "a1b-o2", "tester");
-                Future<SensorPollLease> waiting = pool.submit(() -> claim(planSha));
+                Future<SensorPollLease> waiting = pool.submit(() -> claim(desired));
                 awaitLockWaiter();
                 return waiting;
             });
@@ -486,16 +499,16 @@ class A1bGrantLeaseAssociationPostgresTest {
 
     @Test
     void aClaimWaitingBehindASupersedeRunsUnderTheNewRevision() throws Exception {
-        install(1L, null, planSha, null);
+        install(1L, null, desired, null);
         var pool = Executors.newSingleThreadExecutor();
         try {
             Future<SensorPollLease> claiming = tx.execute(status -> {
                 try {
-                    install(2L, 1L, planSha, null);
+                    install(2L, 1L, desired, null);
                 } catch (Exception ex) {
                     throw new IllegalStateException(ex);
                 }
-                Future<SensorPollLease> waiting = pool.submit(() -> claim(planSha));
+                Future<SensorPollLease> waiting = pool.submit(() -> claim(desired));
                 awaitLockWaiter();
                 return waiting;
             });
@@ -510,7 +523,7 @@ class A1bGrantLeaseAssociationPostgresTest {
 
     @Test
     void aRevokeWaitingBehindAnIssueDoesNotUndoItButStopsItsUse() throws Exception {
-        install(1L, null, planSha, null);
+        install(1L, null, desired, null);
         var pool = Executors.newSingleThreadExecutor();
         try {
             var revoke = new AtomicReference<Future<?>>();
@@ -584,7 +597,7 @@ class A1bGrantLeaseAssociationPostgresTest {
     private SensorPollGrantIssuer.IssueRequest issueRequest(String forSensor, UUID forEntity, UUID forEndpoint) {
         Instant now = Instant.now();
         return new SensorPollGrantIssuer.IssueRequest(tenant, forSensor, forEntity, forEndpoint,
-                SensorPollGrant.Protocol.SNMP, 1, 1, MONITOR, planSha, now.minusSeconds(5), now.plusSeconds(300), "test");
+                SensorPollGrant.Protocol.SNMP, 1, 1, MONITOR, desired, now.minusSeconds(5), now.plusSeconds(300), "test");
     }
 
     private SensorPollLease claim(String planChecksum) {
