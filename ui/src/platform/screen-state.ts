@@ -19,7 +19,13 @@ export type PageStateKind =
   | ScreenDataState
   | 'not-found'
   | 'source-unavailable'
-  | 'unknown';
+  | 'unknown'
+  /** Source connected but reported no measurement (server NO_DATA); never zero or down. */
+  | 'no-data'
+  /** A real measured value of zero, distinct from absent data. */
+  | 'measured-zero'
+  /** The browser session ended; distinct from a permission restriction. */
+  | 'session-expired';
 
 export const REQUIRED_SCREEN_STATES: readonly ScreenDataState[] = [
   'loading',
@@ -48,6 +54,9 @@ export const SCREEN_STATE_LABELS: Readonly<Record<PageStateKind, string>> = {
   'not-found': 'Not Found',
   'source-unavailable': 'Source Unavailable',
   unknown: 'Unknown',
+  'no-data': 'No Data',
+  'measured-zero': 'Measured Zero',
+  'session-expired': 'Session Expired',
 };
 
 /**

@@ -113,6 +113,10 @@ export const buildInfrastructureHealthOverviewVm = (
     : resolveUnboundHealthPresentation(capabilityStatus, input.presentationState);
   const activeTab = input.activeTab ?? 'Overview';
   const rows = input.rows ?? [];
+  const panels =
+    dataBound && input.panels !== undefined && input.panels.length > 0
+      ? input.panels
+      : unboundPanels();
 
   return {
     uiCode: 'UI-029',
@@ -124,7 +128,7 @@ export const buildInfrastructureHealthOverviewVm = (
     stateCopy: buildHealthOverviewStateCopy('Infrastructure', presentationState, input),
     capabilityStatus,
     dataBound,
-    panels: unboundPanels(),
+    panels,
     columns: INFRASTRUCTURE_HEALTH_COLUMNS,
     rows,
     safeguardingNotes: DEFAULT_SAFEGUARDS,
