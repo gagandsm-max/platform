@@ -224,6 +224,18 @@ class NcmSensorHandoffIntegrationTest {
     }
 
     @Test
+    void roleWithoutSshGetsNoTaskAndOversizedTextFailsTheJob() throws Exception {
+        JsonNode task = claim();
+        call("results", succeeded(task, "\u00ff".repeat(1) + "x".repeat(NcmService.MAX_CONFIG_BYTES - 1)));
+        assertEquals("NCM_OUTPUT_TOO_LARGE", latestJob().errorCode());
+
+        ncm.requestBackup(tenant.tenantId(), device.entityId(), null);
+        pg.jdbc().update("UPDATE platform.sensor SET role = 'SYNTHETIC'");
+        assertFalse(claim().get("has_task").asBoolean());
+        assertEquals("NCM_SENSOR_NOT_ALLOWED", latestJob().errorCode());
+    }
+
+    @Test
     void noCertificateIsUnauthorized() throws Exception {
         mvc.perform(post("/api/v1/sensor/ncm/tasks"))
                 .andExpect(result -> assertEquals(401, result.getResponse().getStatus()));

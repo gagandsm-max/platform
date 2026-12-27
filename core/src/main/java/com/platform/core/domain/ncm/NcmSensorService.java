@@ -87,7 +87,9 @@ public class NcmSensorService {
         }
         NcmRepository.ClaimedTarget target = claimed.get();
         Device device = repository.findDevice(tenantId, target.entityId()).orElseThrow();
-        if (!scope.isEntityAllowed(target.entityId())) {
+        // The Sensor's role or allow-list may have changed since the device was configured.
+        if (!scope.isEntityAllowed(target.entityId())
+                || !repository.sensorMayServe(tenantId, sensorId, target.entityId())) {
             finishFailed(tenantId, target.jobId(), target.entityId(), "NCM_SENSOR_NOT_ALLOWED", now);
             return Optional.empty();
         }
@@ -149,8 +151,12 @@ public class NcmSensorService {
             throw new DomainException("VALIDATION_FAILED", "Captured configuration is empty or larger than 4 MiB");
         }
         Device device = repository.findDevice(tenantId, submission.entityId()).orElseThrow();
-        if (NcmVendor.fromId(device.vendor()).normalise(new String(content, StandardCharsets.UTF_8)).isEmpty()) {
-            finishFailed(tenantId, submission.jobId(), submission.entityId(), "NCM_OUTPUT_EMPTY", now);
+        String text = NcmVendor.fromId(device.vendor()).normalise(new String(content, StandardCharsets.UTF_8));
+        String unusable = text.isEmpty() ? "NCM_OUTPUT_EMPTY"
+                : text.getBytes(StandardCharsets.UTF_8).length > NcmService.MAX_CONFIG_BYTES + 1
+                        ? "NCM_OUTPUT_TOO_LARGE" : null;
+        if (unusable != null) {
+            finishFailed(tenantId, submission.jobId(), submission.entityId(), unusable, now);
             return "ACCEPTED";
         }
         CaptureResult result = ncm.recordCapture(tenantId, submission.entityId(), content, scope.sensorId(),
