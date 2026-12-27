@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -271,6 +272,35 @@ class NcmIntegrationTest {
         CaptureResult stored = ncm.recordCapture(tenantA.tenantId(), deviceA.entityId(), atLimit, "sensor-a", null);
         assertTrue(ncm.getContent(tenantA.tenantId(), deviceA.entityId(), stored.configVersionId())
                 .redactedContent().startsWith("aaaa"));
+    }
+
+    @Test
+    void storedDigestIsKeyedAndNeverSerialised() throws Exception {
+        configure(tenantA, deviceA, profile(tenantA).profileId(), "sensor-a");
+        byte[] config = "hostname a\nend\n".getBytes(StandardCharsets.UTF_8);
+        ncm.recordCapture(tenantA.tenantId(), deviceA.entityId(), config, "sensor-a", null);
+        String stored = pg.jdbc().queryForObject(
+                "SELECT ENCODE(content_hash, 'hex') FROM platform.ncm_config_version", String.class);
+        String unkeyed = java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(config));
+        org.junit.jupiter.api.Assertions.assertNotEquals(unkeyed, stored);
+        String json = new com.fasterxml.jackson.databind.ObjectMapper().findAndRegisterModules()
+                .writeValueAsString(ncm.listVersions(tenantA.tenantId(), deviceA.entityId()));
+        assertFalse(json.contains(stored), json);
+        assertFalse(json.contains("contentDigest"), json);
+    }
+
+    @Test
+    void tenantStorageLimitRefusesANewVersion() {
+        configure(tenantA, deviceA, profile(tenantA).profileId(), "sensor-a");
+        byte[] first = "hostname a\nend\n".getBytes(StandardCharsets.UTF_8);
+        ncm.recordCapture(tenantA.tenantId(), deviceA.entityId(), first, "sensor-a", null);
+        ncm.setMaxStoredBytes(1);
+        CaptureResult refused = ncm.recordCapture(tenantA.tenantId(), deviceA.entityId(),
+                "hostname b\nend\n".getBytes(StandardCharsets.UTF_8), "sensor-a", null);
+        assertNull(refused.configVersionId());
+        assertFalse(refused.changed());
+        assertEquals(1, ncm.listVersions(tenantA.tenantId(), deviceA.entityId()).size());
     }
 
     @Test

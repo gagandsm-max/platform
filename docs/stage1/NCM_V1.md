@@ -77,3 +77,5 @@ The device address is the entity's primary management endpoint.
 - No key rotation: stored values are sealed with one key, and replacing the key file makes them unreadable. A re-encryption step is needed before rotation.
 - The key file's permissions are not checked (mounted secrets are often broadly readable inside a container). Whoever can read it can open a database backup's sealed values.
 - NCM audit events go through the platform's audit emitter, which writes structured logs only; there is no durable audit store on `main`.
+- Stored configuration is bounded per tenant (`platform.ncm.max-stored-bytes`, default 5 GiB, compressed and sealed). At the limit a changed configuration is not stored and the job fails with `NCM_STORAGE_LIMIT`. This is not the 80% volume watermark, which Core does not implement yet.
+- Change detection compares a keyed digest, which is never returned by the API.

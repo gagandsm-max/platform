@@ -1,6 +1,8 @@
 package com.platform.core.domain.ncm;
 
 import com.platform.core.domain.DomainException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -12,6 +14,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -26,6 +29,7 @@ import java.util.HexFormat;
 @Component
 public class SecretSealer {
 
+    private static final Logger LOG = LoggerFactory.getLogger(SecretSealer.class);
     public static final String ERR_KEY_UNAVAILABLE = "NCM_SECRET_KEY_UNAVAILABLE";
     private static final int KEY_BYTES = 32;
     private static final int NONCE_BYTES = 12;
@@ -79,6 +83,19 @@ public class SecretSealer {
         }
     }
 
+    /** Keyed digest used to detect a changed configuration. Unkeyed, it would let secrets be guessed offline. */
+    public String contentDigest(byte[] content) {
+        requireKey();
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(key, "HmacSHA256"));
+            mac.update("ncm-content\u0000".getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(mac.doFinal(content));
+        } catch (GeneralSecurityException e) {
+            throw new DomainException("INTERNAL_ERROR", "Digest failed");
+        }
+    }
+
     private Cipher cipher(int mode, byte[] nonce, String associatedData) throws GeneralSecurityException {
         requireKey();
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
@@ -105,9 +122,20 @@ public class SecretSealer {
             if (decoded.length != KEY_BYTES) {
                 throw new IllegalStateException("platform.secrets.key-file must hold exactly 32 bytes");
             }
+            warnIfWorldReadable(Path.of(keyFile.trim()));
             return Arrays.copyOf(decoded, KEY_BYTES);
         } catch (IOException | IllegalArgumentException e) {
             throw new IllegalStateException("platform.secrets.key-file cannot be read as a 32-byte key");
+        }
+    }
+
+    private static void warnIfWorldReadable(Path file) throws IOException {
+        try {
+            if (Files.getPosixFilePermissions(file).contains(PosixFilePermission.OTHERS_READ)) {
+                LOG.warn("platform.secrets.key-file is readable by every local user; restrict its permissions");
+            }
+        } catch (UnsupportedOperationException ignored) {
+            // Not a POSIX file system.
         }
     }
 
