@@ -87,6 +87,17 @@ public class SensorControlRepository {
         return rows.stream().findFirst();
     }
 
+    /** Bounded tenant-scoped browser inventory; certificate credentials are never selected into a response. */
+    public List<SensorPrincipal> listPrincipalsByTenant(UUID tenantId, int limit, long offset) {
+        if (limit < 1 || limit > 200 || offset < 0) throw new IllegalArgumentException("Invalid inventory page");
+        return jdbc.query("SELECT * FROM platform.sensor WHERE tenant_id=:tenantId ORDER BY sensor_id LIMIT :limit OFFSET :offset",
+                new MapSqlParameterSource().addValue("tenantId",tenantId).addValue("limit",limit).addValue("offset",offset), PRINCIPAL_MAPPER);
+    }
+    public long countPrincipalsByTenant(UUID tenantId) {
+        Long count=jdbc.queryForObject("SELECT COUNT(*) FROM platform.sensor WHERE tenant_id=:tenantId",Map.of("tenantId",tenantId),Long.class);
+        return count==null ? 0 : count;
+    }
+
     public List<SensorPrincipal> listActivePrincipalsByTenant(UUID tenantId) {
         return jdbc.query("""
                 SELECT * FROM platform.sensor
