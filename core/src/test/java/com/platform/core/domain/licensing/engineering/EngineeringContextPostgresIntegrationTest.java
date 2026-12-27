@@ -73,6 +73,7 @@ class EngineeringContextPostgresIntegrationTest {
     private String proofSha;
     private String realPlanSha;
     private String profileDigest;
+    private String realDesiredChecksum;
 
     private UUID cidRev1;
     private UUID cidRev2;
@@ -127,8 +128,8 @@ class EngineeringContextPostgresIntegrationTest {
     void teardown() {
         try {
             if (isEngineeringBuild()) {
-                assertEquals(6, executedEngineeringOrders.size(),
-                        "All 6 engineering PostgreSQL test methods must execute, observed=" + executedEngineeringOrders);
+                assertEquals(7, executedEngineeringOrders.size(),
+                        "All 7 engineering PostgreSQL test methods must execute, observed=" + executedEngineeringOrders);
                 System.out.println("ENGINEERING_POSTGRES_EXECUTION_VERIFIED methods=" + executedEngineeringOrders.size());
             }
         } finally {
@@ -300,15 +301,15 @@ class EngineeringContextPostgresIntegrationTest {
                 newMeta(cidRev1, null, 0L, sha256("desired-1".getBytes(StandardCharsets.UTF_8)), null, null, false)));
         assertTrue((Boolean) replay1.getClass().getMethod("idempotentReplay").invoke(replay1));
 
-        // Issue grant, bind, lease on rev 1 and capture both rev 1 mutating + read-only handles
+        // Issue grant, bind, lease on rev 1 with realDesiredChecksum (distinct from realPlanSha!) and capture mutating + read-only handles
         UUID grantR1 = UUID.randomUUID();
         UUID leaseR1 = UUID.randomUUID();
         Object handleRev1Mut = tx.execute(st -> {
             Object h = invokeUnchecked(lookupMut, svc, tenantId);
-            insertPollGrant(grantR1, entityId, 1L, "mon-snmp-if-in-octets", realPlanSha);
-            invokeUnchecked(recGrant, svc, h, grantR1, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 1L, realPlanSha);
-            insertExecutionBinding(grantR1, "assign-r1", 1L, realPlanSha);
-            invokeUnchecked(recBound, svc, h, grantR1, "bind-e1-01", "assign-r1", 1L, realPlanSha);
+            insertPollGrant(grantR1, entityId, 1L, "mon-snmp-if-in-octets", realDesiredChecksum);
+            invokeUnchecked(recGrant, svc, h, grantR1, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 1L, realDesiredChecksum);
+            insertExecutionBinding(grantR1, "assign-r1", 1L, realDesiredChecksum);
+            invokeUnchecked(recBound, svc, h, grantR1, "bind-e1-01", "assign-r1", 1L, realDesiredChecksum);
             insertLease(leaseR1, entityId, grantR1, "mon-snmp-if-in-octets", 1L);
             invokeUnchecked(recLease, svc, h, leaseR1, grantR1);
             return h;
@@ -437,36 +438,36 @@ class EngineeringContextPostgresIntegrationTest {
         // 1. Standalone grant without eng_lab_poll_grant_context fails at COMMIT
         UUID orphanGrant = UUID.randomUUID();
         assertThrows(Exception.class, () -> tx.execute(st -> {
-            insertPollGrant(orphanGrant, entityId, 10L, "mon-snmp-if-in-octets", realPlanSha);
+            insertPollGrant(orphanGrant, entityId, 10L, "mon-snmp-if-in-octets", realDesiredChecksum);
             return null;
         }));
         assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM platform.sensor_poll_grant WHERE grant_id=:g",
                 Map.of("g", orphanGrant), Integer.class));
 
-        // 2. Active context rev 3 has bind-e1-01 (entityId) and bind-e2-01 (entityId2) sharing realPlanSha!
+        // 2. Active context rev 3 has bind-e1-01 (entityId) and bind-e2-01 (entityId2) sharing realPlanSha and realDesiredChecksum!
         UUID grantA = UUID.randomUUID();
         UUID grantB = UUID.randomUUID();
         UUID leaseA = UUID.randomUUID();
         tx.execute(st -> {
             Object handle = invokeUnchecked(lookupMut, svc, tenantId);
-            insertPollGrant(grantA, entityId, 11L, "mon-snmp-if-in-octets", realPlanSha);
-            invokeUnchecked(recGrant, svc, handle, grantA, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 11L, realPlanSha);
-            insertExecutionBinding(grantA, "assign-e1", 11L, realPlanSha);
-            invokeUnchecked(recBound, svc, handle, grantA, "bind-e1-01", "assign-e1", 11L, realPlanSha);
+            insertPollGrant(grantA, entityId, 11L, "mon-snmp-if-in-octets", realDesiredChecksum);
+            invokeUnchecked(recGrant, svc, handle, grantA, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 11L, realDesiredChecksum);
+            insertExecutionBinding(grantA, "assign-e1", 11L, realDesiredChecksum);
+            invokeUnchecked(recBound, svc, handle, grantA, "bind-e1-01", "assign-e1", 11L, realDesiredChecksum);
             insertLease(leaseA, entityId, grantA, "mon-snmp-if-in-octets", 2L);
             invokeUnchecked(recLease, svc, handle, leaseA, grantA);
             invokeUnchecked(reqCurrent, svc, handle, grantA, leaseA, sensorId);
 
-            insertPollGrant(grantB, entityId, 12L, "mon-snmp-if-in-octets", realPlanSha);
-            invokeUnchecked(recGrant, svc, handle, grantB, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 12L, realPlanSha);
-            insertExecutionBinding(grantB, "assign-e1-b", 12L, realPlanSha);
+            insertPollGrant(grantB, entityId, 12L, "mon-snmp-if-in-octets", realDesiredChecksum);
+            invokeUnchecked(recGrant, svc, handle, grantB, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 12L, realDesiredChecksum);
+            insertExecutionBinding(grantB, "assign-e1-b", 12L, realDesiredChecksum);
             return null;
         });
 
-        // R484-19-04: binding grantB (issued with bind-e1-01) as bind-e2-01 (SAME planSha!) MUST refuse
+        // R484-19-04: binding grantB (issued with bind-e1-01) as bind-e2-01 (SAME planSha and desiredChecksum!) MUST refuse
         DomainException samePlanDiverge = assertThrows(DomainException.class, () -> tx.execute(st -> {
             Object handle = invokeUnchecked(lookupMut, svc, tenantId);
-            invokeUnchecked(recBound, svc, handle, grantB, "bind-e2-01", "assign-e1-b", 12L, realPlanSha);
+            invokeUnchecked(recBound, svc, handle, grantB, "bind-e2-01", "assign-e1-b", 12L, realDesiredChecksum);
             return null;
         }));
         assertEquals("ENG_CONTEXT_ASSOCIATION_CONFLICT", samePlanDiverge.getCode());
@@ -477,7 +478,7 @@ class EngineeringContextPostgresIntegrationTest {
                     grant_id, tenant_id, sensor_id, deployment_id, context_uuid, context_revision,
                     binding_id, assignment_id, assignment_generation, plan_checksum
                 ) VALUES (:gid, :t, :s, :dep, :cid, 3, 'bind-e2-01', 'assign-e1-b', 12, :chk)
-                """, Map.of("gid", grantB, "t", tenantId, "s", sensorId, "dep", depId, "cid", cidRev3, "chk", realPlanSha)));
+                """, Map.of("gid", grantB, "t", tenantId, "s", sensorId, "dep", depId, "cid", cidRev3, "chk", realDesiredChecksum)));
         executedEngineeringOrders.add(3);
     }
 
@@ -633,6 +634,86 @@ class EngineeringContextPostgresIntegrationTest {
                 "SELECT head_state FROM platform.eng_lab_context_head WHERE deployment_id=:d AND tenant_id=:t",
                 Map.of("d", depId, "t", tenantId), String.class));
         executedEngineeringOrders.add(6);
+    }
+
+    @Test
+    @Order(7)
+    void cc48408BindsRealDesiredChecksumSeparatelyFromPlanShaAndRefusesPlanShaAsChecksum() throws Exception {
+        if (!isEngineeringBuild()) {
+            return;
+        }
+        assertNotEquals(realPlanSha, realDesiredChecksum);
+        Object svc = newService();
+        Class<?> svcCls = svc.getClass();
+        Class<?> handleCls = Class.forName(PREFIX + "ContextHandle");
+        Method lookupMut = svcCls.getMethod("currentContextForActiveDeploymentForMutation", UUID.class);
+        Method recGrant = svcCls.getMethod("recordIssuedGrantContext",
+                handleCls, UUID.class, String.class, UUID.class, String.class, String.class, long.class, String.class);
+        Method recBound = svcCls.getMethod("recordBoundGrantContext",
+                handleCls, UUID.class, String.class, String.class, long.class, String.class);
+        Method recLease = svcCls.getMethod("recordLeaseContextAssociation", handleCls, UUID.class, UUID.class);
+        Method reqCurrent = svcCls.getMethod("requireGrantLeaseContextCurrent", handleCls, UUID.class, UUID.class, String.class);
+
+        UUID grantValid = UUID.randomUUID();
+        UUID leaseValid = UUID.randomUUID();
+        tx.execute(st -> {
+            Object handle = invokeUnchecked(lookupMut, svc, tenantId);
+            insertPollGrant(grantValid, entityId, 20L, "mon-snmp-if-in-octets", realDesiredChecksum);
+            invokeUnchecked(recGrant, svc, handle, grantValid, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 20L, realDesiredChecksum);
+            insertExecutionBinding(grantValid, "assign-cc48408-ok", 20L, realDesiredChecksum);
+            invokeUnchecked(recBound, svc, handle, grantValid, "bind-e1-01", "assign-cc48408-ok", 20L, realDesiredChecksum);
+            insertLease(leaseValid, entityId, grantValid, "mon-snmp-if-in-octets", 20L);
+            invokeUnchecked(recLease, svc, handle, leaseValid, grantValid);
+            invokeUnchecked(reqCurrent, svc, handle, grantValid, leaseValid, sensorId);
+            return null;
+        });
+
+        Map<String, Object> stored = jdbc.queryForMap("""
+                SELECT pb.plan_sha256, pb.desired_recurring_checksum, pgc.binding_id,
+                       pgc.plan_checksum AS grant_chk, pgbc.plan_checksum AS binding_chk
+                FROM platform.eng_lab_poll_grant_context pgc
+                JOIN platform.eng_lab_context_plan_binding pb
+                  ON pb.context_uuid = pgc.context_uuid AND pb.binding_id = pgc.binding_id
+                JOIN platform.eng_lab_poll_grant_binding_context pgbc
+                  ON pgbc.grant_id = pgc.grant_id
+                WHERE pgc.grant_id = :g
+                """, Map.of("g", grantValid));
+        assertEquals(realPlanSha, stored.get("plan_sha256"));
+        assertEquals(realDesiredChecksum, stored.get("desired_recurring_checksum"));
+        assertEquals("bind-e1-01", stored.get("binding_id"));
+        assertEquals(realDesiredChecksum, stored.get("grant_chk"));
+        assertEquals(realDesiredChecksum, stored.get("binding_chk"));
+
+        // Negative: using plan_sha256 as the claim/grant/binding checksum when it differs from desired_recurring_checksum MUST fail
+        UUID grantWrongIssue = UUID.randomUUID();
+        DomainException wrongIssueEx = assertThrows(DomainException.class, () -> tx.execute(st -> {
+            Object handle = invokeUnchecked(lookupMut, svc, tenantId);
+            insertPollGrant(grantWrongIssue, entityId, 21L, "mon-snmp-if-in-octets", realPlanSha);
+            invokeUnchecked(recGrant, svc, handle, grantWrongIssue, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 21L, realPlanSha);
+            return null;
+        }));
+        assertEquals("ENG_CONTEXT_ASSOCIATION_CONFLICT", wrongIssueEx.getCode());
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM platform.sensor_poll_grant WHERE grant_id=:g",
+                Map.of("g", grantWrongIssue), Integer.class));
+
+        UUID grantWrongBind = UUID.randomUUID();
+        tx.execute(st -> {
+            Object handle = invokeUnchecked(lookupMut, svc, tenantId);
+            insertPollGrant(grantWrongBind, entityId, 22L, "mon-snmp-if-in-octets", realDesiredChecksum);
+            invokeUnchecked(recGrant, svc, handle, grantWrongBind, "bind-e1-01", entityId, "SNMP", "mon-snmp-if-in-octets", 22L, realDesiredChecksum);
+            return null;
+        });
+        DomainException wrongBindEx = assertThrows(DomainException.class, () -> tx.execute(st -> {
+            Object handle = invokeUnchecked(lookupMut, svc, tenantId);
+            insertExecutionBinding(grantWrongBind, "assign-cc48408-bad", 22L, realPlanSha);
+            invokeUnchecked(recBound, svc, handle, grantWrongBind, "bind-e1-01", "assign-cc48408-bad", 22L, realPlanSha);
+            return null;
+        }));
+        assertEquals("ENG_CONTEXT_ASSOCIATION_CONFLICT", wrongBindEx.getCode());
+        assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM platform.eng_lab_poll_grant_binding_context WHERE grant_id=:g",
+                Map.of("g", grantWrongBind), Integer.class));
+
+        executedEngineeringOrders.add(7);
     }
 
     private void assertNoDeploymentOrContextRowsWritten() {
@@ -822,6 +903,7 @@ class EngineeringContextPostgresIntegrationTest {
         pb1.put("profile_id", profileId.toString());
         pb1.put("profile_digest_sha256", profileDigest);
         pb1.put("plan_sha256", realPlanSha);
+        pb1.put("desired_recurring_checksum", realDesiredChecksum);
         List<Map<String, Object>> planBindings = new java.util.ArrayList<>();
         planBindings.add(pb1);
         if (includeEntity2) {
@@ -876,6 +958,8 @@ class EngineeringContextPostgresIntegrationTest {
                 "sensorStorageResourceId", def.demand().sensorStorageResourceId()
         ))));
         profileDigest = sha256(profileJson().getBytes(StandardCharsets.UTF_8));
+        realDesiredChecksum = sha256("real-desired-recurring-checksum-v1".getBytes(StandardCharsets.UTF_8));
+        assertNotEquals(realPlanSha, realDesiredChecksum);
         UUID credSecretId = UUID.randomUUID();
         tx.execute(st -> {
             jdbc.update("""
@@ -911,7 +995,7 @@ class EngineeringContextPostgresIntegrationTest {
                         tenant_id, sensor_id, desired_generation, desired_checksum,
                         applied_generation, updated_by, updated_at
                     ) VALUES (:t, :s, 1, :chk, 0, 'test', clock_timestamp()) ON CONFLICT DO NOTHING
-                    """, Map.of("t", tenantId, "s", sensorId, "chk", "a".repeat(64)));
+                    """, Map.of("t", tenantId, "s", sensorId, "chk", realDesiredChecksum));
             jdbc.update("""
                     INSERT INTO platform.sensor_recurring_assignment(
                         tenant_id, sensor_id, assignment_id, entity_id, monitor_definition_id,

@@ -511,9 +511,9 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
         Objects.requireNonNull(entityId, "entityId required");
         requireMutatingActiveContext(activeContext);
         PlanBindingSpec binding = activeContext.requirePlanBinding(bindingId);
-        if (!binding.entityId().equals(entityId) || !binding.planSha256().equals(planChecksum)) {
+        if (!binding.entityId().equals(entityId) || !binding.desiredRecurringChecksum().equals(planChecksum)) {
             throw new DomainException("ENG_CONTEXT_ASSOCIATION_CONFLICT",
-                    "Issued grant entity/plan does not match context binding " + bindingId);
+                    "Issued grant entity/checksum does not match context binding " + bindingId);
         }
 
         // Verify persisted platform.sensor_poll_grant tuple equality.
@@ -632,7 +632,7 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
         Objects.requireNonNull(grantId, "grantId required");
         requireMutatingActiveContext(activeContext);
         PlanBindingSpec binding = activeContext.requirePlanBinding(bindingId);
-        if (!binding.planSha256().equals(planChecksum)) {
+        if (!binding.desiredRecurringChecksum().equals(planChecksum)) {
             throw new DomainException("ENG_CONTEXT_ASSOCIATION_CONFLICT", "Binding checksum differs from active context");
         }
         if (binding.assignmentIdPin() != null && !binding.assignmentIdPin().equals(assignmentId)) {
@@ -669,7 +669,7 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                 || activeContext.contextRevision() != (Long) ir.get("crev")
                 || !bindingId.equals(ir.get("bid"))
                 || !binding.entityId().equals(ir.get("entity"))
-                || !binding.planSha256().equals(ir.get("chk"))) {
+                || !binding.desiredRecurringChecksum().equals(ir.get("chk"))) {
             throw new DomainException("ENG_CONTEXT_ASSOCIATION_CONFLICT",
                     "Bound binding_id/context/entity diverges from issued grant context for grant " + grantId);
         }
@@ -1353,7 +1353,7 @@ public class PostgresEngineeringContextService implements EngineeringContextServ
                 || !Objects.equals(r.get("c_mon"), r.get("g_mon"))
                 || !Objects.equals(r.get("c_gen"), r.get("g_gen"))
                 || !Objects.equals(r.get("c_chk"), r.get("g_chk"))
-                || !issuedBinding.planSha256().equals(r.get("c_chk"))) {
+                || !issuedBinding.desiredRecurringChecksum().equals(r.get("c_chk"))) {
             throw new DomainException("ENG_CONTEXT_ASSOCIATION_CONFLICT", "Grant context tuple mismatch on " + grantId);
         }
         if (!activeContext.deploymentId().equals(r.get("dep"))

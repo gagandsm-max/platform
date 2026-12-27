@@ -1,0 +1,132 @@
+{
+  "schemaVersion": 1,
+  "description": "[claude-cli-authored][POC] PACK-2 authority-drift allow-list. Each entry is one exact clause that names a tool together with authority wording. RULES_QUOTE entries restate project_documentation/poc/POC_20_Operating_Rules.md; AGENTS_MD_MIRROR entries restate project_documentation/AGENTS.md and stay until a Founder change-control decision amends AGENTS.md (see #391 7983151987). New grant wording fails validation; a removed clause makes its entry stale and also fails.",
+  "entries": [
+    {
+      "path": "project_agents/CHATGPT_AGENT_ROUTER.md",
+      "line_hint": 1,
+      "clause_sha256": "785ab3db3d50660d7a6d2cedd0c080c38eaaec35d1cbcbbdb34f7ef218f41bfc",
+      "text": "where this file names ChatGPT as control plane, CTO, orchestrator or certifier, read it as in that file, section 1.",
+      "reason": "RULES_QUOTE: PACK-1 POC override line quoting POC_20 section 1 (#492)"
+    },
+    {
+      "path": "project_agents/CHATGPT_AGENT_ROUTER.md",
+      "line_hint": 7,
+      "clause_sha256": "78ee8edd6fb108d646fb0ab15c5af038175aa2991db0dd7a220ff43f33e3818b",
+      "text": "ChatGPT remains the principal Platform architecture/technical authority and repository control plane.",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:49 'ChatGPT + GitHub is the Platform control plane' (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/CHATGPT_AGENT_ROUTER.md",
+      "line_hint": 53,
+      "clause_sha256": "37d49974b5080035d68e7ed595d2f0210714ce1489aca1bee1c5be1bffe02cb8",
+      "text": "Founder gatekeeps ChatGPT-authored work.",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:49 'Founder is gatekeeper for ChatGPT-authored changes' (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/CHATGPT_AGENT_ROUTER.md",
+      "line_hint": 83,
+      "clause_sha256": "6aebcd5a3c5843443902e60bcb543f676bd945bf4b8ec53e5aa309f3270ccdb9",
+      "text": "ChatGPT-authored work requires independent review and Founder as gatekeeper.",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:49 'Founder is gatekeeper for ChatGPT-authored changes' (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/POC_AUTHORITY_OVERLAY.md",
+      "line_hint": 1,
+      "clause_sha256": "d0b2fa7015cbdce900a46c52af7adf82b6ec4ce6e6ec12d6eb522601857def79",
+      "text": "Where this text names ChatGPT, ChatGPT + GitHub or a control plane as CTO, orchestrator, gatekeeper, certifier or merge authority, read it as the POC Lead coordinating and the Founder deciding;",
+      "reason": "RULES_QUOTE: PACK-2 overlay restating POC_20 section 1 (ChatGPT read as stood down for the POC)"
+    },
+    {
+      "path": "project_agents/START_HERE.md",
+      "line_hint": 1,
+      "clause_sha256": "785ab3db3d50660d7a6d2cedd0c080c38eaaec35d1cbcbbdb34f7ef218f41bfc",
+      "text": "where this file names ChatGPT as control plane, CTO, orchestrator or certifier, read it as in that file, section 1.",
+      "reason": "RULES_QUOTE: PACK-1 POC override line quoting POC_20 section 1 (#492)"
+    },
+    {
+      "path": "project_agents/START_HERE.md",
+      "line_hint": 9,
+      "clause_sha256": "54c440e1e83e756a9f010a126546216a63f5a62b66e92895847a770c87948ccb",
+      "text": "**ChatGPT remains CTO/orchestrator.** Use it for architecture, task decomposition, PR review and deciding which specialist is needed.",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:49 'ChatGPT + GitHub is the Platform control plane' (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/START_HERE.md",
+      "line_hint": 13,
+      "clause_sha256": "7a6cbe27b6fef80d8169dda4bcbe2397c6181cd5d57c9dcfac40c0c91448b42d",
+      "text": "Founder gatekeeps ChatGPT-authored work, while protected integration remains with the Master.",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:49 'Founder is gatekeeper for ChatGPT-authored changes' (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/TASK_PROMPT_TEMPLATE.md",
+      "line_hint": 29,
+      "clause_sha256": "b2007c15feaf858bb3d9224699d64a17b96b7dfc4b986d7e22f21dc66b8122f6",
+      "text": "ChatGPT-authored changes require founder as gatekeeper;",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:49 'Founder is gatekeeper for ChatGPT-authored changes' (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/TOOL_COMPATIBILITY.md",
+      "line_hint": 1,
+      "clause_sha256": "785ab3db3d50660d7a6d2cedd0c080c38eaaec35d1cbcbbdb34f7ef218f41bfc",
+      "text": "where this file names ChatGPT as control plane, CTO, orchestrator or certifier, read it as in that file, section 1.",
+      "reason": "RULES_QUOTE: PACK-1 POC override line quoting POC_20 section 1 (#492)"
+    },
+    {
+      "path": "project_agents/TOOL_COMPATIBILITY.md",
+      "line_hint": 26,
+      "clause_sha256": "d002302588f51759ae725a4be0d30e580388591db275c21137fcd722c8006c67",
+      "text": "ChatGPT + GitHub | Control plane and bounded assigned writer;",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:49 'ChatGPT + GitHub is the Platform control plane' (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/TOOL_COMPATIBILITY.md",
+      "line_hint": 26,
+      "clause_sha256": "8c3cf7716796a463bdf107b1d42bc3c85f5332fa0c44e5021f5d11080a4d6912",
+      "text": "ChatGPT + GitHub | Founder gatekeeps its authored work",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:49 'Founder is gatekeeper for ChatGPT-authored changes' (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/TOOL_COMPATIBILITY.md",
+      "line_hint": 30,
+      "clause_sha256": "56ed767d520617e5a200f8467ccae148fcd5d0f0ff919958d2b8f917640c4c4d",
+      "text": "Antigravity CLI | `mayCertify=false` (ChatGPT + GitHub certifies)",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:53 ChatGPT + GitHub final certification / task-manifest authorization (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/TOOL_COMPATIBILITY.md",
+      "line_hint": 33,
+      "clause_sha256": "8eda889ca0866339d5d41fddd3cafa43159eeedbc824f946c10c544709ab8358",
+      "text": "ChatGPT-authored work requires Founder as gatekeeper.",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:49 'Founder is gatekeeper for ChatGPT-authored changes' (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/TOOL_COMPATIBILITY.md",
+      "line_hint": 33,
+      "clause_sha256": "a0d9e42405e42ca0ce004eda40bf8bf3f6e3aaafc55c62cf47a38e947b63f55c",
+      "text": "Antigravity elevation is authorized by Founder or ChatGPT + GitHub;",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:53 ChatGPT + GitHub final certification / task-manifest authorization (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/TOOL_COMPATIBILITY.md",
+      "line_hint": 94,
+      "clause_sha256": "b121ad34a3efcbf2b2d962edf362f0d9346138a25f7b41527c1338da807e0c8a",
+      "text": "`mayCertify=false` and ChatGPT + GitHub retains final certification.",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:53 ChatGPT + GitHub final certification / task-manifest authorization (#391 7983151987)"
+    },
+    {
+      "path": "project_agents/USAGE_PLAYBOOK.md",
+      "line_hint": 1,
+      "clause_sha256": "785ab3db3d50660d7a6d2cedd0c080c38eaaec35d1cbcbbdb34f7ef218f41bfc",
+      "text": "where this file names ChatGPT as control plane, CTO, orchestrator or certifier, read it as in that file, section 1.",
+      "reason": "RULES_QUOTE: PACK-1 POC override line quoting POC_20 section 1 (#492)"
+    },
+    {
+      "path": "project_agents/skills/SKILL_ROUTER.md",
+      "line_hint": 101,
+      "clause_sha256": "1e9d4ba61927b0d3e78c32e5ed45d3f44bec940a4132b3e1ae36ab697fcd037e",
+      "text": "writerTool | ChatGPT-authored changes require Founder as gatekeeper.",
+      "reason": "AGENTS_MD_MIRROR: AGENTS.md:49 'Founder is gatekeeper for ChatGPT-authored changes' (#391 7983151987)"
+    }
+  ]
+}
