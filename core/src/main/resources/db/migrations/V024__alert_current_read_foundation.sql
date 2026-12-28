@@ -1,4 +1,4 @@
--- V023: current-alert read foundation. No alert rows are seeded.
+-- V024: current-alert read foundation. No alert rows are seeded.
 -- Policy and incident foreign keys are omitted because those tables are not on this schema.
 -- alerts.read grants use the existing TENANT resource type; this migration does not widen permission_grant.
 

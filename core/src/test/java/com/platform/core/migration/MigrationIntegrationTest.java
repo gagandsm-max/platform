@@ -98,7 +98,7 @@ class MigrationIntegrationTest {
         assertEquals("V020", history.get(19).get("version"));
         assertEquals("V021", history.get(20).get("version"));
         assertEquals("V022", history.get(21).get("version"));
-        assertEquals("V023", history.get(22).get("version"));
+        assertEquals("V024", history.get(22).get("version"));
         String checksum = String.valueOf(history.get(0).get("checksum"));
         assertTrue(checksum.matches("[a-f0-9]{64}"));
 

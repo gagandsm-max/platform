@@ -97,7 +97,7 @@ class G0IamMigrationIntegrationTest {
         assertEquals("V020", history.get(19).get("version"));
         assertEquals("V021", history.get(20).get("version"));
         assertEquals("V022", history.get(21).get("version"));
-        assertEquals("V023", history.get(22).get("version"));
+        assertEquals("V024", history.get(22).get("version"));
 
         assertEquals(44, countNamedPlatformTables(jdbc, COMBINED_PLATFORM_TABLES));
         assertEquals(6, countNamedPlatformTables(jdbc, IAM_TABLES));
