@@ -15,7 +15,14 @@ POC / NOT_CERTIFIED. Exercises the real Stage 1 product chain end-to-end against
 
 # Full live isolated smoke run (ONLY after Lead posts SMOKE GO; refuses to start otherwise):
 ./tests/stage1_smoke/run_smoke.sh --smoke-go <lead_comment_id>
+
+# Second terminal live watcher (read-only, refreshes every 5s, exits on SMOKE DONE):
+./tests/poc_lab_isolated/watch_lab.sh
+
+# When finished, paste the last 40 lines of the newest smoke log:
+tail -n 40 "$(ls -1t ~/poc-lab-logs/smoke-*.log | head -n 1)"
 ```
+Logs are written via `tee` to `~/poc-lab-logs/smoke-<YYYYmmdd_HHMM>.log` (directory mode `0700`, log file mode `0600`).
 
 ## Steps & Failure Attribution
 1. **Isolated stack startup & health** (`keycloak`, `postgres`, `clickhouse`, `clickhouse-migrate`, `kafka`, `valkey`, `core`, `ui`, `sensor-net`, `sensor-infra`, `analytics`, `simulator` `D01` on `UDP:1161`).
@@ -24,6 +31,6 @@ POC / NOT_CERTIFIED. Exercises the real Stage 1 product chain end-to-end against
 4. **Sensor mTLS enrolment & desired state** (`https://127.0.0.1:41443/api/v1/sensor/status` vs `PLATFORM_SENSOR_ID`, expected `sensor-net-01`; the infrastructure Sensor uses `sensor-infra-01`). Desired-state HTTP 200 means configuration was published. HTTP 204 is a normal state when Core has not published any desired state yet; other statuses fail.
 5. **Operator login, then SNMP (`D01`) & ICMP target registration** (`POST /api/v1/tenants/{id}/entities` — catches OIDC `AUTH_REQUIRED` / empty security directory / missing poll schedule API).
    After registration, step 5a registers the simulator's lab-network address as a management endpoint and publishes an SNMP assignment to `sensor-net-01` on UDP 1161. See [Core polling assignments](../../docs/stage1/CORE_POLL_ASSIGNMENTS.md). The Core and Sensor images must be rebuilt and repinned to include this polling path.
-6. **Polled metrics readback** (`GET .../metric-observations` for interface 1 `ifOperStatus` + ClickHouse row counts). Success requires a published assignment and a nonempty observation list from the API.
-7. **Flow ingestion & query** (sends valid RFC NetFlow v5, IPFIX, and sFlow v5 datagrams over `poc-lab-net` to `sensor-net:2055/udp`, also mapped to `127.0.0.1:41205/udp`; checks `sensor-net` logs, `IngestionValidator`, ClickHouse flow tables, and `GET .../flows/top-talkers`).
+6. **Polled metrics readback** (`GET .../metric-observations?metricId=.1.3.6.1.2.1.2.2.1.8.1&valueKind=NUMERIC` + ClickHouse entity/metric row counts; poll-scheduler defect emitted only on HTTP 200 with zero observations).
+7. **Flow ingestion & query** (counts existing ClickHouse flow rows fail-closed before sending, sends valid RFC NetFlow v5, IPFIX, and sFlow v5 datagrams over `poc-lab-net` to `sensor-net:2055/udp`, also mapped to `127.0.0.1:41205/udp`; requires ClickHouse flow-row increase and HTTP 200 non-empty `GET .../flows/top-talkers`).
 8. **Protected-stack verification** (asserts `amrudai-dev-20261201-lr02` remained untouched).

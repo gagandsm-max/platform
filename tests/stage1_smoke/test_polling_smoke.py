@@ -22,6 +22,8 @@ PROJECT_NAME=poc-lab
 DEFAULT_TENANT_ID=018f0e0a-0000-7000-8000-000000000001
 created_entity_id=018f0e0a-0000-7000-8000-000000000011
 query_entity_id=$created_entity_id
+METRIC_SELECTOR_OID=.1.3.6.1.2.1.2.2.1.8.1
+METRIC_VALUE_KIND=NUMERIC
 CURL_IMAGE=curl
 COMPOSE_BASE=base
 OVERRIDE_FILE=override
@@ -31,6 +33,24 @@ obs_to=to
 record_pass() { echo "PASS $1"; }
 record_fail() { echo "FAIL $1"; }
 docker() {
+  if [[ "$1" == run ]]; then
+    local prev="" py_code="" is_py=0 envs=()
+    for arg in "$@"; do
+      if [[ "$prev" == -e && "$arg" == *=* ]]; then
+        envs+=("$arg")
+      elif [[ "$arg" == python3 ]]; then
+        is_py=1
+      elif [[ "$is_py" == 1 && "$prev" == -c ]]; then
+        py_code="$arg"
+        break
+      fi
+      prev="$arg"
+    done
+    if [[ "$is_py" == 1 ]]; then
+      env "${envs[@]}" python3 -B -c "$py_code"
+      return $?
+    fi
+  fi
   if [[ "$1" == compose ]]; then
     case " $* " in
       *" ps "*) [[ "$SCENARIO" == missing ]] || echo simulator-container ;;
@@ -67,9 +87,11 @@ docker() {
       fi ;;
     *metric-observations*)
       if [[ "$SCENARIO" == empty ]]; then
-        printf '{"observationState":"NO_DATA","observations":[]}\nHTTP_CODE=200\n'
+        printf '{"entityId":"018f0e0a-0000-7000-8000-000000000011","metricId":".1.3.6.1.2.1.2.2.1.8.1","observationState":"NO_DATA","observations":[]}\nHTTP_CODE=200\n'
+      elif [[ "$SCENARIO" == wrong_entity ]]; then
+        printf '{"entityId":"018f0e0a-0000-7000-8000-000000000099","metricId":".1.3.6.1.2.1.2.2.1.8.1","observationState":"OK","observations":[{"numericValue":1}]}\nHTTP_CODE=200\n'
       else
-        printf '{"observations":[{"numericValue":1}]}\nHTTP_CODE=200\n'
+        printf '{"entityId":"018f0e0a-0000-7000-8000-000000000011","metricId":".1.3.6.1.2.1.2.2.1.8.1","observationState":"OK","observations":[{"numericValue":1}]}\nHTTP_CODE=200\n'
       fi ;;
     *) return 1 ;;
   esac
@@ -79,11 +101,12 @@ docker() {
 
 class PollingSmokeTest(unittest.TestCase):
     def run_scenario(self, scenario, registered=1):
+        helpers = section("response_has_observations() {", "flow_response_has_items() {")
         publish = section("# STEP 5a:", "# STEP 6:")
         query = section("query_obs_once() {", "if (( entity_registered == 1 )); then\n  m_deadline")
         with tempfile.TemporaryDirectory() as tmp:
             script = (
-                MOCK + f"\nentity_registered={registered}\n" + publish
+                MOCK + "\nPY_IMAGE=python\n" + helpers + f"\nentity_registered={registered}\n" + publish
                 + "\nobs_has_data=0\n" + query
                 + '\nquery_obs_once\necho "RESULT $poll_published $obs_has_data"\n'
             )
@@ -120,6 +143,10 @@ class PollingSmokeTest(unittest.TestCase):
 
     def test_empty_api_response_does_not_pass(self):
         output, _ = self.run_scenario("empty")
+        self.assertIn("RESULT 1 0", output)
+
+    def test_mismatched_entity_api_response_does_not_pass(self):
+        output, _ = self.run_scenario("wrong_entity")
         self.assertIn("RESULT 1 0", output)
 
     def test_override_uses_private_read_only_community(self):
