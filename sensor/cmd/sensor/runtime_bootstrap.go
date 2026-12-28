@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"strings"
 	icmpintegration "platform/sensor/internal/integration/icmp"
 	protocolicmp "platform/sensor/internal/protocol/icmp"
 	"time"
@@ -228,7 +230,7 @@ func newSNMPBootstrap(cfg config.RuntimeConfig, sink observation.Sink, durableSp
 			if flowPort == 0 {
 				flowPort = 2055
 			}
-			flowBindings, err := flowintegration.NewBindingRegistry()
+			flowBindings, err := buildFlowBindingRegistry(cfg)
 			if err != nil {
 				return nil, errors.Join(err, rt.Shutdown(context.Background()))
 			}
@@ -360,4 +362,40 @@ func newSyntheticBootstrap(cfg config.RuntimeConfig, sink observation.Sink, logg
 		return nil, errors.Join(fmt.Errorf("SYNTHETIC_INTEGRATION_CAPABILITY_DISABLED: SYNTHETIC capability is not enabled"), rt.Shutdown(context.Background()))
 	}
 	return b, nil
+}
+
+// buildFlowBindingRegistry builds the transport-provenance exporter registry from
+// configured Sensor flow bindings. When no bindings are configured, it returns an empty
+// registry so unbound exporters stay fail-closed and quarantine instead of guessing tenant scope.
+func buildFlowBindingRegistry(cfg config.RuntimeConfig) (*flowintegration.BindingRegistry, error) {
+	registry, err := flowintegration.NewBindingRegistry()
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range cfg.FlowBindings {
+		addr, err := netip.ParseAddr(strings.TrimSpace(b.ExporterAddr))
+		if err != nil {
+			return nil, fmt.Errorf("FLOW_BINDING_INVALID: %w", err)
+		}
+		var collectorAddr netip.Addr
+		if strings.TrimSpace(b.CollectorAddr) != "" {
+			collectorAddr, err = netip.ParseAddr(strings.TrimSpace(b.CollectorAddr))
+			if err != nil {
+				return nil, fmt.Errorf("FLOW_BINDING_INVALID: %w", err)
+			}
+		}
+		if err := registry.Add(flowintegration.ExporterBinding{
+			ExporterAddr:     addr,
+			ExporterPort:     b.ExporterPort,
+			CollectorAddr:    collectorAddr,
+			CollectorPort:    b.CollectorPort,
+			SensorID:         cfg.SensorID,
+			IngressContext:   strings.TrimSpace(b.IngressContext),
+			TenantID:         strings.TrimSpace(b.TenantID),
+			ExporterEntityID: strings.TrimSpace(b.ExporterEntityID),
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return registry, nil
 }

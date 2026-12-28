@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,7 +18,20 @@ import (
 	sensorruntime "platform/sensor/internal/runtime"
 )
 
-const StorageProtectionWatermarkPercent = 80
+const (
+	StorageProtectionWatermarkPercent = 80
+	maxFlowBindings                   = 256
+)
+
+type FlowBindingConfig struct {
+	ExporterAddr     string  `json:"exporterAddr"`
+	ExporterPort     *uint16 `json:"exporterPort,omitempty"`
+	CollectorAddr    string  `json:"collectorAddr,omitempty"`
+	CollectorPort    *uint16 `json:"collectorPort,omitempty"`
+	IngressContext   string  `json:"ingressContext,omitempty"`
+	TenantID         string  `json:"tenantId"`
+	ExporterEntityID string  `json:"exporterEntityId"`
+}
 
 type Secret string
 
@@ -76,6 +90,7 @@ type RuntimeConfig struct {
 	FlowUDPPort             int // 0 => production default 2055
 	SyslogUDPPort           int // 0 => production default 514
 	TrapUDPPort             int // 0 => production default 162
+	FlowBindings            []FlowBindingConfig
 	Scheduler               SchedulerConfig
 	Transport               TransportConfig
 }
@@ -99,6 +114,7 @@ type SafeSnapshot struct {
 	FlowUDPPort             int
 	SyslogUDPPort           int
 	TrapUDPPort             int
+	FlowBindings            []FlowBindingConfig
 	Scheduler               SchedulerConfig
 	Transport               TransportConfig
 }
@@ -120,8 +136,28 @@ func (c RuntimeConfig) Snapshot() SafeSnapshot {
 		EnrollmentMode: c.BootstrapToken.Value() != "", ConfigurationVersion: c.ConfigurationVersion,
 		LogLevel: c.LogLevel, EnabledCapabilities: append([]sensorruntime.Capability(nil), c.EnabledCapabilities...),
 		StorageWatermarkPercent: c.StorageWatermarkPercent, FlowUDPPort: c.FlowUDPPort, SyslogUDPPort: c.SyslogUDPPort, TrapUDPPort: c.TrapUDPPort,
+		FlowBindings: cloneFlowBindings(c.FlowBindings),
 		Scheduler: cloneScheduler(c.Scheduler), Transport: c.Transport,
 	}
+}
+
+func cloneFlowBindings(in []FlowBindingConfig) []FlowBindingConfig {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]FlowBindingConfig, len(in))
+	for i, b := range in {
+		out[i] = b
+		if b.ExporterPort != nil {
+			p := *b.ExporterPort
+			out[i].ExporterPort = &p
+		}
+		if b.CollectorPort != nil {
+			p := *b.CollectorPort
+			out[i].CollectorPort = &p
+		}
+	}
+	return out
 }
 
 func cloneScheduler(in SchedulerConfig) SchedulerConfig {
@@ -167,6 +203,7 @@ func Diff(oldCfg, newCfg RuntimeConfig) []Change {
 	add("flow_udp_port", ChangeRestartRequired, oldCfg.FlowUDPPort != newCfg.FlowUDPPort)
 	add("syslog_udp_port", ChangeRestartRequired, oldCfg.SyslogUDPPort != newCfg.SyslogUDPPort)
 	add("trap_udp_port", ChangeRestartRequired, oldCfg.TrapUDPPort != newCfg.TrapUDPPort)
+	add("flow_bindings", ChangeRestartRequired, !reflect.DeepEqual(oldCfg.FlowBindings, newCfg.FlowBindings))
 	add("scheduler", ChangeRestartRequired, !reflect.DeepEqual(oldCfg.Scheduler, newCfg.Scheduler))
 	add("transport", ChangeRestartRequired, oldCfg.Transport != newCfg.Transport)
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Field < changes[j].Field })
@@ -179,7 +216,7 @@ var allowedKeys = map[string]struct{}{
 	"PLATFORM_SENSOR_TLS_CERT_FILE": {}, "PLATFORM_SENSOR_TLS_KEY_FILE": {}, "PLATFORM_SENSOR_CA_FILE": {},
 	"PLATFORM_SENSOR_BOOTSTRAP_TOKEN": {}, "PLATFORM_SENSOR_CONFIG_VERSION": {}, "PLATFORM_SENSOR_LOG_LEVEL": {},
 	"PLATFORM_SENSOR_ENABLED_CAPABILITIES": {}, "PLATFORM_SENSOR_STORAGE_WATERMARK_PERCENT": {},
-	"PLATFORM_SENSOR_FLOW_UDP_PORT": {}, "PLATFORM_SENSOR_SYSLOG_UDP_PORT": {},
+	"PLATFORM_SENSOR_FLOW_UDP_PORT": {}, "PLATFORM_SENSOR_SYSLOG_UDP_PORT": {}, "PLATFORM_SENSOR_FLOW_BINDINGS_JSON": {},
 	"PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS": {}, "PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH": {},
 	"PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS": {}, "PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS": {},
 	"PLATFORM_SENSOR_SCHEDULER_MAX_PAYLOAD_BYTES": {}, "PLATFORM_SENSOR_SCHEDULER_DEFAULT_EXECUTION_TIMEOUT": {},
@@ -234,6 +271,9 @@ func LoadMap(values map[string]string) (RuntimeConfig, error) {
 	if cfg.TrapUDPPort, err = parseOptionalUDPPort(get("PLATFORM_SENSOR_TRAP_UDP_PORT"), "trap UDP port"); err != nil {
 		return RuntimeConfig{}, err
 	}
+	if cfg.FlowBindings, err = parseFlowBindings(get("PLATFORM_SENSOR_FLOW_BINDINGS_JSON")); err != nil {
+		return RuntimeConfig{}, err
+	}
 	if cfg.Scheduler, err = parseScheduler(values); err != nil { return RuntimeConfig{}, err }
 	if cfg.Transport, err = parseTransport(values); err != nil { return RuntimeConfig{}, err }
 	if err := cfg.Validate(); err != nil { return RuntimeConfig{}, err }
@@ -264,6 +304,57 @@ func (c RuntimeConfig) Validate() error {
 	if c.StorageWatermarkPercent != StorageProtectionWatermarkPercent { return fmt.Errorf("SENSOR_CONFIG_STORAGE_PROTECTION_FIXED: Sensor watermark must remain %d%%", StorageProtectionWatermarkPercent) }
 	if err := validateScheduler(c.Scheduler); err != nil { return err }
 	if err := validateTransport(c.Transport); err != nil { return err }
+	if err := validateFlowBindings(c.FlowBindings); err != nil { return err }
+	return nil
+}
+
+func parseFlowBindings(raw string) ([]FlowBindingConfig, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var out []FlowBindingConfig
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&out); err != nil {
+		return nil, fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: trailing JSON document")
+	}
+	if err := validateFlowBindings(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func validateFlowBindings(bindings []FlowBindingConfig) error {
+	if len(bindings) > maxFlowBindings {
+		return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_LIMIT: configured flow bindings exceed maximum %d", maxFlowBindings)
+	}
+	for i, b := range bindings {
+		addr, err := netip.ParseAddr(strings.TrimSpace(b.ExporterAddr))
+		if err != nil || !addr.IsValid() {
+			return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: binding[%d] invalid exporterAddr", i)
+		}
+		if strings.TrimSpace(b.CollectorAddr) != "" {
+			caddr, err := netip.ParseAddr(strings.TrimSpace(b.CollectorAddr))
+			if err != nil || !caddr.IsValid() {
+				return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: binding[%d] invalid collectorAddr", i)
+			}
+		}
+		if b.ExporterPort != nil && *b.ExporterPort == 0 {
+			return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: binding[%d] exporterPort must be 1..65535", i)
+		}
+		if b.CollectorPort != nil && *b.CollectorPort == 0 {
+			return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: binding[%d] collectorPort must be 1..65535", i)
+		}
+		tenant := strings.TrimSpace(b.TenantID)
+		entity := strings.TrimSpace(b.ExporterEntityID)
+		if tenant == "" || len(tenant) > 256 || entity == "" || len(entity) > 256 {
+			return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: binding[%d] requires non-empty tenantId and exporterEntityId (<=256 chars)", i)
+		}
+	}
 	return nil
 }
 

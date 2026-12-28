@@ -142,3 +142,36 @@ func TestDeterministicCapabilityParsing(t *testing.T) {
 	want := []sensorruntime.Capability{sensorruntime.CapabilitySNMP, sensorruntime.CapabilityICMP}
 	if !reflect.DeepEqual(cfg.EnabledCapabilities, want) { t.Fatalf("capabilities=%v want=%v", cfg.EnabledCapabilities, want) }
 }
+
+func TestFlowBindingsParsingAndValidation(t *testing.T) {
+	values := validMap()
+	values["PLATFORM_SENSOR_FLOW_BINDINGS_JSON"] = `[{"exporterAddr":"198.51.100.10","tenantId":"018f0e0a-0000-7000-8000-000000000001","exporterEntityId":"018f0e0a-0000-7000-8000-0000000000e1","ingressContext":"flow-udp"}]`
+	cfg, err := LoadMap(values)
+	if err != nil {
+		t.Fatalf("LoadMap valid flow bindings error = %v", err)
+	}
+	if len(cfg.FlowBindings) != 1 || cfg.FlowBindings[0].ExporterAddr != "198.51.100.10" {
+		t.Fatalf("FlowBindings=%+v", cfg.FlowBindings)
+	}
+	snap := cfg.Snapshot()
+	snap.FlowBindings[0].TenantID = "mutated"
+	if cfg.FlowBindings[0].TenantID == "mutated" {
+		t.Fatal("SafeSnapshot aliased FlowBindings")
+	}
+
+	invalidCases := []string{
+		`[{"exporterAddr":"not-an-ip","tenantId":"t1","exporterEntityId":"e1"}]`,
+		`[{"exporterAddr":"198.51.100.10","tenantId":"","exporterEntityId":"e1"}]`,
+		`[{"exporterAddr":"198.51.100.10","tenantId":"t1","exporterEntityId":""}]`,
+		`[{"exporterAddr":"198.51.100.10","exporterPort":0,"tenantId":"t1","exporterEntityId":"e1"}]`,
+		`[{"exporterAddr":"198.51.100.10","tenantId":"t1","exporterEntityId":"e1","unknownField":1}]`,
+		`[] {}`,
+	}
+	for _, raw := range invalidCases {
+		bad := validMap()
+		bad["PLATFORM_SENSOR_FLOW_BINDINGS_JSON"] = raw
+		if _, err := LoadMap(bad); err == nil {
+			t.Fatalf("expected invalid flow bindings %s to fail", raw)
+		}
+	}
+}
