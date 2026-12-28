@@ -43,6 +43,26 @@ public class SensorIngestionService {
         this.metrics = metrics;
     }
 
+    private com.platform.core.sensorcontrol.pollgrant.LabPollDrainFence drainFence;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setDrainFence(com.platform.core.sensorcontrol.pollgrant.LabPollDrainFence drainFence) {
+        this.drainFence = drainFence;
+    }
+
+    private void checkDrainFence(SensorScope scope, TelemetryObservationBatch observations) {
+        if (drainFence != null) {
+            try {
+                drainFence.check(scope, observations);
+            } catch (IngestionException e) {
+                metrics.recordBatchRejected(e.getCode());
+                log.warn("Sensor telemetry rejected tenant={} sensor={} error_code={}",
+                        scope.tenantId(), scope.sensorId(), e.getCode());
+                throw e;
+            }
+        }
+    }
+
     public TelemetryAckResponse ingestTelemetry(
             byte[] rawBody,
             TelemetryBatchRequest request,
@@ -64,6 +84,7 @@ public class SensorIngestionService {
         requireIdempotencyKey(idempotencyHeader, request.batchId());
 
         TelemetryObservationBatch observations = validator.validateAndExtract(rawBody, request, scope);
+        checkDrainFence(scope, observations);
 
         ReplayReservation reservation = watermarkStore.reserveBatch(
                 scope.tenantId(),
