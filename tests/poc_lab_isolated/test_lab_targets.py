@@ -20,14 +20,15 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import check_isolation as ci  # noqa: E402
-import ncm_ssh_sim as sim  # noqa: E402
 
 try:
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import ed25519, x25519
     from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    import ncm_ssh_sim as sim  # noqa: E402
     HAS_CRYPTO = True
 except ImportError:
+    sim = None
     HAS_CRYPTO = False
 
 
@@ -59,10 +60,31 @@ class LabTargetsTests(unittest.TestCase):
             self.assertIn("poc-lab-net", svc.get("networks", []), name)
 
     def test_no_committed_credentials_in_lab_targets_files(self) -> None:
-        for fname in ("compose.lab-targets.yaml", "ncm_ssh_sim.py", "prepare_lab_targets.sh", "LAB_TARGETS_README.md"):
+        current_user = os.environ.get("USER") or ""
+        for fname in ("compose.lab-targets.yaml", "ncm_ssh_sim.py", "prepare_lab_targets.sh", "LAB_TARGETS_README.md", "watch_lab.sh"):
             text = (HERE / fname).read_text(encoding="utf-8")
-            self.assertNotIn("gagan", text.lower(), fname)
             self.assertNotIn("BEGIN OPENSSH PRIVATE KEY", text, fname)
+            self.assertNotIn("BEGIN PRIVATE KEY", text, fname)
+            if current_user and current_user not in ("root", "runner", "platform"):
+                self.assertNotIn(f"/home/{current_user}", text, fname)
+                self.assertNotIn(f"/Users/{current_user}", text, fname)
+
+    def test_combined_base_and_targets_compose_fits_within_cpu_and_memory_budget(self) -> None:
+        base = ci.parse_compose_yaml((HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8"))
+        combined = {
+            "name": base["name"],
+            "networks": dict(base.get("networks") or {}),
+            "volumes": dict(base.get("volumes") or {}),
+            "services": {**base["services"], **self.targets["services"]},
+        }
+        errors = ci.check_isolation(
+            combined,
+            self.protected,
+            compose_dir=HERE,
+            repo_root=HERE.parents[1],
+            effective_project="poc-lab",
+        )
+        self.assertEqual(errors, [], f"Expected combined compose within 7.50 CPU / 20 GiB budget, got: {errors}")
 
     @unittest.skipUnless(HAS_CRYPTO, "cryptography library available inside simulator container")
     def test_ncm_ssh_simulator_handshake_and_exec(self) -> None:
@@ -187,14 +209,8 @@ class LabTargetsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             tpath = Path(td)
-            fake_bin = tpath / "bin"
             log_dir = tpath / "logs"
-            fake_bin.mkdir()
             log_dir.mkdir()
-
-            fake_docker = fake_bin / "docker"
-            fake_docker.write_text("#!/usr/bin/env bash\nprintf 'poc-lab-core-1\\tUp 12 seconds (healthy)\\n'\n", encoding="utf-8")
-            fake_docker.chmod(0o755)
 
             log_file = log_dir / "smoke-20261228_1830.log"
             log_file.write_text(
@@ -205,11 +221,17 @@ class LabTargetsTests(unittest.TestCase):
             )
 
             env = dict(os.environ)
-            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
             env["POC_LAB_LOG_DIR"] = str(log_dir)
             env["POC_LAB_WATCH_NO_CLEAR"] = "1"
+            watch_cmd = [
+                "bash",
+                "-c",
+                "docker() { printf 'poc-lab-core-1\\tUp 12 seconds (healthy)\\n'; }; export -f docker; exec bash \"$1\" --once",
+                "_",
+                str(watch_script),
+            ]
 
-            running = subprocess.run(["bash", str(watch_script), "--once"], env=env, text=True, capture_output=True)
+            running = subprocess.run(watch_cmd, env=env, text=True, capture_output=True)
             self.assertEqual(running.returncode, 0, running.stderr)
             self.assertIn("poc-lab-core-1\tUp 12 seconds (healthy)", running.stdout)
             self.assertIn("[REDACTED]", running.stdout)
@@ -226,7 +248,7 @@ class LabTargetsTests(unittest.TestCase):
             with log_file.open("a", encoding="utf-8") as fh:
                 fh.write("SMOKE DONE pass=8 fail=0 log=smoke-20261228_1830.log\n")
 
-            done = subprocess.run(["bash", str(watch_script), "--once"], env=env, text=True, capture_output=True)
+            done = subprocess.run(watch_cmd, env=env, text=True, capture_output=True)
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("SMOKE DONE pass=8 fail=0 log=smoke-20261228_1830.log", done.stdout)
             self.assertIn("LAB RUN FINISHED", done.stdout)

@@ -12,8 +12,8 @@ POC / NOT_CERTIFIED. Provides deterministic isolated target devices on `poc-lab-
 | `sim-icmp-03` | Simulated ICMP target 3 (`D10`) | ICMP echo | `platform-poc-simulator:dev` (`POC_DEVICE_ID=D10`) |
 
 - Zero host ports are published by `compose.lab-targets.yaml` (all target traffic remains inside `poc-lab-net`; all existing lab published ports remain `127.0.0.1` loopback-only).
-- Resource limits total `0.50` CPU / `416 MiB` RAM with `read_only: true`, `no-new-privileges:true`, and bounded `tmpfs`.
-- No secrets are committed in Git; per-run SNMP and NCM credentials are generated outside the repository with `0600` permissions by [`prepare_lab_targets.sh`](prepare_lab_targets.sh).
+- Resource limits total `0.50` CPU / `416 MiB` RAM with `read_only: true`, `no-new-privileges:true`, and bounded `tmpfs`. Alongside `compose.poc-lab.yaml` (`7.00` CPU / `7168 MiB` RAM), the combined stack totals `7.50` CPU / `7584 MiB` RAM, within the `7.50` CPU / `20 GiB` capacity budget.
+- No secrets are committed in Git; per-run SNMP and NCM credentials are generated outside the repository with `0600` permissions (owned by UID/GID `10001:10001` for the simulator image) by [`prepare_lab_targets.sh`](prepare_lab_targets.sh).
 
 ## Static Verification (Offline Only — Starts Nothing)
 ```bash

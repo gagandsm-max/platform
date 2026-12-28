@@ -36,6 +36,11 @@ SNMP_PRIV="$(openssl rand -hex 16)"
 NCM_USER="pocncm"
 NCM_PASS="$(openssl rand -hex 16)"
 
+if ! command -v docker >/dev/null 2>&1 || ! docker image inspect --format '{{.Id}}' "$ALPINE_IMAGE" >/dev/null 2>&1; then
+  echo "ERROR: docker and pinned helper image ${ALPINE_IMAGE} are required to set UID/GID 10001 ownership on credentials" >&2
+  exit 2
+fi
+
 cat > "$OUT_REAL/snmp/credentials.json" <<EOF
 {
   "community": "${SNMP_COMM}",
@@ -46,11 +51,6 @@ cat > "$OUT_REAL/snmp/credentials.json" <<EOF
 EOF
 chmod 0600 "$OUT_REAL/snmp/credentials.json"
 
-if command -v docker >/dev/null 2>&1 && docker image inspect --format '{{.Id}}' "$ALPINE_IMAGE" >/dev/null 2>&1; then
-  docker run --rm --pull=never --network none -v "${OUT_REAL}/snmp:/snmp" "$ALPINE_IMAGE" \
-    sh -c 'chown 10001:10001 /snmp/credentials.json && chmod 0755 /snmp && chmod 0600 /snmp/credentials.json' >/dev/null
-fi
-
 cat > "$OUT_REAL/ncm/credentials.json" <<EOF
 {
   "username": "${NCM_USER}",
@@ -58,6 +58,10 @@ cat > "$OUT_REAL/ncm/credentials.json" <<EOF
 }
 EOF
 chmod 0600 "$OUT_REAL/ncm/credentials.json"
+
+# Simulator image runs as UID/GID 10001:10001; restrict both SNMP and NCM secrets strictly to 10001 with 0600.
+docker run --rm --pull=never --network none -v "${OUT_REAL}/snmp:/snmp" -v "${OUT_REAL}/ncm:/ncm" "$ALPINE_IMAGE" \
+  sh -c 'chown 10001:10001 /snmp/credentials.json /ncm/credentials.json && chmod 0755 /snmp /ncm && chmod 0600 /snmp/credentials.json /ncm/credentials.json' >/dev/null
 
 cat > "$OUT_REAL/compose.targets-override.yaml" <<EOF
 services:
