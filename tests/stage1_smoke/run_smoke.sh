@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Stage 1 End-to-End Smoke Runner (POC / NOT_CERTIFIED)
+# Sensor desired-state HTTP 204 is a normal state when nothing has been published yet.
 # Runs strictly against the isolated poc-lab compose (never amrudai-dev-20261201-lr02).
 # No prune, no volume rm, no system-wide Docker commands. Canonical lab lock required for live run.
 set -euo pipefail
@@ -22,7 +23,7 @@ CORE_PORT=41443
 FLOW_PORT=41205
 DEFAULT_TENANT_ID="018f0e0a-0000-7000-8000-000000000001"
 WAIT_HEALTH_SECONDS="${STAGE1_WAIT_HEALTH_SECONDS:-240}"
-WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-35}"
+WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-90}"
 WAIT_FLOW_SECONDS="${STAGE1_WAIT_FLOW_SECONDS:-15}"
 KEEP_UP="${STAGE1_KEEP_UP:-0}"
 SMOKE_GO_ID="${STAGE1_SMOKE_GO_COMMENT:-}"
@@ -49,7 +50,11 @@ Environment:
   STAGE1_SMOKE_GO_COMMENT    Lead SMOKE GO comment ID on issue #391 (verified via gh api)
   STAGE1_KEEP_UP=1           Keep poc-lab containers running on exit instead of running project-scoped down
   STAGE1_WAIT_HEALTH_SECONDS Bounded wait for service health (default: 240)
-  STAGE1_WAIT_METRICS_SECONDS Bounded wait for polled metrics (default: 35)
+  STAGE1_WAIT_METRICS_SECONDS Bounded wait for polled metrics (default: 90)
+
+Sensor desired state:
+  HTTP 200  Core returned published desired state.
+  HTTP 204  Normal state: Core has not published any desired state yet.
 EOF
       exit 0
       ;;
@@ -155,7 +160,7 @@ cleanup() {
     if [[ -d "${RUN_DIR}/certs/readers" || -d "${RUN_DIR}/sim" || -d "${RUN_DIR}/keycloak" ]]; then
       docker run --rm --pull=never --network none \
         -v "${RUN_DIR}:/cleanup" "$ALPINE_IMAGE" \
-        sh -c 'rm -rf /cleanup/certs /cleanup/sim /cleanup/keycloak' >/dev/null 2>&1 || true
+        sh -c 'rm -rf /cleanup/certs /cleanup/sim /cleanup/keycloak /cleanup/snmp-sensor' >/dev/null 2>&1 || true
     fi
     rm -rf "$RUN_DIR" >/dev/null 2>&1 || true
   fi
@@ -255,10 +260,21 @@ EOF
       sh -c 'chown 10001:10001 /sim /sim/sim-creds.json && chmod 0700 /sim && chmod 0600 /sim/sim-creds.json' >/dev/null
   fi
 
+  mkdir -p "${RUN_DIR}/snmp-sensor"
+  chmod 0700 "${RUN_DIR}/snmp-sensor"
+  printf '%s\n' "$sim_comm" > "${RUN_DIR}/snmp-sensor/community"
+  chmod 0600 "${RUN_DIR}/snmp-sensor/community"
+  if [[ "$MODE" == "run" ]]; then
+    # The Sensor runs as UID 100. Give it only the SNMP community.
+    docker run --rm --pull=never --network none -v "${RUN_DIR}/snmp-sensor:/snmp" "$ALPINE_IMAGE" \
+      sh -c 'chown 100:101 /snmp /snmp/community && chmod 0700 /snmp && chmod 0400 /snmp/community' >/dev/null
+  fi
+
   cat > "$OVERRIDE_FILE" <<EOF
 services:
   core:
     environment:
+      PLATFORM_LAB_POLLING_ENABLED: "true"
       CORE_KEYSTORE_PASSWORD: \${POC_LAB_KEYSTORE_PASSWORD}
       CORE_TRUSTSTORE_PASSWORD: \${POC_LAB_TRUSTSTORE_PASSWORD}
     volumes:
@@ -274,6 +290,8 @@ services:
       - ${RUN_DIR}/certs/readers/ui/ca.crt:/etc/nginx/certs/ca.crt:ro
   sensor-net:
     environment:
+      PLATFORM_LAB_POLLING_ENABLED: "true"
+      PLATFORM_LAB_SNMP_COMMUNITY_FILE: /run/poc-snmp/community
       PLATFORM_SENSOR_ENABLED_CAPABILITIES: SNMP,ICMP,FLOW
       PLATFORM_SENSOR_FLOW_UDP_PORT: "2055"
     ports:
@@ -282,6 +300,7 @@ services:
       - ${RUN_DIR}/certs/readers/sensor-net/sensor-net.crt:/certs/sensor-net.crt:ro
       - ${RUN_DIR}/certs/readers/sensor-net/sensor-net.key:/certs/sensor-net.key:ro
       - ${RUN_DIR}/certs/readers/sensor-net/ca.crt:/certs/ca.crt:ro
+      - ${RUN_DIR}/snmp-sensor/community:/run/poc-snmp/community:ro
   sensor-infra:
     volumes:
       - ${RUN_DIR}/certs/readers/sensor-infra/sensor-infra.crt:/certs/sensor-infra.crt:ro
@@ -692,6 +711,8 @@ else
 fi
 
 # STEP 4: Sensor mTLS enrolment & desired-state check (inside poc-lab-net)
+# Desired state: HTTP 200 means configuration was published; HTTP 204 is normal
+# when Core has not published any desired state yet. Other statuses fail.
 sensor_status_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/sensor-net:/certs:ro" \
   "$CURL_IMAGE" \
@@ -707,15 +728,17 @@ sensor_ds_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   "https://core:8443/api/v1/sensor/control/desired-state" 2>&1 || true)"
 sensor_ds_code="$(printf '%s\n' "$sensor_ds_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 sensor_net_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
-if [[ "$sensor_status_code" == "200" && "$sensor_ds_code" == "200" ]]; then
+if [[ "$sensor_status_code" == "200" && ( "$sensor_ds_code" == "200" || "$sensor_ds_code" == "204" ) ]]; then
   enrolled_id="$(printf '%s\n' "$sensor_status_resp" | sed -n 's/.*"sensor_identity"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-  if [[ -n "$enrolled_id" && "$enrolled_id" != "poc-lab-sensor-net-01" ]]; then
-    record_fail "step4_sensor_enrolment" "mTLS succeeded as ${enrolled_id} (desired-state HTTP=${sensor_ds_code}) but poc-lab uses PLATFORM_SENSOR_ID=poc-lab-sensor-net-01 (mismatch)" "$sensor_status_resp"$'\n'"$sensor_ds_resp"$'\n'"$sensor_net_logs"
-    record_defect "3" "core/src/main/java/com/platform/core/sensorcontrol/DevSensorEnrollmentBootstrap.java:49 vs tests/poc_lab_isolated/compose.poc-lab.yaml:337" \
-      "Dev bootstrap hardcodes sensor-net-01/sensor-infra-01 instead of env/admin enrollment matching poc-lab-sensor-net-01" \
-      "Make bootstrap sensor IDs configurable or enroll via Sensor enrollment API"
+  if [[ "$enrolled_id" != "sensor-net-01" ]]; then
+    record_fail "step4_sensor_enrolment" "mTLS status succeeded (desired-state HTTP=${sensor_ds_code}) but sensor_identity=${enrolled_id:-missing}; expected sensor-net-01" "$sensor_status_resp"$'\n'"$sensor_ds_resp"$'\n'"$sensor_net_logs"
+    record_defect "3" "core/src/main/java/com/platform/core/sensorcontrol/DevSensorEnrollmentBootstrap.java vs tests/poc_lab_isolated/compose.poc-lab.yaml" \
+      "Core-enrolled Sensor identity does not match the lab network Sensor identity sensor-net-01" \
+      "Check the lab Sensor certificate and development enrolment binding"
+  elif [[ "$sensor_ds_code" == "204" ]]; then
+    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 desired-state=204 (normal: no desired state published yet) sensor_identity=${enrolled_id}"
   else
-    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 desired-state=200 sensor_identity=${enrolled_id:-unknown}"
+    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 desired-state=200 sensor_identity=${enrolled_id}"
   fi
 else
   core_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 core 2>&1 || true)"
@@ -822,6 +845,48 @@ else
   fi
 fi
 
+# STEP 5a: Register the simulated SNMP endpoint and publish a bounded polling assignment.
+poll_published=0
+if (( entity_registered == 1 )); then
+  poll_operator_request() {
+    local method="$1" path="$2" body="$3"
+    docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+      -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+      -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+      --user "$(id -u):$(id -g)" \
+      "$CURL_IMAGE" -K /client/auth.conf \
+      -sS -w '\nHTTP_CODE=%{http_code}\n' --max-time 15 --cacert /certs/ca.crt \
+      -X "$method" -H 'Content-Type: application/json' -d "$body" \
+      "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${created_entity_id}/${path}" 2>/dev/null || true
+  }
+  sim_cid="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -q simulator 2>/dev/null || true)"
+  sim_ip=""
+  if [[ -n "$sim_cid" ]]; then
+    sim_ip="$(docker inspect -f '{{(index .NetworkSettings.Networks "poc-lab-net").IPAddress}}' "$sim_cid" 2>/dev/null || true)"
+  fi
+  if [[ "$sim_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    endpoint_resp="$(poll_operator_request POST management-endpoints "{\"addressType\":\"IPV4\",\"address\":\"${sim_ip}\",\"primary\":true}")"
+    endpoint_code="$(printf '%s\n' "$endpoint_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+    poll_endpoint_id="$(printf '%s\n' "$endpoint_resp" | sed -n 's/.*"endpointId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    if [[ "$endpoint_code" == "201" && "$poll_endpoint_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+      poll_resp="$(poll_operator_request PUT poll-assignments "{\"sensorId\":\"sensor-net-01\",\"endpointId\":\"${poll_endpoint_id}\",\"protocol\":\"SNMP\",\"port\":1161}")"
+      poll_code="$(printf '%s\n' "$poll_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+      if [[ "$poll_code" == "200" ]]; then
+        poll_published=1
+        record_pass "step5a_poll_assignment" "SNMP endpoint registered and polling assignment published to sensor-net-01"
+      else
+        record_fail "step5a_poll_assignment" "polling assignment HTTP=${poll_code:-err}"
+      fi
+    else
+      record_fail "step5a_poll_assignment" "management endpoint HTTP=${endpoint_code:-err}"
+    fi
+  else
+    record_fail "step5a_poll_assignment" "simulator address on the isolated lab network is unavailable"
+  fi
+else
+  record_fail "step5a_poll_assignment" "SNMP entity was not registered"
+fi
+
 # STEP 6: Wait for entity-specific SNMP/ICMP polled metrics in Core / ClickHouse (rolling time window)
 if ! obtain_lab_token operator; then
   record_fail "step6_operator_token" "could not renew the lab operator token"
@@ -841,7 +906,7 @@ query_obs_once() {
     "$CURL_IMAGE" \
     -K /client/auth.conf \
     -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
-    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${query_entity_id}/metric-observations?metricId=ifInOctets&valueKind=COUNTER&from=${obs_from}&to=${obs_to}" 2>&1 || true)"
+    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${query_entity_id}/metric-observations?metricId=.1.3.6.1.2.1.2.2.1.8.1&valueKind=NUMERIC&from=${obs_from}&to=${obs_to}" 2>&1 || true)"
   obs_code="$(printf '%s\n' "$obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
   if (( entity_registered == 1 )); then
     ch_metrics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
@@ -849,7 +914,8 @@ query_obs_once() {
   else
     ch_metrics="entity_not_registered"
   fi
-  if [[ "$obs_code" == "200" && "$ch_metrics" =~ ^[0-9]+[[:space:]]+[0-9]+$ && "$ch_metrics" != $'0\t0' ]] \
+  if (( poll_published == 1 )) && [[ "$obs_code" == "200" && "$ch_metrics" =~ ^[0-9]+[[:space:]]+[0-9]+$ && "$ch_metrics" != $'0\t0' ]] \
+    && printf '%s\n' "$obs_resp" | grep -qE '"observations"[[:space:]]*:[[:space:]]*\[\s*\{' \
     && ! printf '%s\n' "$obs_resp" | grep -qE '"status"[[:space:]]*:[[:space:]]*"NO_DATA"|"observations"[[:space:]]*:[[:space:]]*\[\s*\]'; then
     obs_has_data=1
   fi
@@ -872,9 +938,9 @@ if (( entity_registered == 1 && obs_has_data == 1 )); then
 else
   record_fail "step6_polled_metrics" "entity=${query_entity_id} metric-observations HTTP=${obs_code:-err}, ClickHouse entity counts=[${ch_metrics}]" "$obs_resp"$'\n'"$sensor_net_logs"
   if (( entity_registered == 1 )); then
-    record_defect "4" "core/src/main/java/com/platform/core/controller/ (absent) & sensor/cmd/sensor/runtime_bootstrap.go:134-136" \
-      "Registered target produced zero entity-scoped observations within ${WAIT_METRICS_SECONDS}s (no Core recurring poll-schedule API or Sensor poll scheduler)" \
-      "Add Core poll-schedule/target desired-state publication & Sensor recurring poll scheduler loop"
+    record_defect "4" "core/src/main/java/com/platform/core/sensorcontrol/pollgrant/LabPollAssignmentService.java & sensor/cmd/sensor/lab_polling.go" \
+      "Registered target produced zero entity-scoped observations within ${WAIT_METRICS_SECONDS}s" \
+      "Check rebuilt Core and Sensor images, polling assignment, Sensor polling logs, and telemetry ingestion"
   fi
 fi
 

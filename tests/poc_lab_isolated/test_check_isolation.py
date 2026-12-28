@@ -494,7 +494,58 @@ class OperatorLoginConfigurationTests(unittest.TestCase):
         self.assertIn("operator-directory.sql", text)
         tenant_requests = [line for line in text.splitlines() if "https://core:8443/api/v1/tenants/" in line]
         self.assertGreaterEqual(len(tenant_requests), 5)
-        self.assertEqual(text.count("-K /client/auth.conf"), 5)
+        self.assertEqual(text.count("-K /client/auth.conf"), 6)
+        polling = text[text.index("# STEP 5a:"):text.index("# STEP 6:")]
+        self.assertIn("-K /client/auth.conf", polling)
+
+
+class SensorIdentityConfigurationTests(unittest.TestCase):
+    def test_lab_sensor_ids_match_core_development_enrollment(self):
+        parsed = ci.parse_compose_yaml((HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8"))
+        bootstrap = (HERE.parents[1] / "core/src/main/java/com/platform/core/sensorcontrol/DevSensorEnrollmentBootstrap.java").read_text(encoding="utf-8")
+        for service, expected in (("sensor-net", "sensor-net-01"), ("sensor-infra", "sensor-infra-01")):
+            self.assertEqual(parsed["services"][service]["environment"]["PLATFORM_SENSOR_ID"], expected)
+            self.assertIn('"' + expected + '"', bootstrap)
+
+    def test_smoke_accepts_published_or_empty_desired_state(self):
+        smoke = HERE.parent / "stage1_smoke" / "run_smoke.sh"
+        if not smoke.exists():
+            self.skipTest("smoke runner is supplied by a separate change")
+        text = smoke.read_text(encoding="utf-8")
+        start = text.index('if [[ "$sensor_status_code" == "200"')
+        end = text.index("# STEP 4a: Operator login")
+        block = text[start:end]
+        block = 'sensor_status_code="$TEST_STATUS"\nsensor_ds_code="$TEST_DESIRED"\n' + block
+        cases = [
+            ("200", "200", "sensor-net-01", "PASS"),
+            ("200", "204", "sensor-net-01", "PASS"),
+            ("200", "401", "sensor-net-01", "FAIL"),
+            ("200", "404", "sensor-net-01", "FAIL"),
+            ("401", "204", "sensor-net-01", "FAIL"),
+            ("200", "204", "poc-lab-sensor-net-01", "FAIL"),
+            ("200", "204", "", "FAIL"),
+        ]
+        for status, desired, identity, expected in cases:
+            with self.subTest(status=status, desired=desired, identity=identity):
+                script = r"""
+set -euo pipefail
+sensor_status_resp="$TEST_STATUS_RESPONSE"
+sensor_ds_resp=$'HTTP_CODE='"$TEST_DESIRED"
+sensor_net_logs=""
+PROJECT_NAME=poc-lab ENV_FILE=unused COMPOSE_BASE=unused OVERRIDE_FILE=unused
+docker() { :; }
+record_pass() { echo PASS; }
+record_fail() { echo FAIL; }
+record_defect() { :; }
+""" + block
+                import os
+                env = dict(os.environ)
+                env["TEST_STATUS_RESPONSE"] = json.dumps({"sensor_identity": identity}) + "\nHTTP_CODE=" + status
+                env["TEST_STATUS"] = status
+                env["TEST_DESIRED"] = desired
+                result = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), expected, result.stderr)
 
 
 if __name__ == "__main__":

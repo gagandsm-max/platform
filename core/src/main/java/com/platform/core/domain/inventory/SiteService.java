@@ -25,7 +25,7 @@ public class SiteService {
         this.tenants = tenants;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Site create(UUID tenantId, UUID parentSiteId, String name, String description, String timezone) {
         tenants.lockForHierarchyMutation(tenantId);
         if (parentSiteId != null) {
@@ -58,7 +58,7 @@ public class SiteService {
         return new PageResult<>(sites.listByTenant(tenantId, l, PageResult.offset(p, l)), p, l, total, (long) p * l < total);
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Site update(UUID tenantId, UUID siteId, UUID parentSiteId, boolean parentProvided,
                        String name, String description, String timezone) {
         tenants.lockForHierarchyMutation(tenantId);
