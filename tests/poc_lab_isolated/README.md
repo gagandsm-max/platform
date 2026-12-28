@@ -50,9 +50,22 @@ docker run --rm --network=none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=16m
 ```
 
 ## Day-of-Run Steps for the Founder (Plain Words)
-1. **Wait for the Lead's go-ahead first.** Do not start or stop anything until the Lead posts `STAGE B GO` and asks you to post your approval comment.
-2. **Stop the dev stack only on the Lead's word.** Even though `poc-lab` uses non-colliding ports and names, only stop the protected dev stack if the Lead explicitly tells you to (for CPU/RAM headroom), using only the exact command the Lead gives you. Never run `docker system prune` or delete dev volumes.
-3. **Keep wall power plugged in.** Do not run on battery during a multi-hour test or 24-hour soak.
-4. **Disable sleep, suspend, and lid-close sleep.** Keep the laptop awake for the entire run.
-5. **Pause automatic OS/Docker updates and reboots.** Defer `apt-daily-upgrade` / system updates and restarts until the Lead confirms the run is finished and evidence is saved.
-6. **Avoid heavy unrelated apps.** Keep free disk space above the 80% storage-protection threshold and avoid running extra builds or heavy browser/container workloads during the run.
+1. **Wait for the Lead's go-ahead first.** Do not start or stop anything until the Lead posts `SMOKE GO` (or `STAGE B GO` where applicable) and asks you to proceed.
+2. **Run the smoke test in terminal 1** (only after `SMOKE GO`):
+   ```bash
+   tests/stage1_smoke/run_smoke.sh --smoke-go <lead_comment_id>
+   ```
+3. **Watch live progress in a second terminal:**
+   ```bash
+   tests/poc_lab_isolated/watch_lab.sh
+   ```
+   It clears and refreshes every 5 seconds with `poc-lab` container names/statuses, the redacted last 20 lines of the newest `~/poc-lab-logs/smoke-*.log`, and elapsed time, and exits with `LAB RUN FINISHED` when `SMOKE DONE` appears.
+4. **When finished, paste the last 40 lines of the newest smoke log:**
+   ```bash
+   tail -n 40 "$(ls -1t ~/poc-lab-logs/smoke-*.log | head -n 1)"
+   ```
+5. **Stop the dev stack only on the Lead's word.** Even though `poc-lab` uses non-colliding ports and names, only stop the protected dev stack if the Lead explicitly tells you to (for CPU/RAM headroom), using only the exact command the Lead gives you. Never run `docker system prune` or delete dev volumes.
+6. **Keep wall power plugged in.** Do not run on battery during a multi-hour test or 24-hour soak.
+7. **Disable sleep, suspend, and lid-close sleep.** Keep the laptop awake for the entire run.
+8. **Pause automatic OS/Docker updates and reboots.** Defer `apt-daily-upgrade` / system updates and restarts until the Lead confirms the run is finished and evidence is saved.
+9. **Avoid heavy unrelated apps.** Keep free disk space above the 80% storage-protection threshold and avoid running extra builds or heavy browser/container workloads during the run.

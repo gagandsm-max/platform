@@ -9,6 +9,7 @@ import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -177,6 +178,58 @@ class LabTargetsTests(unittest.TestCase):
             finally:
                 cli.close()
                 srv.close()
+
+    def test_watch_lab_script_renders_redacted_progress_and_finish_banner(self) -> None:
+        watch_script = HERE / "watch_lab.sh"
+        self.assertTrue(watch_script.is_file())
+        syntax = subprocess.run(["bash", "-n", str(watch_script)], text=True, capture_output=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        with tempfile.TemporaryDirectory() as td:
+            tpath = Path(td)
+            fake_bin = tpath / "bin"
+            log_dir = tpath / "logs"
+            fake_bin.mkdir()
+            log_dir.mkdir()
+
+            fake_docker = fake_bin / "docker"
+            fake_docker.write_text("#!/usr/bin/env bash\nprintf 'poc-lab-core-1\\tUp 12 seconds (healthy)\\n'\n", encoding="utf-8")
+            fake_docker.chmod(0o755)
+
+            log_file = log_dir / "smoke-20261228_1830.log"
+            log_file.write_text(
+                "Authorization: Bearer supersecrettoken123\n"
+                "IP 10.20.30.40 MAC aa:bb:cc:dd:ee:ff password=mysecretpass\n"
+                "Path /Users/alice/workspace and /home/bob/work\n",
+                encoding="utf-8",
+            )
+
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["POC_LAB_LOG_DIR"] = str(log_dir)
+            env["POC_LAB_WATCH_NO_CLEAR"] = "1"
+
+            running = subprocess.run(["bash", str(watch_script), "--once"], env=env, text=True, capture_output=True)
+            self.assertEqual(running.returncode, 0, running.stderr)
+            self.assertIn("poc-lab-core-1\tUp 12 seconds (healthy)", running.stdout)
+            self.assertIn("[REDACTED]", running.stdout)
+            self.assertIn("[REDACTED_IP]", running.stdout)
+            self.assertIn("[REDACTED_MAC]", running.stdout)
+            self.assertNotIn("supersecrettoken123", running.stdout)
+            self.assertNotIn("mysecretpass", running.stdout)
+            self.assertNotIn("10.20.30.40", running.stdout)
+            self.assertNotIn("aa:bb:cc:dd:ee:ff", running.stdout)
+            self.assertNotIn("/Users/alice", running.stdout)
+            self.assertNotIn("/home/bob", running.stdout)
+            self.assertNotIn("LAB RUN FINISHED", running.stdout)
+
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write("SMOKE DONE pass=8 fail=0 log=smoke-20261228_1830.log\n")
+
+            done = subprocess.run(["bash", str(watch_script), "--once"], env=env, text=True, capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("SMOKE DONE pass=8 fail=0 log=smoke-20261228_1830.log", done.stdout)
+            self.assertIn("LAB RUN FINISHED", done.stdout)
 
 
 if __name__ == "__main__":
