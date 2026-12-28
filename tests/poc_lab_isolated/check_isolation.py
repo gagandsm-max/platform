@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -49,6 +51,8 @@ ALLOWED_SERVICE_KEYS = {
     "deploy",
 }
 ALLOWED_DEPLOY_KEYS = {"resources", "placement"}
+ALLOWED_RESOURCE_KEYS = {"limits", "reservations"}
+ALLOWED_RESOURCE_SPEC_KEYS = {"cpus", "memory"}
 
 
 class ComposeParseError(ValueError):
@@ -321,8 +325,8 @@ def parse_cpus(raw: Any) -> float:
     if isinstance(raw, bool):
         raise ValueError("cpus cannot be boolean")
     val = float(raw)
-    if val <= 0:
-        raise ValueError("cpus must be positive")
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError("cpus must be finite and positive")
     return val
 
 
@@ -401,6 +405,7 @@ def check_isolation(
     *,
     compose_dir: Path | None = None,
     repo_root: Path | None = None,
+    effective_project: str | None = None,
 ) -> list[str]:
     """Return a list of violation strings; empty list means all checks passed."""
     errors: list[str] = []
@@ -427,6 +432,12 @@ def check_isolation(
         errors.append(f"PROJECT_NAME: top-level name must be 'poc-lab', got {project_name!r}")
     if isinstance(project_name, str) and project_name in protected_projects:
         errors.append(f"COLLISION_PROJECT: top-level name {project_name!r} collides with protected stack")
+    if effective_project is not None and effective_project != "":
+        eff = effective_project.strip()
+        if eff != "poc-lab":
+            errors.append(f"EFFECTIVE_PROJECT_NAME: effective compose project must be 'poc-lab', got {eff!r}")
+        if eff in protected_projects:
+            errors.append(f"COLLISION_PROJECT: effective compose project {eff!r} collides with protected stack")
 
     networks = compose_data.get("networks")
     if not isinstance(networks, dict) or not networks:
@@ -487,7 +498,7 @@ def check_isolation(
     seen_spools: set[str] = set()
     total_cpu_limit = 0.0
     total_mem_limit = 0
-    sensor_nets: set[str] = set()
+    sensor_services: dict[str, set[str]] = {}
     simulator_nets: set[str] = set()
 
     for svc_name, svc in services.items():
@@ -507,6 +518,8 @@ def check_isolation(
 
         if "privileged" in svc and svc.get("privileged") is not False:
             errors.append(f"PRIVILEGED: service {svc_name!r} must set privileged: false or omit it, got {svc.get('privileged')!r}")
+        if svc.get("read_only") is not True:
+            errors.append(f"READ_ONLY_REQUIRED: service {svc_name!r} must set read_only: true, got {svc.get('read_only')!r}")
         if svc.get("network_mode"):
             errors.append(f"HOST_NETWORK: service {svc_name!r} must not set network_mode ({svc.get('network_mode')!r})")
         priv_escape_keys = ("pid", "ipc", "uts", "userns_mode", "cap_add", "devices", "volumes_from", "external_links")
@@ -543,7 +556,7 @@ def check_isolation(
             if net_ref in protected_networks:
                 errors.append(f"COLLISION_NETWORK: service {svc_name!r} references protected network {net_ref!r}")
         if svc_name.startswith("sensor"):
-            sensor_nets.update(svc_nets)
+            sensor_services[svc_name] = set(svc_nets)
         if svc_name == "simulator":
             simulator_nets.update(svc_nets)
 
@@ -599,11 +612,27 @@ def check_isolation(
                 if dk not in ALLOWED_DEPLOY_KEYS:
                     errors.append(f"FORBIDDEN_DEPLOY_KEY: service {svc_name!r} sets forbidden deploy.{dk}")
         resources = ((deploy or {}).get("resources") or {}) if isinstance(deploy, dict) else {}
+        if isinstance(resources, dict):
+            for rk in resources:
+                if rk not in ALLOWED_RESOURCE_KEYS:
+                    errors.append(f"FORBIDDEN_RESOURCE_KEY: service {svc_name!r} sets forbidden deploy.resources.{rk}")
         limits = resources.get("limits") if isinstance(resources, dict) else None
         reservations = resources.get("reservations") if isinstance(resources, dict) else None
         if not isinstance(limits, dict) or not isinstance(reservations, dict):
             errors.append(f"RESOURCES_MISSING: service {svc_name!r} must define deploy.resources.limits and reservations")
             continue
+        if "devices" in reservations:
+            errors.append(
+                f"DEVICE_RESERVATION_FORBIDDEN: service {svc_name!r} must not set deploy.resources.reservations.devices"
+            )
+        for lk in limits:
+            if lk not in ALLOWED_RESOURCE_SPEC_KEYS:
+                errors.append(f"FORBIDDEN_RESOURCE_KEY: service {svc_name!r} sets forbidden deploy.resources.limits.{lk}")
+        for rk in reservations:
+            if rk != "devices" and rk not in ALLOWED_RESOURCE_SPEC_KEYS:
+                errors.append(
+                    f"FORBIDDEN_RESOURCE_KEY: service {svc_name!r} sets forbidden deploy.resources.reservations.{rk}"
+                )
         try:
             lim_cpu = parse_cpus(limits.get("cpus"))
             lim_mem = parse_memory_bytes(limits.get("memory"))
@@ -622,8 +651,14 @@ def check_isolation(
     if total_mem_limit > max_mem_sum:
         errors.append(f"MEMORY_BUDGET_EXCEEDED: sum of memory limits {total_mem_limit} B > budget {max_mem_sum} B")
 
-    if not sensor_nets or not simulator_nets or not (sensor_nets & simulator_nets):
+    if not sensor_services or not simulator_nets:
         errors.append("SENSOR_SIMULATOR_SEPARATION: separate sensor-* and simulator services must share a poc-lab network")
+    else:
+        for sensor_name, s_nets in sensor_services.items():
+            if not (s_nets & simulator_nets):
+                errors.append(
+                    f"SENSOR_SIMULATOR_SEPARATION: sensor service {sensor_name!r} shares no poc-lab network with simulator"
+                )
 
     return errors
 
@@ -648,6 +683,11 @@ def main(argv: list[str] | None = None) -> int:
         default=Path(__file__).resolve().parents[2],
         help="Repository root used to validate allowlisted relative/rendered bind mounts",
     )
+    parser.add_argument(
+        "--project-name",
+        default=os.environ.get("COMPOSE_PROJECT_NAME"),
+        help="Effective Compose project name (defaults to COMPOSE_PROJECT_NAME; must be 'poc-lab' when set)",
+    )
     args = parser.parse_args(argv)
     try:
         protected = json.loads(args.protected.read_text(encoding="utf-8"))
@@ -660,6 +700,7 @@ def main(argv: list[str] | None = None) -> int:
         protected,
         compose_dir=args.compose.resolve().parent,
         repo_root=args.repo_root.resolve(),
+        effective_project=args.project_name,
     )
     if errors:
         for err in errors:

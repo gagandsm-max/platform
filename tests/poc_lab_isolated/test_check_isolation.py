@@ -325,6 +325,62 @@ class IsolationCheckerTests(unittest.TestCase):
         cfg_res["services"]["postgres"]["deploy"]["resources"]["reservations"]["cpus"] = "2.0"
         self.assertTrue(any(e.startswith("RESERVATION_EXCEEDS_LIMIT:") for e in ci.check_isolation(cfg_res, self.protected)))
 
+        # Non-finite CPU limits/reservations (NaN / Inf)
+        for bad_cpu in ("NaN", "inf", "-inf", float("nan"), float("inf")):
+            cfg_nan = make_clean_pinned_compose()
+            cfg_nan["services"]["postgres"]["deploy"]["resources"]["limits"]["cpus"] = bad_cpu
+            self.assertTrue(
+                any(e.startswith("RESOURCES_INVALID:") for e in ci.check_isolation(cfg_nan, self.protected)),
+                f"expected RESOURCES_INVALID for limit cpus={bad_cpu!r}",
+            )
+            cfg_nan_res = make_clean_pinned_compose()
+            cfg_nan_res["services"]["postgres"]["deploy"]["resources"]["reservations"]["cpus"] = bad_cpu
+            self.assertTrue(
+                any(e.startswith("RESOURCES_INVALID:") for e in ci.check_isolation(cfg_nan_res, self.protected)),
+                f"expected RESOURCES_INVALID for reservation cpus={bad_cpu!r}",
+            )
+
+        # READ_ONLY_REQUIRED (missing or false)
+        cfg_ro_false = make_clean_pinned_compose()
+        cfg_ro_false["services"]["postgres"]["read_only"] = False
+        self.assertTrue(any(e.startswith("READ_ONLY_REQUIRED:") for e in ci.check_isolation(cfg_ro_false, self.protected)))
+        cfg_ro_missing = make_clean_pinned_compose()
+        del cfg_ro_missing["services"]["postgres"]["read_only"]
+        self.assertTrue(any(e.startswith("READ_ONLY_REQUIRED:") for e in ci.check_isolation(cfg_ro_missing, self.protected)))
+
+        # DEVICE_RESERVATION_FORBIDDEN & FORBIDDEN_RESOURCE_KEY
+        cfg_dev = make_clean_pinned_compose()
+        cfg_dev["services"]["postgres"]["deploy"]["resources"]["reservations"]["devices"] = [{"driver": "nvidia"}]
+        self.assertTrue(
+            any(e.startswith("DEVICE_RESERVATION_FORBIDDEN:") for e in ci.check_isolation(cfg_dev, self.protected))
+        )
+        cfg_rkey = make_clean_pinned_compose()
+        cfg_rkey["services"]["postgres"]["deploy"]["resources"]["limits"]["pids"] = 100
+        self.assertTrue(
+            any(e.startswith("FORBIDDEN_RESOURCE_KEY:") for e in ci.check_isolation(cfg_rkey, self.protected))
+        )
+
+        # Per-sensor simulator network overlap
+        cfg_iso_sensor = make_clean_pinned_compose()
+        cfg_iso_sensor["networks"]["poc-lab-other"] = {"name": "poc-lab-other", "driver": "bridge"}
+        cfg_iso_sensor["volumes"]["poc-lab-sensor-infra-spool"] = {"name": "poc-lab-sensor-infra-spool"}
+        cfg_iso_sensor["services"]["sensor-infra"] = copy.deepcopy(cfg_iso_sensor["services"]["sensor-net"])
+        cfg_iso_sensor["services"]["sensor-infra"]["volumes"] = [
+            "poc-lab-sensor-infra-spool:/var/lib/platform/sensor/spool"
+        ]
+        cfg_iso_sensor["services"]["sensor-infra"]["networks"] = ["poc-lab-other"]
+        iso_errs = ci.check_isolation(cfg_iso_sensor, self.protected)
+        self.assertTrue(
+            any(e.startswith("SENSOR_SIMULATOR_SEPARATION:") and "sensor-infra" in e for e in iso_errs),
+            iso_errs,
+        )
+
+        # Effective project name override (e.g., COMPOSE_PROJECT_NAME=platform or -p platform)
+        eff_errs = ci.check_isolation(make_clean_pinned_compose(), self.protected, effective_project="platform")
+        self.assertTrue(any(e.startswith("EFFECTIVE_PROJECT_NAME:") for e in eff_errs), eff_errs)
+        self.assertTrue(any(e.startswith("COLLISION_PROJECT:") for e in eff_errs), eff_errs)
+        self.assertEqual(ci.check_isolation(make_clean_pinned_compose(), self.protected, effective_project="poc-lab"), [])
+
     def test_cli_exit_codes_and_yaml_parser(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -376,12 +432,21 @@ class IsolationCheckerTests(unittest.TestCase):
 
             # Verify repo compose.poc-lab.yaml passes cleanly (exit 0)
             repo_proc = subprocess.run(
-                [sys.executable, str(HERE / "check_isolation.py")],
+                [sys.executable, str(HERE / "check_isolation.py"), "--project-name", "poc-lab"],
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(repo_proc.returncode, 0, repo_proc.stderr)
             self.assertIn("PASS:", repo_proc.stdout)
+
+            # Verify effective project override is rejected by CLI
+            override_proc = subprocess.run(
+                [sys.executable, str(HERE / "check_isolation.py"), "--project-name", "platform"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(override_proc.returncode, 1)
+            self.assertIn("EFFECTIVE_PROJECT_NAME", override_proc.stderr)
 
 
 if __name__ == "__main__":
