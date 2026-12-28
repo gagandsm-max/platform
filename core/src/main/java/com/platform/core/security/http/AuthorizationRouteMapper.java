@@ -191,6 +191,9 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
+        if (remainder.equals("/flows/top-talkers") || remainder.equals("/flows/conversations")) {
+            return isGet ? PlatformPermissions.FLOW_READ : null;
+        }
         return null;
     }
 
