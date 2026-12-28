@@ -86,7 +86,7 @@ class IsolationCheckerTests(unittest.TestCase):
         self.assertEqual(
             errors,
             [],
-            f"Expected all 11 services pinned and compliant, got: {errors}",
+            f"Expected all 12 services pinned and compliant, got: {errors}",
         )
 
     def test_refuses_project_name_collision_with_protected(self) -> None:
@@ -447,6 +447,54 @@ class IsolationCheckerTests(unittest.TestCase):
             )
             self.assertEqual(override_proc.returncode, 1)
             self.assertIn("EFFECTIVE_PROJECT_NAME", override_proc.stderr)
+
+
+class OperatorLoginConfigurationTests(unittest.TestCase):
+    def test_lab_uses_https_keycloak_and_persistent_core_directory(self):
+        parsed = ci.parse_compose_yaml((HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8"))
+        services = parsed["services"]
+        kc = services["keycloak"]
+        core = services["core"]
+        self.assertFalse(kc.get("ports"))
+        self.assertIn("--http-enabled=false", kc["command"])
+        self.assertIn("--import-realm", kc["command"])
+        self.assertEqual(core["depends_on"]["keycloak"]["condition"], "service_healthy")
+        env = core["environment"]
+        self.assertEqual(env["PLATFORM_OIDC_ISSUER_URI"], "https://keycloak:8443/realms/poc-lab")
+        self.assertEqual(env["PLATFORM_SECURITY_DIRECTORIES_PERSISTENCE_ENABLED"], "true")
+        self.assertNotIn("JAVA_TOOL_OPTIONS", env)
+        self.assertNotIn("JDK_JAVA_OPTIONS", env)
+        self.assertIn("-Djavax.net.ssl.trustStore=/certs/core-truststore.p12", " ".join(core["entrypoint"]))
+
+    def test_realm_template_and_directory_seed_match(self):
+        realm = json.loads((HERE / "keycloak-realm.json").read_text(encoding="utf-8"))
+        seed = (HERE / "operator-directory.sql").read_text(encoding="utf-8")
+        self.assertEqual(realm["realm"], "poc-lab")
+        self.assertEqual(realm["sslRequired"], "all")
+        self.assertFalse(realm["registrationAllowed"])
+        client = realm["clients"][0]
+        self.assertFalse(client["publicClient"])
+        self.assertEqual(client["secret"], "__POC_LAB_CLIENT_SECRET__")
+        self.assertFalse(client["implicitFlowEnabled"])
+        self.assertFalse(client["serviceAccountsEnabled"])
+        users = {u["username"]: u for u in realm["users"]}
+        self.assertEqual(users["poc-lab-operator"]["credentials"][0]["value"], "__POC_LAB_OPERATOR_PASSWORD__")
+        self.assertEqual(users["poc-lab-denied"]["credentials"][0]["value"], "__POC_LAB_DENIED_PASSWORD__")
+        for user in users.values():
+            self.assertIn(user["id"], seed)
+        self.assertNotIn("credential.reveal", seed)
+        self.assertNotIn("DO UPDATE", seed)
+
+    def test_smoke_runner_sends_operator_token_to_tenant_requests(self):
+        smoke = HERE.parent / "stage1_smoke" / "run_smoke.sh"
+        if not smoke.exists():
+            self.skipTest("smoke runner is supplied by a separate change")
+        text = smoke.read_text(encoding="utf-8")
+        self.assertIn("prepare_operator_login.sh", text)
+        self.assertIn("operator-directory.sql", text)
+        tenant_requests = [line for line in text.splitlines() if "https://core:8443/api/v1/tenants/" in line]
+        self.assertGreaterEqual(len(tenant_requests), 5)
+        self.assertEqual(text.count("-K /client/auth.conf"), 5)
 
 
 if __name__ == "__main__":

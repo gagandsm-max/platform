@@ -1,4 +1,4 @@
-# Isolated POC-Lab Compose Definition (Isolated Stack Definition — All 11 Digests Pinned)
+# Isolated POC-Lab Compose Definition (Isolated Stack Definition — All 12 Digests Pinned)
 #
 # Merged main SHA: 93cef1a2e796affe62cec035bc710431b894a5b0
 # Port check (read-only ss -ltun): chosen ports 41432, 41123, 41900, 41379,
@@ -10,15 +10,15 @@
 # @sha256 digest pin must be rejected by check_isolation.py.
 #
 # Runtime boundaries (supplied via per-run Stage 1 smoke override outside Git):
-#   1. All 11 services carry verified @sha256 digests (`kafka` from main; 9 local
+#   1. All 12 services carry verified @sha256 digests (`kafka` from main; 9 local
 #      host digests from Cursor 8117520692; `simulator` built offline from pinned
 #      SNMP/device simulator sources + SHA-256 verified wheels).
 #   2. Supply per-run generated lab.env credentials (no change_in_prod defaults),
 #      mode-0700 private PKI cert mounts, and simulator device/credential mounts.
 #
 # Capacity budget (host 8 CPU, 32 GiB RAM, ~23 GiB free):
-#   Sum of limits:       7.25 CPU, 6144 MiB (6.00 GiB) RAM (< 23 GiB free)
-#   Sum of reservations: 2.55 CPU, 2496 MiB (2.44 GiB) RAM
+#   Sum of limits:       7.50 CPU, 7168 MiB (7.00 GiB) RAM (< 23 GiB free)
+#   Sum of reservations: 2.75 CPU, 3008 MiB (2.94 GiB) RAM
 
 name: poc-lab
 
@@ -40,6 +40,8 @@ volumes:
     name: poc-lab-sensor-net-spool
   poc-lab-sensor-infra-spool:
     name: poc-lab-sensor-infra-spool
+  poc-lab-keycloak-build:
+    name: poc-lab-keycloak-build
 
 services:
   postgres:
@@ -113,7 +115,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "1.5"
+          cpus: "1.0"
           memory: 1536M
         reservations:
           cpus: "0.5"
@@ -196,7 +198,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "1.25"
+          cpus: "1.0"
           memory: 1024M
         reservations:
           cpus: "0.5"
@@ -265,6 +267,11 @@ services:
       PLATFORM_TELEMETRY_CONSUMER_ENABLED: "true"
       PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "true"
       PLATFORM_SENSOR_CONTROL_DEV_CERT_DIR: /certs
+      PLATFORM_OIDC_ISSUER_URI: https://keycloak:8443/realms/poc-lab
+      PLATFORM_OIDC_AUDIENCE: platform-core-api
+      PLATFORM_OIDC_PROVIDER_INSTANCE_ID: poc-lab-keycloak
+      PLATFORM_SECURITY_DIRECTORIES_PERSISTENCE_ENABLED: "true"
+    entrypoint: ["/bin/sh", "-c", "exec java -XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -Djavax.net.ssl.trustStore=/certs/core-truststore.p12 \"-Djavax.net.ssl.trustStorePassword=$${CORE_TRUSTSTORE_PASSWORD}\" -Djavax.net.ssl.trustStoreType=PKCS12 -jar /app/platform-core.jar"]
     ports:
       - "127.0.0.1:41443:8443"
     tmpfs:
@@ -279,6 +286,8 @@ services:
       kafka:
         condition: service_healthy
       valkey:
+        condition: service_healthy
+      keycloak:
         condition: service_healthy
     networks:
       - poc-lab-net
@@ -518,3 +527,51 @@ services:
         reservations:
           cpus: "0.1"
           memory: 128M
+
+  keycloak:
+    # OSS-010, Apache-2.0. Isolated lab identity provider; no published host port.
+    # Embedded database is ephemeral: each run imports a realm with per-run credentials.
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command:
+      - start
+      - --import-realm
+      - --http-enabled=false
+      - --https-port=8443
+      - --https-certificate-file=/run/poc-keycloak/keycloak.crt
+      - --https-certificate-key-file=/run/poc-keycloak/keycloak.key
+      - --hostname=https://keycloak:8443
+      - --cache=local
+    environment:
+      KC_DB: dev-file
+      KC_HEALTH_ENABLED: "false"
+      KC_METRICS_ENABLED: "false"
+      JAVA_OPTS_KC_HEAP: "-Xms128m -Xmx512m"
+    volumes:
+      # Docker initializes this named volume with the image's build files.
+      - poc-lab-keycloak-build:/opt/keycloak/lib/quarkus
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m
+      - /opt/keycloak/data:rw,nosuid,nodev,uid=1000,gid=0,mode=0770,size=128m
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8443"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 90s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1024M
+        reservations:
+          cpus: "0.2"
+          memory: 512M

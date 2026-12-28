@@ -21,7 +21,7 @@ UI_PORT=41300
 CORE_PORT=41443
 FLOW_PORT=41205
 DEFAULT_TENANT_ID="018f0e0a-0000-7000-8000-000000000001"
-WAIT_HEALTH_SECONDS="${STAGE1_WAIT_HEALTH_SECONDS:-120}"
+WAIT_HEALTH_SECONDS="${STAGE1_WAIT_HEALTH_SECONDS:-240}"
 WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-35}"
 WAIT_FLOW_SECONDS="${STAGE1_WAIT_FLOW_SECONDS:-15}"
 KEEP_UP="${STAGE1_KEEP_UP:-0}"
@@ -48,7 +48,7 @@ Requires canonical lab lock and Lead SMOKE GO comment on #391 before live execut
 Environment:
   STAGE1_SMOKE_GO_COMMENT    Lead SMOKE GO comment ID on issue #391 (verified via gh api)
   STAGE1_KEEP_UP=1           Keep poc-lab containers running on exit instead of running project-scoped down
-  STAGE1_WAIT_HEALTH_SECONDS Bounded wait for service health (default: 120)
+  STAGE1_WAIT_HEALTH_SECONDS Bounded wait for service health (default: 240)
   STAGE1_WAIT_METRICS_SECONDS Bounded wait for polled metrics (default: 35)
 EOF
       exit 0
@@ -139,10 +139,10 @@ cleanup() {
     return
   fi
   if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
-    if [[ -d "${RUN_DIR}/certs/readers" || -d "${RUN_DIR}/sim" ]]; then
+    if [[ -d "${RUN_DIR}/certs/readers" || -d "${RUN_DIR}/sim" || -d "${RUN_DIR}/keycloak" ]]; then
       docker run --rm --pull=never --network none \
         -v "${RUN_DIR}:/cleanup" "$ALPINE_IMAGE" \
-        sh -c 'rm -rf /cleanup/certs /cleanup/sim' >/dev/null 2>&1 || true
+        sh -c 'rm -rf /cleanup/certs /cleanup/sim /cleanup/keycloak' >/dev/null 2>&1 || true
     fi
     rm -rf "$RUN_DIR" >/dev/null 2>&1 || true
   fi
@@ -273,6 +273,11 @@ services:
       - ${RUN_DIR}/certs/readers/sensor-infra/sensor-infra.crt:/certs/sensor-infra.crt:ro
       - ${RUN_DIR}/certs/readers/sensor-infra/sensor-infra.key:/certs/sensor-infra.key:ro
       - ${RUN_DIR}/certs/readers/sensor-infra/ca.crt:/certs/ca.crt:ro
+  keycloak:
+    volumes:
+      - ${RUN_DIR}/keycloak/server/poc-lab-realm.json:/opt/keycloak/data/import/poc-lab-realm.json:ro
+      - ${RUN_DIR}/keycloak/server/keycloak.crt:/run/poc-keycloak/keycloak.crt:ro
+      - ${RUN_DIR}/keycloak/server/keycloak.key:/run/poc-keycloak/keycloak.key:ro
   simulator:
     environment:
       POC_DEVICE_ID: D01
@@ -510,7 +515,7 @@ if (( ${#missing_imgs[@]} > 0 )); then
   record_fail "step0_local_images" "missing local pinned images: ${missing_imgs[*]}"
   exit 1
 fi
-record_pass "step0_local_images" "all 11 service digests + 4 helper digests present locally"
+record_pass "step0_local_images" "all 12 service digests + 4 helper digests present locally"
 
 if [[ "$MODE" == "preflight" ]]; then
   flow_chk="$(check_flow_builders_offline)"
@@ -542,6 +547,19 @@ if ! PLATFORM_DEV_CERT_DIR="${RUN_DIR}/certs" \
 fi
 record_pass "step0_certs" "ephemeral per-run PKI generated outside Git"
 
+if ! bash "${REPO_ROOT}/tests/poc_lab_isolated/prepare_operator_login.sh" \
+     "${RUN_DIR}/certs" "${RUN_DIR}/keycloak" "$ENV_FILE" >"${RUN_DIR}/keycloak-prepare.log" 2>&1; then
+  record_fail "step0_operator_prepare" "could not prepare per-run Keycloak realm and certificate" "$(tail -n 20 "${RUN_DIR}/keycloak-prepare.log")"
+  exit 1
+fi
+docker run --rm --pull=never --network none -v "${RUN_DIR}/keycloak/server:/server" "$ALPINE_IMAGE" \
+  sh -c 'chown 1000:0 /server/poc-lab-realm.json /server/keycloak.crt /server/keycloak.key' >/dev/null
+# Empty files make authenticated requests fail closed if token acquisition fails.
+: > "${RUN_DIR}/keycloak/client/operator-auth.conf"
+: > "${RUN_DIR}/keycloak/client/denied-auth.conf"
+chmod 0600 "${RUN_DIR}/keycloak/client/"*-auth.conf
+record_pass "step0_operator_prepare" "per-run Keycloak realm and TLS certificate prepared outside Git"
+
 # STEP 1: Start isolated stack (no build, no pull); mark ownership only now.
 STACK_OWNED=1
 if ! docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
@@ -565,7 +583,7 @@ else
 
   ps_final="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -a --format '{{.Service}}|{{.State}}|{{.Health}}|{{.Status}}')"
   if (( all_up == 1 )); then
-    record_pass "step1_stack_health" "all 11 isolated poc-lab services running/healthy"
+    record_pass "step1_stack_health" "all 12 isolated poc-lab services running/healthy"
   else
     first_bad="$(printf '%s\n' "$ps_final" | grep -E 'unhealthy|exited|created|dead|restarting' | head -n 1 || true)"
     bad_svc="${first_bad%%|*}"
@@ -647,17 +665,85 @@ else
   record_fail "step4_sensor_enrolment" "status HTTP=${sensor_status_code:-err}, desired-state HTTP=${sensor_ds_code:-err}" "${sensor_status_resp}"$'\n'"${sensor_ds_resp}"$'\n'"${sensor_net_logs}"$'\n'"${core_logs}"
 fi
 
+# STEP 4a: Operator login through the lab OpenID Connect provider
+obtain_lab_token() {
+  local who="$1"
+  docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+    --user "$(id -u):$(id -g)" \
+    -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+    -v "${RUN_DIR}/keycloak/client/${who}.conf:/client/token.conf:ro" \
+    "$CURL_IMAGE" \
+    -sS --fail --max-time 15 --cacert /certs/ca.crt -K /client/token.conf \
+    "https://keycloak:8443/realms/poc-lab/protocol/openid-connect/token" 2>/dev/null \
+  | python3 -B -c '
+import json, os, re, sys
+dest = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+    token = data["access_token"]
+    if data.get("token_type", "").lower() != "bearer" or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token):
+        raise ValueError("invalid token response")
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("header = \"Authorization: Bearer %s\"\n" % token)
+except Exception:
+    sys.exit(1)
+' "${RUN_DIR}/keycloak/client/${who}-auth.conf"
+}
+
+lab_auth_probe() {
+  local who="$1" tenant="$2"
+  local mounts=() curl_args=()
+  if [[ "$who" != "anonymous" ]]; then
+    mounts=(--user "$(id -u):$(id -g)" -v "${RUN_DIR}/keycloak/client/${who}-auth.conf:/client/auth.conf:ro")
+    curl_args=(-K /client/auth.conf)
+  fi
+  docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+    -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" "${mounts[@]}" \
+    "$CURL_IMAGE" -sS -o /dev/null -w '%{http_code}' --max-time 15 \
+    --cacert /certs/ca.crt "${curl_args[@]}" \
+    "https://core:8443/api/v1/tenants/${tenant}/entities" 2>/dev/null || true
+}
+
+if docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
+    exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+    < "${REPO_ROOT}/tests/poc_lab_isolated/operator-directory.sql" >"${RUN_DIR}/operator-seed.log" 2>&1; then
+  record_pass "step4a_operator_directory" "lab operator and denied identity provisioned in poc-lab Core directory"
+else
+  record_fail "step4a_operator_directory" "could not provision lab identity directory" "$(tail -n 20 "${RUN_DIR}/operator-seed.log")"
+fi
+
+if obtain_lab_token operator && obtain_lab_token denied; then
+  operator_code="$(lab_auth_probe operator "$DEFAULT_TENANT_ID")"
+  denied_code="$(lab_auth_probe denied "$DEFAULT_TENANT_ID")"
+  anonymous_code="$(lab_auth_probe anonymous "$DEFAULT_TENANT_ID")"
+  other_tenant_code="$(lab_auth_probe operator "018f0e0a-0000-7000-8000-0000000000ff")"
+  if [[ "$operator_code" == "200" && "$denied_code" == "404" && "$anonymous_code" == "401" && "$other_tenant_code" == "404" ]]; then
+    record_pass "step4a_operator_login" "operator=200, denied=404, anonymous=401, other tenant=404"
+  else
+    record_fail "step4a_operator_login" "operator=${operator_code}, denied=${denied_code}, anonymous=${anonymous_code}, other tenant=${other_tenant_code}"
+  fi
+else
+  record_fail "step4a_operator_login" "Keycloak did not issue the expected lab tokens"
+fi
+
 # STEP 5: Register simulated SNMP device (D01) & ICMP target through Core API
 reg_snmp_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+  -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+  --user "$(id -u):$(id -g)" \
   "$CURL_IMAGE" \
+  -K /client/auth.conf \
   -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt -X POST \
   -H 'Content-Type: application/json' \
   -d '{"entityType":"NETWORK_DEVICE","displayName":"poc-sim-d01","lifecycleState":"ACTIVE"}' \
   "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities" 2>&1 || true)"
 reg_icmp_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+  -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+  --user "$(id -u):$(id -g)" \
   "$CURL_IMAGE" \
+  -K /client/auth.conf \
   -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt -X POST \
   -H 'Content-Type: application/json' \
   -d '{"entityType":"HOST","displayName":"poc-icmp-d10","lifecycleState":"ACTIVE"}' \
@@ -680,6 +766,9 @@ else
 fi
 
 # STEP 6: Wait for entity-specific SNMP/ICMP polled metrics in Core / ClickHouse (rolling time window)
+if ! obtain_lab_token operator; then
+  record_fail "step6_operator_token" "could not renew the lab operator token"
+fi
 obs_from="$(date -u -d '1 hour ago' '+%Y-%m-%dT%H:%M:%SZ')"
 obs_to="$(date -u -d '+1 hour' '+%Y-%m-%dT%H:%M:%SZ')"
 query_entity_id="${created_entity_id:-00000000-0000-0000-0000-000000000001}"
@@ -690,7 +779,10 @@ obs_has_data=0
 query_obs_once() {
   obs_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
     -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+    -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+    --user "$(id -u):$(id -g)" \
     "$CURL_IMAGE" \
+    -K /client/auth.conf \
     -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
     "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${query_entity_id}/metric-observations?metricId=ifInOctets&valueKind=COUNTER&from=${obs_from}&to=${obs_to}" 2>&1 || true)"
   obs_code="$(printf '%s\n' "$obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
@@ -769,7 +861,10 @@ ch_tables="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPO
   clickhouse-client --query "SHOW TABLES FROM platform" 2>&1 || true)"
 flow_query_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+  -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+  --user "$(id -u):$(id -g)" \
   "$CURL_IMAGE" \
+  -K /client/auth.conf \
   -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
   "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/flows/top-talkers" 2>&1 || true)"
 flow_query_code="$(printf '%s\n' "$flow_query_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
