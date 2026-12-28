@@ -22,7 +22,7 @@ class TenantServiceTransactionTest {
         RecordingTransactionManager database = new RecordingTransactionManager();
         RecordingTransactionManager kafka = new RecordingTransactionManager();
         TenantRepository repository = mock(TenantRepository.class);
-        
+
         try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
             context.getBeanFactory().registerSingleton("transactionManager", database);
             context.getBeanFactory().registerSingleton("kafkaTransactionManager", kafka);
