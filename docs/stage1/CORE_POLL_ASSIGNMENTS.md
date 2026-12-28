@@ -21,6 +21,8 @@ Example `PUT` body:
 }
 ```
 
+The request body must be JSON and no larger than 4096 bytes. Duplicate fields and trailing content are rejected.
+
 The entity and endpoint must be `ACTIVE`, and the Sensor must be an `ACTIVE` `NETWORK` Sensor in the same tenant. `port` defaults to 161. Core adds only that entity to the Sensor's allowlist and issues a grant through `SensorPollGrantIssuer` in the same transaction. An identical request returns the existing grant while it remains deliverable.
 
 Each grant lasts 24 hours. The fixed plan polls interface 1 every 30 seconds for ifOperStatus, ifHCInOctets, and ifHCOutOctets. Each Sensor can have at most eight deliverable assignments. The grant stores the plan and port in `profile_plan_id` as `stage1-lab-snmp-interface-1-port-<port>`, with `profile_plan_version` `stage1-lab-v1`. No database migration is required.

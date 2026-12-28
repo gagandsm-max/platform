@@ -64,6 +64,34 @@ class LabPollAssignmentTest {
     }
 
     @Test
+    void boundsAndParsesAssignmentRequestBody() throws Exception {
+        LabPollAssignmentService service = mock(LabPollAssignmentService.class);
+        LabPollAssignmentController controller = new LabPollAssignmentController(service);
+        UUID tenant = UUID.randomUUID();
+        UUID entity = UUID.randomUUID();
+        String valid = "{\"sensorId\":\"sensor-net-01\",\"endpointId\":\"018f0e0a-0000-7000-8000-000000000401\",\"protocol\":\"SNMP\"}";
+
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setContent(valid.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        controller.publish(tenant, entity, request);
+        verify(service).publish(tenant, entity, mapper.readTree(valid));
+        clearInvocations(service);
+
+        MockHttpServletRequest oversized = new MockHttpServletRequest();
+        oversized.setContent(new byte[4097]);
+        var error = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> controller.publish(tenant, entity, oversized));
+        assertEquals(413, error.getStatusCode().value());
+
+        for (String invalid : List.of("{", valid + " {}", "{\"protocol\":\"SNMP\",\"protocol\":\"ICMP\"}")) {
+            MockHttpServletRequest bad = new MockHttpServletRequest();
+            bad.setContent(invalid.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            assertThrows(DomainException.class, () -> controller.publish(tenant, entity, bad));
+        }
+        verifyNoInteractions(service);
+    }
+
+    @Test
     void routesRequireEntityPermissions() {
         UUID tenant = UUID.randomUUID();
         UUID entity = UUID.randomUUID();
