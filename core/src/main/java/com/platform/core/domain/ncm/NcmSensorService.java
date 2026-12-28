@@ -86,9 +86,12 @@ public class NcmSensorService {
             return Optional.empty();
         }
         NcmRepository.ClaimedTarget target = claimed.get();
+        // Re-read under a row lock: the credential must go only to the Sensor assigned right now.
+        repository.lockDevice(tenantId, target.entityId());
         Device device = repository.findDevice(tenantId, target.entityId()).orElseThrow();
-        // The Sensor's role or allow-list may have changed since the device was configured.
-        if (!scope.isEntityAllowed(target.entityId())
+        // The Sensor's role or allow-list may also have changed since the device was configured.
+        if (!device.enabled() || !sensorId.equals(device.sensorId())
+                || !scope.isEntityAllowed(target.entityId())
                 || !repository.sensorMayServe(tenantId, sensorId, target.entityId())) {
             finishFailed(tenantId, target.jobId(), target.entityId(), "NCM_SENSOR_NOT_ALLOWED", now);
             return Optional.empty();
@@ -142,6 +145,13 @@ public class NcmSensorService {
         repository.lockDevice(tenantId, submission.entityId());
         Device device = repository.findDevice(tenantId, submission.entityId()).orElseThrow();
         if (!device.enabled() || !scope.sensorId().equals(device.sensorId())) {
+            throw stale();
+        }
+        // A capture taken with earlier device or endpoint settings must not be recorded against new ones.
+        Instant claimedAt = target.leaseExpiresAt().minus(LEASE);
+        if (repository.deviceConfiguredSince(tenantId, submission.entityId(), claimedAt)
+                || endpoints.list(tenantId, submission.entityId()).stream()
+                        .anyMatch(endpoint -> endpoint.updatedAt().isAfter(claimedAt))) {
             throw stale();
         }
         if (!submission.succeeded()) {

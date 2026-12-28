@@ -7,6 +7,7 @@ import com.platform.core.domain.ncm.NcmModels.Device;
 import com.platform.core.domain.ncm.NcmModels.Job;
 import com.platform.core.sensorcontrol.SensorCapability;
 import com.platform.core.sensorcontrol.SensorRole;
+import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -143,6 +144,19 @@ public class NcmRepository {
         jdbc.queryForList("""
                 SELECT 1 FROM platform.ncm_device WHERE tenant_id = :tenantId AND entity_id = :entityId FOR UPDATE
                 """, tenant(tenantId).addValue("entityId", entityId));
+    }
+
+    public boolean deviceConfiguredSince(UUID tenantId, UUID entityId, Instant since) {
+        return !jdbc.queryForList("""
+                SELECT 1 FROM platform.ncm_device
+                 WHERE tenant_id = :tenantId AND entity_id = :entityId AND updated_at > :since
+                """, tenant(tenantId).addValue("entityId", entityId).addValue("since", time(since))).isEmpty();
+    }
+
+    /** Held to commit, so concurrent captures of one tenant cannot both pass the storage check. */
+    public void lockTenantStorage(UUID tenantId) {
+        jdbc.query("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))",
+                new MapSqlParameterSource("key", "ncm-storage|" + tenantId), (RowCallbackHandler) rs -> { });
     }
 
     public void insertJob(UUID tenantId, UUID jobId, UUID entityId, String mode, String reason, String actor,

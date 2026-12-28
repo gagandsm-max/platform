@@ -68,6 +68,7 @@ class NcmSensorHandoffIntegrationTest {
     private final ObjectMapper json = new ObjectMapper();
 
     private PostgresTestSupport pg;
+    private EntityManagementEndpointService endpoints;
     private NcmService ncm;
     private MockMvc mvc;
     private Tenant tenant;
@@ -87,7 +88,7 @@ class NcmSensorHandoffIntegrationTest {
                 new EntityAttributeRepository(named), new MembershipRepository(named), new SiteRepository(named),
                 new EntityGroupService(new EntityGroupRepository(named), tenants),
                 new TagService(new TagRepository(named), tenants), tenants);
-        EntityManagementEndpointService endpoints = new EntityManagementEndpointService(
+        endpoints = new EntityManagementEndpointService(
                 entityRepo, new EntityManagementEndpointRepository(named), mock(SecurityAuditEmitter.class));
         Path key = dir.resolve("key");
         Files.write(key, "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.US_ASCII));
@@ -318,6 +319,58 @@ class NcmSensorHandoffIntegrationTest {
         pg.jdbc().update("UPDATE platform.ncm_device SET enabled = FALSE");
         assertEquals("DISABLED", status().status());
         assertTrue(ncm.listDeviceStatus(UUID.randomUUID(), 1, 50).items().isEmpty());
+    }
+
+    @Test
+    void credentialIsNotReleasedIfTheDeviceMovesDuringTheClaim() throws Exception {
+        pg.jdbc().update("""
+                INSERT INTO platform.sensor
+                    (sensor_id, tenant_id, role, status, allow_all_tenant_entities, created_at, updated_at)
+                VALUES ('sensor-new', ?, 'NETWORK', 'ACTIVE', TRUE, NOW(), NOW())
+                """, tenant.tenantId());
+        // Reassigns the device at the moment the target is claimed.
+        pg.jdbc().execute("""
+                CREATE FUNCTION platform.ncm_test_move() RETURNS trigger AS $$
+                BEGIN UPDATE platform.ncm_device SET sensor_id = 'sensor-new'; RETURN NEW; END $$ LANGUAGE plpgsql
+                """);
+        pg.jdbc().execute("""
+                CREATE TRIGGER ncm_test_move AFTER UPDATE ON platform.ncm_job_target
+                FOR EACH ROW WHEN (NEW.state = 'CAPTURING') EXECUTE FUNCTION platform.ncm_test_move()
+                """);
+        MvcResult result = call("tasks", "");
+        assertEquals(200, result.getResponse().getStatus());
+        assertFalse(result.getResponse().getContentAsString().contains("secret_b64"));
+        assertEquals("NCM_SENSOR_NOT_ALLOWED", latestJob().errorCode());
+        pg.jdbc().execute("DROP TRIGGER ncm_test_move ON platform.ncm_job_target");
+        pg.jdbc().execute("DROP FUNCTION platform.ncm_test_move()");
+    }
+
+    @Test
+    void resultIsRefusedAfterTheSettingsChange() throws Exception {
+        JsonNode task = claim();
+        ncm.configureDevice(tenant.tenantId(), device.entityId(), "arista_eos", null,
+                ncm.getDevice(tenant.tenantId(), device.entityId()).credentialProfileId(), "sensor-h", null,
+                "ACCEPT_NEW", null, null);
+        assertEquals(409, call("results", succeeded(task, "hostname a\nend\n")).getResponse().getStatus());
+        assertEquals(null, pinnedKey());
+        assertTrue(ncm.listVersions(tenant.tenantId(), device.entityId()).isEmpty());
+    }
+
+    @Test
+    void resultIsRefusedAfterTheEndpointChanges() throws Exception {
+        JsonNode task = claim();
+        endpoints.createManual(tenant.tenantId(), device.entityId(), ManagementEndpointAddressType.IPV4,
+                "192.0.2.20", true);
+        assertEquals(409, call("results", succeeded(task, "hostname a\nend\n")).getResponse().getStatus());
+        assertTrue(ncm.listVersions(tenant.tenantId(), device.entityId()).isEmpty());
+    }
+
+    @Test
+    void anAbandonedLeaseDoesNotBlockANewRequest() throws Exception {
+        claim();
+        pg.jdbc().update("UPDATE platform.ncm_job_target SET lease_expires_at = NOW() - INTERVAL '1 second'");
+        ncm.requestBackup(tenant.tenantId(), device.entityId(), null);
+        assertTrue(claim().get("has_task").asBoolean());
     }
 
     @Test

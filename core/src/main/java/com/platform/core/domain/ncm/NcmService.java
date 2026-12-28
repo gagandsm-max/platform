@@ -173,6 +173,8 @@ public class NcmService {
         if (reason != null && reason.length() > 1000) {
             throw new DomainException("VALIDATION_FAILED", "reason is too long");
         }
+        // An abandoned lease would otherwise block this request until some Sensor polls again.
+        repository.expireLeases(tenantId, now());
         UUID jobId = UuidV7.generate();
         repository.insertJob(tenantId, jobId, entityId, "ON_DEMAND", reason, actor(), now());
         emit(tenantId, AuditActions.NCM_JOB_CREATE, "NCM_JOB_CREATED",
@@ -217,6 +219,7 @@ public class NcmService {
         UUID contentId = UuidV7.generate();
         SecretSealer.Sealed sealed = sealer.seal(gzip(plain), contentAssociatedData(tenantId, contentId));
         // Core has no volume watermark yet, so configuration storage carries its own bound per tenant.
+        repository.lockTenantStorage(tenantId);
         if (repository.storedContentBytes(tenantId) + sealed.ciphertext().length > maxStoredBytes) {
             emit(tenantId, AuditActions.NCM_CONFIG_STORE_REFUSED, "NCM_STORAGE_LIMIT",
                     Map.of("entity_id", entityId.toString()));
