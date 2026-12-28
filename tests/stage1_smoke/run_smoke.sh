@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 COMPOSE_BASE="${REPO_ROOT}/tests/poc_lab_isolated/compose.poc-lab.yaml"
 ISOLATION_CHECKER="${REPO_ROOT}/tests/poc_lab_isolated/check_isolation.py"
-LOCK_FILE="/home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock"
+LOCK_FILE="${HOME:?HOME is required for the canonical lab lock}/amrudai-evidence/runtime/platform-dev-runner.lock"
 PROJECT_NAME="poc-lab"
 PROTECTED_PROJECT="amrudai-dev-20261201-lr02"
 
@@ -124,16 +124,29 @@ record_defect() {
 
 teardown_lab() {
   if [[ "$STACK_OWNED" == "1" && "$KEEP_UP" != "1" && -n "$OVERRIDE_FILE" && -f "$OVERRIDE_FILE" ]]; then
-    docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
-      -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
-      down --remove-orphans >/dev/null 2>&1 || true
-    STACK_OWNED=0
+    local attempt remaining
+    for attempt in 1 2; do
+      if docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+        -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
+        down --remove-orphans >/dev/null 2>&1 \
+        && remaining="$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format '{{.ID}}')" \
+        && [[ -z "$remaining" ]]; then
+        STACK_OWNED=0
+        return 0
+      fi
+    done
+    return 1
   fi
+  return 0
 }
 
 cleanup() {
+  local status=$?
   set +e
-  teardown_lab
+  if ! teardown_lab; then
+    echo "FATAL: poc-lab teardown failed; runtime files retained at ${RUN_DIR}" >&2
+    exit 1
+  fi
   if [[ "$KEEP_UP" == "1" && "$STACK_OWNED" == "1" ]]; then
     echo "INFO: STAGE1_KEEP_UP=1 preserving runtime dir ${RUN_DIR} for running containers"
     return
@@ -146,6 +159,7 @@ cleanup() {
     fi
     rm -rf "$RUN_DIR" >/dev/null 2>&1 || true
   fi
+  return "$status"
 }
 trap cleanup EXIT
 
@@ -360,10 +374,22 @@ verify_smoke_go_authorization() {
     return 2
   }
 
+  local created_at later_comments
+  created_at="$(gh api "repos/gagandsm-max/platform/issues/comments/${SMOKE_GO_ID}" --jq '.created_at' 2>/dev/null || true)"
+  [[ "$created_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || {
+    echo "FATAL: SMOKE GO comment has no valid creation time" >&2
+    return 2
+  }
+  if ! later_comments="$(gh api --paginate "repos/gagandsm-max/platform/issues/391/comments?per_page=100&since=${created_at}" --jq '[.[] | select(.user.login == "gagandsm-max") | select(.body | startswith("# Lead Note")) | [.id, .body]] | .[] | @json' 2>/dev/null)"; then
+    echo "FATAL: failed to load later Lead Notes from #391" >&2
+    return 2
+  fi
+
   local auth_out
   auth_out="$(docker run -i --rm --pull=never --network none --read-only \
     -e LOCAL_HEAD="$local_head" \
     -e COMMENT_JSON="$comment_json" \
+    -e LATER_COMMENTS="$later_comments" \
     -e GATE_JSON="$gate_json" \
     "$PY_IMAGE" python3 -B - <<'PY'
 import json, os, re, sys
@@ -385,6 +411,37 @@ if author != "gagandsm-max":
 if not re.search(r"(?m)^#\s+Lead Note\s+[0-9]+\b", body):
     print("FATAL: authorized comment is not a Lead Note on #391", file=sys.stderr)
     sys.exit(2)
+def smoke_revoked(text):
+    negative = re.compile(
+        r"(?i)\b(?:revok(?:e|ed|es)|withdraw(?:n|s)?|withdrew|cancel(?:led|ed|s)?|"
+        r"suspend(?:ed|s)?|supersed(?:e|ed|es)|denied|refused|expired|"
+        r"no\s+longer|not\s+(?:yet\s+)?(?:issued|in\s+force|active|valid|approved|authorized)|"
+        r"on\s+hold|invalid)\b"
+    )
+    for line in text.splitlines():
+        for sentence in re.split(r"[.;!?]+", line):
+            if re.search(r"(?i)\bSMOKE\s+GO\b", sentence) and negative.search(sentence):
+                return True
+            if re.search(r"(?i)\b(?:do\s+not|don't|must\s+not|stop)\s+(?:start|run|rerun)(?:ing)?\s+(?:the\s+)?(?:isolated\s+)?(?:lab|smoke)\b", sentence):
+                return True
+    return False
+
+if smoke_revoked(body):
+    print("FATAL: Lead Note revokes or withholds SMOKE GO authorization", file=sys.stderr)
+    sys.exit(2)
+
+try:
+    for raw in os.environ.get("LATER_COMMENTS", "").splitlines():
+        if not raw.strip():
+            continue
+        later_id, later_body = json.loads(raw)
+        if int(later_id) > int(comment["id"]) and smoke_revoked(str(later_body)):
+            print(f"FATAL: later Lead Note {later_id} revokes or withholds SMOKE GO authorization", file=sys.stderr)
+            sys.exit(2)
+except (ValueError, TypeError, KeyError):
+    print("FATAL: could not verify later Lead Notes", file=sys.stderr)
+    sys.exit(2)
+
 has_positive_go = bool(
     re.search(r"(?m)^(?:#+\s*)?(?:R[0-9]+\s+)?SMOKE GO\b(?!.*\bis not issued\b)", body)
     or re.search(r"\bSMOKE GO is in force\b", body)
@@ -442,10 +499,8 @@ PY
 
   if [[ "$auth_out" == MERGED_MAIN* ]]; then
     read -r _ main_sha head_496 head_499 <<<"$auth_out"
-    if [[ -z "$local_head" || -z "$main_sha" ]] \
-      || ! git -C "$REPO_ROOT" merge-base --is-ancestor "$head_496" "$local_head" 2>/dev/null \
-      || ! git -C "$REPO_ROOT" merge-base --is-ancestor "$head_499" "$local_head" 2>/dev/null; then
-      echo "FATAL: local HEAD ${local_head:-unset} does not descend from merged #496 (${head_496}) and #499 (${head_499})" >&2
+    if [[ -z "$local_head" || -z "$main_sha" || "$local_head" != "$main_sha" ]]; then
+      echo "FATAL: local HEAD ${local_head:-unset} does not match current main ${main_sha:-unset}" >&2
       return 2
     fi
     echo "SMOKE_AUTH=MERGED_MAIN main=${main_sha} head=${local_head}"
@@ -574,7 +629,9 @@ else
     ps_table="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -a --format '{{.Service}}|{{.State}}|{{.Health}}')"
     bad="$(printf '%s\n' "$ps_table" | grep -Ev '^(clickhouse-migrate\|exited\|)|.*\|running\|healthy$|simulator\|running\|' || true)"
     exited_nonzero="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -a --format '{{.Service}}|{{.State}}|{{.Status}}' | grep -E '\|exited\|' | grep -v 'Exited (0)' || true)"
-    if [[ -z "$bad" && -z "$exited_nonzero" ]]; then
+    actual_services="$(printf '%s\n' "$ps_table" | cut -d'|' -f1 | LC_ALL=C sort)"
+    expected_services="$(printf '%s\n' analytics clickhouse clickhouse-migrate core kafka keycloak postgres sensor-infra sensor-net simulator ui valkey | LC_ALL=C sort)"
+    if [[ "$actual_services" == "$expected_services" && -z "$bad" && -z "$exited_nonzero" ]]; then
       all_up=1
       break
     fi
@@ -891,7 +948,9 @@ else
 fi
 
 # Tear down the owned isolated lab before final protected-stack verification (unless KEEP_UP=1).
-teardown_lab
+if ! teardown_lab; then
+  record_fail "step8_teardown" "poc-lab teardown failed or project containers remain"
+fi
 
 # Verify protected stack unchanged across startup, smoke, and teardown (fail closed on inspect failure)
 if ! protected_after="$(docker ps --filter "label=com.docker.compose.project=${PROTECTED_PROJECT}" --format '{{.ID}}:{{.Names}}' | sort)"; then
