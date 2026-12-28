@@ -1262,4 +1262,19 @@ class IngestionValidatorTest {
         assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", assertThrows(IngestionException.class,
                 () -> extractIcmpTestBatch(mismatched)).getCode());
     }
+    @Test
+    void issue218_genericRecordsCannotWriteReservedIcmpMetrics() throws Exception {
+        for (String metric : List.of("icmp.evidence", "icmp.packet_loss_pct", "icmp.rtt_avg_micros")) {
+            var envelope = icmpEnvelope();
+            envelope.put("recordType", "GENERIC");
+            var payload = objectMapper.createObjectNode();
+            payload.put("metric_id", metric);
+            payload.put("value", 0);
+            envelope.set("protocolPayload", payload);
+            String record = goStyleSpoolRecordJson(1, "GENERIC", objectMapper.writeValueAsString(envelope));
+            assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", assertThrows(IngestionException.class,
+                    () -> extractIcmpTestBatch(record)).getCode());
+        }
+    }
+
 }

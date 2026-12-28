@@ -812,6 +812,13 @@ public class IngestionValidator {
             } else if (protocolPayload.has("metric_id") && protocolPayload.has("value")) {
                 // Generic numeric metric with explicit metric_id and numeric value
                 String metricId = protocolPayload.path("metric_id").asText("").trim();
+                if (Set.of("icmp.evidence", "icmp.packet_loss_pct", "icmp.rtt_avg_micros").contains(metricId)) {
+                    throw new IngestionException(
+                            HttpStatus.BAD_REQUEST,
+                            "ERR_UNSUPPORTED_RECORD_TYPE",
+                            "Record sequence " + sequence + " uses a metric reserved for typed ICMP observations"
+                    );
+                }
                 if (metricId.isBlank()) {
                     throw new IngestionException(
                             HttpStatus.BAD_REQUEST,
