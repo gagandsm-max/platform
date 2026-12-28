@@ -35,4 +35,8 @@ The window starts when the assignment ends. Repeated revocation does not extend 
 
 `GET /api/v1/sensor/control/poll-assignments` derives the tenant and Sensor from the mTLS certificate. It returns 204 when there is nothing to poll. Otherwise it returns `schemaVersion` 1, `tenantId`, `sensorId`, and `assignments`. Delivery omits expired or revoked grants, inactive Sensors, entities, or endpoints, changed endpoint addresses, and entities outside the Sensor's scope. The response contains no credentials. Desired-state v1 is unchanged.
 
-This change provides Core publication and delivery only. Sensor admission and lab configuration follow separately. ICMP assignments are rejected until Core can ingest ICMP evidence.
+## Sensor admission
+
+Set `PLATFORM_LAB_POLLING_ENABLED=true` and `PLATFORM_ENV=poc-lab` on the `NETWORK` Sensor, with SNMP enabled. Set `PLATFORM_LAB_SNMP_COMMUNITY_FILE` to the absolute path of a read-only mounted file containing the SNMPv2c community. The file must grant no permissions to group or other users, for example mode 0400. The Sensor refuses to start if polling is enabled outside the lab.
+
+The Sensor refreshes assignments every 10 seconds and submits SNMP jobs every 30 seconds through the existing runtime and scheduler. Removed assignments, expired grants, and failed refreshes stop polling. ICMP assignments are rejected until Core can ingest ICMP evidence.
