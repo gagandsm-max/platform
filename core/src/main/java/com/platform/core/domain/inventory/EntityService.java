@@ -55,7 +55,7 @@ public class EntityService {
         this.tenants = tenants;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Entity create(
             UUID tenantId,
             String entityType,
@@ -125,7 +125,7 @@ public class EntityService {
         return new PageResult<>(entities.listByTenant(tenantId, l, PageResult.offset(p, l)), p, l, total, (long) p * l < total);
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Entity update(
             UUID tenantId,
             UUID entityId,
@@ -184,7 +184,7 @@ public class EntityService {
         return updated;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public EntityIdentifier addIdentifier(UUID tenantId, UUID entityId, IdentifierInput input) {
         return addIdentifier(tenantId, entityId, input, true);
     }
@@ -232,7 +232,7 @@ public class EntityService {
         );
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public void removeIdentifier(UUID tenantId, UUID entityId, UUID identifierId) {
         requireEntity(tenantId, entityId);
         int deleted = identifiers.delete(tenantId, entityId, identifierId);
@@ -254,7 +254,7 @@ public class EntityService {
                 .orElseThrow(() -> new DomainException("IDENTIFIER_NOT_FOUND", "Identifier not found"));
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public EntityAttribute upsertAttribute(
             UUID tenantId, UUID entityId, String schemaKey, String valueJson, String source, Instant observedAt
     ) {
@@ -272,7 +272,7 @@ public class EntityService {
         return attribute;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public GroupMembership assignGroup(UUID tenantId, UUID entityId, UUID groupId) {
         requireEntity(tenantId, entityId);
         groups.requireGroup(tenantId, groupId);
@@ -281,7 +281,7 @@ public class EntityService {
         return membership;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public void unassignGroup(UUID tenantId, UUID entityId, UUID groupId) {
         requireEntity(tenantId, entityId);
         groups.requireGroup(tenantId, groupId);
@@ -299,7 +299,7 @@ public class EntityService {
         );
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public EntityTagAssignment assignTag(UUID tenantId, UUID entityId, UUID tagId) {
         requireEntity(tenantId, entityId);
         tags.requireTag(tenantId, tagId);
@@ -308,7 +308,7 @@ public class EntityService {
         return assignment;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public void unassignTag(UUID tenantId, UUID entityId, UUID tagId) {
         requireEntity(tenantId, entityId);
         tags.requireTag(tenantId, tagId);

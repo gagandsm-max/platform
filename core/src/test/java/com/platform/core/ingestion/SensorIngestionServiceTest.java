@@ -118,6 +118,28 @@ class SensorIngestionServiceTest {
     }
 
     @Test
+    void expiredDrainWindowRejectsBeforeReservationOrPublication() {
+        X509Certificate cert = createMockCert("sensor-net-01");
+        TelemetryBatchRequest req = new TelemetryBatchRequest(1, "sensor-net-01", "epoch-1", "b-1", 100, 100, "sum-123", List.of());
+        byte[] rawBody = "{}".getBytes();
+        TelemetryObservationBatch observations = TelemetryObservationBatch.ofNumeric(List.of(
+                new CanonicalObservation(tenantId.toString(), entityId.toString(), "cpu.util", "sensor-net-01",
+                        Instant.now(), 42.0, 1, 0, "100", "snmp")));
+        when(validator.resolveAuthority(cert)).thenReturn(testScope);
+        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        var fence = mock(com.platform.core.sensorcontrol.pollgrant.LabPollDrainFence.class);
+        doThrow(new IngestionException(HttpStatus.FORBIDDEN,
+                com.platform.core.sensorcontrol.pollgrant.LabPollDrainFence.ERROR_CODE, "expired"))
+                .when(fence).check(testScope, observations);
+        service.setDrainFence(fence);
+
+        IngestionException error = assertThrows(IngestionException.class,
+                () -> service.ingestTelemetry(rawBody, req, "b-1", cert));
+        assertEquals("ERR_SENSOR_POLL_DRAIN_EXPIRED", error.getCode());
+        verifyNoInteractions(watermarkStore, kafkaProducer);
+    }
+
+    @Test
     void testIdempotencyKeyMismatchRejectsBeforeReserve() {
         X509Certificate cert = createMockCert("sensor-net-01");
         TelemetryBatchRequest req = new TelemetryBatchRequest(1, "sensor-net-01", "epoch-1", "b-1", 100, 105, "sum-123", List.of());
