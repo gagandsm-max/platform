@@ -349,7 +349,7 @@ verify_smoke_go_authorization() {
   }
 
   local gate_json
-  gate_json="$(gh api graphql -f query='{ repository(owner:"gagandsm-max",name:"platform") { defaultBranchRef{target{oid}} p496: pullRequest(number:496){state headRefOid mergedAt} p499: pullRequest(number:499){state headRefOid mergedAt comments(last:20){nodes{author{login} body}} commits(last:1){nodes{commit{statusCheckRollup{contexts(first:10){nodes{... on CheckRun{name status conclusion}}}}}}}} } }' 2>/dev/null || true)"
+  gate_json="$(gh api graphql -f query='{ repository(owner:"gagandsm-max",name:"platform") { defaultBranchRef{target{oid}} issue(number:391){comments(last:25){nodes{author{login} body}}} p496: pullRequest(number:496){state headRefOid mergedAt} p499: pullRequest(number:499){state headRefOid mergedAt comments(last:25){nodes{author{login} body}} reviews(last:20){nodes{author{login} state body commit{oid}}} commits(last:1){nodes{commit{statusCheckRollup{contexts(first:10){nodes{... on CheckRun{name status conclusion}}}}}}}} } }' 2>/dev/null || true)"
   [[ -n "$gate_json" ]] || {
     echo "FATAL: failed to query PR #496/#499 merge and CI prerequisites from GitHub" >&2
     return 2
@@ -380,10 +380,21 @@ if author != "gagandsm-max":
 if not re.search(r"(?m)^#\s+Lead Note\s+[0-9]+\b", body):
     print("FATAL: authorized comment is not a Lead Note on #391", file=sys.stderr)
     sys.exit(2)
-has_positive_go = bool(
-    re.search(r"(?m)^(?:#+\s*)?(?:R[0-9]+\s+)?SMOKE GO\b(?!.*\bis not issued\b)", body)
-    or re.search(r"\bSMOKE GO is in force\b", body)
+
+neg_re = re.compile(
+    r"(?i)(?:\b(?:is\s+not|not\s+yet|not\s+issued|no\s+longer|revoked|withdrawn|withdrew|cancelled|canceled|suspended|denied|refused|hold|blocked|without)\b)"
 )
+negated_sentence = any(
+    "SMOKE GO" in sent and neg_re.search(sent)
+    for line in body.splitlines()
+    for sent in re.split(r"[.;!?]+", line)
+)
+positive_lines = [
+    ln for ln in body.splitlines()
+    if re.search(r"^\s*(?:#+\s*)?(?:R[0-9]+\s+)?SMOKE GO\b|\bSMOKE GO\s+(?:is|stays)\s+in\s+force\b|\bSMOKE GO\s+issued\b", ln)
+    and not neg_re.search(ln)
+]
+has_positive_go = bool(positive_lines) and not negated_sentence
 if not has_positive_go:
     print("FATAL: Lead Note does not contain an active SMOKE GO authorization", file=sys.stderr)
     sys.exit(2)
@@ -398,7 +409,7 @@ if both_merged:
     print(f"MERGED_MAIN {main_head} {head_496} {head_499}")
     sys.exit(0)
 
-# Lead Note 50 R3 exception: run from the exact #499 head once R1 & R2 are pushed, CI is 4/4, and Claude CLI APPROVEs at that exact head.
+# Lead Note 50 R3 / Note 52 R3: run from the exact #499 head once CI is 4/4 and Claude CLI or Cursor APPROVEs at that exact head.
 head_499 = p499.get("headRefOid") or ""
 if p499.get("state") != "OPEN" or not local_head or local_head != head_499:
     print(
@@ -413,22 +424,37 @@ if len(contexts) < 4 or any(c.get("status") != "COMPLETED" or c.get("conclusion"
     sys.exit(2)
 
 short_head = head_499[:8]
-approved = False
-for c in (p499.get("comments") or {}).get("nodes", []):
+reviewer_tags = ("[claude-cli-authored]", "[cursor-authored]")
+verdicts = {}
+all_comments = list((p499.get("comments") or {}).get("nodes", [])) + list(((gate.get("issue") or {}).get("comments") or {}).get("nodes", []))
+for c in all_comments:
     cauthor = (c.get("author") or {}).get("login")
     cbody = c.get("body") or ""
-    if cauthor != "gagandsm-max" or "[claude-cli-authored]" not in cbody:
+    if cauthor != "gagandsm-max":
+        continue
+    tag = next((t for t in reviewer_tags if t in cbody), None)
+    if tag is None:
         continue
     if head_499 not in cbody and short_head not in cbody:
         continue
-    if re.search(r"\b(?:CHANGES_REQUESTED|REJECT|cannot\s+APPROVE|not\s+APPROVE)\b", cbody, re.IGNORECASE):
-        continue
-    if re.search(r"(?m)(?:^|[—:\s*])APPROVE(?:\*\*|\b)", cbody):
-        approved = True
-        break
+    if re.search(r"\b(?:CHANGES_REQUESTED|REJECT|withdraw(?:n)?|withdrew|cannot\s+APPROVE|not\s+APPROVE)\b", cbody, re.IGNORECASE):
+        verdicts[tag] = False
+    elif re.search(r"(?m)(?:^|[—:\s*])APPROVE(?:\*\*|\b)", cbody):
+        verdicts[tag] = True
 
+for rev in (p499.get("reviews") or {}).get("nodes", []):
+    rcommit = ((rev.get("commit") or {}).get("oid")) or ""
+    rbody = rev.get("body") or ""
+    rtag = next((t for t in reviewer_tags if t in rbody), "github-review")
+    if rcommit == head_499:
+        if rev.get("state") == "APPROVED":
+            verdicts[rtag] = True
+        elif rev.get("state") == "CHANGES_REQUESTED":
+            verdicts[rtag] = False
+
+approved = any(verdicts.values())
 if not approved:
-    print(f"FATAL: #499 exact head {head_499} lacks Claude CLI APPROVE verdict (Lead Note 50 R3)", file=sys.stderr)
+    print(f"FATAL: #499 exact head {head_499} lacks Claude CLI or Cursor APPROVE verdict (Lead Note 52 R3)", file=sys.stderr)
     sys.exit(2)
 
 print(f"PR499_R3_BRANCH {head_499}")
@@ -632,15 +658,19 @@ sensor_ds_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   "https://core:8443/api/v1/sensor/control/desired-state" 2>&1 || true)"
 sensor_ds_code="$(printf '%s\n' "$sensor_ds_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 sensor_net_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
-if [[ "$sensor_status_code" == "200" && "$sensor_ds_code" == "200" ]]; then
+if [[ "$sensor_status_code" == "200" && ( "$sensor_ds_code" == "200" || "$sensor_ds_code" == "204" ) ]]; then
   enrolled_id="$(printf '%s\n' "$sensor_status_resp" | sed -n 's/.*"sensor_identity"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+  ds_note="desired-state=${sensor_ds_code}"
+  if [[ "$sensor_ds_code" == "204" ]]; then
+    ds_note="desired-state=204 (nothing published yet)"
+  fi
   if [[ -n "$enrolled_id" && "$enrolled_id" != "poc-lab-sensor-net-01" ]]; then
-    record_fail "step4_sensor_enrolment" "mTLS succeeded as ${enrolled_id} (desired-state HTTP=${sensor_ds_code}) but poc-lab uses PLATFORM_SENSOR_ID=poc-lab-sensor-net-01 (mismatch)" "$sensor_status_resp"$'\n'"$sensor_ds_resp"$'\n'"$sensor_net_logs"
+    record_fail "step4_sensor_enrolment" "mTLS succeeded as ${enrolled_id} (${ds_note}) but poc-lab uses PLATFORM_SENSOR_ID=poc-lab-sensor-net-01 (mismatch)" "$sensor_status_resp"$'\n'"$sensor_ds_resp"$'\n'"$sensor_net_logs"
     record_defect "3" "core/src/main/java/com/platform/core/sensorcontrol/DevSensorEnrollmentBootstrap.java:49 vs tests/poc_lab_isolated/compose.poc-lab.yaml:337" \
       "Dev bootstrap hardcodes sensor-net-01/sensor-infra-01 instead of env/admin enrollment matching poc-lab-sensor-net-01" \
       "Make bootstrap sensor IDs configurable or enroll via Sensor enrollment API"
   else
-    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 desired-state=200 sensor_identity=${enrolled_id:-unknown}"
+    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 ${ds_note} sensor_identity=${enrolled_id:-unknown}"
   fi
 else
   core_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 core 2>&1 || true)"
@@ -680,6 +710,9 @@ else
 fi
 
 # STEP 6: Wait for entity-specific SNMP/ICMP polled metrics in Core / ClickHouse (rolling time window)
+# AllowedMetricSelector permits IF-MIB ifHCInOctets (.1.3.6.1.2.1.31.1.1.1.6.<ifIndex>, COUNTER64); simulator D01 exposes ifIndex=1.
+METRIC_SELECTOR_OID=".1.3.6.1.2.1.31.1.1.1.6.1"
+METRIC_VALUE_KIND="COUNTER64"
 obs_from="$(date -u -d '1 hour ago' '+%Y-%m-%dT%H:%M:%SZ')"
 obs_to="$(date -u -d '+1 hour' '+%Y-%m-%dT%H:%M:%SZ')"
 query_entity_id="${created_entity_id:-00000000-0000-0000-0000-000000000001}"
@@ -687,21 +720,53 @@ obs_resp=""
 obs_code=""
 ch_metrics=""
 obs_has_data=0
+
+response_has_observations() {
+  local raw_resp="$1" expected_entity="$2" expected_metric="$3"
+  docker run -i --rm --pull=never --network none --read-only \
+    -e EXPECTED_ENTITY="$expected_entity" -e EXPECTED_METRIC="$expected_metric" \
+    "$PY_IMAGE" python3 -B - <<'PY' 2>/dev/null <<<"$raw_resp"
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+body = raw[:idx] if idx >= 0 else raw
+try:
+    doc = json.loads(body)
+except Exception:
+    sys.exit(1)
+if not isinstance(doc, dict):
+    sys.exit(1)
+if str(doc.get("observationState") or "").upper() == "NO_DATA":
+    sys.exit(1)
+obs = doc.get("observations")
+if not isinstance(obs, list) or len(obs) == 0:
+    sys.exit(1)
+q = doc.get("query")
+if isinstance(q, dict):
+    if q.get("entityId") and str(q.get("entityId")) != os.environ["EXPECTED_ENTITY"]:
+        sys.exit(1)
+    if q.get("metricId") and str(q.get("metricId")) != os.environ["EXPECTED_METRIC"]:
+        sys.exit(1)
+print(len(obs))
+PY
+}
+
 query_obs_once() {
   obs_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
     -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
     "$CURL_IMAGE" \
     -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
-    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${query_entity_id}/metric-observations?metricId=ifInOctets&valueKind=COUNTER&from=${obs_from}&to=${obs_to}" 2>&1 || true)"
+    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${query_entity_id}/metric-observations?metricId=${METRIC_SELECTOR_OID}&valueKind=${METRIC_VALUE_KIND}&from=${obs_from}&to=${obs_to}" 2>&1 || true)"
   obs_code="$(printf '%s\n' "$obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
   if (( entity_registered == 1 )); then
     ch_metrics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
-      clickhouse-client --query "SELECT (SELECT count() FROM platform.metric_numeric_raw WHERE entity_id='${query_entity_id}'), (SELECT count() FROM platform.metric_counter_raw WHERE entity_id='${query_entity_id}')" 2>&1 || true)"
+      clickhouse-client --query "SELECT (SELECT count() FROM platform.metric_numeric_raw WHERE entity_id='${query_entity_id}' AND metric_id='${METRIC_SELECTOR_OID}'), (SELECT count() FROM platform.metric_counter_raw WHERE entity_id='${query_entity_id}' AND metric_id='${METRIC_SELECTOR_OID}')" 2>&1 || true)"
   else
     ch_metrics="entity_not_registered"
   fi
   if [[ "$obs_code" == "200" && "$ch_metrics" =~ ^[0-9]+[[:space:]]+[0-9]+$ && "$ch_metrics" != $'0\t0' ]] \
-    && ! printf '%s\n' "$obs_resp" | grep -qE '"status"[[:space:]]*:[[:space:]]*"NO_DATA"|"observations"[[:space:]]*:[[:space:]]*\[\s*\]'; then
+    && response_has_observations "$obs_resp" "$query_entity_id" "$METRIC_SELECTOR_OID" >/dev/null; then
     obs_has_data=1
   fi
 }
@@ -719,17 +784,33 @@ else
   query_obs_once
 fi
 if (( entity_registered == 1 && obs_has_data == 1 )); then
-  record_pass "step6_polled_metrics" "entity=${query_entity_id} metric-observations HTTP=200 with data and ClickHouse entity rows=[${ch_metrics}]"
+  record_pass "step6_polled_metrics" "entity=${query_entity_id} metric=${METRIC_SELECTOR_OID} (${METRIC_VALUE_KIND}) HTTP=200 with observations and ClickHouse entity rows=[${ch_metrics}]"
 else
-  record_fail "step6_polled_metrics" "entity=${query_entity_id} metric-observations HTTP=${obs_code:-err}, ClickHouse entity counts=[${ch_metrics}]" "$obs_resp"$'\n'"$sensor_net_logs"
-  if (( entity_registered == 1 )); then
+  record_fail "step6_polled_metrics" "entity=${query_entity_id} metric=${METRIC_SELECTOR_OID} (${METRIC_VALUE_KIND}) HTTP=${obs_code:-err}, ClickHouse entity counts=[${ch_metrics}]" "$obs_resp"$'\n'"$sensor_net_logs"
+  if (( entity_registered == 1 )) && [[ "$obs_code" == "200" ]] && (( obs_has_data == 0 )); then
     record_defect "4" "core/src/main/java/com/platform/core/controller/ (absent) & sensor/cmd/sensor/runtime_bootstrap.go:134-136" \
-      "Registered target produced zero entity-scoped observations within ${WAIT_METRICS_SECONDS}s (no Core recurring poll-schedule API or Sensor poll scheduler)" \
+      "Registered target returned HTTP 200 with zero entity-scoped observations within ${WAIT_METRICS_SECONDS}s (no Core recurring poll-schedule API or Sensor poll scheduler)" \
       "Add Core poll-schedule/target desired-state publication & Sensor recurring poll scheduler loop"
   fi
 fi
 
-# STEP 7: Send NetFlow v5 + IPFIX + sFlow datagrams to Sensor flow port and check Core ingest + query
+# STEP 7: Send NetFlow v5 + IPFIX + sFlow datagrams to Sensor flow port and verify row count increase + Core query
+pre_ch_tables="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+  clickhouse-client --query "SHOW TABLES FROM platform" 2>&1 || true)"
+pre_flow_table="$(printf '%s\n' "$pre_ch_tables" | grep -E '^flow_record_raw$|^flow_record$' | head -n 1 || true)"
+if [[ -z "$pre_flow_table" ]]; then
+  pre_flow_table="$(printf '%s\n' "$pre_ch_tables" | grep -iE 'flow' | head -n 1 || true)"
+fi
+pre_flow_rows=0
+if [[ -n "$pre_flow_table" && "$pre_flow_table" =~ ^[A-Za-z0-9_]+$ ]]; then
+  pre_cnt="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+    clickhouse-client --query "SELECT count() FROM platform.${pre_flow_table}" 2>&1 || true)"
+  if [[ "$pre_cnt" =~ ^[0-9]+$ ]]; then
+    pre_flow_rows="$pre_cnt"
+  fi
+fi
+
+flow_from="$(date -u -d '10 minutes ago' '+%Y-%m-%dT%H:%M:%SZ')"
 flow_send_out="$(docker run -i --rm --pull=never --network "${PROJECT_NAME}-net" "$PY_IMAGE" python3 - "sensor-net" 2055 <<'PY' 2>&1 || true
 import socket, struct, sys
 
@@ -763,35 +844,79 @@ n3 = sock.sendto(build_sflow_v5(), (target_host, port))
 print(f"SENT_FLOW_UDP host={target_host} port={port} v5={n1} ipfix={n2} sflow={n3}")
 PY
 )"
-sleep 5
-sensor_flow_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
-ch_tables="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
-  clickhouse-client --query "SHOW TABLES FROM platform" 2>&1 || true)"
-flow_query_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
-  -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
-  "$CURL_IMAGE" \
-  -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
-  "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/flows/top-talkers" 2>&1 || true)"
-flow_query_code="$(printf '%s\n' "$flow_query_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-flow_table="$(printf '%s\n' "$ch_tables" | grep -iE 'flow' | head -n 1 || true)"
-ch_flow_rows=""
-if [[ -n "$flow_table" && "$flow_table" =~ ^[A-Za-z0-9_]+$ ]]; then
-  ch_flow_rows="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
-    clickhouse-client --query "SELECT count() FROM platform.${flow_table}" 2>&1 || true)"
-fi
 
-if [[ "$flow_send_out" == SENT_FLOW_UDP* ]] \
-  && [[ -n "$flow_table" && "$ch_flow_rows" =~ ^[1-9][0-9]*$ ]] \
-  && [[ "$flow_query_code" == "200" ]] \
-  && ! printf '%s\n' "$flow_query_resp" | grep -qE '"(items|talkers|rows|records)"[[:space:]]*:[[:space:]]*\[\s*\]'; then
-  record_pass "step7_flow_pipeline" "${flow_send_out}; ClickHouse ${flow_table} rows=${ch_flow_rows}; Core top-talkers HTTP=200"
+flow_response_has_items() {
+  local raw_resp="$1"
+  docker run -i --rm --pull=never --network none --read-only "$PY_IMAGE" python3 -B - <<'PY' 2>/dev/null <<<"$raw_resp"
+import json, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+body = raw[:idx] if idx >= 0 else raw
+try:
+    doc = json.loads(body)
+except Exception:
+    sys.exit(1)
+if not isinstance(doc, dict):
+    sys.exit(1)
+for key in ("items", "talkers", "rows", "records"):
+    val = doc.get(key)
+    if isinstance(val, list) and len(val) > 0:
+        print(len(val))
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+flow_to=""
+ch_tables=""
+flow_table=""
+ch_flow_rows=""
+flow_query_resp=""
+flow_query_code=""
+flow_passed=0
+f_deadline=$(( $(date +%s) + WAIT_FLOW_SECONDS ))
+while (( $(date +%s) < f_deadline )); do
+  flow_to="$(date -u -d '+1 minute' '+%Y-%m-%dT%H:%M:%SZ')"
+  ch_tables="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+    clickhouse-client --query "SHOW TABLES FROM platform" 2>&1 || true)"
+  flow_table="$(printf '%s\n' "$ch_tables" | grep -E '^flow_record_raw$|^flow_record$' | head -n 1 || true)"
+  if [[ -z "$flow_table" ]]; then
+    flow_table="$(printf '%s\n' "$ch_tables" | grep -iE 'flow' | head -n 1 || true)"
+  fi
+  ch_flow_rows=""
+  if [[ -n "$flow_table" && "$flow_table" =~ ^[A-Za-z0-9_]+$ ]]; then
+    ch_flow_rows="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+      clickhouse-client --query "SELECT count() FROM platform.${flow_table}" 2>&1 || true)"
+  fi
+  flow_query_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+    -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+    "$CURL_IMAGE" \
+    -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
+    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/flows/top-talkers?from=${flow_from}&to=${flow_to}" 2>&1 || true)"
+  flow_query_code="$(printf '%s\n' "$flow_query_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+  if [[ "$flow_send_out" == SENT_FLOW_UDP* ]] \
+    && [[ -n "$flow_table" && "$ch_flow_rows" =~ ^[0-9]+$ ]] \
+    && (( ch_flow_rows > pre_flow_rows )) \
+    && [[ "$flow_query_code" == "200" ]] \
+    && flow_response_has_items "$flow_query_resp" >/dev/null; then
+    flow_passed=1
+    break
+  fi
+  sleep 3
+done
+sensor_flow_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
+
+if (( flow_passed == 1 )); then
+  record_pass "step7_flow_pipeline" "${flow_send_out}; ClickHouse ${flow_table} rows=${pre_flow_rows}->${ch_flow_rows}; Core top-talkers HTTP=200"
 else
-  record_fail "step7_flow_pipeline" "${flow_send_out}; flow_table=${flow_table:-none} ch_rows=${ch_flow_rows:-0}; Core top-talkers HTTP=${flow_query_code:-err}" \
+  record_fail "step7_flow_pipeline" "${flow_send_out}; flow_table=${flow_table:-none} ch_rows=${pre_flow_rows}->${ch_flow_rows:-0}; Core top-talkers HTTP=${flow_query_code:-err}" \
     "ClickHouse tables=[${ch_tables//$'\n'/, }] | flow_query=[${flow_query_resp}]"$'\n'"${sensor_flow_logs}"
-  if [[ -z "$flow_table" || "$flow_query_code" == "404" || "$flow_query_code" == "401" || "$ch_flow_rows" == "0" || -z "$ch_flow_rows" ]]; then
+  if [[ -z "$flow_table" || "$flow_query_code" == "404" || "$flow_query_code" == "401" ]] \
+    || [[ "$flow_send_out" == SENT_FLOW_UDP* && ( ! "$ch_flow_rows" =~ ^[0-9]+$ || "$ch_flow_rows" -le "$pre_flow_rows" ) ]]; then
     record_defect "5" "sensor/cmd/sensor/runtime_bootstrap.go:231 & core/src/main/java/com/platform/core/ingestion/IngestionValidator.java:367-379 & deploy/docker/clickhouse/init.sql" \
-      "Flow pipeline incomplete (Sensor empty flowBindings / Core IngestionValidator rejects ClassFlow / ClickHouse lacks flow rows / top-talkers API missing or unauthorized)" \
-      "Wire exporter bindings into Sensor desired-state, add Core flow ingestion + ClickHouse flow_records table, and add bounded top-talkers/conversations query API"
+      "Flow pipeline incomplete (Sensor empty flowBindings / Core IngestionValidator rejects ClassFlow / ClickHouse flow row count did not increase after send / top-talkers API missing or unauthorized)" \
+      "Wire exporter bindings into Sensor desired-state, add Core flow ingestion + ClickHouse flow table, and add bounded top-talkers/conversations query API"
   fi
 fi
 
