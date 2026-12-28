@@ -47,8 +47,9 @@ Add a default-off feature flag, allowed only in the lab environment and refused 
 
 - Add an authenticated operator endpoint, `PUT /api/v1/tenants/{tenantId}/entities/{entityId}/poll-assignments`, and a matching read and delete. The operator selects a Sensor, a management endpoint, and `SNMP` or `ICMP`.
 - Require an `ACTIVE` entity and endpoint, an `ACTIVE` `NETWORK` Sensor in the same tenant, and an authorized operator.
-- Add only that entity to the Sensor's allowlist in the same transaction. Keep `allow_all_tenant_entities` unchanged.
-- Issue a finite grant through `SensorPollGrantIssuer`. Use a fixed, versioned plan: SNMP GET of ifOperStatus, ifHCInOctets, and ifHCOutOctets for interface 1, or a small ICMP probe. Interface indexes remain temporal protocol indexes.
+- Add only that entity to the Sensor's allowlist in the same transaction, using an additive insert that preserves every existing allowlist entry. Do not call `replaceEntityAllowlist` with only the new entity. Keep `allow_all_tenant_entities` unchanged.
+- Limit the lab to eight deliverable assignments per Sensor. Before enabling assignment publication for product use, require licence and entitlement checks and Sensor placement and capacity checks.
+- Issue a finite grant through `SensorPollGrantIssuer`. Serialize assignment mutations per tenant and allocate a strictly increasing generation from the existing grants. Use that generation for both the grant generation and the Sensor job's assignment version. Use a fixed, versioned plan: SNMP GET of ifOperStatus, ifHCInOctets, and ifHCOutOctets for interface 1, or a small ICMP probe. Interface indexes remain temporal protocol indexes.
 - The SNMP port is part of the assignment because management endpoints do not store ports. The lab smoke override runs the simulator on UDP 1161.
 - Deliver current assignments through a separate mTLS route, `GET /api/v1/sensor/control/poll-assignments`, derived from the authenticated Sensor. This preserves the existing desired-state v1 contract, which excludes endpoints. If the Lead prefers one channel, the same data would require a new desired-state version.
 - On each delivery, omit assignments whose grant expired or was revoked, or whose entity or endpoint is no longer active. Return 204 when there is nothing to poll.
@@ -58,6 +59,7 @@ Add a default-off feature flag, allowed only in the lab environment and refused 
 - Add a default-off loop in `sensor/cmd/sensor`, started from `main.go` for the `NETWORK` role only when the lab flag and lab environment are both set. Bootstrap itself continues to register executors without admitting work.
 - The loop fetches assignments, validates the Sensor identity and required fields, builds existing scheduler payloads, and submits through `Runtime.Submit`.
 - Proposed lab values: poll every 30 seconds, refresh assignments every 10 seconds, at most a small fixed number of assignments. Each job lease ends before the next poll and no later than the grant end. The lab scheduler tracks 24 jobs and prunes expired job records on submission, so long job leases would exhaust that capacity.
+- Use a stable scheduler assignment key per protocol and entity, independent of the grant ID. On replacement, retire the old assignment before submitting the newer generation, and reject stale or conflicting generations.
 - Remove or retire assignments that disappear from a successful response. Stop submitting when grants expire.
 - Read SNMP credentials from a read-only mounted file on the Sensor. Core sends no credential. The lab simulator D01 uses SNMPv2c; production credential brokering remains separate work.
 
