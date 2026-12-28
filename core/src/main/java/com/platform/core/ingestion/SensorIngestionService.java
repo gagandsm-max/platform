@@ -4,7 +4,6 @@ import com.platform.core.ingestion.authority.SensorAuthorityResolver;
 import com.platform.core.ingestion.authority.SensorScope;
 import com.platform.core.ingestion.dto.TelemetryAckResponse;
 import com.platform.core.ingestion.dto.TelemetryBatchRequest;
-import com.platform.core.ingestion.dto.ValidatedTelemetryBatch;
 import com.platform.core.ingestion.replay.PublisherClaimResult;
 import com.platform.core.ingestion.replay.ReplayReservation;
 import com.platform.core.ingestion.replay.TelemetryWatermarkStore;
@@ -64,13 +63,7 @@ public class SensorIngestionService {
 
         requireIdempotencyKey(idempotencyHeader, request.batchId());
 
-        final ValidatedTelemetryBatch validated;
-        if (batchContainsFlowRecord(request)) {
-            validated = validator.validateAndExtractTyped(rawBody, request, scope);
-        } else {
-            TelemetryObservationBatch observations = validator.validateAndExtract(rawBody, request, scope);
-            validated = new ValidatedTelemetryBatch(observations, java.util.List.of());
-        }
+        TelemetryObservationBatch observations = validator.validateAndExtract(rawBody, request, scope);
 
         ReplayReservation reservation = watermarkStore.reserveBatch(
                 scope.tenantId(),
@@ -135,11 +128,7 @@ public class SensorIngestionService {
         UUID owner = claim.ownerToken();
         long epoch = claim.publisherEpoch();
         try {
-            if (validated.flows().isEmpty()) {
-                kafkaProducer.publishBatchTransactionally(validated.metrics());
-            } else {
-                kafkaProducer.publishTypedBatchTransactionally(validated);
-            }
+            kafkaProducer.publishBatchTransactionally(observations);
             watermarkStore.finalizeReservedBatch(
                     scope.tenantId(),
                     scope.sensorId(),
@@ -182,14 +171,6 @@ public class SensorIngestionService {
         }
 
         return new TelemetryAckResponse("ACCEPTED", request.lastSequence(), scope.sensorId());
-    }
-
-    private static boolean batchContainsFlowRecord(TelemetryBatchRequest request) {
-        if (request == null || request.records() == null) {
-            return false;
-        }
-        return request.records().stream()
-                .anyMatch(r -> r != null && "FLOW".equalsIgnoreCase(r.path("class").asText("")));
     }
 
     public static void requireIdempotencyKey(String idempotencyHeader, String batchId) {

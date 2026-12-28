@@ -39,19 +39,22 @@ class FlowPacketExtractorTest {
     }
 
     @Test
-    void testNetFlowV5ExtractionSeparatesObservedAndEstimatedCounters() throws Exception {
+    void testNetFlowV5ExtractionPreservesTimingIngressContextAndSampling() throws Exception {
         String packetJson = """
                 {
                   "Header": {
                     "Version": 5,
                     "Count": 1,
-                    "SysUptime": 1000,
+                    "SysUptime": 10000,
                     "UnixSecs": 1700000000,
                     "UnixNsecs": 0,
                     "FlowSequence": 42,
                     "EngineType": 1,
                     "EngineID": 2,
                     "SamplingInterval": 16394
+                  },
+                  "Transport": {
+                    "ingressContext": "vrf-corp"
                   },
                   "Records": [
                     {
@@ -61,6 +64,8 @@ class FlowPacketExtractorTest {
                       "Output": 7,
                       "DPkts": 10,
                       "DOctets": 1500,
+                      "First": 5000,
+                      "Last": 8500,
                       "SrcPort": 51500,
                       "DstPort": 443,
                       "TCPFlags": 24,
@@ -70,7 +75,8 @@ class FlowPacketExtractorTest {
                 }
                 """;
 
-        byte[] raw = signedBatchJson("NETFLOW_V5_PACKET", "FLOW", flowEnvelope("NETFLOW_V5", exporterEntityId.toString(), tenantId.toString(), packetJson));
+        byte[] raw = signedBatchJson("b1", 1L, "NETFLOW_V5_PACKET", "FLOW",
+                flowEnvelope("NETFLOW_V5", exporterEntityId.toString(), tenantId.toString(), packetJson));
         TelemetryBatchRequest req = objectMapper.readValue(raw, TelemetryBatchRequest.class);
 
         ValidatedTelemetryBatch typed = validator.validateAndExtractTyped(raw, req, scope);
@@ -79,6 +85,7 @@ class FlowPacketExtractorTest {
         assertEquals(tenantId.toString(), flow.tenantId());
         assertEquals(exporterEntityId.toString(), flow.exporterId());
         assertEquals("NETFLOW_V5", flow.protocol());
+        assertEquals("vrf-corp", flow.ingressContextId());
         assertEquals("198.51.100.10", flow.srcIp());
         assertEquals("203.0.113.20", flow.dstIp());
         assertEquals(51500, flow.srcPort());
@@ -90,162 +97,87 @@ class FlowPacketExtractorTest {
         assertEquals(10L, flow.samplingRate());
         assertEquals(15000L, flow.estimatedBytes());
         assertEquals(100L, flow.estimatedPackets());
-        assertEquals(Instant.ofEpochSecond(1700000000L), flow.eventTime());
+        assertEquals(Instant.ofEpochSecond(1700000000L).minusMillis(1500L), flow.eventTime());
+
+        // Replayed datagram at a new Sensor batch sequence keeps identical deduplication key.
+        byte[] replayRaw = signedBatchJson("b2", 99L, "NETFLOW_V5_PACKET", "FLOW",
+                flowEnvelope("NETFLOW_V5", exporterEntityId.toString(), tenantId.toString(), packetJson));
+        TelemetryBatchRequest replayReq = objectMapper.readValue(replayRaw, TelemetryBatchRequest.class);
+        ValidatedTelemetryBatch replayTyped = validator.validateAndExtractTyped(replayRaw, replayReq, scope);
+        assertEquals(flow.sequenceId(), replayTyped.flows().get(0).sequenceId());
     }
 
     @Test
-    void testIpfixIpv6ExtractionLeavesEstimatedCountersNullWhenUnsampled() throws Exception {
-        String srcB64 = Base64.getEncoder().encodeToString(new byte[]{0x20, 0x01, 0x0d, (byte) 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1});
-        String dstB64 = Base64.getEncoder().encodeToString(new byte[]{0x20, 0x01, 0x0d, (byte) 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2});
-        String srcPortB64 = Base64.getEncoder().encodeToString(new byte[]{0x30, 0x39});
-        String dstPortB64 = Base64.getEncoder().encodeToString(new byte[]{0x00, 0x50});
-        String protoB64 = Base64.getEncoder().encodeToString(new byte[]{17});
-        String bytesB64 = Base64.getEncoder().encodeToString(new byte[]{0, 0, 0x09, 0x60});
-        String pktsB64 = Base64.getEncoder().encodeToString(new byte[]{0, 0, 0, 4});
-
-        String packetJson = String.format("""
+    void testNetFlowV5ReservedSamplingModeLeavesEstimatesNull() throws Exception {
+        // SamplingInterval mode bits 11 (0xC000) | 10 = 49162 -> reserved mode must stay SAMPLED_UNKNOWN
+        String packetJson = """
                 {
-                  "ExportTime": 1700000100,
-                  "ObservationDomainID": 77,
-                  "SequenceNumber": 9,
-                  "DataSets": [
+                  "Header": {
+                    "Version": 5,
+                    "Count": 1,
+                    "SysUptime": 1000,
+                    "UnixSecs": 1700000000,
+                    "FlowSequence": 7,
+                    "SamplingInterval": 49162
+                  },
+                  "Records": [
                     {
-                      "TemplateID": 256,
-                      "Records": [
-                        {
-                          "Fields": [
-                            {"ElementID": 27, "Length": 16, "Value": "%s"},
-                            {"ElementID": 28, "Length": 16, "Value": "%s"},
-                            {"ElementID": 7, "Length": 2, "Value": "%s"},
-                            {"ElementID": 11, "Length": 2, "Value": "%s"},
-                            {"ElementID": 4, "Length": 1, "Value": "%s"},
-                            {"ElementID": 1, "Length": 4, "Value": "%s"},
-                            {"ElementID": 2, "Length": 4, "Value": "%s"}
-                          ]
-                        }
-                      ]
+                      "SrcAddr": [198, 51, 100, 1],
+                      "DstAddr": [203, 0, 113, 2],
+                      "DPkts": 5,
+                      "DOctets": 400,
+                      "Prot": 17
                     }
                   ]
                 }
-                """, srcB64, dstB64, srcPortB64, dstPortB64, protoB64, bytesB64, pktsB64);
+                """;
 
-        byte[] raw = signedBatchJson("IPFIX_PACKET", "FLOW", flowEnvelope("IPFIX", exporterEntityId.toString(), tenantId.toString(), packetJson));
+        byte[] raw = signedBatchJson("b3", 1L, "NETFLOW_V5_PACKET", "FLOW",
+                flowEnvelope("NETFLOW_V5", exporterEntityId.toString(), tenantId.toString(), packetJson));
         TelemetryBatchRequest req = objectMapper.readValue(raw, TelemetryBatchRequest.class);
 
         ValidatedTelemetryBatch typed = validator.validateAndExtractTyped(raw, req, scope);
-        assertEquals(1, typed.flows().size());
         CanonicalFlowRecord flow = typed.flows().get(0);
-        assertEquals("IPFIX", flow.protocol());
-        assertEquals(77L, flow.observationDomain());
-        assertEquals(256, flow.templateId());
-        assertEquals("2001:db8:0:0:0:0:0:1", flow.srcIp());
-        assertEquals("2001:db8:0:0:0:0:0:2", flow.dstIp());
-        assertEquals(12345, flow.srcPort());
-        assertEquals(80, flow.dstPort());
-        assertEquals(17, flow.proto());
-        assertEquals(2400L, flow.observedBytes());
-        assertEquals(4L, flow.observedPackets());
-        assertEquals(CanonicalFlowRecord.SAMPLING_UNSAMPLED, flow.samplingState());
+        assertEquals(CanonicalFlowRecord.SAMPLING_UNKNOWN, flow.samplingState());
+        assertEquals(0L, flow.samplingRate());
         assertNull(flow.estimatedBytes());
         assertNull(flow.estimatedPackets());
     }
 
     @Test
-    void testSFlowV5EthernetIpv4TcpHeaderExtraction() throws Exception {
-        byte[] frame = new byte[14 + 20 + 20];
-        // Ethernet IPv4 (0x0800)
-        frame[12] = 0x08;
-        frame[13] = 0x00;
-        // IPv4 header: v4, IHL=5, proto=6 (TCP), src=192.0.2.10, dst=198.51.100.20
-        frame[14] = 0x45;
-        frame[23] = 0x06;
-        frame[26] = (byte) 192;
-        frame[27] = 0;
-        frame[28] = 2;
-        frame[29] = 10;
-        frame[30] = (byte) 198;
-        frame[31] = 51;
-        frame[32] = 100;
-        frame[33] = 20;
-        // TCP srcPort=40000 (0x9C40), dstPort=22 (0x0016), flags=ACK|PSH (0x18)
-        frame[34] = (byte) 0x9C;
-        frame[35] = 0x40;
-        frame[36] = 0x00;
-        frame[37] = 0x16;
-        frame[47] = 0x18;
-
-        String capturedB64 = Base64.getEncoder().encodeToString(frame);
-        String packetJson = String.format("""
-                {
-                  "Datagram": {
-                    "SubAgentID": 3,
-                    "SequenceNumber": 11,
-                    "Samples": [
-                      {
-                        "Format": 1,
-                        "SamplingRate": 256,
-                        "InputValue": 12,
-                        "OutputValue": 14,
-                        "Records": [
-                          {
-                            "Format": 1,
-                            "Header": {
-                              "Protocol": 1,
-                              "FrameLength": 512,
-                              "Stripped": 4,
-                              "Captured": "%s"
-                            }
-                          }
-                        ]
-                      }
-                    ]
-                  }
-                }
-                """, capturedB64);
-
-        byte[] raw = signedBatchJson("SFLOW_V5_PACKET", "FLOW", flowEnvelope("SFLOW_V5", exporterEntityId.toString(), tenantId.toString(), packetJson));
-        TelemetryBatchRequest req = objectMapper.readValue(raw, TelemetryBatchRequest.class);
-
-        ValidatedTelemetryBatch typed = validator.validateAndExtractTyped(raw, req, scope);
-        assertEquals(1, typed.flows().size());
-        CanonicalFlowRecord flow = typed.flows().get(0);
-        assertEquals("SFLOW_V5", flow.protocol());
-        assertEquals("192.0.2.10", flow.srcIp());
-        assertEquals("198.51.100.20", flow.dstIp());
-        assertEquals(40000, flow.srcPort());
-        assertEquals(22, flow.dstPort());
-        assertEquals(6, flow.proto());
-        assertEquals(0x18, flow.tcpFlags());
-        assertEquals(512L, flow.observedBytes());
-        assertEquals(1L, flow.observedPackets());
-        assertEquals(CanonicalFlowRecord.SAMPLING_KNOWN, flow.samplingState());
-        assertEquals(256L, flow.samplingRate());
-        assertEquals(512L * 256L, flow.estimatedBytes());
-        assertEquals(256L, flow.estimatedPackets());
-    }
-
-    @Test
-    void testQuarantineAndUnauthorizedExporterFailClosed() throws Exception {
-        byte[] quarantineRaw = signedBatchJson("FLOW_QUARANTINE_UNBOUND", "FLOW", "{\"reason\":\"UNBOUND\"}");
-        TelemetryBatchRequest quarantineReq = objectMapper.readValue(quarantineRaw, TelemetryBatchRequest.class);
-        IngestionException qEx = assertThrows(IngestionException.class,
-                () -> validator.validateAndExtractTyped(quarantineRaw, quarantineReq, scope));
-        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", qEx.getCode());
+    void testQuarantineUnauthorizedAndUnimplementedFlowTypesFailClosed() throws Exception {
+        for (String rejectedType : new String[]{"FLOW_QUARANTINE_UNBOUND", "IPFIX_PACKET", "SFLOW_V5_PACKET", "NETFLOW_V9_PACKET"}) {
+            byte[] raw = signedBatchJson("b-rej", 1L, rejectedType, "FLOW", "{\"schemaVersion\":1}");
+            TelemetryBatchRequest req = objectMapper.readValue(raw, TelemetryBatchRequest.class);
+            IngestionException ex = assertThrows(IngestionException.class,
+                    () -> validator.validateAndExtractTyped(raw, req, scope));
+            assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", ex.getCode());
+        }
 
         String packetJson = "{\"Header\":{\"UnixSecs\":1700000000,\"SamplingInterval\":0},\"Records\":[{\"SrcAddr\":[198,51,100,1],\"DstAddr\":[198,51,100,2],\"DOctets\":64,\"DPkts\":1}]}";
-        byte[] badEntityRaw = signedBatchJson("NETFLOW_V5_PACKET", "FLOW", flowEnvelope("NETFLOW_V5", unauthorizedEntityId.toString(), tenantId.toString(), packetJson));
+        byte[] badEntityRaw = signedBatchJson("b4", 1L, "NETFLOW_V5_PACKET", "FLOW",
+                flowEnvelope("NETFLOW_V5", unauthorizedEntityId.toString(), tenantId.toString(), packetJson));
         TelemetryBatchRequest badEntityReq = objectMapper.readValue(badEntityRaw, TelemetryBatchRequest.class);
         IngestionException eEx = assertThrows(IngestionException.class,
                 () -> validator.validateAndExtractTyped(badEntityRaw, badEntityReq, scope));
         assertEquals(HttpStatus.FORBIDDEN, eEx.getStatus());
         assertEquals("ERR_ENTITY_SCOPE_UNAUTHORIZED", eEx.getCode());
 
-        byte[] badTenantRaw = signedBatchJson("NETFLOW_V5_PACKET", "FLOW", flowEnvelope("NETFLOW_V5", exporterEntityId.toString(), UUID.randomUUID().toString(), packetJson));
+        byte[] badTenantRaw = signedBatchJson("b5", 1L, "NETFLOW_V5_PACKET", "FLOW",
+                flowEnvelope("NETFLOW_V5", exporterEntityId.toString(), UUID.randomUUID().toString(), packetJson));
         TelemetryBatchRequest badTenantReq = objectMapper.readValue(badTenantRaw, TelemetryBatchRequest.class);
         IngestionException tEx = assertThrows(IngestionException.class,
                 () -> validator.validateAndExtractTyped(badTenantRaw, badTenantReq, scope));
         assertEquals(HttpStatus.FORBIDDEN, tEx.getStatus());
         assertEquals("ERR_TENANT_SCOPE_MISMATCH", tEx.getCode());
+
+        // Legacy validateAndExtract still rejects FLOW batches fail-closed.
+        byte[] v5Raw = signedBatchJson("b6", 1L, "NETFLOW_V5_PACKET", "FLOW",
+                flowEnvelope("NETFLOW_V5", exporterEntityId.toString(), tenantId.toString(), packetJson));
+        TelemetryBatchRequest v5Req = objectMapper.readValue(v5Raw, TelemetryBatchRequest.class);
+        IngestionException legacyEx = assertThrows(IngestionException.class,
+                () -> validator.validateAndExtract(v5Raw, v5Req, scope));
+        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", legacyEx.getCode());
     }
 
     private String flowEnvelope(String protocol, String entityId, String claimedTenant, String packetJson) {
@@ -263,11 +195,11 @@ class FlowPacketExtractorTest {
                 """, protocol, claimedTenant, entityId, packetJson);
     }
 
-    private byte[] signedBatchJson(String recordType, String recordClass, String payloadJson) throws Exception {
+    private byte[] signedBatchJson(String batchId, long seq, String recordType, String recordClass, String payloadJson) throws Exception {
         String encodedPayload = Base64.getEncoder().encodeToString(payloadJson.getBytes(StandardCharsets.UTF_8));
         String recordJson = String.format(
-                "{\"sequence\":1,\"class\":\"%s\",\"type\":\"%s\",\"payload\":\"%s\"}",
-                recordClass, recordType, encodedPayload
+                "{\"sequence\":%d,\"class\":\"%s\",\"type\":\"%s\",\"payload\":\"%s\"}",
+                seq, recordClass, recordType, encodedPayload
         );
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(recordJson.getBytes(StandardCharsets.UTF_8));
         String checksum = HexFormat.of().formatHex(digest);
@@ -276,13 +208,13 @@ class FlowPacketExtractorTest {
                   "schemaVersion": 1,
                   "sensorId": "sensor-net-01",
                   "bootEpoch": "stream-flow-1",
-                  "batchId": "batch-flow-1",
-                  "firstSequence": 1,
-                  "lastSequence": 1,
+                  "batchId": "%s",
+                  "firstSequence": %d,
+                  "lastSequence": %d,
                   "checksum": "%s",
                   "records": [%s]
                 }
-                """, checksum, recordJson);
+                """, batchId, seq, seq, checksum, recordJson);
         return batchJson.getBytes(StandardCharsets.UTF_8);
     }
 }

@@ -2,7 +2,6 @@ package com.platform.core.ingestion;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.core.ingestion.dto.CanonicalCounterObservation;
-import com.platform.core.ingestion.dto.CanonicalFlowRecord;
 import com.platform.core.ingestion.dto.CanonicalObservation;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -125,62 +124,6 @@ public class ClickHouseClient {
         }
 
         postInsert("platform.metric_counter_raw", body.toString(), observations.size(), startTime);
-    }
-
-    /**
-     * Inserts canonical flow tuples into platform.flow_record_raw, preserving exact
-     * observed_bytes / observed_packets separate from nullable estimated_* columns.
-     */
-    public void insertFlowBatch(List<CanonicalFlowRecord> flows) throws Exception {
-        if (flows == null || flows.isEmpty()) {
-            return;
-        }
-
-        long startTime = System.currentTimeMillis();
-        StringBuilder body = new StringBuilder();
-        for (CanonicalFlowRecord flow : flows) {
-            Objects.requireNonNull(flow.tenantId(), "Canonical flow tenantId must not be null");
-            Objects.requireNonNull(flow.exporterId(), "Canonical flow exporterId must not be null");
-            Objects.requireNonNull(flow.sensorId(), "Canonical flow sensorId must not be null");
-            Objects.requireNonNull(flow.sequenceId(), "Canonical flow sequenceId must not be null");
-            Objects.requireNonNull(flow.protocol(), "Canonical flow protocol must not be null");
-            Objects.requireNonNull(flow.eventTime(), "Canonical flow eventTime must not be null");
-            Objects.requireNonNull(flow.ingestTime(), "Canonical flow ingestTime must not be null");
-
-            Map<String, Object> row = new LinkedHashMap<>();
-            row.put("tenant_id", flow.tenantId());
-            row.put("exporter_id", flow.exporterId());
-            row.put("observation_domain", flow.observationDomain());
-            row.put("ingress_context_id", flow.ingressContextId());
-            row.put("sensor_id", flow.sensorId());
-            row.put("sequence_id", flow.sequenceId());
-            row.put("protocol", flow.protocol());
-            row.put("event_time", CH_TIMESTAMP_FORMAT.format(flow.eventTime()));
-            row.put("ingest_time", CH_TIMESTAMP_FORMAT.format(flow.ingestTime()));
-            row.put("src_ip", flow.srcIp());
-            row.put("dst_ip", flow.dstIp());
-            row.put("src_port", flow.srcPort());
-            row.put("dst_port", flow.dstPort());
-            row.put("proto", flow.proto());
-            row.put("in_if", flow.inIf());
-            row.put("out_if", flow.outIf());
-            row.put("observed_bytes", flow.observedBytes());
-            row.put("observed_packets", flow.observedPackets());
-            row.put("flow_count", flow.flowCount());
-            row.put("tcp_flags", flow.tcpFlags());
-            row.put("sampling_state", flow.samplingState());
-            row.put("sampling_rate", flow.samplingRate());
-            row.put("sampling_cohort_id", flow.samplingCohortId());
-            row.put("direction", flow.direction());
-            row.put("estimated_bytes", flow.estimatedBytes());
-            row.put("estimated_packets", flow.estimatedPackets());
-            row.put("template_id", flow.templateId());
-            row.put("quality", flow.quality());
-
-            body.append(objectMapper.writeValueAsString(row)).append("\n");
-        }
-
-        postInsert("platform.flow_record_raw", body.toString(), flows.size(), startTime);
     }
 
     private void postInsert(String table, String jsonEachRowBody, int count, long startTime) throws Exception {

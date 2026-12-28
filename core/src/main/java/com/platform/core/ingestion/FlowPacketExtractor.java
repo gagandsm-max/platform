@@ -6,7 +6,6 @@ import com.platform.core.ingestion.dto.CanonicalFlowRecord;
 import org.springframework.http.HttpStatus;
 
 import java.net.InetAddress;
-import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -14,39 +13,15 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Extracts canonical flow tuples from Sensor {@code ClassFlow} telemetry records.
- * Enforces SensorScope tenant and exporter-entity boundaries and separates observed
- * counters from sampling-extrapolated estimated counters.
+ * Extracts canonical NetFlow v5 flow tuples from Sensor {@code ClassFlow} records.
+ * Enforces SensorScope tenant/exporter authorization, preserves transport ingress context
+ * and per-record flow timing, keeps reserved sampling modes unknown, and deduplicates
+ * repeated NetFlow v5 datagrams using protocol-level exporter sequence identity.
  */
 final class FlowPacketExtractor {
 
-    static final Set<String> SUPPORTED_FLOW_TYPES = Set.of(
-            "NETFLOW_V5_PACKET",
-            "NETFLOW_V9_PACKET",
-            "IPFIX_PACKET",
-            "SFLOW_V5_PACKET"
-    );
-
-    private static final int ETHER_TYPE_IPV4 = 0x0800;
-    private static final int ETHER_TYPE_VLAN = 0x8100;
-    private static final int ETHER_TYPE_QINQ = 0x88A8;
-    private static final int ETHER_TYPE_IPV6 = 0x86DD;
-
-    private static final int IPFIX_IN_BYTES = 1;
-    private static final int IPFIX_IN_PKTS = 2;
-    private static final int IPFIX_PROTOCOL = 4;
-    private static final int IPFIX_TCP_FLAGS = 6;
-    private static final int IPFIX_SRC_PORT = 7;
-    private static final int IPFIX_IPV4_SRC = 8;
-    private static final int IPFIX_INGRESS_IF = 10;
-    private static final int IPFIX_DST_PORT = 11;
-    private static final int IPFIX_IPV4_DST = 12;
-    private static final int IPFIX_EGRESS_IF = 14;
-    private static final int IPFIX_IPV6_SRC = 27;
-    private static final int IPFIX_IPV6_DST = 28;
-    private static final int IPFIX_DIRECTION = 61;
-    private static final int IPFIX_OCTET_TOTAL = 85;
-    private static final int IPFIX_PACKET_TOTAL = 86;
+    static final Set<String> SUPPORTED_FLOW_TYPES = Set.of("NETFLOW_V5_PACKET");
+    private static final long MAX_ROLLOVER_WINDOW_MS = 50L * 24L * 3600L * 1000L;
 
     private FlowPacketExtractor() {
     }
@@ -132,24 +107,16 @@ final class FlowPacketExtractor {
         }
 
         String protocol = resolveProtocol(recordType, envelopeNode.path("protocol").asText(""));
-        String seqPrefix = authoritativeTenantId + ":" + authoritativeSensorId + ":" + bootEpoch + ":" + batchSequence;
-
-        List<CanonicalFlowRecord> extracted = switch (protocol) {
-            case "NETFLOW_V5" -> extractNetFlowV5(
-                    packet, authoritativeTenantId, exporterId, authoritativeSensorId, seqPrefix, receivedAt);
-            case "IPFIX" -> extractIpfixOrV9(
-                    packet, "IPFIX", authoritativeTenantId, exporterId, authoritativeSensorId, seqPrefix, receivedAt);
-            case "NETFLOW_V9" -> extractIpfixOrV9(
-                    packet, "NETFLOW_V9", authoritativeTenantId, exporterId, authoritativeSensorId, seqPrefix, receivedAt);
-            case "SFLOW_V5" -> extractSFlowV5(
-                    packet, authoritativeTenantId, exporterId, authoritativeSensorId, seqPrefix, receivedAt);
-            default -> throw new IngestionException(
+        if (!"NETFLOW_V5".equals(protocol)) {
+            throw new IngestionException(
                     HttpStatus.BAD_REQUEST,
                     "ERR_UNSUPPORTED_RECORD_TYPE",
                     "Unsupported flow protocol: " + protocol
             );
-        };
+        }
 
+        List<CanonicalFlowRecord> extracted = extractNetFlowV5(
+                packet, authoritativeTenantId, exporterId, authoritativeSensorId, bootEpoch, batchSequence, receivedAt);
         if (extracted.isEmpty()) {
             throw new IngestionException(
                     HttpStatus.BAD_REQUEST,
@@ -165,40 +132,35 @@ final class FlowPacketExtractor {
             String tenantId,
             String exporterId,
             String sensorId,
-            String seqPrefix,
+            String bootEpoch,
+            long batchSequence,
             Instant receivedAt
     ) {
         JsonNode header = packet.path("Header");
         if (!header.isObject()) {
             throw new IngestionException(HttpStatus.BAD_REQUEST, "ERR_MALFORMED_RECORD_PAYLOAD", "NetFlow v5 missing Header");
         }
-        long unixSecs = header.path("UnixSecs").asLong(0);
-        long unixNsecs = Math.max(0L, Math.min(999_999_999L, header.path("UnixNsecs").asLong(0)));
-        Instant eventTime = unixSecs > 0 ? Instant.ofEpochSecond(unixSecs, unixNsecs) : receivedAt;
-        long engineType = header.path("EngineType").asLong(0) & 0xFFL;
-        long engineId = header.path("EngineID").asLong(0) & 0xFFL;
+        long unixSecs = header.path("UnixSecs").asLong(0L);
+        long unixNsecs = Math.max(0L, Math.min(999_999_999L, header.path("UnixNsecs").asLong(0L)));
+        Instant exportEpoch = unixSecs > 0 ? Instant.ofEpochSecond(unixSecs, unixNsecs) : receivedAt;
+        long sysUptimeMs = header.path("SysUptime").asLong(0L) & 0xFFFFFFFFL;
+        long flowSeq = header.path("FlowSequence").asLong(0L) & 0xFFFFFFFFL;
+        long engineType = header.path("EngineType").asLong(0L) & 0xFFL;
+        long engineId = header.path("EngineID").asLong(0L) & 0xFFL;
         long obsDomain = (engineType << 8) | engineId;
 
-        int samplingInterval = header.path("SamplingInterval").asInt(0);
-        int samplingMode = (samplingInterval >>> 14) & 0x3;
-        int rateVal = samplingInterval & 0x3FFF;
-        String samplingState;
-        long samplingRate;
-        if (samplingInterval == 0 || (samplingMode == 0 && rateVal <= 1)) {
-            samplingState = CanonicalFlowRecord.SAMPLING_UNSAMPLED;
-            samplingRate = 1L;
-        } else if (rateVal > 0) {
-            samplingState = CanonicalFlowRecord.SAMPLING_KNOWN;
-            samplingRate = rateVal;
-        } else {
-            samplingState = CanonicalFlowRecord.SAMPLING_UNKNOWN;
-            samplingRate = 0L;
-        }
+        String ingressContext = resolveIngressContext(packet);
+        SamplingMeta sampling = decodeNetFlowV5Sampling(header.path("SamplingInterval").asInt(0), engineType, engineId);
 
         JsonNode records = packet.path("Records");
         if (!records.isArray()) {
             throw new IngestionException(HttpStatus.BAD_REQUEST, "ERR_MALFORMED_RECORD_PAYLOAD", "NetFlow v5 missing Records");
         }
+
+        String seqPrefix = unixSecs > 0
+                ? tenantId + ":" + exporterId + ":nfv5:" + ingressContext + ":"
+                  + engineType + ":" + engineId + ":" + flowSeq + ":" + unixSecs + ":" + unixNsecs
+                : tenantId + ":" + sensorId + ":" + bootEpoch + ":" + batchSequence;
 
         List<CanonicalFlowRecord> out = new ArrayList<>(records.size());
         int ordinal = 0;
@@ -212,18 +174,20 @@ final class FlowPacketExtractor {
                         "NetFlow v5 record ordinal " + ordinal + " missing valid SrcAddr/DstAddr"
                 );
             }
-            long observedPackets = Math.max(0L, rec.path("DPkts").asLong(0));
-            long observedBytes = Math.max(0L, rec.path("DOctets").asLong(0));
-            Long estBytes = CanonicalFlowRecord.SAMPLING_KNOWN.equals(samplingState)
-                    ? safeMultiply(observedBytes, samplingRate) : null;
-            Long estPackets = CanonicalFlowRecord.SAMPLING_KNOWN.equals(samplingState)
-                    ? safeMultiply(observedPackets, samplingRate) : null;
+            long observedPackets = Math.max(0L, rec.path("DPkts").asLong(0L));
+            long observedBytes = Math.max(0L, rec.path("DOctets").asLong(0L));
+            Long estBytes = CanonicalFlowRecord.SAMPLING_KNOWN.equals(sampling.state)
+                    ? safeMultiply(observedBytes, sampling.rate) : null;
+            Long estPackets = CanonicalFlowRecord.SAMPLING_KNOWN.equals(sampling.state)
+                    ? safeMultiply(observedPackets, sampling.rate) : null;
+
+            Instant eventTime = resolveRecordEventTime(exportEpoch, sysUptimeMs, rec, unixSecs > 0);
 
             out.add(new CanonicalFlowRecord(
                     tenantId,
                     exporterId,
                     obsDomain,
-                    "default",
+                    ingressContext,
                     sensorId,
                     seqPrefix + ":" + ordinal,
                     "NETFLOW_V5",
@@ -234,15 +198,15 @@ final class FlowPacketExtractor {
                     rec.path("SrcPort").asInt(0) & 0xFFFF,
                     rec.path("DstPort").asInt(0) & 0xFFFF,
                     rec.path("Prot").asInt(0) & 0xFF,
-                    rec.path("Input").asLong(0),
-                    rec.path("Output").asLong(0),
+                    rec.path("Input").asLong(0L),
+                    rec.path("Output").asLong(0L),
                     observedBytes,
                     observedPackets,
                     1L,
                     rec.path("TCPFlags").asInt(0) & 0xFFFF,
-                    samplingState,
-                    samplingRate,
-                    "",
+                    sampling.state,
+                    sampling.rate,
+                    sampling.cohortId,
                     CanonicalFlowRecord.DIRECTION_UNKNOWN,
                     estBytes,
                     estPackets,
@@ -254,300 +218,58 @@ final class FlowPacketExtractor {
         return out;
     }
 
-    private static List<CanonicalFlowRecord> extractIpfixOrV9(
-            JsonNode packet,
-            String protocol,
-            String tenantId,
-            String exporterId,
-            String sensorId,
-            String seqPrefix,
-            Instant receivedAt
+    private record SamplingMeta(String state, long rate, String cohortId) {
+    }
+
+    private static SamplingMeta decodeNetFlowV5Sampling(int samplingInterval, long engineType, long engineId) {
+        int modeBits = (samplingInterval >>> 14) & 0x03;
+        int intervalVal = samplingInterval & 0x3FFF;
+        return switch (modeBits) {
+            case 0 -> intervalVal <= 1
+                    ? new SamplingMeta(CanonicalFlowRecord.SAMPLING_UNSAMPLED, 1L, "cohort/unsampled")
+                    : new SamplingMeta(CanonicalFlowRecord.SAMPLING_KNOWN, intervalVal,
+                    "cohort/deterministic/rate:" + intervalVal + "/engine:" + engineType + ":" + engineId);
+            case 1 -> intervalVal >= 1
+                    ? new SamplingMeta(CanonicalFlowRecord.SAMPLING_KNOWN, intervalVal,
+                    "cohort/deterministic/rate:" + intervalVal + "/engine:" + engineType + ":" + engineId)
+                    : new SamplingMeta(CanonicalFlowRecord.SAMPLING_UNKNOWN, 0L, "cohort/sampled_unknown");
+            case 2 -> intervalVal >= 1
+                    ? new SamplingMeta(CanonicalFlowRecord.SAMPLING_KNOWN, intervalVal,
+                    "cohort/random/rate:" + intervalVal + "/engine:" + engineType + ":" + engineId)
+                    : new SamplingMeta(CanonicalFlowRecord.SAMPLING_UNKNOWN, 0L, "cohort/sampled_unknown");
+            default -> new SamplingMeta(CanonicalFlowRecord.SAMPLING_UNKNOWN, 0L, "cohort/sampled_unknown");
+        };
+    }
+
+    private static String resolveIngressContext(JsonNode packet) {
+        String ingress = packet.path("Transport").path("ingressContext").asText("").trim();
+        if (!ingress.isEmpty()) {
+            return ingress;
+        }
+        String routingDomain = packet.path("Exporter").path("routingDomain").asText("").trim();
+        return routingDomain.isEmpty() ? "default" : routingDomain;
+    }
+
+    private static Instant resolveRecordEventTime(
+            Instant exportEpoch,
+            long sysUptimeMs,
+            JsonNode rec,
+            boolean hasExportEpoch
     ) {
-        JsonNode headerScope = packet.has("DataSets") || packet.has("Sets")
-                ? packet
-                : packet.path("Message");
-
-        long obsDomain = headerScope.path("ObservationDomainID").asLong(
-                packet.path("Key").path("SourceID").asLong(
-                        packet.path("Key").path("ObservationDomainID").asLong(0L)));
-
-        long epochSecs = "IPFIX".equals(protocol)
-                ? headerScope.path("ExportTime").asLong(0L)
-                : headerScope.path("UnixSecs").asLong(0L);
-        Instant eventTime = epochSecs > 0 ? Instant.ofEpochSecond(epochSecs) : receivedAt;
-
-        JsonNode sets = "IPFIX".equals(protocol) ? headerScope.path("DataSets") : headerScope.path("Sets");
-        if (!sets.isArray()) {
-            throw new IngestionException(
-                    HttpStatus.BAD_REQUEST,
-                    "ERR_MALFORMED_RECORD_PAYLOAD",
-                    protocol + " packet missing DataSets/Sets array"
-            );
+        if (!hasExportEpoch || (!rec.hasNonNull("Last") && !rec.hasNonNull("First"))) {
+            return exportEpoch;
         }
-
-        List<CanonicalFlowRecord> out = new ArrayList<>();
-        int ordinal = 0;
-        for (JsonNode setNode : sets) {
-            int templateId = setNode.path("TemplateID").asInt(0) & 0xFFFF;
-            JsonNode records = setNode.path("Records");
-            if (!records.isArray()) {
-                continue;
-            }
-            for (JsonNode rec : records) {
-                JsonNode fields = rec.path("Fields");
-                if (!fields.isArray()) {
-                    continue;
-                }
-                String srcIp = null;
-                String dstIp = null;
-                int srcPort = 0;
-                int dstPort = 0;
-                int proto = 0;
-                int tcpFlags = 0;
-                long inIf = 0;
-                long outIf = 0;
-                Long deltaBytes = null;
-                Long totalBytes = null;
-                Long deltaPackets = null;
-                Long totalPackets = null;
-                String direction = CanonicalFlowRecord.DIRECTION_UNKNOWN;
-
-                for (JsonNode field : fields) {
-                    if (field.path("Enterprise").asBoolean(false) || field.path("EnterpriseNumber").asLong(0L) != 0L) {
-                        continue;
-                    }
-                    int elemId = field.has("ElementID") ? field.path("ElementID").asInt(-1) : field.path("Type").asInt(-1);
-                    byte[] rawVal = decodeBytesNode(field.get("Value"));
-                    if (rawVal == null || rawVal.length == 0) {
-                        continue;
-                    }
-                    switch (elemId) {
-                        case IPFIX_IPV4_SRC -> srcIp = formatIpBytes(rawVal, 4);
-                        case IPFIX_IPV4_DST -> dstIp = formatIpBytes(rawVal, 4);
-                        case IPFIX_IPV6_SRC -> srcIp = formatIpBytes(rawVal, 16);
-                        case IPFIX_IPV6_DST -> dstIp = formatIpBytes(rawVal, 16);
-                        case IPFIX_SRC_PORT -> srcPort = (int) (decodeUnsignedInt(rawVal) & 0xFFFFL);
-                        case IPFIX_DST_PORT -> dstPort = (int) (decodeUnsignedInt(rawVal) & 0xFFFFL);
-                        case IPFIX_PROTOCOL -> proto = (int) (decodeUnsignedInt(rawVal) & 0xFFL);
-                        case IPFIX_TCP_FLAGS -> tcpFlags = (int) (decodeUnsignedInt(rawVal) & 0xFFFFL);
-                        case IPFIX_INGRESS_IF -> inIf = decodeUnsignedInt(rawVal);
-                        case IPFIX_EGRESS_IF -> outIf = decodeUnsignedInt(rawVal);
-                        case IPFIX_IN_BYTES -> deltaBytes = decodeUnsignedInt(rawVal);
-                        case IPFIX_OCTET_TOTAL -> totalBytes = decodeUnsignedInt(rawVal);
-                        case IPFIX_IN_PKTS -> deltaPackets = decodeUnsignedInt(rawVal);
-                        case IPFIX_PACKET_TOTAL -> totalPackets = decodeUnsignedInt(rawVal);
-                        case IPFIX_DIRECTION -> {
-                            int dir = (int) decodeUnsignedInt(rawVal);
-                            direction = dir == 0 ? CanonicalFlowRecord.DIRECTION_INGRESS
-                                    : (dir == 1 ? CanonicalFlowRecord.DIRECTION_EGRESS
-                                    : CanonicalFlowRecord.DIRECTION_UNKNOWN);
-                        }
-                        default -> { }
-                    }
-                }
-
-                if (srcIp == null || dstIp == null) {
-                    continue;
-                }
-                long observedBytes = deltaBytes != null ? deltaBytes : (totalBytes != null ? totalBytes : 0L);
-                long observedPackets = deltaPackets != null ? deltaPackets : (totalPackets != null ? totalPackets : 0L);
-
-                out.add(new CanonicalFlowRecord(
-                        tenantId,
-                        exporterId,
-                        obsDomain,
-                        "default",
-                        sensorId,
-                        seqPrefix + ":" + ordinal,
-                        protocol,
-                        eventTime,
-                        receivedAt,
-                        srcIp,
-                        dstIp,
-                        srcPort,
-                        dstPort,
-                        proto,
-                        inIf,
-                        outIf,
-                        observedBytes,
-                        observedPackets,
-                        1L,
-                        tcpFlags,
-                        CanonicalFlowRecord.SAMPLING_UNSAMPLED,
-                        1L,
-                        "",
-                        direction,
-                        null,
-                        null,
-                        templateId,
-                        1
-                ));
-                ordinal++;
-            }
+        long refUptime = rec.hasNonNull("Last")
+                ? (rec.path("Last").asLong(0L) & 0xFFFFFFFFL)
+                : (rec.path("First").asLong(0L) & 0xFFFFFFFFL);
+        if (sysUptimeMs >= refUptime) {
+            return exportEpoch.minusMillis(sysUptimeMs - refUptime);
         }
-        return out;
-    }
-
-    private static List<CanonicalFlowRecord> extractSFlowV5(
-            JsonNode packet,
-            String tenantId,
-            String exporterId,
-            String sensorId,
-            String seqPrefix,
-            Instant receivedAt
-    ) {
-        JsonNode datagram = packet.has("Datagram") ? packet.path("Datagram") : packet;
-        if (!datagram.isObject()) {
-            throw new IngestionException(HttpStatus.BAD_REQUEST, "ERR_MALFORMED_RECORD_PAYLOAD", "sFlow v5 missing Datagram");
+        long rolloverDiff = ((1L << 32) + sysUptimeMs) - refUptime;
+        if (rolloverDiff >= 0L && rolloverDiff <= MAX_ROLLOVER_WINDOW_MS) {
+            return exportEpoch.minusMillis(rolloverDiff);
         }
-        long subAgentId = datagram.path("SubAgentID").asLong(0L);
-        JsonNode samples = datagram.path("Samples");
-        if (!samples.isArray()) {
-            throw new IngestionException(HttpStatus.BAD_REQUEST, "ERR_MALFORMED_RECORD_PAYLOAD", "sFlow v5 missing Samples");
-        }
-
-        List<CanonicalFlowRecord> out = new ArrayList<>();
-        int ordinal = 0;
-        for (JsonNode sample : samples) {
-            long rate = sample.path("SamplingRate").asLong(0L);
-            String samplingState = rate > 0
-                    ? CanonicalFlowRecord.SAMPLING_KNOWN
-                    : CanonicalFlowRecord.SAMPLING_UNKNOWN;
-            long inIf = sample.path("InputValue").asLong(0L);
-            long outIf = sample.path("OutputValue").asLong(0L);
-
-            JsonNode records = sample.path("Records");
-            if (!records.isArray()) {
-                continue;
-            }
-            for (JsonNode rec : records) {
-                JsonNode hdr = rec.path("Header");
-                if (!hdr.isObject()) {
-                    continue;
-                }
-                int hdrProtocol = hdr.path("Protocol").asInt(1);
-                byte[] captured = decodeBytesNode(hdr.get("Captured"));
-                if (captured == null || captured.length == 0) {
-                    continue;
-                }
-                ParsedPacketHeader parsed = parseSampledHeader(hdrProtocol, captured);
-                if (parsed == null) {
-                    continue;
-                }
-                long observedBytes = hdr.path("FrameLength").asLong(captured.length);
-                if (observedBytes < 0) {
-                    observedBytes = captured.length;
-                }
-                long observedPackets = 1L;
-                Long estBytes = CanonicalFlowRecord.SAMPLING_KNOWN.equals(samplingState)
-                        ? safeMultiply(observedBytes, rate) : null;
-                Long estPackets = CanonicalFlowRecord.SAMPLING_KNOWN.equals(samplingState)
-                        ? rate : null;
-
-                out.add(new CanonicalFlowRecord(
-                        tenantId,
-                        exporterId,
-                        subAgentId,
-                        "default",
-                        sensorId,
-                        seqPrefix + ":" + ordinal,
-                        "SFLOW_V5",
-                        receivedAt,
-                        receivedAt,
-                        parsed.srcIp,
-                        parsed.dstIp,
-                        parsed.srcPort,
-                        parsed.dstPort,
-                        parsed.proto,
-                        inIf,
-                        outIf,
-                        observedBytes,
-                        observedPackets,
-                        1L,
-                        parsed.tcpFlags,
-                        samplingState,
-                        rate,
-                        "",
-                        CanonicalFlowRecord.DIRECTION_UNKNOWN,
-                        estBytes,
-                        estPackets,
-                        0,
-                        1
-                ));
-                ordinal++;
-            }
-        }
-        return out;
-    }
-
-    private record ParsedPacketHeader(String srcIp, String dstIp, int srcPort, int dstPort, int proto, int tcpFlags) {
-    }
-
-    private static ParsedPacketHeader parseSampledHeader(int hdrProtocol, byte[] raw) {
-        int offset = 0;
-        int etherType;
-        if (hdrProtocol == 1) {
-            if (raw.length < 14) {
-                return null;
-            }
-            etherType = ((raw[12] & 0xFF) << 8) | (raw[13] & 0xFF);
-            offset = 14;
-            while ((etherType == ETHER_TYPE_VLAN || etherType == ETHER_TYPE_QINQ) && offset + 4 <= raw.length) {
-                etherType = ((raw[offset + 2] & 0xFF) << 8) | (raw[offset + 3] & 0xFF);
-                offset += 4;
-            }
-        } else if (hdrProtocol == 11) {
-            etherType = ETHER_TYPE_IPV4;
-        } else if (hdrProtocol == 12) {
-            etherType = ETHER_TYPE_IPV6;
-        } else {
-            return null;
-        }
-
-        if (etherType == ETHER_TYPE_IPV4) {
-            if (offset + 20 > raw.length) {
-                return null;
-            }
-            int ihl = (raw[offset] & 0x0F) * 4;
-            if ((raw[offset] >>> 4 & 0x0F) != 4 || ihl < 20 || offset + ihl > raw.length) {
-                return null;
-            }
-            int proto = raw[offset + 9] & 0xFF;
-            String srcIp = formatIpRange(raw, offset + 12, 4);
-            String dstIp = formatIpRange(raw, offset + 16, 4);
-            return parseL4Ports(raw, offset + ihl, proto, srcIp, dstIp);
-        }
-
-        if (etherType == ETHER_TYPE_IPV6) {
-            if (offset + 40 > raw.length) {
-                return null;
-            }
-            if (((raw[offset] >>> 4) & 0x0F) != 6) {
-                return null;
-            }
-            int proto = raw[offset + 6] & 0xFF;
-            String srcIp = formatIpRange(raw, offset + 8, 16);
-            String dstIp = formatIpRange(raw, offset + 24, 16);
-            return parseL4Ports(raw, offset + 40, proto, srcIp, dstIp);
-        }
-        return null;
-    }
-
-    private static ParsedPacketHeader parseL4Ports(byte[] raw, int l4Offset, int proto, String srcIp, String dstIp) {
-        if (srcIp == null || dstIp == null) {
-            return null;
-        }
-        int srcPort = 0;
-        int dstPort = 0;
-        int tcpFlags = 0;
-        if ((proto == 6 || proto == 17) && l4Offset + 4 <= raw.length) {
-            srcPort = ((raw[l4Offset] & 0xFF) << 8) | (raw[l4Offset + 1] & 0xFF);
-            dstPort = ((raw[l4Offset + 2] & 0xFF) << 8) | (raw[l4Offset + 3] & 0xFF);
-            if (proto == 6 && l4Offset + 14 <= raw.length) {
-                tcpFlags = raw[l4Offset + 13] & 0x3F;
-            }
-        }
-        return new ParsedPacketHeader(srcIp, dstIp, srcPort, dstPort, proto, tcpFlags);
+        return exportEpoch;
     }
 
     private static String resolveProtocol(String recordType, String declared) {
@@ -555,13 +277,7 @@ final class FlowPacketExtractor {
         if (!norm.isEmpty()) {
             return norm;
         }
-        return switch (recordType) {
-            case "NETFLOW_V5_PACKET" -> "NETFLOW_V5";
-            case "NETFLOW_V9_PACKET" -> "NETFLOW_V9";
-            case "IPFIX_PACKET" -> "IPFIX";
-            case "SFLOW_V5_PACKET" -> "SFLOW_V5";
-            default -> "";
-        };
+        return "NETFLOW_V5_PACKET".equals(recordType) ? "NETFLOW_V5" : "";
     }
 
     private static Instant parseRequiredTimestamp(String value, long seq) {
@@ -610,43 +326,14 @@ final class FlowPacketExtractor {
                     return null;
                 }
             }
-            byte[] decoded = decodeBase64Quietly(text);
-            return decoded != null && decoded.length == 4 ? formatIpRange(decoded, 0, 4) : null;
-        }
-        return null;
-    }
-
-    private static byte[] decodeBytesNode(JsonNode node) {
-        if (node == null || node.isNull() || node.isMissingNode()) {
-            return null;
-        }
-        if (node.isTextual()) {
-            return decodeBase64Quietly(node.asText(""));
-        }
-        if (node.isArray()) {
-            byte[] out = new byte[node.size()];
-            for (int i = 0; i < node.size(); i++) {
-                int b = node.get(i).asInt(-1);
-                if (b < 0 || b > 255) {
-                    return null;
-                }
-                out[i] = (byte) b;
+            try {
+                byte[] decoded = Base64.getDecoder().decode(text);
+                return decoded.length == 4 ? formatIpRange(decoded, 0, 4) : null;
+            } catch (IllegalArgumentException e) {
+                return null;
             }
-            return out;
         }
         return null;
-    }
-
-    private static byte[] decodeBase64Quietly(String value) {
-        try {
-            return Base64.getDecoder().decode(value.trim());
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
-    }
-
-    private static String formatIpBytes(byte[] raw, int expectedLen) {
-        return raw != null && raw.length == expectedLen ? formatIpRange(raw, 0, expectedLen) : null;
     }
 
     private static String formatIpRange(byte[] buf, int offset, int len) {
@@ -660,14 +347,6 @@ final class FlowPacketExtractor {
         } catch (Exception e) {
             return null;
         }
-    }
-
-    private static long decodeUnsignedInt(byte[] raw) {
-        int len = Math.min(raw.length, 8);
-        byte[] padded = new byte[8];
-        System.arraycopy(raw, raw.length - len, padded, 8 - len, len);
-        long value = ByteBuffer.wrap(padded).getLong();
-        return Math.max(0L, value);
     }
 
     private static Long safeMultiply(long observed, long samplingRate) {
