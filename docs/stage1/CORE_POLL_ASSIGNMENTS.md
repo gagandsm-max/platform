@@ -33,6 +33,6 @@ Revocation stops delivery of the assignment. The entity-specific Sensor allowlis
 
 ## Sensor admission
 
-Set `PLATFORM_LAB_POLLING_ENABLED=true` and `PLATFORM_ENV=poc-lab` on the `NETWORK` Sensor, with SNMP enabled. Set `PLATFORM_LAB_SNMP_COMMUNITY_FILE` to the absolute path of a read-only mounted file containing the SNMPv2c community. The Sensor refuses to start if polling is enabled outside the lab.
+Set `PLATFORM_LAB_POLLING_ENABLED=true` and `PLATFORM_ENV=poc-lab` on the `NETWORK` Sensor, with SNMP enabled. Set `PLATFORM_LAB_SNMP_COMMUNITY_FILE` to the absolute path of a read-only mounted file containing the SNMPv2c community. The file must grant no permissions to group or other users, for example mode 0400. The Sensor refuses to start if polling is enabled outside the lab.
 
 The Sensor refreshes assignments every 10 seconds and submits SNMP jobs every 30 seconds through the existing runtime and scheduler. Removed assignments, expired grants, and failed refreshes stop polling. ICMP assignments are rejected until Core can ingest ICMP evidence.

@@ -239,3 +239,60 @@ func TestLabPollingConfigurationIsDefaultOffAndLabOnly(t *testing.T) {
 		t.Fatal("enabled for infrastructure role")
 	}
 }
+
+type labPollRejectedSubmitter struct {
+	sched *scheduler.Scheduler
+}
+
+func (s labPollRejectedSubmitter) Submit(job scheduler.Job) (scheduler.Submission, error) {
+	// An expired lease is rejected after the scheduler records the assignment.
+	job.LeaseExpiresAt = time.Now().Add(-time.Second)
+	result, err := s.sched.Submit(job)
+	if err == nil {
+		err = errors.New("expected submission rejection")
+	}
+	return result, err
+}
+
+func TestLabPollingRetiresRejectedSubmissions(t *testing.T) {
+	f := newLabPollFixture(t)
+	f.poller.submit = labPollRejectedSubmitter{sched: f.sched}
+	saved := f.response
+	for i := 0; i < 8; i++ {
+		next := *saved
+		next.Assignments = append([]coreclient.PollAssignment(nil), saved.Assignments...)
+		next.Assignments[0].AssignmentVersion = uint64(i + 1)
+		f.response = &next
+		offset := time.Duration(i*2) * labPollInterval
+		f.tick(offset)
+		if got := f.sched.Snapshot().TrackedAssignments; got != 1 {
+			t.Fatalf("tracked assignments after rejection = %d", got)
+		}
+		f.response = nil
+		f.tick(offset + labPollInterval)
+		if got := f.sched.Snapshot().TrackedAssignments; got != 0 {
+			t.Fatalf("tracked assignments after removal = %d", got)
+		}
+	}
+}
+
+func TestLabPollingRejectsExposedCommunityFile(t *testing.T) {
+	f := newLabPollFixture(t)
+	file := f.poller.credentialFile
+	for _, mode := range []os.FileMode{0o400, 0o600} {
+		if err := os.Chmod(file, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readLabSNMPCommunity(file); err != nil {
+			t.Fatalf("mode %o: %v", mode, err)
+		}
+	}
+	for _, mode := range []os.FileMode{0o640, 0o604, 0o644, 0o620, 0o602} {
+		if err := os.Chmod(file, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readLabSNMPCommunity(file); err == nil {
+			t.Fatalf("mode %o was accepted", mode)
+		}
+	}
+}
