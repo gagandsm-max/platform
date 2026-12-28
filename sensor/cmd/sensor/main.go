@@ -84,6 +84,13 @@ func main() {
 			"safe_context", map[string]any{"reason_class": "config_load_failed"})
 		os.Exit(1)
 	}
+	labCommunityFile, labPollingEnabled, labErr := labPollingFile(cfg, os.Getenv)
+	if labErr != nil {
+		logger.Error("Invalid Sensor lab polling configuration",
+			"error_code", "SENSOR_LAB_POLL_CONFIG_INVALID",
+			"safe_context", map[string]any{"reason": labErr.Error()})
+		os.Exit(1)
+	}
 	if err := config.ApplyLogLevel(levelVar, cfg.Runtime.LogLevel); err != nil {
 		logger.Error("Invalid Sensor log level",
 			"error_code", "SENSOR_CONFIG_INVALID",
@@ -293,6 +300,31 @@ func main() {
 		}()
 	}
 
+	labPollingDone := make(chan struct{})
+	if labPollingEnabled {
+		if bootstrap.Runtime == nil || bootstrap.Scheduler == nil {
+			logger.Error("Lab polling requires an active Sensor runtime",
+				"error_code", "SENSOR_LAB_POLL_RUNTIME_UNAVAILABLE")
+			os.Exit(1)
+		}
+		poller := &labPoller{
+			sensorID:       rt.SensorID,
+			credentialFile: labCommunityFile,
+			maxPayload:     rt.Scheduler.MaxPayloadBytes,
+			fetch:          client.FetchPollAssignments,
+			submit:         bootstrap.Runtime,
+			retire:         bootstrap.Scheduler,
+			logger:         logger,
+			assignments:    make(map[scheduler.AssignmentKey]*labPollState),
+		}
+		go func() {
+			defer close(labPollingDone)
+			poller.run(ctx)
+		}()
+	} else {
+		close(labPollingDone)
+	}
+
 	controlLoopDone := make(chan struct{})
 	go runControlReconcileLoop(ctx, controlReconciler, controlStatus, cfg.ControlReconcileInterval, logger, controlLoopDone)
 
@@ -304,6 +336,12 @@ func main() {
 		"safe_context", map[string]any{"signal": sig.String()})
 
 	cancel()
+	select {
+	case <-labPollingDone:
+	case <-time.After(6 * time.Second):
+		logger.Warn("Lab polling shutdown timed out",
+			"error_code", "SENSOR_LAB_POLL_SHUTDOWN_TIMEOUT")
+	}
 	select {
 	case <-controlLoopDone:
 	case <-time.After(controlShutdownWait(rt.Transport.RequestTimeout)):

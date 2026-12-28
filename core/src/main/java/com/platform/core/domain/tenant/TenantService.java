@@ -23,7 +23,7 @@ public class TenantService {
         this.tenants = tenants;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Tenant create(String name, TenantMode mode, TenantStatus status, String timezone) {
         Instant now = Instant.now();
         Tenant tenant = new Tenant(
@@ -72,7 +72,7 @@ public class TenantService {
         );
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Tenant update(UUID tenantId, String name, TenantMode mode, TenantStatus status, String timezone) {
         Tenant existing = get(tenantId);
         Tenant updated = new Tenant(
