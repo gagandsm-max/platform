@@ -3,9 +3,10 @@
 POC / NOT_CERTIFIED. Exercises the real Stage 1 product chain end-to-end against the isolated `poc-lab` compose stack (`tests/poc_lab_isolated/compose.poc-lab.yaml`) without touching `/home/gagan/nms` or the protected `amrudai-dev-20261201-lr02` stack.
 
 ## Safety & Isolation Rules
-- Holds `/home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock` via `flock -n` before starting containers (do **not** run live until `SMOKE GO` is issued by the Lead).
-- Runs `tests/poc_lab_isolated/check_isolation.py` and `docker compose config` offline first; fails closed on any collision or unpinned image digest.
-- Uses project `-p poc-lab` and bridge network `poc-lab-net` (zero `--network host` probes), loopback ports (`41432`, `41123`, `41900`, `41379`, `41443`, `41300`, `41205/udp`), per-run random passwords and ephemeral PKI under `/tmp/poc-lab-stage1-smoke-*` (never committed), and project-scoped `docker compose -p poc-lab ... down --remove-orphans` teardown (never `docker system prune` or `volume rm`).
+- Holds `/home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock` via `flock -n` before starting containers (do **not** run live until authorized by a `#391` Lead Note from `gagandsm-max`, either with `#496`+`#499` merged on `main` or from the exact CI-4/4 + Claude-CLI-approved `#499` head per Lead Note 50 R3).
+- Sets `STACK_OWNED=1` only after `SMOKE GO` verification, lock acquisition, and cert generation succeed, so failed prechecks or lock contention never execute `docker compose down`.
+- Runs `tests/poc_lab_isolated/check_isolation.py --project-name poc-lab` and `docker compose config` offline first; fails closed on any collision or unpinned image digest.
+- Uses project `-p poc-lab` and bridge network `poc-lab-net` (zero `--network host` probes), loopback ports (`41432`, `41123`, `41900`, `41379`, `41443`, `41300`, `41205/udp`), persistent DB/Valkey volume credentials under `STAGE1_STATE_DIR` (`0600`), private `10001:10001` mode-`0600` simulator credentials, ephemeral PKI under `/tmp/poc-lab-stage1-smoke-*` (verified with `--cacert`, never `-k`), redacted failure log tails, and project-scoped `docker compose -p poc-lab ... down --remove-orphans` teardown (never `docker system prune` or `volume rm`).
 
 ## Usage
 ```bash

@@ -26,7 +26,10 @@ WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-35}"
 WAIT_FLOW_SECONDS="${STAGE1_WAIT_FLOW_SECONDS:-15}"
 KEEP_UP="${STAGE1_KEEP_UP:-0}"
 SMOKE_GO_ID="${STAGE1_SMOKE_GO_COMMENT:-}"
+STATE_DIR="${STAGE1_STATE_DIR:-${HOME}/.cache/poc-lab-smoke}"
 MODE="run"
+# Owned only once this invocation holds the canonical lock and is starting poc-lab.
+STACK_OWNED=0
 
 while (( $# > 0 )); do
   case "$1" in
@@ -77,13 +80,24 @@ record_pass() {
   printf '[PASS] %s: %s\n' "$step" "$detail"
 }
 
+redact_text() {
+  # Redact credentials, tokens, private key blocks, and non-RFC1918/non-test-net host IPs before printing logs.
+  sed -E \
+    -e 's/(Authorization:[[:space:]]*(Bearer|Basic)[[:space:]]+)[^[:space:]]+/\1[REDACTED]/Ig' \
+    -e 's/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/[REDACTED_JWT]/g' \
+    -e 's/((password|passwd|secret|token|auth_key|privacy_key|community|POC_LAB_[A-Z_]*PASSWORD)[[:space:]]*[:=][[:space:]]*["'\'']?)[^[:space:]"'\'',}]+/\1[REDACTED]/Ig' \
+    -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED_PRIVATE_KEY]'
+}
+
 record_fail() {
   local step="$1" err="$2" log_tail="${3:-}"
   FAIL_COUNT=$((FAIL_COUNT + 1))
   RESULTS+=("FAIL | ${step} | ${err}")
   printf '[FAIL] %s: %s\n' "$step" "$err"
   if [[ -n "$log_tail" ]]; then
-    printf '--- log/output tail (%s) ---\n%s\n-----------------------------\n' "$step" "$log_tail"
+    local safe_tail
+    safe_tail="$(printf '%s\n' "$log_tail" | redact_text)"
+    printf -- '--- log/output tail (redacted: %s) ---\n%s\n-----------------------------\n' "$step" "$safe_tail"
   fi
 }
 
@@ -96,32 +110,81 @@ record_defect() {
 
 cleanup() {
   set +e
-  if [[ "$MODE" == "run" && "$KEEP_UP" != "1" && -n "$OVERRIDE_FILE" && -f "$OVERRIDE_FILE" ]]; then
+  if [[ "$STACK_OWNED" == "1" && "$KEEP_UP" != "1" && -n "$OVERRIDE_FILE" && -f "$OVERRIDE_FILE" ]]; then
     docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
       -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
       down --remove-orphans >/dev/null 2>&1 || true
   fi
+  if [[ "$KEEP_UP" == "1" && "$STACK_OWNED" == "1" ]]; then
+    echo "INFO: STAGE1_KEEP_UP=1 preserving runtime dir ${RUN_DIR} for running containers"
+    return
+  fi
   if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
-    if [[ -d "${RUN_DIR}/certs/readers" ]]; then
+    if [[ -d "${RUN_DIR}/certs/readers" || -d "${RUN_DIR}/sim" ]]; then
       docker run --rm --pull=never --network none \
         -v "${RUN_DIR}:/cleanup" "$ALPINE_IMAGE" \
-        sh -c 'rm -rf /cleanup/certs' >/dev/null 2>&1 || true
+        sh -c 'rm -rf /cleanup/certs /cleanup/sim' >/dev/null 2>&1 || true
     fi
     rm -rf "$RUN_DIR" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
 
+ensure_persistent_db_credentials() {
+  # Reuse saved DB/Valkey credentials when persistent poc-lab named volumes already exist,
+  # or generate fresh random credentials on a clean volume set so retries stay aligned.
+  local db_env="${STATE_DIR}/db.env"
+  local has_existing_vol=0
+  local vol
+  for vol in poc-lab-pg-data poc-lab-ch-data poc-lab-valkey-data; do
+    if docker volume inspect "$vol" >/dev/null 2>&1; then
+      has_existing_vol=1
+      break
+    fi
+  done
+
+  if (( has_existing_vol == 1 )); then
+    if [[ ! -f "$db_env" ]]; then
+      echo "FATAL: existing poc-lab volume found without saved credentials at ${db_env} (cannot safely rotate DB password on initialized volume)" >&2
+      return 2
+    fi
+    # shellcheck disable=SC1090
+    source "$db_env"
+    [[ -n "${POC_LAB_POSTGRES_PASSWORD:-}" && -n "${POC_LAB_CLICKHOUSE_PASSWORD:-}" && -n "${POC_LAB_VALKEY_PASSWORD:-}" ]] || {
+      echo "FATAL: incomplete saved credentials in ${db_env}" >&2
+      return 2
+    }
+    return 0
+  fi
+
+  mkdir -p "$STATE_DIR"
+  chmod 0700 "$STATE_DIR"
+  POC_LAB_POSTGRES_PASSWORD="$(openssl rand -hex 16)"
+  POC_LAB_CLICKHOUSE_PASSWORD="$(openssl rand -hex 16)"
+  POC_LAB_VALKEY_PASSWORD="$(openssl rand -hex 16)"
+  umask 077
+  cat > "$db_env" <<EOF
+POC_LAB_POSTGRES_PASSWORD=${POC_LAB_POSTGRES_PASSWORD}
+POC_LAB_CLICKHOUSE_PASSWORD=${POC_LAB_CLICKHOUSE_PASSWORD}
+POC_LAB_VALKEY_PASSWORD=${POC_LAB_VALKEY_PASSWORD}
+EOF
+  chmod 0600 "$db_env"
+}
+
 create_runtime_artifacts() {
   RUN_DIR="$(mktemp -d /tmp/poc-lab-stage1-smoke-XXXXXX)"
-  chmod 0755 "$RUN_DIR"
+  chmod 0711 "$RUN_DIR"
   ENV_FILE="${RUN_DIR}/lab.env"
   OVERRIDE_FILE="${RUN_DIR}/compose.smoke-override.yaml"
 
-  local pg_pw ch_pw vk_pw ks_pw ts_pw sim_comm sim_user sim_auth sim_priv
-  pg_pw="$(openssl rand -hex 16)"
-  ch_pw="$(openssl rand -hex 16)"
-  vk_pw="$(openssl rand -hex 16)"
+  local ks_pw ts_pw sim_comm sim_user sim_auth sim_priv
+  if [[ "$MODE" == "run" ]]; then
+    ensure_persistent_db_credentials
+  else
+    POC_LAB_POSTGRES_PASSWORD="$(openssl rand -hex 16)"
+    POC_LAB_CLICKHOUSE_PASSWORD="$(openssl rand -hex 16)"
+    POC_LAB_VALKEY_PASSWORD="$(openssl rand -hex 16)"
+  fi
   ks_pw="$(openssl rand -hex 16)"
   ts_pw="$(openssl rand -hex 16)"
   sim_comm="poccomm$(openssl rand -hex 6)"
@@ -132,17 +195,19 @@ create_runtime_artifacts() {
   cat > "$ENV_FILE" <<EOF
 POC_LAB_POSTGRES_DB=platform
 POC_LAB_POSTGRES_USER=platform_app
-POC_LAB_POSTGRES_PASSWORD=${pg_pw}
+POC_LAB_POSTGRES_PASSWORD=${POC_LAB_POSTGRES_PASSWORD}
 POC_LAB_CLICKHOUSE_DB=platform
 POC_LAB_CLICKHOUSE_USER=platform_app
-POC_LAB_CLICKHOUSE_PASSWORD=${ch_pw}
-POC_LAB_VALKEY_PASSWORD=${vk_pw}
+POC_LAB_CLICKHOUSE_PASSWORD=${POC_LAB_CLICKHOUSE_PASSWORD}
+POC_LAB_VALKEY_PASSWORD=${POC_LAB_VALKEY_PASSWORD}
 POC_LAB_KEYSTORE_PASSWORD=${ks_pw}
 POC_LAB_TRUSTSTORE_PASSWORD=${ts_pw}
 EOF
   chmod 0600 "$ENV_FILE"
 
-  cat > "${RUN_DIR}/sim-creds.json" <<EOF
+  mkdir -p "${RUN_DIR}/sim"
+  chmod 0700 "${RUN_DIR}/sim"
+  cat > "${RUN_DIR}/sim/sim-creds.json" <<EOF
 {
   "community": "${sim_comm}",
   "username": "${sim_user}",
@@ -150,7 +215,12 @@ EOF
   "privacy_key": "${sim_priv}"
 }
 EOF
-  chmod 0644 "${RUN_DIR}/sim-creds.json"
+  chmod 0600 "${RUN_DIR}/sim/sim-creds.json"
+  if [[ "$MODE" == "run" ]]; then
+    # Simulator runs as UID/GID 10001:10001; restrict file ownership strictly to 10001 with 0600.
+    docker run --rm --pull=never --network none -v "${RUN_DIR}/sim:/sim" "$ALPINE_IMAGE" \
+      sh -c 'chown 10001:10001 /sim /sim/sim-creds.json && chmod 0700 /sim && chmod 0600 /sim/sim-creds.json' >/dev/null
+  fi
 
   cat > "$OVERRIDE_FILE" <<EOF
 services:
@@ -190,9 +260,9 @@ services:
       POC_SNMP_PORT: "1161"
       POC_CREDENTIALS_FILE: /run/poc/credentials.json
     volumes:
-      - ${RUN_DIR}/sim-creds.json:/run/poc/credentials.json:ro
+      - ${RUN_DIR}/sim/sim-creds.json:/run/poc/credentials.json:ro
 EOF
-  chmod 0644 "$OVERRIDE_FILE"
+  chmod 0600 "$OVERRIDE_FILE"
 }
 
 check_flow_builders_offline() {
@@ -242,6 +312,99 @@ print("FLOW_BUILDERS_OK", len(build_netflow_v5()), len(build_ipfix()), len(build
 PY
 }
 
+verify_smoke_go_authorization() {
+  if [[ ! "$SMOKE_GO_ID" =~ ^[0-9]{6,15}$ ]]; then
+    echo "FATAL: live smoke run refused without explicit Lead SMOKE GO comment id (--smoke-go <id> or STAGE1_SMOKE_GO_COMMENT)" >&2
+    return 2
+  fi
+  command -v gh >/dev/null 2>&1 || {
+    echo "FATAL: gh CLI is required to verify Lead SMOKE GO comment and prerequisite branch/merge state" >&2
+    return 2
+  }
+  local comment_json local_head
+  comment_json="$(gh api "repos/gagandsm-max/platform/issues/comments/${SMOKE_GO_ID}" 2>/dev/null || true)"
+  local_head="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+  [[ -n "$comment_json" ]] || {
+    echo "FATAL: failed to load GitHub comment ${SMOKE_GO_ID}" >&2
+    return 2
+  }
+
+  local gate_json
+  gate_json="$(gh api graphql -f query='{ repository(owner:"gagandsm-max",name:"platform") { defaultBranchRef{target{oid}} p496: pullRequest(number:496){state headRefOid mergedAt} p499: pullRequest(number:499){state headRefOid mergedAt comments(last:20){nodes{author{login} body}} commits(last:1){nodes{commit{statusCheckRollup{contexts(first:10){nodes{... on CheckRun{name status conclusion}}}}}}}} } }' 2>/dev/null || true)"
+  [[ -n "$gate_json" ]] || {
+    echo "FATAL: failed to query PR #496/#499 merge and CI prerequisites from GitHub" >&2
+    return 2
+  }
+
+  docker run -i --rm --pull=never --network none --read-only \
+    -e LOCAL_HEAD="$local_head" \
+    -e COMMENT_JSON="$comment_json" \
+    -e GATE_JSON="$gate_json" \
+    "$PY_IMAGE" python3 -B - <<'PY'
+import json, os, re, sys
+
+comment = json.loads(os.environ["COMMENT_JSON"])
+gate = json.loads(os.environ["GATE_JSON"])["data"]["repository"]
+local_head = os.environ.get("LOCAL_HEAD", "")
+
+issue_url = str(comment.get("issue_url") or "")
+author = str((comment.get("user") or {}).get("login") or "")
+body = str(comment.get("body") or "")
+
+if not issue_url.endswith("/issues/391"):
+    print(f"FATAL: comment is not on issue #391 (got {issue_url!r})", file=sys.stderr)
+    sys.exit(2)
+if author != "gagandsm-max":
+    print(f"FATAL: SMOKE GO comment author {author!r} is not Lead author 'gagandsm-max'", file=sys.stderr)
+    sys.exit(2)
+if not re.search(r"(?m)^#\s+Lead Note\s+[0-9]+\b", body):
+    print("FATAL: authorized comment is not a Lead Note on #391", file=sys.stderr)
+    sys.exit(2)
+has_positive_go = bool(
+    re.search(r"(?m)^(?:#+\s*)?(?:R[0-9]+\s+)?SMOKE GO\b(?!.*\bis not issued\b)", body)
+    or re.search(r"\bSMOKE GO is in force\b", body)
+)
+if not has_positive_go:
+    print("FATAL: Lead Note does not contain an active SMOKE GO authorization", file=sys.stderr)
+    sys.exit(2)
+
+p496 = gate["p496"]
+p499 = gate["p499"]
+both_merged = bool(p496.get("mergedAt") and p499.get("mergedAt"))
+if both_merged:
+    print("SMOKE_AUTH=MERGED_MAIN")
+    sys.exit(0)
+
+# Lead Note 50 R3 exception: run from the exact #499 head once R1 & R2 are pushed, CI is 4/4, and Claude CLI APPROVEs at that exact head.
+head_499 = p499.get("headRefOid") or ""
+if p499.get("state") != "OPEN" or not local_head or local_head != head_499:
+    print(
+        f"FATAL: #496/#499 are not both merged and local HEAD {local_head!r} != #499 head {head_499!r} (Note 50 R3)",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+contexts = (((p499.get("commits") or {}).get("nodes") or [{}])[0].get("commit") or {}).get("statusCheckRollup", {}).get("contexts", {}).get("nodes", [])
+if len(contexts) < 4 or any(c.get("status") != "COMPLETED" or c.get("conclusion") != "SUCCESS" for c in contexts):
+    print(f"FATAL: #499 CI is not 4/4 SUCCESS at {head_499}", file=sys.stderr)
+    sys.exit(2)
+
+short_head = head_499[:8]
+approved = any(
+    (c.get("author") or {}).get("login") == "gagandsm-max"
+    and "[claude-cli-authored]" in (c.get("body") or "")
+    and "APPROVE" in (c.get("body") or "")
+    and (head_499 in (c.get("body") or "") or short_head in (c.get("body") or ""))
+    for c in (p499.get("comments") or {}).get("nodes", [])
+)
+if not approved:
+    print(f"FATAL: #499 exact head {head_499} lacks Claude CLI APPROVE (Lead Note 50 R3)", file=sys.stderr)
+    sys.exit(2)
+
+print(f"SMOKE_AUTH=PR499_R3_BRANCH head={head_499}")
+PY
+}
+
 # Step 0: Isolation and preflight
 echo "== Stage 1 Smoke (${MODE}) :: project=${PROJECT_NAME} (protected=${PROTECTED_PROJECT} untouched) =="
 
@@ -252,11 +415,22 @@ fi
 
 if ! docker run --rm --pull=never --network none --read-only --tmpfs /tmp:rw,size=64m \
   -v "${REPO_ROOT}:/work:ro" -w /work "$PY_IMAGE" \
-  python3 -B tests/poc_lab_isolated/check_isolation.py; then
+  python3 -B tests/poc_lab_isolated/check_isolation.py --project-name "$PROJECT_NAME"; then
   record_fail "step0_isolation" "check_isolation.py failed on compose.poc-lab.yaml"
   exit 1
 fi
 record_pass "step0_isolation" "compose.poc-lab.yaml passed all isolation and @sha256 pin checks"
+
+if [[ "$MODE" == "run" ]]; then
+  verify_smoke_go_authorization
+  mkdir -p "$(dirname "$LOCK_FILE")"
+  [ -e "$LOCK_FILE" ] || : >> "$LOCK_FILE"
+  exec {poc_lock_fd}<"$LOCK_FILE"
+  if ! flock -n "$poc_lock_fd"; then
+    echo "FATAL: canonical lab lock busy: ${LOCK_FILE}" >&2
+    exit 2
+  fi
+fi
 
 create_runtime_artifacts
 
@@ -297,29 +471,10 @@ if [[ "$MODE" == "preflight" ]]; then
   exit 0
 fi
 
-# Live execution mode requires explicit Lead SMOKE GO authorization and canonical lab lock
-if [[ ! "$SMOKE_GO_ID" =~ ^[0-9]{6,15}$ ]]; then
-  echo "FATAL: live smoke run refused without explicit Lead SMOKE GO comment id (--smoke-go <id> or STAGE1_SMOKE_GO_COMMENT)" >&2
-  exit 2
-fi
-if command -v gh >/dev/null 2>&1; then
-  go_body="$(gh api "repos/gagandsm-max/platform/issues/comments/${SMOKE_GO_ID}" --jq '.body // ""' 2>/dev/null || true)"
-  if ! printf '%s\n' "$go_body" | grep -Eq '^(#+[[:space:]]*)?SMOKE GO([[:space:][:punct:]]|$)'; then
-    echo "FATAL: #391 comment ${SMOKE_GO_ID} does not contain standalone SMOKE GO directive (refusing live start)" >&2
-    exit 2
-  fi
-fi
+# Live execution continues under verified SMOKE GO and held canonical lab lock
 
-mkdir -p "$(dirname "$LOCK_FILE")"
-[ -e "$LOCK_FILE" ] || : >> "$LOCK_FILE"
-exec {poc_lock_fd}<"$LOCK_FILE"
-if ! flock -n "$poc_lock_fd"; then
-  echo "FATAL: canonical lab lock busy: ${LOCK_FILE}" >&2
-  exit 2
-fi
-
-# Ensure protected stack containers were not disturbed and remain separate
-protected_before="$(docker ps --filter "label=com.docker.compose.project=${PROTECTED_PROJECT}" --format '{{.Names}}:{{.Status}}' | sort || true)"
+# Ensure protected stack containers were not disturbed and remain separate (ID + name, never Status uptime text)
+protected_before="$(docker ps --filter "label=com.docker.compose.project=${PROTECTED_PROJECT}" --format '{{.ID}}:{{.Names}}' | sort || true)"
 
 # Generate per-run ephemeral PKI certs outside Git
 if ! PLATFORM_DEV_CERT_DIR="${RUN_DIR}/certs" \
@@ -332,7 +487,8 @@ if ! PLATFORM_DEV_CERT_DIR="${RUN_DIR}/certs" \
 fi
 record_pass "step0_certs" "ephemeral per-run PKI generated outside Git"
 
-# STEP 1: Start isolated stack (no build, no pull)
+# STEP 1: Start isolated stack (no build, no pull); mark ownership only now.
+STACK_OWNED=1
 if ! docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
   -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" up -d --no-build >"${RUN_DIR}/up.log" 2>&1; then
   record_fail "step1_stack_up" "docker compose up failed" "$(tail -n 35 "${RUN_DIR}/up.log")"
@@ -372,7 +528,7 @@ fi
 core_ver_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
   "$CURL_IMAGE" \
-  -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://core:8443/api/v1/version" 2>&1 || true)"
+  -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt "https://core:8443/api/v1/version" 2>&1 || true)"
 core_http="$(printf '%s\n' "$core_ver_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 if [[ "$core_http" == "200" ]]; then
   record_pass "step2_core_probe" "Core HTTPS /api/v1/version returned 200 (no runtime licence blocker on main; LicenceController absent in core/src/main)"
@@ -381,13 +537,15 @@ else
   record_fail "step2_core_probe" "Core /api/v1/version HTTP=${core_http:-err}" "${core_ver_resp}"$'\n'"${core_logs}"
 fi
 
-# STEP 3: UI HTTPS & Nginx proxy check (inside poc-lab-net)
+# STEP 3: UI HTTPS & Nginx proxy check (inside poc-lab-net, verified with generated lab CA)
 ui_root_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+  -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
   "$CURL_IMAGE" \
-  -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://ui:443/" 2>&1 || true)"
+  -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt "https://ui:443/" 2>&1 || true)"
 ui_api_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+  -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
   "$CURL_IMAGE" \
-  -sS -w '\nHTTP_CODE=%{http_code}\n' -k "https://ui:443/api/v1/version" 2>&1 || true)"
+  -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt "https://ui:443/api/v1/version" 2>&1 || true)"
 ui_root_code="$(printf '%s\n' "$ui_root_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 ui_api_code="$(printf '%s\n' "$ui_api_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 if [[ "$ui_root_code" == "200" && "$ui_api_code" == "200" ]]; then
@@ -418,82 +576,101 @@ sensor_ds_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   "https://core:8443/api/v1/sensor/control/desired-state" 2>&1 || true)"
 sensor_ds_code="$(printf '%s\n' "$sensor_ds_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 sensor_net_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
-if [[ "$sensor_status_code" == "200" ]]; then
+if [[ "$sensor_status_code" == "200" && "$sensor_ds_code" == "200" ]]; then
   enrolled_id="$(printf '%s\n' "$sensor_status_resp" | sed -n 's/.*"sensor_identity"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
   if [[ -n "$enrolled_id" && "$enrolled_id" != "poc-lab-sensor-net-01" ]]; then
-    record_fail "step4_sensor_enrolment" "mTLS succeeded as ${enrolled_id} (desired-state HTTP=${sensor_ds_code:-err}) but poc-lab uses PLATFORM_SENSOR_ID=poc-lab-sensor-net-01 (mismatch)" "$sensor_status_resp"$'\n'"$sensor_ds_resp"$'\n'"$sensor_net_logs"
+    record_fail "step4_sensor_enrolment" "mTLS succeeded as ${enrolled_id} (desired-state HTTP=${sensor_ds_code}) but poc-lab uses PLATFORM_SENSOR_ID=poc-lab-sensor-net-01 (mismatch)" "$sensor_status_resp"$'\n'"$sensor_ds_resp"$'\n'"$sensor_net_logs"
     record_defect "3" "core/src/main/java/com/platform/core/sensorcontrol/DevSensorEnrollmentBootstrap.java:49 vs tests/poc_lab_isolated/compose.poc-lab.yaml:337" \
       "Dev bootstrap hardcodes sensor-net-01/sensor-infra-01 instead of env/admin enrollment matching poc-lab-sensor-net-01" \
       "Make bootstrap sensor IDs configurable or enroll via Sensor enrollment API"
   else
-    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 desired-state=${sensor_ds_code:-err} sensor_identity=${enrolled_id:-unknown}"
+    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 desired-state=200 sensor_identity=${enrolled_id:-unknown}"
   fi
 else
   core_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 core 2>&1 || true)"
-  record_fail "step4_sensor_enrolment" "GET /api/v1/sensor/status HTTP=${sensor_status_code:-err}" "${sensor_status_resp}"$'\n'"${sensor_net_logs}"$'\n'"${core_logs}"
+  record_fail "step4_sensor_enrolment" "status HTTP=${sensor_status_code:-err}, desired-state HTTP=${sensor_ds_code:-err}" "${sensor_status_resp}"$'\n'"${sensor_ds_resp}"$'\n'"${sensor_net_logs}"$'\n'"${core_logs}"
 fi
 
 # STEP 5: Register simulated SNMP device (D01) & ICMP target through Core API
 reg_snmp_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+  -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
   "$CURL_IMAGE" \
-  -sS -w '\nHTTP_CODE=%{http_code}\n' -k -X POST \
+  -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt -X POST \
   -H 'Content-Type: application/json' \
   -d '{"entityType":"NETWORK_DEVICE","displayName":"poc-sim-d01","lifecycleState":"ACTIVE"}' \
   "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities" 2>&1 || true)"
 reg_icmp_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+  -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
   "$CURL_IMAGE" \
-  -sS -w '\nHTTP_CODE=%{http_code}\n' -k -X POST \
+  -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt -X POST \
   -H 'Content-Type: application/json' \
   -d '{"entityType":"HOST","displayName":"poc-icmp-d10","lifecycleState":"ACTIVE"}' \
   "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities" 2>&1 || true)"
 reg_code="$(printf '%s\n' "$reg_snmp_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 reg_icmp_code="$(printf '%s\n' "$reg_icmp_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 created_entity_id="$(printf '%s\n' "$reg_snmp_resp" | sed -n 's/.*"entityId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-[[ -n "$created_entity_id" ]] || created_entity_id="00000000-0000-0000-0000-000000000001"
-if [[ ( "$reg_code" == "201" || "$reg_code" == "200" ) && ( "$reg_icmp_code" == "201" || "$reg_icmp_code" == "200" ) ]]; then
+entity_registered=0
+if [[ ( "$reg_code" == "201" || "$reg_code" == "200" ) && ( "$reg_icmp_code" == "201" || "$reg_icmp_code" == "200" ) && "$created_entity_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+  entity_registered=1
   record_pass "step5_register_targets" "SNMP & ICMP Entity POSTs succeeded (SNMP=${reg_code}, ICMP=${reg_icmp_code}, entityId=${created_entity_id})"
 else
-  record_fail "step5_register_targets" "POST /api/v1/tenants/${DEFAULT_TENANT_ID}/entities SNMP=${reg_code:-err} ICMP=${reg_icmp_code:-err} (anonymous/unauthenticated API blocked; OIDC issuer blank)" "$reg_snmp_resp"$'\n'"$reg_icmp_resp"
-  record_defect "1" "core/src/main/resources/application.yml:91-101, HttpSecurityConfiguration.java:65-110, SecurityDirectoryConfiguration.java:21-52" \
-    "OIDC issuer-uri is blank and security.directories.persistence-enabled is false by default; Core rejects all /api/v1/tenants/** operator calls with 401 AUTH_REQUIRED and has no login/Keycloak service in compose" \
-    "Wire Stage 1 local auth / Keycloak dev OIDC or enable security directories & bootstrap Stage 1 operator token"
-  record_defect "4" "core/src/main/java/com/platform/core/controller/ (absent) & sensor/cmd/sensor/runtime_bootstrap.go:134-136" \
-    "No Core operator REST API publishes SNMP/ICMP recurring poll schedules into sensor_control_desired_state, and Sensor admits no recurring poll jobs from desired-state" \
-    "Add Core poll-schedule/target desired-state publication & Sensor recurring poll scheduler loop"
+  record_fail "step5_register_targets" "POST /api/v1/tenants/${DEFAULT_TENANT_ID}/entities SNMP=${reg_code:-err} ICMP=${reg_icmp_code:-err}" "$reg_snmp_resp"$'\n'"$reg_icmp_resp"
+  if [[ "$reg_code" == "401" || "$reg_code" == "403" || "$reg_icmp_code" == "401" || "$reg_icmp_code" == "403" ]] \
+    && printf '%s\n' "$reg_snmp_resp$reg_icmp_resp" | grep -qiE 'AUTH_REQUIRED|AUTH_TOKEN_INVALID|UNAUTHORIZED'; then
+    record_defect "1" "core/src/main/resources/application.yml:91-101, HttpSecurityConfiguration.java:65-110, SecurityDirectoryConfiguration.java:21-52" \
+      "Core rejected /api/v1/tenants/**/entities with 401 AUTH_REQUIRED (OIDC issuer-uri blank / no operator token flow in poc-lab)" \
+      "Wire Stage 1 local auth / Keycloak dev OIDC or enable security directories & bootstrap Stage 1 operator token"
+  fi
 fi
 
-# STEP 6: Wait for SNMP/ICMP polled metrics in Core / ClickHouse
+# STEP 6: Wait for entity-specific SNMP/ICMP polled metrics in Core / ClickHouse (rolling time window)
+obs_from="$(date -u -d '1 hour ago' '+%Y-%m-%dT%H:%M:%SZ')"
+obs_to="$(date -u -d '+1 hour' '+%Y-%m-%dT%H:%M:%SZ')"
+query_entity_id="${created_entity_id:-00000000-0000-0000-0000-000000000001}"
 obs_resp=""
 obs_code=""
 ch_metrics=""
-if [[ "$reg_code" == "201" || "$reg_code" == "200" ]]; then
+obs_has_data=0
+query_obs_once() {
+  obs_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+    -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+    "$CURL_IMAGE" \
+    -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
+    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${query_entity_id}/metric-observations?metricId=ifInOctets&valueKind=COUNTER&from=${obs_from}&to=${obs_to}" 2>&1 || true)"
+  obs_code="$(printf '%s\n' "$obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+  if (( entity_registered == 1 )); then
+    ch_metrics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+      clickhouse-client --query "SELECT (SELECT count() FROM platform.metric_numeric_raw WHERE entity_id='${query_entity_id}'), (SELECT count() FROM platform.metric_counter_raw WHERE entity_id='${query_entity_id}')" 2>&1 || true)"
+  else
+    ch_metrics="entity_not_registered"
+  fi
+  if [[ "$obs_code" == "200" && "$ch_metrics" =~ ^[0-9]+[[:space:]]+[0-9]+$ && "$ch_metrics" != $'0\t0' ]] \
+    && ! printf '%s\n' "$obs_resp" | grep -qE '"status"[[:space:]]*:[[:space:]]*"NO_DATA"|"observations"[[:space:]]*:[[:space:]]*\[\s*\]'; then
+    obs_has_data=1
+  fi
+}
+
+if (( entity_registered == 1 )); then
   m_deadline=$(( $(date +%s) + WAIT_METRICS_SECONDS ))
   while (( $(date +%s) < m_deadline )); do
-    obs_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
-      "$CURL_IMAGE" \
-      -sS -w '\nHTTP_CODE=%{http_code}\n' -k \
-      "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${created_entity_id}/metric-observations?metricId=ifInOctets&valueKind=COUNTER&from=2026-01-01T00:00:00Z&to=2027-01-01T00:00:00Z" 2>&1 || true)"
-    obs_code="$(printf '%s\n' "$obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-    ch_metrics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
-      clickhouse-client --query "SELECT (SELECT count() FROM platform.metric_numeric_raw), (SELECT count() FROM platform.metric_counter_raw)" 2>&1 || true)"
-    if [[ "$obs_code" == "200" && "$ch_metrics" != $'0\t0' && "$ch_metrics" =~ ^[0-9]+[[:space:]]+[0-9]+$ ]]; then
+    query_obs_once
+    if (( obs_has_data == 1 )); then
       break
     fi
     sleep 3
   done
 else
-  obs_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
-    "$CURL_IMAGE" \
-    -sS -w '\nHTTP_CODE=%{http_code}\n' -k \
-    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${created_entity_id}/metric-observations?metricId=ifInOctets&valueKind=COUNTER&from=2026-01-01T00:00:00Z&to=2027-01-01T00:00:00Z" 2>&1 || true)"
-  obs_code="$(printf '%s\n' "$obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-  ch_metrics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
-    clickhouse-client --query "SELECT (SELECT count() FROM platform.metric_numeric_raw), (SELECT count() FROM platform.metric_counter_raw)" 2>&1 || true)"
+  query_obs_once
 fi
-if [[ "$obs_code" == "200" && "$ch_metrics" != $'0\t0' && "$ch_metrics" =~ ^[0-9]+[[:space:]]+[0-9]+$ ]]; then
-  record_pass "step6_polled_metrics" "metric-observations HTTP=200 and ClickHouse rows=${ch_metrics}"
+if (( entity_registered == 1 && obs_has_data == 1 )); then
+  record_pass "step6_polled_metrics" "entity=${query_entity_id} metric-observations HTTP=200 with data and ClickHouse entity rows=[${ch_metrics}]"
 else
-  record_fail "step6_polled_metrics" "metric-observations HTTP=${obs_code:-err}, ClickHouse numeric/counter counts=[${ch_metrics}]" "$obs_resp"$'\n'"$sensor_net_logs"
+  record_fail "step6_polled_metrics" "entity=${query_entity_id} metric-observations HTTP=${obs_code:-err}, ClickHouse entity counts=[${ch_metrics}]" "$obs_resp"$'\n'"$sensor_net_logs"
+  if (( entity_registered == 1 )); then
+    record_defect "4" "core/src/main/java/com/platform/core/controller/ (absent) & sensor/cmd/sensor/runtime_bootstrap.go:134-136" \
+      "Registered target produced zero entity-scoped observations within ${WAIT_METRICS_SECONDS}s (no Core recurring poll-schedule API or Sensor poll scheduler)" \
+      "Add Core poll-schedule/target desired-state publication & Sensor recurring poll scheduler loop"
+  fi
 fi
 
 # STEP 7: Send NetFlow v5 + IPFIX + sFlow datagrams to Sensor flow port and check Core ingest + query
@@ -535,23 +712,35 @@ sensor_flow_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f 
 ch_tables="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
   clickhouse-client --query "SHOW TABLES FROM platform" 2>&1 || true)"
 flow_query_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+  -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
   "$CURL_IMAGE" \
-  -sS -w '\nHTTP_CODE=%{http_code}\n' -k \
+  -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
   "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/flows/top-talkers" 2>&1 || true)"
 flow_query_code="$(printf '%s\n' "$flow_query_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-
-if printf '%s\n' "$ch_tables" | grep -qi 'flow' && [[ "$flow_query_code" == "200" ]]; then
-  record_pass "step7_flow_pipeline" "${flow_send_out}; ClickHouse flow table + Core flow query present"
-else
-  record_fail "step7_flow_pipeline" "${flow_send_out}; no ClickHouse flow table or Core top-talkers API (HTTP=${flow_query_code:-err})" \
-    "ClickHouse tables=[${ch_tables//$'\n'/, }] | flow_query=[${flow_query_resp}]"$'\n'"${sensor_flow_logs}"
-  record_defect "5" "sensor/cmd/sensor/runtime_bootstrap.go:231 & core/src/main/java/com/platform/core/ingestion/IngestionValidator.java:367-379 & deploy/docker/clickhouse/init.sql" \
-    "Sensor flowBindings starts empty (quarantining all exporters), Core IngestionValidator rejects ClassFlow / NETFLOW_V5_PACKET / IPFIX_PACKET / SFLOW_V5_PACKET with ERR_UNSUPPORTED_RECORD_TYPE, ClickHouse lacks flow storage table, and Core lacks top-talkers/conversations API" \
-    "Wire exporter bindings into Sensor desired-state, add Core flow ingestion + ClickHouse flow_records table, and add bounded top-talkers/conversations query API"
+flow_table="$(printf '%s\n' "$ch_tables" | grep -iE 'flow' | head -n 1 || true)"
+ch_flow_rows=""
+if [[ -n "$flow_table" && "$flow_table" =~ ^[A-Za-z0-9_]+$ ]]; then
+  ch_flow_rows="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+    clickhouse-client --query "SELECT count() FROM platform.${flow_table}" 2>&1 || true)"
 fi
 
-# Verify protected stack unchanged
-protected_after="$(docker ps --filter "label=com.docker.compose.project=${PROTECTED_PROJECT}" --format '{{.Names}}:{{.Status}}' | sort || true)"
+if [[ "$flow_send_out" == SENT_FLOW_UDP* ]] \
+  && [[ -n "$flow_table" && "$ch_flow_rows" =~ ^[1-9][0-9]*$ ]] \
+  && [[ "$flow_query_code" == "200" ]] \
+  && ! printf '%s\n' "$flow_query_resp" | grep -qE '"(items|talkers|rows|records)"[[:space:]]*:[[:space:]]*\[\s*\]'; then
+  record_pass "step7_flow_pipeline" "${flow_send_out}; ClickHouse ${flow_table} rows=${ch_flow_rows}; Core top-talkers HTTP=200"
+else
+  record_fail "step7_flow_pipeline" "${flow_send_out}; flow_table=${flow_table:-none} ch_rows=${ch_flow_rows:-0}; Core top-talkers HTTP=${flow_query_code:-err}" \
+    "ClickHouse tables=[${ch_tables//$'\n'/, }] | flow_query=[${flow_query_resp}]"$'\n'"${sensor_flow_logs}"
+  if [[ -z "$flow_table" || "$flow_query_code" == "404" || "$flow_query_code" == "401" || "$ch_flow_rows" == "0" || -z "$ch_flow_rows" ]]; then
+    record_defect "5" "sensor/cmd/sensor/runtime_bootstrap.go:231 & core/src/main/java/com/platform/core/ingestion/IngestionValidator.java:367-379 & deploy/docker/clickhouse/init.sql" \
+      "Flow pipeline incomplete (Sensor empty flowBindings / Core IngestionValidator rejects ClassFlow / ClickHouse lacks flow rows / top-talkers API missing or unauthorized)" \
+      "Wire exporter bindings into Sensor desired-state, add Core flow ingestion + ClickHouse flow_records table, and add bounded top-talkers/conversations query API"
+  fi
+fi
+
+# Verify protected stack unchanged (IDs and names only, never Status uptime)
+protected_after="$(docker ps --filter "label=com.docker.compose.project=${PROTECTED_PROJECT}" --format '{{.ID}}:{{.Names}}' | sort || true)"
 if [[ "$protected_before" == "$protected_after" ]]; then
   record_pass "step8_protected_stack_untouched" "${PROTECTED_PROJECT} state unchanged"
 else
