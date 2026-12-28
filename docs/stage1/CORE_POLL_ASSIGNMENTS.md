@@ -27,7 +27,9 @@ The entity and endpoint must be `ACTIVE`, and the Sensor must be an `ACTIVE` `NE
 
 Each grant lasts 24 hours. The fixed plan polls interface 1 every 30 seconds for ifOperStatus, ifHCInOctets, and ifHCOutOctets. Each Sensor can have at most eight deliverable assignments. The grant stores the plan and port in `profile_plan_id` as `stage1-lab-snmp-interface-1-port-<port>`, with `profile_plan_version` `stage1-lab-v1`. No database migration is required.
 
-Revocation stops delivery of the assignment. The entity-specific Sensor allowlist entry is retained so observations collected before revocation can still be uploaded.
+Revocation stops delivery of the assignment. After revocation, reassignment, or natural expiry, the previous Sensor can upload telemetry for that entity during one drain window. `PLATFORM_LAB_POLLING_DRAIN_MINUTES` sets the window to an integer from 1 to 60 minutes; the default is 15. Core refuses to start with a value outside this range.
+
+The window starts when the assignment ends. Repeated revocation does not extend it. At or after the deadline, Core rejects the entire incoming batch with HTTP 403 and `ERR_SENSOR_POLL_DRAIN_EXPIRED`, before reserving or publishing it. The stored entity allowlist entry remains, but it no longer authorizes telemetry after the deadline. The fence is derived from the grant ledger and remains effective if lab polling is disabled. An operator can explicitly assign the entity to that Sensor again, creating a new grant.
 
 ## Sensor API
 

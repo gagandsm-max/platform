@@ -165,6 +165,61 @@ class LabPollAssignmentIntegrationTest {
         assertTrue(service.forSensor(tenant, sensor).isEmpty());
     }
 
+    @Test
+    void reassignmentAndRevocationFenceTelemetryAfterOneDrainWindow() {
+        var first = service.publish(tenant, entity, request(sensor, 1161));
+        assertDoesNotThrow(() -> drain(sensor, tenant, Instant.now(), "15"));
+
+        var moved = service.publish(tenant, entity, request(secondSensor, 1161));
+        Instant movedAt = revokedAt(first.grantId());
+        assertDoesNotThrow(() -> drain(sensor, tenant, movedAt.plusSeconds(15 * 60 - 1), "15"));
+        assertFenced(() -> drain(sensor, tenant, movedAt.plusSeconds(15 * 60), "15"));
+        assertDoesNotThrow(() -> drain(secondSensor, tenant, movedAt.plusSeconds(3600), "15"));
+        assertDoesNotThrow(() -> drain(sensor, otherTenant, movedAt.plusSeconds(3600), "15"));
+
+        service.revoke(tenant, entity);
+        Instant revoked = revokedAt(moved.grantId());
+        service.revoke(tenant, entity);
+        assertEquals(revoked, revokedAt(moved.grantId()));
+        assertDoesNotThrow(() -> drain(secondSensor, tenant, revoked.plusSeconds(59 * 60), "60"));
+        assertFenced(() -> drain(secondSensor, tenant, revoked.plusSeconds(60 * 60), "60"));
+        assertFenced(() -> drain(secondSensor, tenant, revoked.plusSeconds(15 * 60), "15"));
+
+        var restored = service.publish(tenant, entity, request(sensor, 1161));
+        assertDoesNotThrow(() -> drain(sensor, tenant, Instant.now(), "15"));
+        Instant expired = Instant.parse(restored.windowEnd());
+        assertDoesNotThrow(() -> drain(sensor, tenant, expired.plusSeconds(30), "1"));
+        assertFenced(() -> drain(sensor, tenant, expired.plusSeconds(60), "1"));
+    }
+
+    private void drain(String sensorId, UUID tenantId, Instant now, String minutes) {
+        var fence = new LabPollDrainFence(pg.namedJdbc(), minutes,
+                java.time.Clock.fixed(now, java.time.ZoneOffset.UTC));
+        var scope = new com.platform.core.ingestion.authority.SensorScope(
+                sensorId, tenantId, null, Set.of(entity), false);
+        var numeric = new com.platform.core.ingestion.dto.CanonicalObservation(
+                tenantId.toString(), entity.toString(), ".1.3.6.1.2.1.2.2.1.8.1",
+                sensorId, now, 1, 1, 0, "seq", "snmp");
+        fence.check(scope, com.platform.core.ingestion.dto.TelemetryObservationBatch.ofNumeric(List.of(numeric)));
+        var counter = new com.platform.core.ingestion.dto.CanonicalCounterObservation(
+                tenantId.toString(), entity.toString(), ".1.3.6.1.2.1.31.1.1.1.6.1",
+                sensorId, now, java.math.BigInteger.ONE, 1, 0, "seq-counter", "snmp");
+        fence.check(scope, new com.platform.core.ingestion.dto.TelemetryObservationBatch(
+                List.of(), List.of(counter)));
+    }
+
+    private static void assertFenced(org.junit.jupiter.api.function.Executable action) {
+        var error = assertThrows(com.platform.core.ingestion.IngestionException.class, action);
+        assertEquals("ERR_SENSOR_POLL_DRAIN_EXPIRED", error.getCode());
+        assertEquals(403, error.getStatus().value());
+    }
+
+    private Instant revokedAt(UUID grant) {
+        return pg.jdbc().queryForObject(
+                "SELECT revoked_at FROM platform.sensor_poll_grant WHERE grant_id = ?",
+                java.time.OffsetDateTime.class, grant).toInstant();
+    }
+
     private ObjectNode request(String sensorId, int port) {
         return mapper.createObjectNode().put("sensorId", sensorId)
                 .put("endpointId", endpoint.toString()).put("protocol", "SNMP").put("port", port);
