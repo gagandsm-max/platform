@@ -161,6 +161,8 @@ func TestFlowBindingsParsingAndValidation(t *testing.T) {
 
 	invalidCases := []string{
 		`[{"exporterAddr":"not-an-ip","tenantId":"t1","exporterEntityId":"e1"}]`,
+		`[{"exporterAddr":"2001:db8::1","tenantId":"t1","exporterEntityId":"e1"}]`,
+		`[{"exporterAddr":"198.51.100.10","collectorAddr":"203.0.113.1","tenantId":"t1","exporterEntityId":"e1"}]`,
 		`[{"exporterAddr":"198.51.100.10","tenantId":"","exporterEntityId":"e1"}]`,
 		`[{"exporterAddr":"198.51.100.10","tenantId":"t1","exporterEntityId":""}]`,
 		`[{"exporterAddr":"198.51.100.10","exporterPort":0,"tenantId":"t1","exporterEntityId":"e1"}]`,

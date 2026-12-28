@@ -136,12 +136,12 @@ func (c RuntimeConfig) Snapshot() SafeSnapshot {
 		EnrollmentMode: c.BootstrapToken.Value() != "", ConfigurationVersion: c.ConfigurationVersion,
 		LogLevel: c.LogLevel, EnabledCapabilities: append([]sensorruntime.Capability(nil), c.EnabledCapabilities...),
 		StorageWatermarkPercent: c.StorageWatermarkPercent, FlowUDPPort: c.FlowUDPPort, SyslogUDPPort: c.SyslogUDPPort, TrapUDPPort: c.TrapUDPPort,
-		FlowBindings: cloneFlowBindings(c.FlowBindings),
+		FlowBindings: CloneFlowBindings(c.FlowBindings),
 		Scheduler: cloneScheduler(c.Scheduler), Transport: c.Transport,
 	}
 }
 
-func cloneFlowBindings(in []FlowBindingConfig) []FlowBindingConfig {
+func CloneFlowBindings(in []FlowBindingConfig) []FlowBindingConfig {
 	if len(in) == 0 {
 		return nil
 	}
@@ -334,13 +334,13 @@ func validateFlowBindings(bindings []FlowBindingConfig) error {
 	}
 	for i, b := range bindings {
 		addr, err := netip.ParseAddr(strings.TrimSpace(b.ExporterAddr))
-		if err != nil || !addr.IsValid() {
-			return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: binding[%d] invalid exporterAddr", i)
+		if err != nil || !addr.IsValid() || !addr.Is4() {
+			return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: binding[%d] exporterAddr must be an IPv4 address until dual-stack listener is supported", i)
 		}
 		if strings.TrimSpace(b.CollectorAddr) != "" {
 			caddr, err := netip.ParseAddr(strings.TrimSpace(b.CollectorAddr))
-			if err != nil || !caddr.IsValid() {
-				return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: binding[%d] invalid collectorAddr", i)
+			if err != nil || !caddr.IsValid() || !caddr.Is4() || !caddr.IsUnspecified() {
+				return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: binding[%d] concrete collectorAddr is unsupported while flow UDP binds 0.0.0.0", i)
 			}
 		}
 		if b.ExporterPort != nil && *b.ExporterPort == 0 {
