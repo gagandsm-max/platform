@@ -331,6 +331,97 @@ print("FLOW_BUILDERS_OK", len(build_netflow_v5()), len(build_ipfix()), len(build
 PY
 }
 
+response_has_observations() {
+  local raw_resp="$1" expected_entity="$2" expected_metric="$3"
+  docker run -i --rm --pull=never --network none --read-only \
+    -e EXPECTED_ENTITY="$expected_entity" -e EXPECTED_METRIC="$expected_metric" \
+    "$PY_IMAGE" python3 -B -c '
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+if idx >= 0:
+    status = raw[idx + len(marker):].strip().splitlines()[0]
+    if status != "200":
+        sys.exit(1)
+    body = raw[:idx]
+else:
+    body = raw
+try:
+    doc = json.loads(body)
+except Exception:
+    sys.exit(1)
+if not isinstance(doc, dict):
+    sys.exit(1)
+if str(doc.get("observationState") or "").upper() == "NO_DATA":
+    sys.exit(1)
+if str(doc.get("entityId") or "") != os.environ["EXPECTED_ENTITY"]:
+    sys.exit(1)
+if str(doc.get("metricId") or "") != os.environ["EXPECTED_METRIC"]:
+    sys.exit(1)
+obs = doc.get("observations")
+if not isinstance(obs, list) or len(obs) == 0:
+    sys.exit(1)
+print(len(obs))
+' <<<"$raw_resp" 2>/dev/null
+}
+
+flow_response_has_items() {
+  local raw_resp="$1"
+  docker run -i --rm --pull=never --network none --read-only \
+    "$PY_IMAGE" python3 -B -c '
+import json, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+if idx >= 0:
+    status = raw[idx + len(marker):].strip().splitlines()[0]
+    if status != "200":
+        sys.exit(1)
+    body = raw[:idx]
+else:
+    body = raw
+try:
+    doc = json.loads(body)
+except Exception:
+    sys.exit(1)
+if not isinstance(doc, dict):
+    sys.exit(1)
+for key in ("items", "talkers", "rows", "records"):
+    val = doc.get(key)
+    if isinstance(val, list) and len(val) > 0:
+        print(len(val))
+        sys.exit(0)
+sys.exit(1)
+' <<<"$raw_resp" 2>/dev/null
+}
+
+check_response_validators_offline() {
+  local test_entity="11111111-1111-1111-1111-111111111111"
+  local test_metric=".1.3.6.1.2.1.31.1.1.1.6.1"
+  local obs_good obs_empty obs_wrong_entity flow_good flow_empty obs_count flow_count
+  obs_good="$(printf '{"tenantId":"018f0e0a-0000-7000-8000-000000000001","entityId":"%s","metricId":"%s","valueKind":"COUNTER64","observationState":"OK","observations":[{"observedAt":"2026-12-28T00:00:00Z","value":42}],"truncated":false}\nHTTP_CODE=200\n' "$test_entity" "$test_metric")"
+  obs_empty="$(printf '{"tenantId":"018f0e0a-0000-7000-8000-000000000001","entityId":"%s","metricId":"%s","valueKind":"COUNTER64","observationState":"NO_DATA","observations":[],"truncated":false}\nHTTP_CODE=200\n' "$test_entity" "$test_metric")"
+  obs_wrong_entity="$(printf '{"tenantId":"018f0e0a-0000-7000-8000-000000000001","entityId":"22222222-2222-2222-2222-222222222222","metricId":"%s","valueKind":"COUNTER64","observationState":"OK","observations":[{"observedAt":"2026-12-28T00:00:00Z","value":42}],"truncated":false}\nHTTP_CODE=200\n' "$test_metric")"
+  flow_good="$(printf '{"items":[{"srcIp":"198.51.100.10","bytes":15000}],"truncated":false}\nHTTP_CODE=200\n')"
+  flow_empty="$(printf '{"items":[],"truncated":false}\nHTTP_CODE=200\n')"
+
+  obs_count="$(response_has_observations "$obs_good" "$test_entity" "$test_metric" || true)"
+  [[ "$obs_count" == "1" ]] || { echo "FAIL: obs_good returned '${obs_count}'"; return 1; }
+  if response_has_observations "$obs_empty" "$test_entity" "$test_metric" >/dev/null 2>&1; then
+    echo "FAIL: obs_empty unexpectedly passed"; return 1
+  fi
+  if response_has_observations "$obs_wrong_entity" "$test_entity" "$test_metric" >/dev/null 2>&1; then
+    echo "FAIL: obs_wrong_entity unexpectedly passed"; return 1
+  fi
+  flow_count="$(flow_response_has_items "$flow_good" || true)"
+  [[ "$flow_count" == "1" ]] || { echo "FAIL: flow_good returned '${flow_count}'"; return 1; }
+  if flow_response_has_items "$flow_empty" >/dev/null 2>&1; then
+    echo "FAIL: flow_empty unexpectedly passed"; return 1
+  fi
+  echo "RESPONSE_VALIDATORS_OK obs=1/0 flow=1/0"
+}
+
 verify_smoke_go_authorization() {
   if [[ ! "$SMOKE_GO_ID" =~ ^[0-9]{6,15}$ ]]; then
     echo "FATAL: live smoke run refused without explicit Lead SMOKE GO comment id (--smoke-go <id> or STAGE1_SMOKE_GO_COMMENT)" >&2
@@ -423,7 +514,6 @@ if len(contexts) < 4 or any(c.get("status") != "COMPLETED" or c.get("conclusion"
     print(f"FATAL: #499 CI is not 4/4 SUCCESS at {head_499}", file=sys.stderr)
     sys.exit(2)
 
-short_head = head_499[:8]
 reviewer_tags = ("[claude-cli-authored]", "[cursor-authored]")
 verdicts = {}
 all_comments = list((p499.get("comments") or {}).get("nodes", [])) + list(((gate.get("issue") or {}).get("comments") or {}).get("nodes", []))
@@ -435,7 +525,7 @@ for c in all_comments:
     tag = next((t for t in reviewer_tags if t in cbody), None)
     if tag is None:
         continue
-    if head_499 not in cbody and short_head not in cbody:
+    if head_499 not in cbody:
         continue
     if re.search(r"\b(?:CHANGES_REQUESTED|REJECT|withdraw(?:n)?|withdrew|cannot\s+APPROVE|not\s+APPROVE)\b", cbody, re.IGNORECASE):
         verdicts[tag] = False
@@ -545,6 +635,12 @@ if [[ "$MODE" == "preflight" ]]; then
     exit 1
   fi
   record_pass "step0_flow_builders" "$flow_chk"
+  resp_chk="$(check_response_validators_offline)"
+  if [[ "$resp_chk" != RESPONSE_VALIDATORS_OK* ]]; then
+    record_fail "step0_response_validators" "response validator self-check failed: ${resp_chk}"
+    exit 1
+  fi
+  record_pass "step0_response_validators" "$resp_chk"
   echo "PREFLIGHT_OK (nothing started)"
   exit 0
 fi
@@ -721,37 +817,6 @@ obs_code=""
 ch_metrics=""
 obs_has_data=0
 
-response_has_observations() {
-  local raw_resp="$1" expected_entity="$2" expected_metric="$3"
-  docker run -i --rm --pull=never --network none --read-only \
-    -e EXPECTED_ENTITY="$expected_entity" -e EXPECTED_METRIC="$expected_metric" \
-    "$PY_IMAGE" python3 -B - <<'PY' 2>/dev/null <<<"$raw_resp"
-import json, os, sys
-raw = sys.stdin.read()
-marker = "\nHTTP_CODE="
-idx = raw.rfind(marker)
-body = raw[:idx] if idx >= 0 else raw
-try:
-    doc = json.loads(body)
-except Exception:
-    sys.exit(1)
-if not isinstance(doc, dict):
-    sys.exit(1)
-if str(doc.get("observationState") or "").upper() == "NO_DATA":
-    sys.exit(1)
-obs = doc.get("observations")
-if not isinstance(obs, list) or len(obs) == 0:
-    sys.exit(1)
-q = doc.get("query")
-if isinstance(q, dict):
-    if q.get("entityId") and str(q.get("entityId")) != os.environ["EXPECTED_ENTITY"]:
-        sys.exit(1)
-    if q.get("metricId") and str(q.get("metricId")) != os.environ["EXPECTED_METRIC"]:
-        sys.exit(1)
-print(len(obs))
-PY
-}
-
 query_obs_once() {
   obs_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
     -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
@@ -787,7 +852,8 @@ if (( entity_registered == 1 && obs_has_data == 1 )); then
   record_pass "step6_polled_metrics" "entity=${query_entity_id} metric=${METRIC_SELECTOR_OID} (${METRIC_VALUE_KIND}) HTTP=200 with observations and ClickHouse entity rows=[${ch_metrics}]"
 else
   record_fail "step6_polled_metrics" "entity=${query_entity_id} metric=${METRIC_SELECTOR_OID} (${METRIC_VALUE_KIND}) HTTP=${obs_code:-err}, ClickHouse entity counts=[${ch_metrics}]" "$obs_resp"$'\n'"$sensor_net_logs"
-  if (( entity_registered == 1 )) && [[ "$obs_code" == "200" ]] && (( obs_has_data == 0 )); then
+  if (( entity_registered == 1 )) && [[ "$obs_code" == "200" ]] \
+    && ! response_has_observations "$obs_resp" "$query_entity_id" "$METRIC_SELECTOR_OID" >/dev/null; then
     record_defect "4" "core/src/main/java/com/platform/core/controller/ (absent) & sensor/cmd/sensor/runtime_bootstrap.go:134-136" \
       "Registered target returned HTTP 200 with zero entity-scoped observations within ${WAIT_METRICS_SECONDS}s (no Core recurring poll-schedule API or Sensor poll scheduler)" \
       "Add Core poll-schedule/target desired-state publication & Sensor recurring poll scheduler loop"
@@ -795,21 +861,40 @@ else
 fi
 
 # STEP 7: Send NetFlow v5 + IPFIX + sFlow datagrams to Sensor flow port and verify row count increase + Core query
-pre_ch_tables="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
-  clickhouse-client --query "SHOW TABLES FROM platform" 2>&1 || true)"
-pre_flow_table="$(printf '%s\n' "$pre_ch_tables" | grep -E '^flow_record_raw$|^flow_record$' | head -n 1 || true)"
-if [[ -z "$pre_flow_table" ]]; then
-  pre_flow_table="$(printf '%s\n' "$pre_ch_tables" | grep -iE 'flow' | head -n 1 || true)"
-fi
 pre_flow_rows=0
-if [[ -n "$pre_flow_table" && "$pre_flow_table" =~ ^[A-Za-z0-9_]+$ ]]; then
-  pre_cnt="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
-    clickhouse-client --query "SELECT count() FROM platform.${pre_flow_table}" 2>&1 || true)"
-  if [[ "$pre_cnt" =~ ^[0-9]+$ ]]; then
-    pre_flow_rows="$pre_cnt"
+pre_flow_count_ok=1
+pre_flow_count_err=""
+pre_ch_tables=""
+if ! pre_ch_tables="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+  clickhouse-client --query "SHOW TABLES FROM platform" 2>&1)"; then
+  pre_flow_count_ok=0
+  pre_flow_count_err="ClickHouse SHOW TABLES failed before flow send"
+else
+  pre_flow_table="$(printf '%s\n' "$pre_ch_tables" | grep -E '^flow_record_raw$|^flow_record$' | head -n 1 || true)"
+  if [[ -z "$pre_flow_table" ]]; then
+    pre_flow_table="$(printf '%s\n' "$pre_ch_tables" | grep -iE 'flow' | head -n 1 || true)"
+  fi
+  if [[ -n "$pre_flow_table" ]]; then
+    if [[ ! "$pre_flow_table" =~ ^[A-Za-z0-9_]+$ ]]; then
+      pre_flow_count_ok=0
+      pre_flow_count_err="Invalid ClickHouse pre-flow table name: ${pre_flow_table}"
+    elif ! pre_cnt="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+      clickhouse-client --query "SELECT count() FROM platform.${pre_flow_table}" 2>&1)"; then
+      pre_flow_count_ok=0
+      pre_flow_count_err="ClickHouse pre-flow row count failed on ${pre_flow_table}"
+    elif [[ ! "$pre_cnt" =~ ^[0-9]+$ ]]; then
+      pre_flow_count_ok=0
+      pre_flow_count_err="Non-numeric ClickHouse pre-flow count on ${pre_flow_table}: ${pre_cnt}"
+    else
+      pre_flow_rows="$pre_cnt"
+    fi
   fi
 fi
 
+if (( pre_flow_count_ok == 0 )); then
+  sensor_flow_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
+  record_fail "step7_flow_pipeline" "${pre_flow_count_err}" "${pre_ch_tables}"$'\n'"${sensor_flow_logs}"
+else
 flow_from="$(date -u -d '10 minutes ago' '+%Y-%m-%dT%H:%M:%SZ')"
 flow_send_out="$(docker run -i --rm --pull=never --network "${PROJECT_NAME}-net" "$PY_IMAGE" python3 - "sensor-net" 2055 <<'PY' 2>&1 || true
 import socket, struct, sys
@@ -844,29 +929,6 @@ n3 = sock.sendto(build_sflow_v5(), (target_host, port))
 print(f"SENT_FLOW_UDP host={target_host} port={port} v5={n1} ipfix={n2} sflow={n3}")
 PY
 )"
-
-flow_response_has_items() {
-  local raw_resp="$1"
-  docker run -i --rm --pull=never --network none --read-only "$PY_IMAGE" python3 -B - <<'PY' 2>/dev/null <<<"$raw_resp"
-import json, sys
-raw = sys.stdin.read()
-marker = "\nHTTP_CODE="
-idx = raw.rfind(marker)
-body = raw[:idx] if idx >= 0 else raw
-try:
-    doc = json.loads(body)
-except Exception:
-    sys.exit(1)
-if not isinstance(doc, dict):
-    sys.exit(1)
-for key in ("items", "talkers", "rows", "records"):
-    val = doc.get(key)
-    if isinstance(val, list) and len(val) > 0:
-        print(len(val))
-        sys.exit(0)
-sys.exit(1)
-PY
-}
 
 flow_to=""
 ch_tables=""
@@ -918,6 +980,7 @@ else
       "Flow pipeline incomplete (Sensor empty flowBindings / Core IngestionValidator rejects ClassFlow / ClickHouse flow row count did not increase after send / top-talkers API missing or unauthorized)" \
       "Wire exporter bindings into Sensor desired-state, add Core flow ingestion + ClickHouse flow table, and add bounded top-talkers/conversations query API"
   fi
+fi
 fi
 
 # Tear down the owned isolated lab before final protected-stack verification (unless KEEP_UP=1).
