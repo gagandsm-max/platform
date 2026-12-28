@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 COMPOSE_BASE="${REPO_ROOT}/tests/poc_lab_isolated/compose.poc-lab.yaml"
 ISOLATION_CHECKER="${REPO_ROOT}/tests/poc_lab_isolated/check_isolation.py"
-LOCK_FILE="${STAGE1_LOCK_FILE:-/home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock}"
+LOCK_FILE="/home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock"
 PROJECT_NAME="poc-lab"
 PROTECTED_PROJECT="amrudai-dev-20261201-lr02"
 
@@ -46,8 +46,7 @@ Requires canonical lab lock and Lead SMOKE GO comment on #391 before live execut
   --preflight-only       Validate isolation, image pins, compose config, and flow builders offline (no containers started).
   --smoke-go <id>        Explicit Lead SMOKE GO comment ID on issue #391 (or set STAGE1_SMOKE_GO_COMMENT=<id>).
 Environment:
-  STAGE1_LOCK_FILE           Override lock file path (default: /home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock)
-  STAGE1_SMOKE_GO_COMMENT    Lead SMOKE GO comment ID on issue #391 (verified via gh api when gh is available)
+  STAGE1_SMOKE_GO_COMMENT    Lead SMOKE GO comment ID on issue #391 (verified via gh api)
   STAGE1_KEEP_UP=1           Keep poc-lab containers running on exit instead of running project-scoped down
   STAGE1_WAIT_HEALTH_SECONDS Bounded wait for service health (default: 120)
   STAGE1_WAIT_METRICS_SECONDS Bounded wait for polled metrics (default: 35)
@@ -81,12 +80,27 @@ record_pass() {
 }
 
 redact_text() {
-  # Redact credentials, tokens, private key blocks, and non-RFC1918/non-test-net host IPs before printing logs.
+  # Redact credentials, tokens, private key blocks, private IPs, MACs, and local host/user names before printing logs.
+  local host_name user_name
+  host_name="$(hostname -s 2>/dev/null || true)"
+  user_name="$(id -un 2>/dev/null || true)"
+  local extra_exprs=()
+  if [[ -n "$host_name" && "$host_name" != "localhost" && "$host_name" != "poc-lab" ]]; then
+    extra_exprs+=(-e "s/${host_name//./\\.}/[REDACTED_HOST]/g")
+  fi
+  if [[ -n "$user_name" && "$user_name" != "root" && "$user_name" != "platform" ]]; then
+    extra_exprs+=(-e "s#/home/${user_name}#/home/[REDACTED_USER]#g" -e "s/\b${user_name}\b/[REDACTED_USER]/g")
+  fi
   sed -E \
     -e 's/(Authorization:[[:space:]]*(Bearer|Basic)[[:space:]]+)[^[:space:]]+/\1[REDACTED]/Ig' \
     -e 's/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/[REDACTED_JWT]/g' \
     -e 's/((password|passwd|secret|token|auth_key|privacy_key|community|POC_LAB_[A-Z_]*PASSWORD)[[:space:]]*[:=][[:space:]]*["'\'']?)[^[:space:]"'\'',}]+/\1[REDACTED]/Ig' \
-    -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED_PRIVATE_KEY]'
+    -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED_PRIVATE_KEY]' \
+    -e 's/\b([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b/[REDACTED_MAC]/g' \
+    -e 's/\b10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\b/[REDACTED_IP]/g' \
+    -e 's/\b172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}\b/[REDACTED_IP]/g' \
+    -e 's/\b192\.168\.[0-9]{1,3}\.[0-9]{1,3}\b/[REDACTED_IP]/g' \
+    "${extra_exprs[@]}"
 }
 
 record_fail() {
@@ -108,13 +122,18 @@ record_defect() {
   printf '[%s] %s — %s (Best fix: %s)\n' "DEFECT-${rank}" "$loc" "$summary" "$fix"
 }
 
-cleanup() {
-  set +e
+teardown_lab() {
   if [[ "$STACK_OWNED" == "1" && "$KEEP_UP" != "1" && -n "$OVERRIDE_FILE" && -f "$OVERRIDE_FILE" ]]; then
     docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
       -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
       down --remove-orphans >/dev/null 2>&1 || true
+    STACK_OWNED=0
   fi
+}
+
+cleanup() {
+  set +e
+  teardown_lab
   if [[ "$KEEP_UP" == "1" && "$STACK_OWNED" == "1" ]]; then
     echo "INFO: STAGE1_KEEP_UP=1 preserving runtime dir ${RUN_DIR} for running containers"
     return
@@ -336,7 +355,8 @@ verify_smoke_go_authorization() {
     return 2
   }
 
-  docker run -i --rm --pull=never --network none --read-only \
+  local auth_out
+  auth_out="$(docker run -i --rm --pull=never --network none --read-only \
     -e LOCAL_HEAD="$local_head" \
     -e COMMENT_JSON="$comment_json" \
     -e GATE_JSON="$gate_json" \
@@ -372,7 +392,10 @@ p496 = gate["p496"]
 p499 = gate["p499"]
 both_merged = bool(p496.get("mergedAt") and p499.get("mergedAt"))
 if both_merged:
-    print("SMOKE_AUTH=MERGED_MAIN")
+    main_head = ((gate.get("defaultBranchRef") or {}).get("target") or {}).get("oid") or ""
+    head_496 = p496.get("headRefOid") or ""
+    head_499 = p499.get("headRefOid") or ""
+    print(f"MERGED_MAIN {main_head} {head_496} {head_499}")
     sys.exit(0)
 
 # Lead Note 50 R3 exception: run from the exact #499 head once R1 & R2 are pushed, CI is 4/4, and Claude CLI APPROVEs at that exact head.
@@ -390,19 +413,40 @@ if len(contexts) < 4 or any(c.get("status") != "COMPLETED" or c.get("conclusion"
     sys.exit(2)
 
 short_head = head_499[:8]
-approved = any(
-    (c.get("author") or {}).get("login") == "gagandsm-max"
-    and "[claude-cli-authored]" in (c.get("body") or "")
-    and "APPROVE" in (c.get("body") or "")
-    and (head_499 in (c.get("body") or "") or short_head in (c.get("body") or ""))
-    for c in (p499.get("comments") or {}).get("nodes", [])
-)
+approved = False
+for c in (p499.get("comments") or {}).get("nodes", []):
+    cauthor = (c.get("author") or {}).get("login")
+    cbody = c.get("body") or ""
+    if cauthor != "gagandsm-max" or "[claude-cli-authored]" not in cbody:
+        continue
+    if head_499 not in cbody and short_head not in cbody:
+        continue
+    if re.search(r"\b(?:CHANGES_REQUESTED|REJECT|cannot\s+APPROVE|not\s+APPROVE)\b", cbody, re.IGNORECASE):
+        continue
+    if re.search(r"(?m)(?:^|[—:\s*])APPROVE(?:\*\*|\b)", cbody):
+        approved = True
+        break
+
 if not approved:
-    print(f"FATAL: #499 exact head {head_499} lacks Claude CLI APPROVE (Lead Note 50 R3)", file=sys.stderr)
+    print(f"FATAL: #499 exact head {head_499} lacks Claude CLI APPROVE verdict (Lead Note 50 R3)", file=sys.stderr)
     sys.exit(2)
 
-print(f"SMOKE_AUTH=PR499_R3_BRANCH head={head_499}")
+print(f"PR499_R3_BRANCH {head_499}")
 PY
+)" || return $?
+
+  if [[ "$auth_out" == MERGED_MAIN* ]]; then
+    read -r _ main_sha head_496 head_499 <<<"$auth_out"
+    if [[ -z "$local_head" || -z "$main_sha" ]] \
+      || ! git -C "$REPO_ROOT" merge-base --is-ancestor "$head_496" "$local_head" 2>/dev/null \
+      || ! git -C "$REPO_ROOT" merge-base --is-ancestor "$head_499" "$local_head" 2>/dev/null; then
+      echo "FATAL: local HEAD ${local_head:-unset} does not descend from merged #496 (${head_496}) and #499 (${head_499})" >&2
+      return 2
+    fi
+    echo "SMOKE_AUTH=MERGED_MAIN main=${main_sha} head=${local_head}"
+  else
+    echo "SMOKE_AUTH=${auth_out}"
+  fi
 }
 
 # Step 0: Isolation and preflight
@@ -428,6 +472,14 @@ if [[ "$MODE" == "run" ]]; then
   exec {poc_lock_fd}<"$LOCK_FILE"
   if ! flock -n "$poc_lock_fd"; then
     echo "FATAL: canonical lab lock busy: ${LOCK_FILE}" >&2
+    exit 2
+  fi
+  if ! existing_lab="$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format '{{.ID}}:{{.Names}}')"; then
+    echo "FATAL: failed checking existing containers for project ${PROJECT_NAME}" >&2
+    exit 2
+  fi
+  if [[ -n "$existing_lab" ]]; then
+    echo "FATAL: pre-existing ${PROJECT_NAME} containers found; refusing to adopt or remove another run's stack" >&2
     exit 2
   fi
 fi
@@ -473,8 +525,11 @@ fi
 
 # Live execution continues under verified SMOKE GO and held canonical lab lock
 
-# Ensure protected stack containers were not disturbed and remain separate (ID + name, never Status uptime text)
-protected_before="$(docker ps --filter "label=com.docker.compose.project=${PROTECTED_PROJECT}" --format '{{.ID}}:{{.Names}}' | sort || true)"
+# Ensure protected stack containers were not disturbed and remain separate (fail closed on inspect failure)
+if ! protected_before="$(docker ps --filter "label=com.docker.compose.project=${PROTECTED_PROJECT}" --format '{{.ID}}:{{.Names}}' | sort)"; then
+  echo "FATAL: failed inspecting protected stack ${PROTECTED_PROJECT}" >&2
+  exit 2
+fi
 
 # Generate per-run ephemeral PKI certs outside Git
 if ! PLATFORM_DEV_CERT_DIR="${RUN_DIR}/certs" \
@@ -491,8 +546,9 @@ record_pass "step0_certs" "ephemeral per-run PKI generated outside Git"
 STACK_OWNED=1
 if ! docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
   -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" up -d --no-build >"${RUN_DIR}/up.log" 2>&1; then
-  record_fail "step1_stack_up" "docker compose up failed" "$(tail -n 35 "${RUN_DIR}/up.log")"
-  docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 || true
+  up_tail="$(tail -n 35 "${RUN_DIR}/up.log" 2>&1 || true)"
+  svc_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 2>&1 || true)"
+  record_fail "step1_stack_up" "docker compose up failed" "${up_tail}"$'\n'"${svc_logs}"
 else
   deadline=$(( $(date +%s) + WAIT_HEALTH_SECONDS ))
   all_up=0
@@ -739,10 +795,14 @@ else
   fi
 fi
 
-# Verify protected stack unchanged (IDs and names only, never Status uptime)
-protected_after="$(docker ps --filter "label=com.docker.compose.project=${PROTECTED_PROJECT}" --format '{{.ID}}:{{.Names}}' | sort || true)"
-if [[ "$protected_before" == "$protected_after" ]]; then
-  record_pass "step8_protected_stack_untouched" "${PROTECTED_PROJECT} state unchanged"
+# Tear down the owned isolated lab before final protected-stack verification (unless KEEP_UP=1).
+teardown_lab
+
+# Verify protected stack unchanged across startup, smoke, and teardown (fail closed on inspect failure)
+if ! protected_after="$(docker ps --filter "label=com.docker.compose.project=${PROTECTED_PROJECT}" --format '{{.ID}}:{{.Names}}' | sort)"; then
+  record_fail "step8_protected_stack_untouched" "failed inspecting ${PROTECTED_PROJECT} after run/teardown"
+elif [[ "$protected_before" == "$protected_after" ]]; then
+  record_pass "step8_protected_stack_untouched" "${PROTECTED_PROJECT} state unchanged (including teardown)"
 else
   record_fail "step8_protected_stack_untouched" "${PROTECTED_PROJECT} state changed unexpectedly!"
 fi
