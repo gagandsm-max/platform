@@ -24,7 +24,7 @@ public class TagService {
         this.tenants = tenants;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public Tag create(UUID tenantId, String tagKey, String tagValue) {
         tenants.requireExists(tenantId);
         Tag tag = new Tag(
