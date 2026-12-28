@@ -2,6 +2,16 @@
 
 POC / NOT_CERTIFIED. Source trace of `main` at `ea871eb5e9ebc7db5b74e9ec67c9f639504fd3dd`. The isolated lab files referenced here are in open PR #496 (`tests/poc_lab_isolated/`), and the smoke runner is in open PR #499 (`tests/stage1_smoke/`). This is a source trace; the lab was not started for it.
 
+## Update at current implementation
+
+At `35d114d6dd23d65169a2fe27ee76af9b111ad833`, main contains the lab operator login, Sensor identity alignment, and default-off SNMP polling path described in [CORE_POLL_ASSIGNMENTS.md](CORE_POLL_ASSIGNMENTS.md). The isolated lab and smoke runner are now on main. The sections below preserve the original trace and plan; the current implementation takes precedence where they differ.
+
+- `LabPollAssignmentService` adds the assigned entity to `platform.sensor_allowed_entity` with an additive insert in the same transaction, preserving existing entries.
+- Each Sensor is limited to eight deliverable assignments. Core refuses to enable this API outside the lab environment. Licence and entitlement checks, together with Sensor placement and capacity checks, remain mandatory before enabling assignment publication for product use.
+- Assignment mutations are serialized per tenant. Core allocates a strictly increasing generation and uses it for both the grant generation and the Sensor assignment version. The Sensor scheduler key is `lab-poll:snmp:<entityId>`, independent of the grant ID. Replacement retires the previous assignment, and the Sensor rejects stale or conflicting generations.
+- After revocation, reassignment, or expiry, the previous Sensor can upload telemetry for one drain window: 15 minutes by default, configurable from 1 to 60 minutes. After that window, Core rejects the batch with `ERR_SENSOR_POLL_DRAIN_EXPIRED`.
+- ICMP assignments remain rejected on this main revision. Core ICMP ingestion is proposed in #522. The lab still requires rebuilt and repinned Core and Sensor images.
+
 ## Conclusion
 
 Current `main` can register a device, execute an SNMP or ICMP job, and store and read numeric SNMP telemetry. Nothing connects registration to execution. The missing pieces are an operator action that publishes polling assignments, a Core-to-Sensor delivery route, and Sensor admission of recurring jobs. ICMP additionally needs Core ingestion and metric-read support.
