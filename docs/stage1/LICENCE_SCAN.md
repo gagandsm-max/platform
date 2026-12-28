@@ -1,6 +1,6 @@
 # Stage 1 dependency licence scan
 
-POC / NOT_CERTIFIED. Source: `main` `93cef1a2e796affe62cec035bc710431b894a5b0`. Not legal advice and not the release gate of `POC_03` section 3.
+POC / NOT_CERTIFIED. Source: `main` `93cef1a2e796affe62cec035bc710431b894a5b0`, dependency inputs re-checked at `ea871eb5e9ebc7db5b74e9ec67c9f639504fd3dd` (the one change is `golang.org/x/crypto` in `sensor`, listed below). Not legal advice and not the release gate of `POC_03` section 3.
 
 **Result:** no AGPL, SSPL, Business Source, Elastic or paid licence was found in what was scanned. The items that miss the permissive-only rule are in [Flagged](#flagged); read that section first.
 
@@ -55,7 +55,7 @@ POC / NOT_CERTIFIED. Source: `main` `93cef1a2e796affe62cec035bc710431b894a5b0`. 
 | org.apache.tomcat.embed:tomcat-embed-websocket | 10.1.30 | Apache-2.0 |
 | org.checkerframework:checker-qual | 3.42.0 | MIT |
 | org.hdrhistogram:HdrHistogram | 2.2.2 | CC0 (public domain) OR BSD-2-Clause |
-| org.latencyutils:LatencyUtils | 2.0.3 | CC0 (public domain) |
+| org.latencyutils:LatencyUtils | 2.0.3 | CC0 or BSD-2-Clause (upstream `LICENSE` at tag `LatencyUtils-2.0.3`; the POM and jar state none) |
 | org.lz4:lz4-java | 1.8.0 | Apache-2.0 |
 | org.postgresql:postgresql | 42.7.4 | BSD-2-Clause |
 | org.reactivestreams:reactive-streams | 1.0.4 | MIT-0 |
@@ -185,11 +185,12 @@ POC / NOT_CERTIFIED. Source: `main` `93cef1a2e796affe62cec035bc710431b894a5b0`. 
 | Module | Version | Licence | Used by | In the shipped binary |
 |---|---|---|---|---|
 | github.com/gosnmp/gosnmp | v1.44.0 | BSD-3-Clause | sensor | yes |
+| golang.org/x/crypto | v0.55.0 | BSD-3-Clause | sensor | yes |
 | golang.org/x/net | v0.58.0 | BSD-3-Clause | sensor | yes |
 | golang.org/x/sys | v0.47.0 | BSD-3-Clause | sensor | yes |
 | github.com/cilium/ebpf (vendored in agent/third_party) | v0.22.0 | MIT | agent | yes |
 | golang.org/x/sys | v0.43.0 | BSD-3-Clause | agent | yes |
-| Go standard library and runtime | go 1.27 | BSD-3-Clause | sensor, agent | yes |
+| Go standard library and runtime | `go.mod`: sensor 1.26.0, agent 1.27.0 | BSD-3-Clause | sensor, agent | yes |
 | github.com/davecgh/go-spew | v1.1.1 | ISC | sensor | no |
 | github.com/pmezard/go-difflib | v1.0.0 | BSD-2-Clause | sensor | no |
 | github.com/stretchr/testify | v1.11.1 | MIT | sensor | no |
@@ -206,7 +207,7 @@ POC / NOT_CERTIFIED. Source: `main` `93cef1a2e796affe62cec035bc710431b894a5b0`. 
 | golang.org/x/net | v0.48.0 | BSD-3-Clause | agent | no |
 | golang.org/x/sync | v0.20.0 | BSD-3-Clause | agent | no |
 
-Our own eBPF program, `agent/linux/ebpf/bpf/process_net.bpf.c`, is GPL; see flagged item 1. Its helper headers are `LGPL-2.1 OR BSD-2-Clause` (we take BSD-2-Clause).
+Our own eBPF program, `agent/linux/ebpf/bpf/process_net.bpf.c`, is GPL; see flagged item 1. Its `bpf_*.h` helper headers are `LGPL-2.1 OR BSD-2-Clause` (we take BSD-2-Clause). `headers/types.h` is MIT, synthetic test-only and no longer included. `headers/vmlinux.h` is committed, generated from kernel BTF, and carries no licence notice: **UNRESOLVED**.
 
 ## ui (npm)
 
@@ -369,7 +370,7 @@ Many packages list several licences; a GPL text being present does not mean ever
 
 | # | Item | Licence | Where used | Linked into what we ship? | Replacement or decision |
 |---|---|---|---|---|---|
-| 1 | Our eBPF program `process_net.bpf.c` | SPDX says GPL-2.0-only; declares `"GPL"` to the kernel | Linux agent | Yes: the object is embedded in the agent binary (`agent/linux/ebpf/object.go`) | It is our own file, so the owner can relicense it as `GPL-2.0-only OR BSD-2-Clause` and declare `"Dual BSD/GPL"`, which the kernel treats as GPL-compatible. The object and its manifest must be rebuilt. **Not allowed as it stands**: GPL built into our binary (Lead Note 49 R5). The licence of the generated `vmlinux.h` is **UNRESOLVED**. |
+| 1 | Our eBPF program `process_net.bpf.c` | SPDX says `GPL-2.0-only WITH Linux-syscall-note`; declares `"GPL"` to the kernel | Linux agent | Yes: the object is embedded in the agent binary (`agent/linux/ebpf/object.go`) | It is our own file, so the owner can relicense it as `GPL-2.0-only OR BSD-2-Clause` and declare `"Dual BSD/GPL"`, which the kernel treats as GPL-compatible. The object and its manifest must be rebuilt. **Not allowed as it stands**: GPL built into our binary (Lead Note 49 R5). The licence of the generated `vmlinux.h` is **UNRESOLVED**. |
 | 2 | logback-classic, logback-core 1.5.8 | EPL-1.0 OR LGPL-2.1 | `core` logging | Yes, in the jar | Log4j2 (Apache-2.0) with its JSON template layout, replacing `logback-spring.xml` and logstash-logback-encoder. Not tried. |
 | 3 | jakarta.annotation-api 2.1.1 | EPL-2.0 OR GPL-2.0 with Classpath exception | `core`, pulled in by Spring | Yes, in the jar | Our code does not import it. A Maven exclusion may be enough. Not tried. |
 | 4 | Eclipse Temurin JRE 21 (OpenJDK) | GPL-2.0 WITH Classpath exception | `core` runtime; Kafka image | Runtime under our jar; the exception keeps GPL off our code | No permissive Java runtime exists. Founder decision needed (`POC_03` section 3, GPL in base images); recommendation: accept as a runtime platform. |
