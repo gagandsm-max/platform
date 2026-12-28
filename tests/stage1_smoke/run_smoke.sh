@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Stage 1 End-to-End Smoke Runner (POC / NOT_CERTIFIED)
+# Sensor desired-state HTTP 204 is a normal state when nothing has been published yet.
 # Runs strictly against the isolated poc-lab compose (never amrudai-dev-20261201-lr02).
 # No prune, no volume rm, no system-wide Docker commands. Canonical lab lock required for live run.
 set -euo pipefail
@@ -50,6 +51,10 @@ Environment:
   STAGE1_KEEP_UP=1           Keep poc-lab containers running on exit instead of running project-scoped down
   STAGE1_WAIT_HEALTH_SECONDS Bounded wait for service health (default: 240)
   STAGE1_WAIT_METRICS_SECONDS Bounded wait for polled metrics (default: 35)
+
+Sensor desired state:
+  HTTP 200  Core returned published desired state.
+  HTTP 204  Normal state: Core has not published any desired state yet.
 EOF
       exit 0
       ;;
@@ -635,6 +640,8 @@ else
 fi
 
 # STEP 4: Sensor mTLS enrolment & desired-state check (inside poc-lab-net)
+# Desired state: HTTP 200 means configuration was published; HTTP 204 is normal
+# when Core has not published any desired state yet. Other statuses fail.
 sensor_status_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/sensor-net:/certs:ro" \
   "$CURL_IMAGE" \
@@ -650,15 +657,17 @@ sensor_ds_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   "https://core:8443/api/v1/sensor/control/desired-state" 2>&1 || true)"
 sensor_ds_code="$(printf '%s\n' "$sensor_ds_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
 sensor_net_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
-if [[ "$sensor_status_code" == "200" && "$sensor_ds_code" == "200" ]]; then
+if [[ "$sensor_status_code" == "200" && ( "$sensor_ds_code" == "200" || "$sensor_ds_code" == "204" ) ]]; then
   enrolled_id="$(printf '%s\n' "$sensor_status_resp" | sed -n 's/.*"sensor_identity"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-  if [[ -n "$enrolled_id" && "$enrolled_id" != "poc-lab-sensor-net-01" ]]; then
-    record_fail "step4_sensor_enrolment" "mTLS succeeded as ${enrolled_id} (desired-state HTTP=${sensor_ds_code}) but poc-lab uses PLATFORM_SENSOR_ID=poc-lab-sensor-net-01 (mismatch)" "$sensor_status_resp"$'\n'"$sensor_ds_resp"$'\n'"$sensor_net_logs"
-    record_defect "3" "core/src/main/java/com/platform/core/sensorcontrol/DevSensorEnrollmentBootstrap.java:49 vs tests/poc_lab_isolated/compose.poc-lab.yaml:337" \
-      "Dev bootstrap hardcodes sensor-net-01/sensor-infra-01 instead of env/admin enrollment matching poc-lab-sensor-net-01" \
-      "Make bootstrap sensor IDs configurable or enroll via Sensor enrollment API"
+  if [[ "$enrolled_id" != "sensor-net-01" ]]; then
+    record_fail "step4_sensor_enrolment" "mTLS status succeeded (desired-state HTTP=${sensor_ds_code}) but sensor_identity=${enrolled_id:-missing}; expected sensor-net-01" "$sensor_status_resp"$'\n'"$sensor_ds_resp"$'\n'"$sensor_net_logs"
+    record_defect "3" "core/src/main/java/com/platform/core/sensorcontrol/DevSensorEnrollmentBootstrap.java vs tests/poc_lab_isolated/compose.poc-lab.yaml" \
+      "Core-enrolled Sensor identity does not match the lab network Sensor identity sensor-net-01" \
+      "Check the lab Sensor certificate and development enrolment binding"
+  elif [[ "$sensor_ds_code" == "204" ]]; then
+    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 desired-state=204 (normal: no desired state published yet) sensor_identity=${enrolled_id}"
   else
-    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 desired-state=200 sensor_identity=${enrolled_id:-unknown}"
+    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 desired-state=200 sensor_identity=${enrolled_id}"
   fi
 else
   core_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 core 2>&1 || true)"

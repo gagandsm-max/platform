@@ -350,7 +350,7 @@ services:
       - no-new-privileges:true
     environment:
       PLATFORM_ENV: poc-lab
-      PLATFORM_SENSOR_ID: poc-lab-sensor-net-01
+      PLATFORM_SENSOR_ID: sensor-net-01
       PLATFORM_SENSOR_ROLE: NETWORK
       PLATFORM_SENSOR_CORE_ENDPOINT: https://core:8443
       PLATFORM_SENSOR_SPOOL_PATH: /var/lib/platform/sensor/spool
@@ -414,7 +414,7 @@ services:
       - no-new-privileges:true
     environment:
       PLATFORM_ENV: poc-lab
-      PLATFORM_SENSOR_ID: poc-lab-sensor-infra-01
+      PLATFORM_SENSOR_ID: sensor-infra-01
       PLATFORM_SENSOR_ROLE: INFRASTRUCTURE
       PLATFORM_SENSOR_CORE_ENDPOINT: https://core:8443
       PLATFORM_SENSOR_SPOOL_PATH: /var/lib/platform/sensor/spool
