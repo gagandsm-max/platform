@@ -25,7 +25,7 @@ public class EntityGroupService {
         this.tenants = tenants;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public EntityGroup create(UUID tenantId, UUID parentGroupId, String name, String description) {
         tenants.lockForHierarchyMutation(tenantId);
         if (parentGroupId != null) {
@@ -57,7 +57,7 @@ public class EntityGroupService {
         return new PageResult<>(groups.listByTenant(tenantId, l, PageResult.offset(p, l)), p, l, total, (long) p * l < total);
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public EntityGroup update(UUID tenantId, UUID groupId, UUID parentGroupId, boolean parentProvided,
                               String name, String description) {
         tenants.lockForHierarchyMutation(tenantId);
