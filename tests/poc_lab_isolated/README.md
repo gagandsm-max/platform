@@ -16,6 +16,9 @@ POC / NOT_CERTIFIED. Stage A only. Nothing is started, pulled, or stopped.
 ## Operator Login
 The lab Compose file configures Core to use the lab Keycloak service. See [OPERATOR_LOGIN.md](OPERATOR_LOGIN.md) for the design, resource allocation, and per-run credential preparation.
 
+## Isolated Target Devices (SNMP + SSH/NCM + 3 ICMP)
+See [LAB_TARGETS_README.md](LAB_TARGETS_README.md) and [compose.lab-targets.yaml](compose.lab-targets.yaml) for the isolated simulated targets (`sim-snmp-01`, `sim-ssh-01`, `sim-icmp-01`..`03`), permissive licence inventory, and exact start/stop commands.
+
 ## Network Egress Decision (`poc-lab-net`)
 - Per Lead ruling (Issue `#391` Lead Note 50 R1), `poc-lab-net` keeps `driver: bridge` without `internal: true`, because Compose `internal: true` blocks host access to the loopback-only published `127.0.0.1:41*` service ports required by the smoke runner and UI verification.
 - **Residual risk**: lab containers on `poc-lab-net` can initiate outbound network egress unless blocked by host firewall rules. In Stage 1 POC runs, all 12 services use pre-pulled digest-pinned images (`--pull=never`), ephemeral per-run `lab.env` secrets, and zero host credentials.
