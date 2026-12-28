@@ -2,20 +2,23 @@
 
 POC / NOT_CERTIFIED. Stage A only. Nothing is started, pulled, or stopped.
 
-> **Runtime prerequisites:** `compose.poc-lab.yaml` pins all 11 services to verified `@sha256:` digests. Before any `SMOKE GO` startup, supply (via a per-run smoke compose override outside `compose.poc-lab.yaml`):
+> **Runtime prerequisites:** `compose.poc-lab.yaml` pins all 12 services to verified `@sha256:` digests. Before any `SMOKE GO` startup, supply (via a per-run smoke compose override outside `compose.poc-lab.yaml`):
 > 1. A generated gitignored `lab.env` (never committed) and private mode-`0700` PKI cert mounts matching the final `poc-lab` CA.
 > 2. `simulator` device ID/port/credentials env & mounts (`POC_DEVICE_ID`, `POC_SNMP_PORT`, `POC_CREDENTIALS_FILE`).
 > 3. Re-verify `apache/kafka` under `read_only: true` at runtime (`apache/kafka` image startup may require an extra bounded `tmpfs` or writable sub-path).
 
 ## Files in This Folder
 - `compose.poc-lab.yaml`: Project-local (`name: poc-lab`) isolated compose definition with no fixed `container_name`, project-local `poc-lab-*` volumes/networks, loopback-only host ports (`41432`, `41123`, `41900`, `41379`, `41443`, `41300`), `restart: "no"`, no `privileged`/host-network/`docker.sock`, `read_only: true` with bounded `tmpfs` where needed, allowlisted read-only config/migration mounts (`init.sql`, `migrations`), separate `sensor-*` and `simulator` services on `poc-lab-net`, `apache/kafka` digest from `main`, 9 local service digests from Cursor `8117520692`, and `simulator` digest built locally offline (`platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674`).
-- `protected_stack.json`: Protected `platform` names, six default ports (`25432, 28123, 29000, 26379, 28443, 23000`) from `main:compose.yaml`, allowlisted read-only repo bind paths (`deploy/docker/postgres/init.sql`, `deploy/docker/clickhouse/migrations`), and host capacity budget (`8` CPU, `32 GiB` RAM, `~23 GiB` free; limit sum `7.25 CPU` / `6144 MiB` RAM, reservations `2.55 CPU` / `2496 MiB` RAM). Contains no host names, IP addresses, MAC addresses, or account names.
+- `protected_stack.json`: Protected `platform` names, six default ports (`25432, 28123, 29000, 26379, 28443, 23000`) from `main:compose.yaml`, allowlisted read-only repo bind paths (`deploy/docker/postgres/init.sql`, `deploy/docker/clickhouse/migrations`), and host capacity budget (`8` CPU, `32 GiB` RAM, `~23 GiB` free; limit sum `7.50 CPU` / `7168 MiB` RAM, reservations `2.75 CPU` / `3008 MiB` RAM). Contains no host names, IP addresses, MAC addresses, or account names.
 - `check_isolation.py`: Stdlib-only fail-closed static checker with top-level/network/volume/service/deploy allow-lists. Fails closed on any non-allowlisted key (`include`, `extends`, `cgroup`, `device_cgroup_rules`, `deploy.replicas`, volume `driver`/`driver_opts`, network `driver_opts`), any `privileged` value other than absent/`false`, unallowlisted or writable bind mounts (e.g. `/:/host`, `/var/run:/h`, `/var/lib/docker/volumes/platform_pg_data/_data`), collisions, fixed `container_name`, external volumes/networks, non-`127.0.0.1` ports, missing `@sha256:` digest pins (`NOT_PINNED`), or resource limit sums exceeding budget.
 - `test_check_isolation.py`: Unit tests with failing-first controls covering every rule and C1 escape vector (each mutated compose is refused).
 
+## Operator Login
+The lab Compose file configures Core to use the lab Keycloak service. See [OPERATOR_LOGIN.md](OPERATOR_LOGIN.md) for the design, resource allocation, and per-run credential preparation.
+
 ## Network Egress Decision (`poc-lab-net`)
 - Per Lead ruling (Issue `#391` Lead Note 50 R1), `poc-lab-net` keeps `driver: bridge` without `internal: true`, because Compose `internal: true` blocks host access to the loopback-only published `127.0.0.1:41*` service ports required by the smoke runner and UI verification.
-- **Residual risk**: lab containers on `poc-lab-net` can initiate outbound network egress unless blocked by host firewall rules. In Stage 1 POC runs, all 11 services use pre-pulled digest-pinned images (`--pull=never`), ephemeral per-run `lab.env` secrets, and zero host credentials.
+- **Residual risk**: lab containers on `poc-lab-net` can initiate outbound network egress unless blocked by host firewall rules. In Stage 1 POC runs, all 12 services use pre-pulled digest-pinned images (`--pull=never`), ephemeral per-run `lab.env` secrets, and zero host credentials.
 
 ## Exact Offline Commands for Review (Compose / Containerized, No `up`, `start`, or `pull`)
 Run from repository root using the pinned `simulator` image in Compose (or the pinned `python:3.12-slim` image with `--network=none --read-only`); `check_isolation.py` uses Python stdlib only and installs no dependencies on the host:
@@ -30,7 +33,7 @@ docker run --rm --network=none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=16m
   -v "$(pwd):$(pwd):ro" -v /tmp/poc-lab-rendered.json:/rendered.json:ro -w "$(pwd)" \
   python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 \
   python3 -B tests/poc_lab_isolated/check_isolation.py --compose /rendered.json --repo-root "$(pwd)" --project-name poc-lab
-# Expected exit 0 (PASS): all 11 services carry verified @sha256 digest pins.
+# Expected exit 0 (PASS): all 12 services carry verified @sha256 digest pins.
 
 # 3. Direct YAML check and failing-first test suite via Compose (--no-deps --pull=never) or --network=none container
 docker compose -p poc-lab -f tests/poc_lab_isolated/compose.poc-lab.yaml run --rm --no-deps --pull=never \

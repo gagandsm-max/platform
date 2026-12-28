@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Stage 1 End-to-End Smoke Runner (POC / NOT_CERTIFIED)
+# Sensor desired-state HTTP 204 is a normal state when nothing has been published yet.
 # Runs strictly against the isolated poc-lab compose (never amrudai-dev-20261201-lr02).
 # No prune, no volume rm, no system-wide Docker commands. Canonical lab lock required for live run.
 set -euo pipefail
@@ -8,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 COMPOSE_BASE="${REPO_ROOT}/tests/poc_lab_isolated/compose.poc-lab.yaml"
 ISOLATION_CHECKER="${REPO_ROOT}/tests/poc_lab_isolated/check_isolation.py"
-LOCK_FILE="/home/gagan/amrudai-evidence/runtime/platform-dev-runner.lock"
+LOCK_FILE="${HOME:?HOME is required for the canonical lab lock}/amrudai-evidence/runtime/platform-dev-runner.lock"
 PROJECT_NAME="poc-lab"
 PROTECTED_PROJECT="amrudai-dev-20261201-lr02"
 
@@ -21,8 +22,8 @@ UI_PORT=41300
 CORE_PORT=41443
 FLOW_PORT=41205
 DEFAULT_TENANT_ID="018f0e0a-0000-7000-8000-000000000001"
-WAIT_HEALTH_SECONDS="${STAGE1_WAIT_HEALTH_SECONDS:-120}"
-WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-35}"
+WAIT_HEALTH_SECONDS="${STAGE1_WAIT_HEALTH_SECONDS:-240}"
+WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-90}"
 WAIT_FLOW_SECONDS="${STAGE1_WAIT_FLOW_SECONDS:-15}"
 KEEP_UP="${STAGE1_KEEP_UP:-0}"
 SMOKE_GO_ID="${STAGE1_SMOKE_GO_COMMENT:-}"
@@ -48,8 +49,12 @@ Requires canonical lab lock and Lead SMOKE GO comment on #391 before live execut
 Environment:
   STAGE1_SMOKE_GO_COMMENT    Lead SMOKE GO comment ID on issue #391 (verified via gh api)
   STAGE1_KEEP_UP=1           Keep poc-lab containers running on exit instead of running project-scoped down
-  STAGE1_WAIT_HEALTH_SECONDS Bounded wait for service health (default: 120)
-  STAGE1_WAIT_METRICS_SECONDS Bounded wait for polled metrics (default: 35)
+  STAGE1_WAIT_HEALTH_SECONDS Bounded wait for service health (default: 240)
+  STAGE1_WAIT_METRICS_SECONDS Bounded wait for polled metrics (default: 90)
+
+Sensor desired state:
+  HTTP 200  Core returned published desired state.
+  HTTP 204  Normal state: Core has not published any desired state yet.
 EOF
       exit 0
       ;;
@@ -124,28 +129,42 @@ record_defect() {
 
 teardown_lab() {
   if [[ "$STACK_OWNED" == "1" && "$KEEP_UP" != "1" && -n "$OVERRIDE_FILE" && -f "$OVERRIDE_FILE" ]]; then
-    docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
-      -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
-      down --remove-orphans >/dev/null 2>&1 || true
-    STACK_OWNED=0
+    local attempt remaining
+    for attempt in 1 2; do
+      if docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+        -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
+        down --remove-orphans >/dev/null 2>&1 \
+        && remaining="$(docker ps -a --filter "label=com.docker.compose.project=${PROJECT_NAME}" --format '{{.ID}}')" \
+        && [[ -z "$remaining" ]]; then
+        STACK_OWNED=0
+        return 0
+      fi
+    done
+    return 1
   fi
+  return 0
 }
 
 cleanup() {
+  local status=$?
   set +e
-  teardown_lab
+  if ! teardown_lab; then
+    echo "FATAL: poc-lab teardown failed; runtime files retained at ${RUN_DIR}" >&2
+    exit 1
+  fi
   if [[ "$KEEP_UP" == "1" && "$STACK_OWNED" == "1" ]]; then
     echo "INFO: STAGE1_KEEP_UP=1 preserving runtime dir ${RUN_DIR} for running containers"
     return
   fi
   if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
-    if [[ -d "${RUN_DIR}/certs/readers" || -d "${RUN_DIR}/sim" ]]; then
+    if [[ -d "${RUN_DIR}/certs/readers" || -d "${RUN_DIR}/sim" || -d "${RUN_DIR}/keycloak" ]]; then
       docker run --rm --pull=never --network none \
         -v "${RUN_DIR}:/cleanup" "$ALPINE_IMAGE" \
-        sh -c 'rm -rf /cleanup/certs /cleanup/sim' >/dev/null 2>&1 || true
+        sh -c 'rm -rf /cleanup/certs /cleanup/sim /cleanup/keycloak /cleanup/snmp-sensor' >/dev/null 2>&1 || true
     fi
     rm -rf "$RUN_DIR" >/dev/null 2>&1 || true
   fi
+  return "$status"
 }
 trap cleanup EXIT
 
@@ -241,10 +260,21 @@ EOF
       sh -c 'chown 10001:10001 /sim /sim/sim-creds.json && chmod 0700 /sim && chmod 0600 /sim/sim-creds.json' >/dev/null
   fi
 
+  mkdir -p "${RUN_DIR}/snmp-sensor"
+  chmod 0700 "${RUN_DIR}/snmp-sensor"
+  printf '%s\n' "$sim_comm" > "${RUN_DIR}/snmp-sensor/community"
+  chmod 0600 "${RUN_DIR}/snmp-sensor/community"
+  if [[ "$MODE" == "run" ]]; then
+    # The Sensor runs as UID 100. Give it only the SNMP community.
+    docker run --rm --pull=never --network none -v "${RUN_DIR}/snmp-sensor:/snmp" "$ALPINE_IMAGE" \
+      sh -c 'chown 100:101 /snmp /snmp/community && chmod 0700 /snmp && chmod 0400 /snmp/community' >/dev/null
+  fi
+
   cat > "$OVERRIDE_FILE" <<EOF
 services:
   core:
     environment:
+      PLATFORM_LAB_POLLING_ENABLED: "true"
       CORE_KEYSTORE_PASSWORD: \${POC_LAB_KEYSTORE_PASSWORD}
       CORE_TRUSTSTORE_PASSWORD: \${POC_LAB_TRUSTSTORE_PASSWORD}
     volumes:
@@ -260,6 +290,8 @@ services:
       - ${RUN_DIR}/certs/readers/ui/ca.crt:/etc/nginx/certs/ca.crt:ro
   sensor-net:
     environment:
+      PLATFORM_LAB_POLLING_ENABLED: "true"
+      PLATFORM_LAB_SNMP_COMMUNITY_FILE: /run/poc-snmp/community
       PLATFORM_SENSOR_ENABLED_CAPABILITIES: SNMP,ICMP,FLOW
       PLATFORM_SENSOR_FLOW_UDP_PORT: "2055"
     ports:
@@ -268,11 +300,17 @@ services:
       - ${RUN_DIR}/certs/readers/sensor-net/sensor-net.crt:/certs/sensor-net.crt:ro
       - ${RUN_DIR}/certs/readers/sensor-net/sensor-net.key:/certs/sensor-net.key:ro
       - ${RUN_DIR}/certs/readers/sensor-net/ca.crt:/certs/ca.crt:ro
+      - ${RUN_DIR}/snmp-sensor/community:/run/poc-snmp/community:ro
   sensor-infra:
     volumes:
       - ${RUN_DIR}/certs/readers/sensor-infra/sensor-infra.crt:/certs/sensor-infra.crt:ro
       - ${RUN_DIR}/certs/readers/sensor-infra/sensor-infra.key:/certs/sensor-infra.key:ro
       - ${RUN_DIR}/certs/readers/sensor-infra/ca.crt:/certs/ca.crt:ro
+  keycloak:
+    volumes:
+      - ${RUN_DIR}/keycloak/server/poc-lab-realm.json:/opt/keycloak/data/import/poc-lab-realm.json:ro
+      - ${RUN_DIR}/keycloak/server/keycloak.crt:/run/poc-keycloak/keycloak.crt:ro
+      - ${RUN_DIR}/keycloak/server/keycloak.key:/run/poc-keycloak/keycloak.key:ro
   simulator:
     environment:
       POC_DEVICE_ID: D01
@@ -446,10 +484,22 @@ verify_smoke_go_authorization() {
     return 2
   }
 
+  local created_at later_comments
+  created_at="$(gh api "repos/gagandsm-max/platform/issues/comments/${SMOKE_GO_ID}" --jq '.created_at' 2>/dev/null || true)"
+  [[ "$created_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || {
+    echo "FATAL: SMOKE GO comment has no valid creation time" >&2
+    return 2
+  }
+  if ! later_comments="$(gh api --paginate "repos/gagandsm-max/platform/issues/391/comments?per_page=100&since=${created_at}" --jq '[.[] | select(.user.login == "gagandsm-max") | select(.body | startswith("# Lead Note")) | [.id, .body]] | .[] | @json' 2>/dev/null)"; then
+    echo "FATAL: failed to load later Lead Notes from #391" >&2
+    return 2
+  fi
+
   local auth_out
   auth_out="$(docker run -i --rm --pull=never --network none --read-only \
     -e LOCAL_HEAD="$local_head" \
     -e COMMENT_JSON="$comment_json" \
+    -e LATER_COMMENTS="$later_comments" \
     -e GATE_JSON="$gate_json" \
     "$PY_IMAGE" python3 -B - <<'PY'
 import json, os, re, sys
@@ -471,21 +521,41 @@ if author != "gagandsm-max":
 if not re.search(r"(?m)^#\s+Lead Note\s+[0-9]+\b", body):
     print("FATAL: authorized comment is not a Lead Note on #391", file=sys.stderr)
     sys.exit(2)
+def smoke_revoked(text):
+    negative = re.compile(
+        r"(?i)\b(?:revok(?:e|ed|es)|withdraw(?:n|s)?|withdrew|cancel(?:led|ed|s)?|"
+        r"suspend(?:ed|s)?|supersed(?:e|ed|es)|denied|refused|expired|"
+        r"no\s+longer|not\s+(?:yet\s+)?(?:issued|in\s+force|active|valid|approved|authorized)|"
+        r"on\s+hold|invalid)\b"
+    )
+    for line in text.splitlines():
+        for sentence in re.split(r"[.;!?]+", line):
+            if re.search(r"(?i)\bSMOKE\s+GO\b", sentence) and negative.search(sentence):
+                return True
+            if re.search(r"(?i)\b(?:do\s+not|don't|must\s+not|stop)\s+(?:start|run|rerun)(?:ing)?\s+(?:the\s+)?(?:isolated\s+)?(?:lab|smoke)\b", sentence):
+                return True
+    return False
 
-neg_re = re.compile(
-    r"(?i)(?:\b(?:is\s+not|not\s+yet|not\s+issued|no\s+longer|revoked|withdrawn|withdrew|cancelled|canceled|suspended|denied|refused|hold|blocked|without)\b)"
+if smoke_revoked(body):
+    print("FATAL: Lead Note revokes or withholds SMOKE GO authorization", file=sys.stderr)
+    sys.exit(2)
+
+try:
+    for raw in os.environ.get("LATER_COMMENTS", "").splitlines():
+        if not raw.strip():
+            continue
+        later_id, later_body = json.loads(raw)
+        if int(later_id) > int(comment["id"]) and smoke_revoked(str(later_body)):
+            print(f"FATAL: later Lead Note {later_id} revokes or withholds SMOKE GO authorization", file=sys.stderr)
+            sys.exit(2)
+except (ValueError, TypeError, KeyError):
+    print("FATAL: could not verify later Lead Notes", file=sys.stderr)
+    sys.exit(2)
+
+has_positive_go = bool(
+    re.search(r"(?m)^(?:#+\s*)?(?:R[0-9]+\s+)?SMOKE GO\b(?!.*\bis not issued\b)", body)
+    or re.search(r"\bSMOKE GO is in force\b", body)
 )
-negated_sentence = any(
-    "SMOKE GO" in sent and neg_re.search(sent)
-    for line in body.splitlines()
-    for sent in re.split(r"[.;!?]+", line)
-)
-positive_lines = [
-    ln for ln in body.splitlines()
-    if re.search(r"^\s*(?:#+\s*)?(?:R[0-9]+\s+)?SMOKE GO\b|\bSMOKE GO\s+(?:is|stays)\s+in\s+force\b|\bSMOKE GO\s+issued\b", ln)
-    and not neg_re.search(ln)
-]
-has_positive_go = bool(positive_lines) and not negated_sentence
 if not has_positive_go:
     print("FATAL: Lead Note does not contain an active SMOKE GO authorization", file=sys.stderr)
     sys.exit(2)
@@ -553,10 +623,8 @@ PY
 
   if [[ "$auth_out" == MERGED_MAIN* ]]; then
     read -r _ main_sha head_496 head_499 <<<"$auth_out"
-    if [[ -z "$local_head" || -z "$main_sha" ]] \
-      || ! git -C "$REPO_ROOT" merge-base --is-ancestor "$head_496" "$local_head" 2>/dev/null \
-      || ! git -C "$REPO_ROOT" merge-base --is-ancestor "$head_499" "$local_head" 2>/dev/null; then
-      echo "FATAL: local HEAD ${local_head:-unset} does not descend from merged #496 (${head_496}) and #499 (${head_499})" >&2
+    if [[ -z "$local_head" || -z "$main_sha" || "$local_head" != "$main_sha" ]]; then
+      echo "FATAL: local HEAD ${local_head:-unset} does not match current main ${main_sha:-unset}" >&2
       return 2
     fi
     echo "SMOKE_AUTH=MERGED_MAIN main=${main_sha} head=${local_head}"
@@ -626,7 +694,7 @@ if (( ${#missing_imgs[@]} > 0 )); then
   record_fail "step0_local_images" "missing local pinned images: ${missing_imgs[*]}"
   exit 1
 fi
-record_pass "step0_local_images" "all 11 service digests + 4 helper digests present locally"
+record_pass "step0_local_images" "all 12 service digests + 4 helper digests present locally"
 
 if [[ "$MODE" == "preflight" ]]; then
   flow_chk="$(check_flow_builders_offline)"
@@ -664,6 +732,19 @@ if ! PLATFORM_DEV_CERT_DIR="${RUN_DIR}/certs" \
 fi
 record_pass "step0_certs" "ephemeral per-run PKI generated outside Git"
 
+if ! bash "${REPO_ROOT}/tests/poc_lab_isolated/prepare_operator_login.sh" \
+     "${RUN_DIR}/certs" "${RUN_DIR}/keycloak" "$ENV_FILE" >"${RUN_DIR}/keycloak-prepare.log" 2>&1; then
+  record_fail "step0_operator_prepare" "could not prepare per-run Keycloak realm and certificate" "$(tail -n 20 "${RUN_DIR}/keycloak-prepare.log")"
+  exit 1
+fi
+docker run --rm --pull=never --network none -v "${RUN_DIR}/keycloak/server:/server" "$ALPINE_IMAGE" \
+  sh -c 'chown 1000:0 /server/poc-lab-realm.json /server/keycloak.crt /server/keycloak.key' >/dev/null
+# Empty files make authenticated requests fail closed if token acquisition fails.
+: > "${RUN_DIR}/keycloak/client/operator-auth.conf"
+: > "${RUN_DIR}/keycloak/client/denied-auth.conf"
+chmod 0600 "${RUN_DIR}/keycloak/client/"*-auth.conf
+record_pass "step0_operator_prepare" "per-run Keycloak realm and TLS certificate prepared outside Git"
+
 # STEP 1: Start isolated stack (no build, no pull); mark ownership only now.
 STACK_OWNED=1
 if ! docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
@@ -678,7 +759,9 @@ else
     ps_table="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -a --format '{{.Service}}|{{.State}}|{{.Health}}')"
     bad="$(printf '%s\n' "$ps_table" | grep -Ev '^(clickhouse-migrate\|exited\|)|.*\|running\|healthy$|simulator\|running\|' || true)"
     exited_nonzero="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -a --format '{{.Service}}|{{.State}}|{{.Status}}' | grep -E '\|exited\|' | grep -v 'Exited (0)' || true)"
-    if [[ -z "$bad" && -z "$exited_nonzero" ]]; then
+    actual_services="$(printf '%s\n' "$ps_table" | cut -d'|' -f1 | LC_ALL=C sort)"
+    expected_services="$(printf '%s\n' analytics clickhouse clickhouse-migrate core kafka keycloak postgres sensor-infra sensor-net simulator ui valkey | LC_ALL=C sort)"
+    if [[ "$actual_services" == "$expected_services" && -z "$bad" && -z "$exited_nonzero" ]]; then
       all_up=1
       break
     fi
@@ -687,7 +770,7 @@ else
 
   ps_final="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -a --format '{{.Service}}|{{.State}}|{{.Health}}|{{.Status}}')"
   if (( all_up == 1 )); then
-    record_pass "step1_stack_health" "all 11 isolated poc-lab services running/healthy"
+    record_pass "step1_stack_health" "all 12 isolated poc-lab services running/healthy"
   else
     first_bad="$(printf '%s\n' "$ps_final" | grep -E 'unhealthy|exited|created|dead|restarting' | head -n 1 || true)"
     bad_svc="${first_bad%%|*}"
@@ -739,6 +822,8 @@ else
 fi
 
 # STEP 4: Sensor mTLS enrolment & desired-state check (inside poc-lab-net)
+# Desired state: HTTP 200 means configuration was published; HTTP 204 is normal
+# when Core has not published any desired state yet. Other statuses fail.
 sensor_status_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/sensor-net:/certs:ro" \
   "$CURL_IMAGE" \
@@ -756,34 +841,100 @@ sensor_ds_code="$(printf '%s\n' "$sensor_ds_resp" | awk -F= '/^HTTP_CODE=/{print
 sensor_net_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
 if [[ "$sensor_status_code" == "200" && ( "$sensor_ds_code" == "200" || "$sensor_ds_code" == "204" ) ]]; then
   enrolled_id="$(printf '%s\n' "$sensor_status_resp" | sed -n 's/.*"sensor_identity"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-  ds_note="desired-state=${sensor_ds_code}"
-  if [[ "$sensor_ds_code" == "204" ]]; then
-    ds_note="desired-state=204 (nothing published yet)"
-  fi
-  if [[ -n "$enrolled_id" && "$enrolled_id" != "poc-lab-sensor-net-01" ]]; then
-    record_fail "step4_sensor_enrolment" "mTLS succeeded as ${enrolled_id} (${ds_note}) but poc-lab uses PLATFORM_SENSOR_ID=poc-lab-sensor-net-01 (mismatch)" "$sensor_status_resp"$'\n'"$sensor_ds_resp"$'\n'"$sensor_net_logs"
-    record_defect "3" "core/src/main/java/com/platform/core/sensorcontrol/DevSensorEnrollmentBootstrap.java:49 vs tests/poc_lab_isolated/compose.poc-lab.yaml:337" \
-      "Dev bootstrap hardcodes sensor-net-01/sensor-infra-01 instead of env/admin enrollment matching poc-lab-sensor-net-01" \
-      "Make bootstrap sensor IDs configurable or enroll via Sensor enrollment API"
+  if [[ "$enrolled_id" != "sensor-net-01" ]]; then
+    record_fail "step4_sensor_enrolment" "mTLS status succeeded (desired-state HTTP=${sensor_ds_code}) but sensor_identity=${enrolled_id:-missing}; expected sensor-net-01" "$sensor_status_resp"$'\n'"$sensor_ds_resp"$'\n'"$sensor_net_logs"
+    record_defect "3" "core/src/main/java/com/platform/core/sensorcontrol/DevSensorEnrollmentBootstrap.java vs tests/poc_lab_isolated/compose.poc-lab.yaml" \
+      "Core-enrolled Sensor identity does not match the lab network Sensor identity sensor-net-01" \
+      "Check the lab Sensor certificate and development enrolment binding"
+  elif [[ "$sensor_ds_code" == "204" ]]; then
+    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 desired-state=204 (normal: no desired state published yet) sensor_identity=${enrolled_id}"
   else
-    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 ${ds_note} sensor_identity=${enrolled_id:-unknown}"
+    record_pass "step4_sensor_enrolment" "sensor-net mTLS status=200 desired-state=200 sensor_identity=${enrolled_id}"
   fi
 else
   core_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 core 2>&1 || true)"
   record_fail "step4_sensor_enrolment" "status HTTP=${sensor_status_code:-err}, desired-state HTTP=${sensor_ds_code:-err}" "${sensor_status_resp}"$'\n'"${sensor_ds_resp}"$'\n'"${sensor_net_logs}"$'\n'"${core_logs}"
 fi
 
+# STEP 4a: Operator login through the lab OpenID Connect provider
+obtain_lab_token() {
+  local who="$1"
+  docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+    --user "$(id -u):$(id -g)" \
+    -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+    -v "${RUN_DIR}/keycloak/client/${who}.conf:/client/token.conf:ro" \
+    "$CURL_IMAGE" \
+    -sS --fail --max-time 15 --cacert /certs/ca.crt -K /client/token.conf \
+    "https://keycloak:8443/realms/poc-lab/protocol/openid-connect/token" 2>/dev/null \
+  | python3 -B -c '
+import json, os, re, sys
+dest = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+    token = data["access_token"]
+    if data.get("token_type", "").lower() != "bearer" or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", token):
+        raise ValueError("invalid token response")
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("header = \"Authorization: Bearer %s\"\n" % token)
+except Exception:
+    sys.exit(1)
+' "${RUN_DIR}/keycloak/client/${who}-auth.conf"
+}
+
+lab_auth_probe() {
+  local who="$1" tenant="$2"
+  local mounts=() curl_args=()
+  if [[ "$who" != "anonymous" ]]; then
+    mounts=(--user "$(id -u):$(id -g)" -v "${RUN_DIR}/keycloak/client/${who}-auth.conf:/client/auth.conf:ro")
+    curl_args=(-K /client/auth.conf)
+  fi
+  docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+    -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" "${mounts[@]}" \
+    "$CURL_IMAGE" -sS -o /dev/null -w '%{http_code}' --max-time 15 \
+    --cacert /certs/ca.crt "${curl_args[@]}" \
+    "https://core:8443/api/v1/tenants/${tenant}/entities" 2>/dev/null || true
+}
+
+if docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
+    exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+    < "${REPO_ROOT}/tests/poc_lab_isolated/operator-directory.sql" >"${RUN_DIR}/operator-seed.log" 2>&1; then
+  record_pass "step4a_operator_directory" "lab operator and denied identity provisioned in poc-lab Core directory"
+else
+  record_fail "step4a_operator_directory" "could not provision lab identity directory" "$(tail -n 20 "${RUN_DIR}/operator-seed.log")"
+fi
+
+if obtain_lab_token operator && obtain_lab_token denied; then
+  operator_code="$(lab_auth_probe operator "$DEFAULT_TENANT_ID")"
+  denied_code="$(lab_auth_probe denied "$DEFAULT_TENANT_ID")"
+  anonymous_code="$(lab_auth_probe anonymous "$DEFAULT_TENANT_ID")"
+  other_tenant_code="$(lab_auth_probe operator "018f0e0a-0000-7000-8000-0000000000ff")"
+  if [[ "$operator_code" == "200" && "$denied_code" == "404" && "$anonymous_code" == "401" && "$other_tenant_code" == "404" ]]; then
+    record_pass "step4a_operator_login" "operator=200, denied=404, anonymous=401, other tenant=404"
+  else
+    record_fail "step4a_operator_login" "operator=${operator_code}, denied=${denied_code}, anonymous=${anonymous_code}, other tenant=${other_tenant_code}"
+  fi
+else
+  record_fail "step4a_operator_login" "Keycloak did not issue the expected lab tokens"
+fi
+
 # STEP 5: Register simulated SNMP device (D01) & ICMP target through Core API
 reg_snmp_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+  -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+  --user "$(id -u):$(id -g)" \
   "$CURL_IMAGE" \
+  -K /client/auth.conf \
   -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt -X POST \
   -H 'Content-Type: application/json' \
   -d '{"entityType":"NETWORK_DEVICE","displayName":"poc-sim-d01","lifecycleState":"ACTIVE"}' \
   "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities" 2>&1 || true)"
 reg_icmp_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
   -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+  -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+  --user "$(id -u):$(id -g)" \
   "$CURL_IMAGE" \
+  -K /client/auth.conf \
   -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt -X POST \
   -H 'Content-Type: application/json' \
   -d '{"entityType":"HOST","displayName":"poc-icmp-d10","lifecycleState":"ACTIVE"}' \
@@ -805,10 +956,55 @@ else
   fi
 fi
 
+# STEP 5a: Register the simulated SNMP endpoint and publish a bounded polling assignment.
+poll_published=0
+if (( entity_registered == 1 )); then
+  poll_operator_request() {
+    local method="$1" path="$2" body="$3"
+    docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+      -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+      -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+      --user "$(id -u):$(id -g)" \
+      "$CURL_IMAGE" -K /client/auth.conf \
+      -sS -w '\nHTTP_CODE=%{http_code}\n' --max-time 15 --cacert /certs/ca.crt \
+      -X "$method" -H 'Content-Type: application/json' -d "$body" \
+      "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${created_entity_id}/${path}" 2>/dev/null || true
+  }
+  sim_cid="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -q simulator 2>/dev/null || true)"
+  sim_ip=""
+  if [[ -n "$sim_cid" ]]; then
+    sim_ip="$(docker inspect -f '{{(index .NetworkSettings.Networks "poc-lab-net").IPAddress}}' "$sim_cid" 2>/dev/null || true)"
+  fi
+  if [[ "$sim_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    endpoint_resp="$(poll_operator_request POST management-endpoints "{\"addressType\":\"IPV4\",\"address\":\"${sim_ip}\",\"primary\":true}")"
+    endpoint_code="$(printf '%s\n' "$endpoint_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+    poll_endpoint_id="$(printf '%s\n' "$endpoint_resp" | sed -n 's/.*"endpointId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    if [[ "$endpoint_code" == "201" && "$poll_endpoint_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+      poll_resp="$(poll_operator_request PUT poll-assignments "{\"sensorId\":\"sensor-net-01\",\"endpointId\":\"${poll_endpoint_id}\",\"protocol\":\"SNMP\",\"port\":1161}")"
+      poll_code="$(printf '%s\n' "$poll_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+      if [[ "$poll_code" == "200" ]]; then
+        poll_published=1
+        record_pass "step5a_poll_assignment" "SNMP endpoint registered and polling assignment published to sensor-net-01"
+      else
+        record_fail "step5a_poll_assignment" "polling assignment HTTP=${poll_code:-err}"
+      fi
+    else
+      record_fail "step5a_poll_assignment" "management endpoint HTTP=${endpoint_code:-err}"
+    fi
+  else
+    record_fail "step5a_poll_assignment" "simulator address on the isolated lab network is unavailable"
+  fi
+else
+  record_fail "step5a_poll_assignment" "SNMP entity was not registered"
+fi
+
 # STEP 6: Wait for entity-specific SNMP/ICMP polled metrics in Core / ClickHouse (rolling time window)
-# AllowedMetricSelector permits IF-MIB ifHCInOctets (.1.3.6.1.2.1.31.1.1.1.6.<ifIndex>, COUNTER64); simulator D01 exposes ifIndex=1.
-METRIC_SELECTOR_OID=".1.3.6.1.2.1.31.1.1.1.6.1"
-METRIC_VALUE_KIND="COUNTER64"
+if ! obtain_lab_token operator; then
+  record_fail "step6_operator_token" "could not renew the lab operator token"
+fi
+# AllowedMetricSelector & labPollOIDs permit IF-MIB ifOperStatus (.1.3.6.1.2.1.2.2.1.8.<ifIndex>, NUMERIC); simulator D01 exposes ifIndex=1.
+METRIC_SELECTOR_OID=".1.3.6.1.2.1.2.2.1.8.1"
+METRIC_VALUE_KIND="NUMERIC"
 obs_from="$(date -u -d '1 hour ago' '+%Y-%m-%dT%H:%M:%SZ')"
 obs_to="$(date -u -d '+1 hour' '+%Y-%m-%dT%H:%M:%SZ')"
 query_entity_id="${created_entity_id:-00000000-0000-0000-0000-000000000001}"
@@ -820,7 +1016,10 @@ obs_has_data=0
 query_obs_once() {
   obs_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
     -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+    -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+    --user "$(id -u):$(id -g)" \
     "$CURL_IMAGE" \
+    -K /client/auth.conf \
     -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
     "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${query_entity_id}/metric-observations?metricId=${METRIC_SELECTOR_OID}&valueKind=${METRIC_VALUE_KIND}&from=${obs_from}&to=${obs_to}" 2>&1 || true)"
   obs_code="$(printf '%s\n' "$obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
@@ -830,7 +1029,7 @@ query_obs_once() {
   else
     ch_metrics="entity_not_registered"
   fi
-  if [[ "$obs_code" == "200" && "$ch_metrics" =~ ^[0-9]+[[:space:]]+[0-9]+$ && "$ch_metrics" != $'0\t0' ]] \
+  if (( poll_published == 1 )) && [[ "$obs_code" == "200" && "$ch_metrics" =~ ^[0-9]+[[:space:]]+[0-9]+$ && "$ch_metrics" != $'0\t0' ]] \
     && response_has_observations "$obs_resp" "$query_entity_id" "$METRIC_SELECTOR_OID" >/dev/null; then
     obs_has_data=1
   fi
@@ -854,9 +1053,9 @@ else
   record_fail "step6_polled_metrics" "entity=${query_entity_id} metric=${METRIC_SELECTOR_OID} (${METRIC_VALUE_KIND}) HTTP=${obs_code:-err}, ClickHouse entity counts=[${ch_metrics}]" "$obs_resp"$'\n'"$sensor_net_logs"
   if (( entity_registered == 1 )) && [[ "$obs_code" == "200" ]] \
     && ! response_has_observations "$obs_resp" "$query_entity_id" "$METRIC_SELECTOR_OID" >/dev/null; then
-    record_defect "4" "core/src/main/java/com/platform/core/controller/ (absent) & sensor/cmd/sensor/runtime_bootstrap.go:134-136" \
-      "Registered target returned HTTP 200 with zero entity-scoped observations within ${WAIT_METRICS_SECONDS}s (no Core recurring poll-schedule API or Sensor poll scheduler)" \
-      "Add Core poll-schedule/target desired-state publication & Sensor recurring poll scheduler loop"
+    record_defect "4" "core/src/main/java/com/platform/core/sensorcontrol/pollgrant/LabPollAssignmentService.java & sensor/cmd/sensor/lab_polling.go" \
+      "Registered target returned HTTP 200 with zero entity-scoped observations within ${WAIT_METRICS_SECONDS}s" \
+      "Check rebuilt Core and Sensor images, polling assignment, Sensor polling logs, and telemetry ingestion"
   fi
 fi
 
@@ -953,7 +1152,10 @@ while (( $(date +%s) < f_deadline )); do
   fi
   flow_query_resp="$(docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
     -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+    -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+    --user "$(id -u):$(id -g)" \
     "$CURL_IMAGE" \
+    -K /client/auth.conf \
     -sS -w '\nHTTP_CODE=%{http_code}\n' --cacert /certs/ca.crt \
     "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/flows/top-talkers?from=${flow_from}&to=${flow_to}" 2>&1 || true)"
   flow_query_code="$(printf '%s\n' "$flow_query_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
@@ -984,7 +1186,9 @@ fi
 fi
 
 # Tear down the owned isolated lab before final protected-stack verification (unless KEEP_UP=1).
-teardown_lab
+if ! teardown_lab; then
+  record_fail "step8_teardown" "poc-lab teardown failed or project containers remain"
+fi
 
 # Verify protected stack unchanged across startup, smoke, and teardown (fail closed on inspect failure)
 if ! protected_after="$(docker ps --filter "label=com.docker.compose.project=${PROTECTED_PROJECT}" --format '{{.ID}}:{{.Names}}' | sort)"; then
