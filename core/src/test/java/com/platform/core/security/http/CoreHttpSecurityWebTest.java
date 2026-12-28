@@ -460,6 +460,21 @@ class CoreHttpSecurityWebTest {
         org.junit.jupiter.api.Assertions.assertFalse(body.toLowerCase().contains("stacktrace"));
     }
 
+    /** The handler is chosen on the decoded path, so an escaped letter must not skip authorization. */
+    @Test
+    void percentEncodedPathIsAuthorizedLikeThePlainPath() throws Exception {
+        String token = signedJwt((RSAPrivateKey) KEY_PAIR.getPrivate(), ISSUER, AUDIENCE, "user-no-grants",
+                Instant.now().minusSeconds(60), Instant.now().plusSeconds(600));
+        for (String path : new String[]{
+                "/api/v1/tenants/" + TENANT_A,
+                "/%61pi/v1/tenants/" + TENANT_A,
+                "/api/%761/tenants/" + TENANT_A,
+                "/api/v1/%74enants/" + TENANT_A}) {
+            mockMvc.perform(get(java.net.URI.create(path)).header("Authorization", "Bearer " + token))
+                    .andExpect(status().isNotFound());
+        }
+    }
+
     @SpringBootConfiguration
     @EnableAutoConfiguration(exclude = {
             DataSourceAutoConfiguration.class,

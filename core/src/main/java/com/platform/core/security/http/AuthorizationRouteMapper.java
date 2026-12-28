@@ -10,7 +10,6 @@ import com.platform.core.security.authorization.ResourceType;
 import org.springframework.http.HttpMethod;
 import org.springframework.stereotype.Component;
 
-import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.regex.Matcher;
@@ -81,6 +80,19 @@ public class AuthorizationRouteMapper {
         boolean isGet = HttpMethod.GET.matches(method);
         boolean isPost = HttpMethod.POST.matches(method);
         boolean isPut = HttpMethod.PUT.matches(method);
+
+        if (remainder.contains("/poll-assignments")) {
+            if (!POLL_ASSIGNMENTS.matcher(remainder).matches()) {
+                return null;
+            }
+            if (isGet) {
+                return PlatformPermissions.ENTITY_READ;
+            }
+            if (isPut || HttpMethod.DELETE.matches(method)) {
+                return PlatformPermissions.ENTITY_UPDATE;
+            }
+            return null;
+        }
 
         if (remainder.isEmpty() || remainder.equals("/")) {
             // GET/PUT /api/v1/tenants/{id}
@@ -195,6 +207,10 @@ public class AuthorizationRouteMapper {
         return null;
     }
 
+    private static final Pattern POLL_ASSIGNMENTS = Pattern.compile(
+            "^/entities/[0-9a-fA-F-]{36}/poll-assignments$"
+    );
+
     private static final Pattern ENTITY_IDENTIFIER_NAMED = Pattern.compile(
             "^/entities/[0-9a-fA-F-]{36}/identifiers/([0-9a-fA-F-]{36})$"
     );
@@ -222,6 +238,37 @@ public class AuthorizationRouteMapper {
         return null;
     }
 
+    /**
+     * Decodes percent-escapes of RFC 3986 unreserved characters. Request matching decodes them before choosing a
+     * handler, so authorization must classify the same text; otherwise "%61pi" reaches the handler for "api"
+     * without being recognised here.
+     */
+    static String decodeUnreserved(String path) {
+        if (path == null || path.indexOf('%') < 0) {
+            return path;
+        }
+        StringBuilder out = new StringBuilder(path.length());
+        for (int i = 0; i < path.length(); i++) {
+            char c = path.charAt(i);
+            if (c == '%' && i + 2 < path.length()) {
+                int high = Character.digit(path.charAt(i + 1), 16);
+                int low = Character.digit(path.charAt(i + 2), 16);
+                if (high >= 0 && low >= 0 && isUnreserved((char) (high * 16 + low))) {
+                    out.append((char) (high * 16 + low));
+                    i += 2;
+                    continue;
+                }
+            }
+            out.append(c);
+        }
+        return out.toString();
+    }
+
+    private static boolean isUnreserved(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || c == '-' || c == '.' || c == '_' || c == '~';
+    }
+
     private static String normalize(String path) {
         if (path == null || path.isBlank()) {
             return "/";
@@ -234,6 +281,6 @@ public class AuthorizationRouteMapper {
         if (value.length() > 1 && value.endsWith("/")) {
             value = value.substring(0, value.length() - 1);
         }
-        return value.toLowerCase(Locale.ROOT).contains("%") ? value : value;
+        return decodeUnreserved(value);
     }
 }
