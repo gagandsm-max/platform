@@ -21,6 +21,8 @@ Example `PUT` body:
 }
 ```
 
+The request body must be JSON and no larger than 4096 bytes. Duplicate fields and trailing content are rejected.
+
 The entity and endpoint must be `ACTIVE`, and the Sensor must be an `ACTIVE` `NETWORK` Sensor in the same tenant. `port` defaults to 161. Core adds only that entity to the Sensor's allowlist and issues a grant through `SensorPollGrantIssuer` in the same transaction. An identical request returns the existing grant while it remains deliverable.
 
 Each grant lasts 24 hours. The fixed plan polls interface 1 every 30 seconds for ifOperStatus, ifHCInOctets, and ifHCOutOctets. Each Sensor can have at most eight deliverable assignments. The grant stores the plan and port in `profile_plan_id` as `stage1-lab-snmp-interface-1-port-<port>`, with `profile_plan_version` `stage1-lab-v1`. No database migration is required.
@@ -33,7 +35,7 @@ Revocation stops delivery of the assignment. The entity-specific Sensor allowlis
 
 ## Sensor admission
 
-Set `PLATFORM_LAB_POLLING_ENABLED=true` and `PLATFORM_ENV=poc-lab` on the `NETWORK` Sensor, with SNMP enabled. Set `PLATFORM_LAB_SNMP_COMMUNITY_FILE` to the absolute path of a read-only mounted file containing the SNMPv2c community. The Sensor refuses to start if polling is enabled outside the lab.
+Set `PLATFORM_LAB_POLLING_ENABLED=true` and `PLATFORM_ENV=poc-lab` on the `NETWORK` Sensor, with SNMP enabled. Set `PLATFORM_LAB_SNMP_COMMUNITY_FILE` to the absolute path of a read-only mounted file containing the SNMPv2c community. The file must grant no permissions to group or other users, for example mode 0400. The Sensor refuses to start if polling is enabled outside the lab.
 
 The Sensor refreshes assignments every 10 seconds and submits SNMP jobs every 30 seconds through the existing runtime and scheduler. Removed assignments, expired grants, and failed refreshes stop polling. ICMP assignments are rejected until Core can ingest ICMP evidence.
 

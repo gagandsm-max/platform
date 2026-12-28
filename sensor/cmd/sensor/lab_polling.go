@@ -103,6 +103,9 @@ func readLabSNMPCommunity(path string) (string, error) {
 	if err != nil || !info.Mode().IsRegular() {
 		return "", errors.New("SNMP credential file must be a regular file")
 	}
+	if info.Mode().Perm()&0o077 != 0 {
+		return "", errors.New("SNMP credential file must not grant group or other permissions")
+	}
 	data, err := io.ReadAll(io.LimitReader(f, 258))
 	if err != nil {
 		return "", errors.New("SNMP credential file is unreadable")
@@ -334,6 +337,9 @@ func (p *labPoller) submitOne(state *labPollState, key scheduler.AssignmentKey, 
 			"error_code", "SENSOR_LAB_POLL_PAYLOAD_INVALID", "grant_id", a.GrantID)
 		return
 	}
+	// The scheduler can retain assignment tracking even when it rejects a job.
+	// Mark the attempt so removal always retires any scheduler state.
+	state.submitted = true
 	_, err = p.submit.Submit(scheduler.Job{
 		JobID:             scheduler.JobID(jobID),
 		AssignmentKey:     key,
@@ -351,7 +357,6 @@ func (p *labPoller) submitOne(state *labPollState, key scheduler.AssignmentKey, 
 			"error_code", "SENSOR_LAB_POLL_SUBMIT_FAILED", "grant_id", a.GrantID)
 		return
 	}
-	state.submitted = true
 	p.logger.Info("Lab polling job submitted",
 		"event_code", "SENSOR_LAB_POLL_SUBMITTED",
 		"grant_id", a.GrantID, "entity_id", a.EntityID, "correlation_id", jobID)
