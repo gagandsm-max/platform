@@ -1,0 +1,52 @@
+{
+  "source": "compose.yaml at main 3df9b2d1e0548aabd31f5ec23a6a47b3ed342e59",
+  "project_names": [
+    "platform"
+  ],
+  "container_names": [
+    "platform-postgres",
+    "platform-clickhouse",
+    "platform-clickhouse-migrate",
+    "platform-kafka",
+    "platform-valkey",
+    "platform-core",
+    "platform-core-standby",
+    "platform-ui",
+    "platform-sensor-net",
+    "platform-sensor-infra",
+    "platform-sensor-net-02",
+    "platform-analytics"
+  ],
+  "volume_names": [
+    "platform_pg_data",
+    "platform_ch_data",
+    "platform_kafka_data",
+    "platform_valkey_data",
+    "platform_sensor_net_spool",
+    "platform_sensor_infra_spool"
+  ],
+  "network_names": [
+    "platform_net",
+    "platform_platform_net"
+  ],
+  "protected_ports": [
+    25432,
+    28123,
+    29000,
+    26379,
+    28443,
+    23000
+  ],
+  "allowed_readonly_bind_paths": [
+    "deploy/docker/postgres/init.sql",
+    "deploy/docker/clickhouse/init.sql",
+    "deploy/docker/clickhouse/migrations"
+  ],
+  "host_capacity_budget": {
+    "host_cpus": 8.0,
+    "max_cpu_limit_sum": 7.5,
+    "host_total_ram_bytes": 34359738368,
+    "host_free_ram_bytes_approx": 24696061952,
+    "max_memory_limit_sum_bytes": 21474836480
+  }
+}
