@@ -36,3 +36,9 @@ Revocation stops delivery of the assignment. The entity-specific Sensor allowlis
 Set `PLATFORM_LAB_POLLING_ENABLED=true` and `PLATFORM_ENV=poc-lab` on the `NETWORK` Sensor, with SNMP enabled. Set `PLATFORM_LAB_SNMP_COMMUNITY_FILE` to the absolute path of a read-only mounted file containing the SNMPv2c community. The Sensor refuses to start if polling is enabled outside the lab.
 
 The Sensor refreshes assignments every 10 seconds and submits SNMP jobs every 30 seconds through the existing runtime and scheduler. Removed assignments, expired grants, and failed refreshes stop polling. ICMP assignments are rejected until Core can ingest ICMP evidence.
+
+## Lab smoke run
+
+The per-run override in `tests/stage1_smoke/run_smoke.sh` enables this path for Core and `sensor-net-01`. It creates a private SNMP community file readable by the Sensor container user and removes it during cleanup. The runner registers the simulator's address on the isolated lab network as a management endpoint and assigns that endpoint to `sensor-net-01`. The metric step requires a nonempty observation list for the simulator's `ifOperStatus` from the existing metric read API.
+
+The pinned Core and Sensor images predate this implementation. Rebuild both images from a revision containing the Core polling, Sensor polling and entity transaction changes, and repin them before running the lab. The base lab compose keeps polling disabled.
