@@ -15,7 +15,14 @@ POC / NOT_CERTIFIED. Exercises the real Stage 1 product chain end-to-end against
 
 # Full live isolated smoke run (ONLY after Lead posts SMOKE GO; refuses to start otherwise):
 ./tests/stage1_smoke/run_smoke.sh --smoke-go <lead_comment_id>
+
+# Second terminal live watcher (read-only, refreshes every 5s, exits on SMOKE DONE):
+./tests/poc_lab_isolated/watch_lab.sh
+
+# When finished, paste the last 40 lines of the newest smoke log:
+tail -n 40 "$(ls -1t ~/poc-lab-logs/smoke-*.log | head -n 1)"
 ```
+Logs are written via `tee` to `~/poc-lab-logs/smoke-<YYYYmmdd_HHMM>.log` (directory mode `0700`, log file mode `0600`).
 
 ## Steps & Failure Attribution
 1. **Isolated stack startup & health** (`keycloak`, `postgres`, `clickhouse`, `clickhouse-migrate`, `kafka`, `valkey`, `core`, `ui`, `sensor-net`, `sensor-infra`, `analytics`, `simulator` `D01` on `UDP:1161`).

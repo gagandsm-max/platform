@@ -76,6 +76,26 @@ DEFECTS=()
 RUN_DIR=""
 OVERRIDE_FILE=""
 ENV_FILE=""
+LOG_DIR="${STAGE1_LOG_DIR:-${HOME}/poc-lab-logs}"
+LOG_NAME="smoke-$(date '+%Y%m%d_%H%M').log"
+LOG_FILE="${LOG_DIR}/${LOG_NAME}"
+TEE_PID=""
+SMOKE_DONE_PRINTED=0
+
+mkdir -p "$LOG_DIR"
+chmod 0700 "$LOG_DIR"
+(umask 077 && : >> "$LOG_FILE")
+chmod 0600 "$LOG_FILE"
+exec 3>&1 4>&2
+exec > >(tee -a "$LOG_FILE") 2>&1
+TEE_PID=$!
+
+emit_smoke_done() {
+  if (( SMOKE_DONE_PRINTED == 0 )); then
+    printf 'SMOKE DONE pass=%s fail=%s log=%s\n' "${PASS_COUNT:-0}" "${FAIL_COUNT:-0}" "${LOG_NAME}"
+    SMOKE_DONE_PRINTED=1
+  fi
+}
 
 record_pass() {
   local step="$1" detail="$2"
@@ -150,10 +170,22 @@ cleanup() {
   set +e
   if ! teardown_lab; then
     echo "FATAL: poc-lab teardown failed; runtime files retained at ${RUN_DIR}" >&2
+    emit_smoke_done
+    if [[ -n "$TEE_PID" ]]; then
+      exec 1>&3 2>&4 3>&- 4>&-
+      wait "$TEE_PID" 2>/dev/null || true
+      TEE_PID=""
+    fi
     exit 1
   fi
   if [[ "$KEEP_UP" == "1" && "$STACK_OWNED" == "1" ]]; then
     echo "INFO: STAGE1_KEEP_UP=1 preserving runtime dir ${RUN_DIR} for running containers"
+    emit_smoke_done
+    if [[ -n "$TEE_PID" ]]; then
+      exec 1>&3 2>&4 3>&- 4>&-
+      wait "$TEE_PID" 2>/dev/null || true
+      TEE_PID=""
+    fi
     return
   fi
   if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
@@ -163,6 +195,12 @@ cleanup() {
         sh -c 'rm -rf /cleanup/certs /cleanup/sim /cleanup/keycloak /cleanup/snmp-sensor' >/dev/null 2>&1 || true
     fi
     rm -rf "$RUN_DIR" >/dev/null 2>&1 || true
+  fi
+  emit_smoke_done
+  if [[ -n "$TEE_PID" ]]; then
+    exec 1>&3 2>&4 3>&- 4>&-
+    wait "$TEE_PID" 2>/dev/null || true
+    TEE_PID=""
   fi
   return "$status"
 }
@@ -1212,6 +1250,8 @@ if (( ${#DEFECTS[@]} > 0 )); then
 fi
 
 if (( FAIL_COUNT > 0 )); then
+  emit_smoke_done
   exit 1
 fi
+emit_smoke_done
 exit 0
