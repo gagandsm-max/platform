@@ -13,21 +13,34 @@ POC / NOT_CERTIFIED. Stage A only. Nothing is started, pulled, or stopped.
 - `check_isolation.py`: Stdlib-only fail-closed static checker with top-level/network/volume/service/deploy allow-lists. Fails closed on any non-allowlisted key (`include`, `extends`, `cgroup`, `device_cgroup_rules`, `deploy.replicas`, volume `driver`/`driver_opts`, network `driver_opts`), any `privileged` value other than absent/`false`, unallowlisted or writable bind mounts (e.g. `/:/host`, `/var/run:/h`, `/var/lib/docker/volumes/platform_pg_data/_data`), collisions, fixed `container_name`, external volumes/networks, non-`127.0.0.1` ports, missing `@sha256:` digest pins (`NOT_PINNED`), or resource limit sums exceeding budget.
 - `test_check_isolation.py`: Unit tests with failing-first controls covering every rule and C1 escape vector (each mutated compose is refused).
 
-## Exact Offline Commands for Cursor Review (No `up`, `start`, or `pull`)
-Run from repository root (offline only):
+## Network Egress Decision (`poc-lab-net`)
+- Per Lead ruling (Issue `#391` Lead Note 50 R1), `poc-lab-net` keeps `driver: bridge` without `internal: true`, because Compose `internal: true` blocks host access to the loopback-only published `127.0.0.1:41*` service ports required by the smoke runner and UI verification.
+- **Residual risk**: lab containers on `poc-lab-net` can initiate outbound network egress unless blocked by host firewall rules. In Stage 1 POC runs, all 11 services use pre-pulled digest-pinned images (`--pull=never`), ephemeral per-run `lab.env` secrets, and zero host credentials.
+
+## Exact Offline Commands for Review (Compose / Containerized, No `up`, `start`, or `pull`)
+Run from repository root using the pinned `simulator` image in Compose (or the pinned `python:3.12-slim` image with `--network=none --read-only`); `check_isolation.py` uses Python stdlib only and installs no dependencies on the host:
 
 ```bash
 # 1. Offline Compose render (config only; no pull, no start)
-docker compose -f tests/poc_lab_isolated/compose.poc-lab.yaml config
+docker compose -p poc-lab -f tests/poc_lab_isolated/compose.poc-lab.yaml config
 
-# 2. Offline JSON render and static checker verification
-docker compose -f tests/poc_lab_isolated/compose.poc-lab.yaml config --format json > /tmp/poc-lab-rendered.json
-python3 tests/poc_lab_isolated/check_isolation.py --compose /tmp/poc-lab-rendered.json --repo-root "$(pwd)"
+# 2. Offline JSON render and static checker verification inside the pinned container (no network)
+docker compose -p poc-lab -f tests/poc_lab_isolated/compose.poc-lab.yaml config --format json > /tmp/poc-lab-rendered.json
+docker run --rm --network=none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=16m \
+  -v "$(pwd):$(pwd):ro" -v /tmp/poc-lab-rendered.json:/rendered.json:ro -w "$(pwd)" \
+  python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 \
+  python3 -B tests/poc_lab_isolated/check_isolation.py --compose /rendered.json --repo-root "$(pwd)" --project-name poc-lab
 # Expected exit 0 (PASS): all 11 services carry verified @sha256 digest pins.
 
-# 3. Direct YAML check and failing-first test suite
-python3 tests/poc_lab_isolated/check_isolation.py
-python3 -m unittest -v tests/poc_lab_isolated/test_check_isolation.py
+# 3. Direct YAML check and failing-first test suite via Compose (--no-deps --pull=never) or --network=none container
+docker compose -p poc-lab -f tests/poc_lab_isolated/compose.poc-lab.yaml run --rm --no-deps --pull=never \
+  --entrypoint python3 -e PYTHONDONTWRITEBYTECODE=1 -v "$(pwd):/work:ro" -w /work \
+  simulator -B -m unittest -v tests/poc_lab_isolated/test_check_isolation.py
+# Networkless equivalent (leaves no Compose network behind):
+docker run --rm --network=none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=16m \
+  -v "$(pwd):/work:ro" -w /work \
+  python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 \
+  python3 -B -m unittest -v tests/poc_lab_isolated/test_check_isolation.py
 ```
 
 ## Day-of-Run Steps for the Founder (Plain Words)
