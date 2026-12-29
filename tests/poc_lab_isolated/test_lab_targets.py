@@ -253,6 +253,25 @@ class LabTargetsTests(unittest.TestCase):
             self.assertIn("SMOKE DONE pass=8 fail=0 log=smoke-20261228_1830.log", done.stdout)
             self.assertIn("LAB RUN FINISHED", done.stdout)
 
+    @unittest.skipUnless(HAS_CRYPTO, "cryptography library available inside simulator container")
+    def test_ncm_ssh_simulator_reads_updated_running_config_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "running-config.txt"
+            cfg.write_text("hostname v1\n", encoding="utf-8")
+            prev = os.environ.get("NCM_RUNNING_CONFIG_FILE")
+            os.environ["NCM_RUNNING_CONFIG_FILE"] = str(cfg)
+            try:
+                self.assertEqual(sim._resolve_command_output("show running-config"), "hostname v1\n")
+                tmp = Path(td) / ".running-config.tmp"
+                tmp.write_text("hostname v2\n", encoding="utf-8")
+                tmp.replace(cfg)
+                self.assertEqual(sim._resolve_command_output("show running-config"), "hostname v2\n")
+            finally:
+                if prev is None:
+                    os.environ.pop("NCM_RUNNING_CONFIG_FILE", None)
+                else:
+                    os.environ["NCM_RUNNING_CONFIG_FILE"] = prev
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
