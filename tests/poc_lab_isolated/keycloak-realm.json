@@ -1,0 +1,78 @@
+{
+  "realm": "poc-lab",
+  "enabled": true,
+  "displayName": "Isolated POC lab",
+  "registrationAllowed": false,
+  "resetPasswordAllowed": false,
+  "bruteForceProtected": true,
+  "sslRequired": "all",
+  "accessTokenLifespan": 300,
+  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionMaxLifespan": 3600,
+  "clients": [
+    {
+      "clientId": "poc-lab-operator",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "__POC_LAB_CLIENT_SECRET__",
+      "clientAuthenticatorType": "client-secret",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "authorizationServicesEnabled": false,
+      "fullScopeAllowed": false,
+      "redirectUris": [],
+      "webOrigins": [],
+      "protocolMappers": [
+        {
+          "name": "platform-core-api-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.custom.audience": "platform-core-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "id": "a1000000-0000-4000-8000-000000000101",
+      "username": "poc-lab-operator",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Lab",
+      "lastName": "Operator",
+      "email": "poc-lab-operator@example.invalid",
+      "credentials": [
+        {
+          "type": "password",
+          "temporary": false,
+          "value": "__POC_LAB_OPERATOR_PASSWORD__"
+        }
+      ]
+    },
+    {
+      "id": "a1000000-0000-4000-8000-000000000102",
+      "username": "poc-lab-denied",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Lab",
+      "lastName": "Denied",
+      "email": "poc-lab-denied@example.invalid",
+      "credentials": [
+        {
+          "type": "password",
+          "temporary": false,
+          "value": "__POC_LAB_DENIED_PASSWORD__"
+        }
+      ]
+    }
+  ]
+}
