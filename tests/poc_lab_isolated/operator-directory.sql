@@ -41,7 +41,11 @@ FROM (VALUES
     ('018f0e12-0000-7000-8000-000000000203', 'entity.create', 'ENTITY'),
     ('018f0e12-0000-7000-8000-000000000204', 'entity.update', 'ENTITY'),
     ('018f0e12-0000-7000-8000-000000000205', 'entity.identifier.read', 'ENTITY'),
-    ('018f0e12-0000-7000-8000-000000000206', 'entity.identifier.create', 'ENTITY')
+    ('018f0e12-0000-7000-8000-000000000206', 'entity.identifier.create', 'ENTITY'),
+    ('018f0e12-0000-7000-8000-000000000207', 'credential.edit', 'CREDENTIAL'),
+    ('018f0e12-0000-7000-8000-000000000208', 'credential.use', 'CREDENTIAL'),
+    ('018f0e12-0000-7000-8000-000000000209', 'ncm.backup', 'TENANT'),
+    ('018f0e12-0000-7000-8000-000000000210', 'ncm.read', 'TENANT')
 ) AS g(grant_id, permission, resource_type)
 ON CONFLICT DO NOTHING;
 

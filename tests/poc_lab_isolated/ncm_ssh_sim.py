@@ -80,6 +80,16 @@ SAMPLE_CONFIGS = {
 }
 
 
+def _resolve_command_output(cmd: str) -> str | None:
+    if cmd == "show running-config":
+        cfg_path = os.environ.get("NCM_RUNNING_CONFIG_FILE", "")
+        if cfg_path:
+            path = Path(cfg_path)
+            if path.is_file():
+                return path.read_text(encoding="utf-8")
+    return SAMPLE_CONFIGS.get(cmd)
+
+
 def _s(data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + data
 
@@ -334,7 +344,7 @@ class _SshConn:
                     cmd = cmd_b.decode("utf-8", errors="replace").strip()
                     if want_reply:
                         self.send_packet(bytes([SSH_MSG_CHANNEL_SUCCESS]) + struct.pack(">I", client_ch))
-                    out = SAMPLE_CONFIGS.get(cmd)
+                    out = _resolve_command_output(cmd)
                     if out is None and cmd.startswith("for f in /etc/hostname"):
                         out = "### /etc/hostname\npoc-ncm-linux-01\n"
                     if out is None:
