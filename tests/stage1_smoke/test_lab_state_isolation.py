@@ -26,7 +26,7 @@ def section(start, end):
 FLOW_DEFAULT = re.search(r'^ENABLE_FLOW=.*$', SCRIPT, re.M).group(0)
 STATE = section('STATE_GENERATION="', "create_runtime_artifacts() {")
 OVERRIDE = section('  cat > "$OVERRIDE_FILE"', '  chmod 0600 "$OVERRIDE_FILE"')
-STEP7 = section("# STEP 7:", "\n# Tear down the owned")
+STEP7 = section("# STEP 7:", "\n# STEP 7a:")
 
 MOCK = r'''
 set -euo pipefail
