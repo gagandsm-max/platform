@@ -1,0 +1,139 @@
+# Isolated POC-Lab Target Devices (1 SNMP + 1 SSH/NCM + 3 ICMP on poc-lab-net)
+#
+# POC / NOT_CERTIFIED. Permissive licences only:
+#   - sim-snmp-01: snmpsim (BSD-2-Clause) via pinned platform-poc-simulator:dev
+#   - sim-ssh-01:  ./ncm_ssh_sim.py (no new dependency/licence; uses existing Python stdlib + cryptography)
+#   - sim-icmp-01..03: ICMP targets on poc-lab-net via pinned platform-poc-simulator:dev (D10 ICMP-only)
+#
+# Zero host ports exposed; internal poc-lab-net connectivity only.
+# Per-run credentials are generated outside Git by prepare_lab_targets.sh and mounted :ro via override.
+
+name: poc-lab
+
+networks:
+  poc-lab-net:
+    name: poc-lab-net
+    driver: bridge
+
+services:
+  sim-snmp-01:
+    image: platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      POC_DEVICE_ID: D01
+      POC_SNMP_PORT: "1161"
+      POC_CREDENTIALS_FILE: /run/poc/credentials.json
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=32m
+    networks:
+      - poc-lab-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.20"
+          memory: 192M
+        reservations:
+          cpus: "0.05"
+          memory: 64M
+
+  sim-ssh-01:
+    image: platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674
+    entrypoint: ["python", "-B", "/opt/lab/ncm_ssh_sim.py"]
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      NCM_SSH_BIND: 0.0.0.0
+      NCM_SSH_PORT: "2222"
+      NCM_CREDENTIALS_FILE: /run/poc-ncm/credentials.json
+    volumes:
+      - ./ncm_ssh_sim.py:/opt/lab/ncm_ssh_sim.py:ro
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    networks:
+      - poc-lab-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+          memory: 128M
+        reservations:
+          cpus: "0.05"
+          memory: 48M
+
+  sim-icmp-01:
+    image: platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      POC_DEVICE_ID: D10
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    networks:
+      - poc-lab-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+          memory: 32M
+        reservations:
+          cpus: "0.01"
+          memory: 16M
+
+  sim-icmp-02:
+    image: platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      POC_DEVICE_ID: D10
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    networks:
+      - poc-lab-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+          memory: 32M
+        reservations:
+          cpus: "0.01"
+          memory: 16M
+
+  sim-icmp-03:
+    image: platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      POC_DEVICE_ID: D10
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    networks:
+      - poc-lab-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.05"
+          memory: 32M
+        reservations:
+          cpus: "0.01"
+          memory: 16M
