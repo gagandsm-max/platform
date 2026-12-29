@@ -137,6 +137,83 @@ public class ClickHouseMetricObservationReader {
                 + "&output_format_json_quote_64bit_integers=1"
                 + "&max_execution_time=4";
 
+        return execute(uri, sql, body -> parseLatestPage(body, query.selector().valueKind(), query.limit()));
+    }
+
+    public EntityInterfaceRead.Page readInterfaces(EntityInterfaceRead.Query query) {
+        String uri = baseUrl
+                + "/?param_tenant_id=" + enc(query.tenantId().toString())
+                + "&param_entity_id=" + enc(query.entityId().toString())
+                + "&param_from_ts=" + enc(formatClickHouseBound(query.fromInclusive()))
+                + "&param_to_ts=" + enc(formatClickHouseBound(query.toExclusive()))
+                + "&param_row_limit=" + (query.limit() + 1)
+                + "&output_format_json_quote_64bit_integers=1"
+                + "&max_execution_time=4";
+        return execute(uri, EntityInterfaceRead.SQL, body -> parseInterfaces(body, query));
+    }
+
+    private EntityInterfaceRead.Page parseInterfaces(String body, EntityInterfaceRead.Query query) {
+        List<EntityInterfaceRead.Item> items = new ArrayList<>();
+        if (body != null && !body.isBlank()) {
+            for (String line : body.split("\n")) {
+                if (line.isBlank()) {
+                    continue;
+                }
+                if (items.size() >= query.limit() + 1) {
+                    throw interfaceIntegrity();
+                }
+                try (JsonParser parser = objectMapper.getFactory().createParser(line)) {
+                    JsonNode node = objectMapper.readTree(parser);
+                    if (node == null || !node.isObject() || parser.nextToken() != null) {
+                        throw interfaceIntegrity();
+                    }
+                    if (!query.tenantId().toString().equals(requiredInterfaceText(node, "tenant_id"))
+                            || !query.entityId().toString().equals(requiredInterfaceText(node, "entity_id"))) {
+                        throw interfaceIntegrity();
+                    }
+                    String source = requiredInterfaceText(node, "source");
+                    String identity = requiredInterfaceText(node, "identity");
+                    Instant last = parseTimestamp(node.get("last_ts"));
+                    if (last.isBefore(query.fromInclusive()) || !last.isBefore(query.toExclusive())) {
+                        throw interfaceIntegrity();
+                    }
+                    JsonNode metricIds = node.get("metric_ids");
+                    if (metricIds == null || !metricIds.isArray() || metricIds.isEmpty() || metricIds.size() > 3) {
+                        throw interfaceIntegrity();
+                    }
+                    List<String> ids = new ArrayList<>();
+                    for (JsonNode id : metricIds) {
+                        if (!id.isTextual() || ids.contains(id.asText())) {
+                            throw interfaceIntegrity();
+                        }
+                        ids.add(id.asText());
+                    }
+                    items.add(EntityInterfaceRead.item(source, identity, last, ids));
+                } catch (DomainException ex) {
+                    throw ex;
+                } catch (IOException | IllegalArgumentException | DateTimeParseException ex) {
+                    throw interfaceIntegrity();
+                }
+            }
+        }
+        boolean truncated = items.size() > query.limit();
+        return new EntityInterfaceRead.Page(
+                List.copyOf(truncated ? items.subList(0, query.limit()) : items), truncated);
+    }
+
+    private static String requiredInterfaceText(JsonNode node, String field) {
+        JsonNode value = node.get(field);
+        if (value == null || !value.isTextual()) {
+            throw interfaceIntegrity();
+        }
+        return value.asText();
+    }
+
+    private static DomainException interfaceIntegrity() {
+        return new DomainException("DATA_INTEGRITY_ERROR", "Telemetry store returned malformed observation data");
+    }
+
+    private <T> T execute(String uri, String sql, java.util.function.Function<String, T> parser) {
         // Absolute deadline is enforced below via CompletableFuture.get; HttpRequest.timeout
         // is intentionally omitted because JDK 21.0.7 clears that timer before body completion.
         HttpRequest request = HttpRequest.newBuilder()
@@ -161,7 +238,7 @@ public class ClickHouseMetricObservationReader {
                 throw unavailable();
             }
             assertNoClickHouseExceptionMetadata(response);
-            return parseLatestPage(response.body(), query.selector().valueKind(), query.limit());
+            return parser.apply(response.body());
         } catch (DomainException ex) {
             throw ex;
         } catch (TimeoutException ex) {
