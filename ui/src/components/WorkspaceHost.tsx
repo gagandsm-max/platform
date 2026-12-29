@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from 'react';
 import { PageState } from './PageState';
-import { AlertConsole } from './AlertConsole';
 import { DeviceCharts } from './DeviceCharts';
 import { InfrastructureHealthOverview } from './health-overview/InfrastructureHealthOverview';
 import { NetworkHealthOverview } from './health-overview/NetworkHealthOverview';
@@ -184,10 +183,8 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             dataState={dataState}
             dataBound={dataState !== undefined}
           />
-        ) : workspace.id === 'ui-010' && (activeTabLabel === 'Overview' || activeTabLabel === 'Hardware') ? (
+        ) : workspace.id === 'ui-010' && (activeTabLabel === 'Overview' || activeTabLabel === 'Hardware' || activeTabLabel === 'Interfaces') ? (
           <DeviceCharts />
-        ) : workspace.id === 'ui-055' ? (
-          <AlertConsole activeTab={activeTabLabel} />
         ) : workspace.id === 'ui-029' ? (
           <InfrastructureHealthOverview
             workspace={workspace}

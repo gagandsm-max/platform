@@ -24,7 +24,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * Deterministic contract tests for Issue #218 Slice A ICMP typed decoder.
  * Fixtures mirror PR #217 {@code icmpintegration.Evidence} + {@code observation.Envelope}.
- * Decoder remains NOT_WIRED to production ingestion.
+ * Decoder is used by Core ingestion.
  */
 class IcmpObservationDecoderTest {
 

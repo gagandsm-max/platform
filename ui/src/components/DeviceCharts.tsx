@@ -314,7 +314,12 @@ export const DeviceCharts: React.FC = () => {
       )}
       {state.kind === 'ready' && state.entityId && tenantId ? (
         <InterfaceCharts key={`${tenantId}:${state.entityId}`} tenantId={tenantId} entityId={state.entityId} />
-      ) : null}
+      ) : (
+        <section className="device-chart" aria-label="Interface charts">
+          <h3>Interface charts</h3>
+          <p role="status">Select a device to read stored interfaces from Core. No interface chart is drawn.</p>
+        </section>
+      )}
     </div>
   );
 };

@@ -27,6 +27,7 @@ VARS = section("UI_PORT=41300", "while (( $# > 0 )); do")
 REDACT = section("redact_text() {", "\nemit_step6_diagnostics()")
 STATE = section('STATE_GENERATION="', "check_flow_builders_offline() {")
 PREREQS = section("verify_ncm_prerequisites() {", "\nverify_smoke_go_authorization()")
+NCM_HELPERS = section("# STEP 7a:", '\nif [[ "$ENABLE_NCM"')
 STEP7_NCM = section("# STEP 7a:", "\n# Tear down the owned")
 
 
@@ -87,8 +88,17 @@ docker() {
     elif [[ "$1" == exec && "$3" == postgres ]]; then
       local sql_in
       sql_in="$(cat)"
+      printf '%s\n' "$sql_in" >> "${REQ_LOG}.sql_history"
       printf '%s\n' "$sql_in" > "${REQ_LOG}.last.sql"
-      if [[ "$sql_in" == *"SELECT CASE"* ]]; then
+      if [[ "$sql_in" == *"to_regclass"* ]]; then
+        echo "${SIM_NCM_TABLES_FLAG:-1|1}"
+        return 0
+      fi
+      if [[ "${SIM_NCM_TABLES_FLAG:-1|1}" == "0|0" ]] && [[ "$sql_in" == *"FROM platform."* ]]; then
+        echo "ERROR: relation does not exist" >&2
+        return 1
+      fi
+      if [[ "$sql_in" == *"SELECT count(*)"* ]]; then
         echo "${SIM_KEY_MISMATCH_COUNT:-0}"
       fi
       return 0
@@ -234,7 +244,7 @@ class NcmSmokeTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         override_path = Path(res.stdout) if False else None
         # create_runtime_artifacts creates its own mktemp RUN_DIR; inspect via env override or print RUN_DIR.
-        res2 = self.run_bash('create_runtime_artifacts\necho "OUT_RUN_DIR=$RUN_DIR"\necho "KEY=$(cat "$STATE_DIR/ncm-key-g2.b64")"')
+        res2 = self.run_bash('create_runtime_artifacts\necho "OUT_RUN_DIR=$RUN_DIR"\necho "KEY=$(cat "$STATE_DIR/ncm-key-g3.b64")"')
         self.assertEqual(res2.returncode, 0, res2.stderr)
         lines = dict(line.split("=", 1) for line in res2.stdout.splitlines() if "=" in line)
         out_dir = Path(lines["OUT_RUN_DIR"])
@@ -270,7 +280,7 @@ class NcmSmokeTest(unittest.TestCase):
             self.assertEqual(errors, [], errors)
 
             # Second run on the same STATE_DIR reuses the exact sealing key.
-            res3 = self.run_bash('create_runtime_artifacts\necho "OUT_RUN_DIR=$RUN_DIR"\necho "KEY=$(cat "$STATE_DIR/ncm-key-g2.b64")"')
+            res3 = self.run_bash('create_runtime_artifacts\necho "OUT_RUN_DIR=$RUN_DIR"\necho "KEY=$(cat "$STATE_DIR/ncm-key-g3.b64")"')
             lines3 = dict(line.split("=", 1) for line in res3.stdout.splitlines() if "=" in line)
             Path(lines3["OUT_RUN_DIR"]).chmod(0o700)
             subprocess.run(["rm", "-rf", lines3["OUT_RUN_DIR"]], check=True)
@@ -353,7 +363,7 @@ class NcmSmokeTest(unittest.TestCase):
     def test_missing_or_mismatched_persistent_ncm_key_fails_closed(self):
         res_init = self.run_bash("create_runtime_artifacts")
         self.assertEqual(res_init.returncode, 0, res_init.stderr)
-        (self.state_dir / "ncm-key-g2.b64").unlink()
+        (self.state_dir / "ncm-key-g3.b64").unlink()
 
         res_lost = self.run_bash("ensure_persistent_ncm_key", extra_env={"SIM_PG_VOL_EXISTS": "1"})
         self.assertEqual(res_lost.returncode, 2)
@@ -367,6 +377,54 @@ class NcmSmokeTest(unittest.TestCase):
         self.assertEqual(res_mismatch.returncode, 0, res_mismatch.stderr)
         self.assertIn("NCM sealing key missing or mismatched", res_mismatch.stdout)
         self.assertNotIn("PASS step7a", res_mismatch.stdout)
+
+    def test_verify_sealing_key_checks_table_existence_before_counting(self):
+        self.run_dir.mkdir()
+        prefix = 'trap \'chmod -R u+rwx "$RUN_DIR" 2>/dev/null || true; rm -rf "$RUN_DIR"\' EXIT\ncreate_runtime_artifacts\n' + NCM_HELPERS + "\nncm_verify_sealing_key_matches_db"
+        res_no_tables = self.run_bash(prefix, extra_env={"SIM_NCM_TABLES_FLAG": "0|0"})
+        self.assertEqual(res_no_tables.returncode, 0, res_no_tables.stderr)
+        sql_history = (self.root / "requests.sql_history").read_text(encoding="utf-8")
+        self.assertIn("to_regclass('platform.credential_profile')", sql_history)
+        self.assertNotIn("FROM platform.credential_profile", sql_history)
+        self.assertNotIn("FROM platform.ncm_config_content", sql_history)
+
+        res_ok_tables = self.run_bash(
+            prefix,
+            extra_env={"SIM_NCM_TABLES_FLAG": "1|1", "SIM_KEY_MISMATCH_COUNT": "0"},
+        )
+        self.assertEqual(res_ok_tables.returncode, 0, res_ok_tables.stderr)
+
+        res_bad_tables = self.run_bash(
+            prefix,
+            extra_env={"SIM_NCM_TABLES_FLAG": "1|1", "SIM_KEY_MISMATCH_COUNT": "2"},
+        )
+        self.assertNotEqual(res_bad_tables.returncode, 0)
+
+    def test_preflight_mode_uses_temp_state_dir_and_never_touches_home_state(self):
+        fake_home = self.root / "fake_home"
+        real_state = fake_home / ".cache/poc-lab-smoke"
+        real_state.mkdir(parents=True)
+        sentinel = real_state / "db-g3.env"
+        sentinel.write_text("POC_LAB_POSTGRES_PASSWORD=do-not-touch\n", encoding="utf-8")
+
+        env = {k: v for k, v in os.environ.items() if k not in ("STATE_DIR", "STAGE1_STATE_DIR")}
+        env.update(
+            HOME=str(fake_home),
+            REPO_ROOT=str(self.repo_dir),
+            RUN_DIR=str(self.run_dir),
+            REQ_LOG=str(self.root / "requests"),
+            STAGE1_ENABLE_NCM="1",
+            TEST_MODE="preflight",
+        )
+        script = "\n".join([VARS, REDACT, MOCK, STATE, PREREQS, 'create_runtime_artifacts\necho "OUT_RUN_DIR=$RUN_DIR"\necho "OUT_STATE_DIR=$STATE_DIR"'])
+        res = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, timeout=20)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = dict(line.split("=", 1) for line in res.stdout.splitlines() if "=" in line)
+        subprocess.run(["rm", "-rf", lines["OUT_RUN_DIR"]], check=False)
+        self.assertTrue(lines["OUT_STATE_DIR"].startswith(lines["OUT_RUN_DIR"]))
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "POC_LAB_POSTGRES_PASSWORD=do-not-touch\n")
+        self.assertFalse((real_state / "ncm-key-g3.b64").exists())
+        self.assertFalse((real_state / "ncm-key-g3.initialized").exists())
 
     def test_config_and_diff_failures_never_log_secrets_or_bodies(self):
         for scenario, tokens, expected_step in [
@@ -388,7 +446,7 @@ class NcmSmokeTest(unittest.TestCase):
         res = self.run_bash('create_runtime_artifacts\n' + STEP7_NCM, scenario="success")
         self.assertEqual(res.returncode, 0, res.stderr)
         docker_argv = (self.root / "requests.docker_argv").read_text(encoding="utf-8")
-        key_b64 = (self.state_dir / "ncm-key-g2.b64").read_text(encoding="utf-8").strip()
+        key_b64 = (self.state_dir / "ncm-key-g3.b64").read_text(encoding="utf-8").strip()
         sent_secret = json.loads((self.root / "requests").read_text().splitlines()[2].split("\t")[2])["secret"]
         self.assertNotIn(key_b64, docker_argv)
         self.assertNotIn("KEY_B64", docker_argv)
