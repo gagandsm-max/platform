@@ -41,13 +41,19 @@ SIM_IMAGE=platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e17680
 COMPOSE_BASE=base
 OVERRIDE_FILE="$RUN_DIR/override.yaml"
 ENV_FILE="$RUN_DIR/lab.env"
-WAIT_NCM_SECONDS=2
+WAIT_NCM_SECONDS="${STAGE1_WAIT_NCM_SECONDS:-2}"
 MODE="${TEST_MODE:-run}"
 RESULTS=()
 obtain_lab_token() { return 0; }
 record_pass() { echo "PASS $1 $2"; }
-record_fail() { echo "FAIL $1 $2"; }
+record_fail() {
+  echo "FAIL $1 $2"
+  if [[ -n "${3:-}" ]]; then
+    printf '%s\n' "$3" | redact_text
+  fi
+}
 docker() {
+  printf '%s\n' "$*" >> "${REQ_LOG}.docker_argv"
   if [[ "$1" == run && "$*" == *" python3 "* ]]; then
     local prev="" py_code="" is_py=0 envs=()
     for arg in "$@"; do
@@ -97,15 +103,25 @@ docker() {
     return 0
   fi
 
-  local method="GET" url="" body="" previous=""
+  local method="GET" url="" body="" read_stdin=0 previous=""
   for arg in "$@"; do
     case "$arg" in
       https://*) url=$arg ;;
+      @-) read_stdin=1 ;;
     esac
     if [[ "$previous" == -X ]]; then method=$arg; fi
-    if [[ "$previous" == -d ]]; then body=$arg; fi
+    if [[ "$previous" == -d || "$previous" == --data-binary ]]; then
+      if [[ "$arg" == "@-" ]]; then
+        read_stdin=1
+      else
+        body=$arg
+      fi
+    fi
     previous=$arg
   done
+  if (( read_stdin == 1 )); then
+    body="$(cat)"
+  fi
   printf '%s\t%s\t%s\n' "$method" "$url" "$body" >> "$REQ_LOG"
   case "${method}:${url}" in
     POST:*/entities)
@@ -127,26 +143,49 @@ docker() {
     POST:*/ncm/jobs)
       local n=1
       [[ -f "$RUN_DIR/job_seq" ]] && n=$(( $(cat "$RUN_DIR/job_seq") + 1 ))
-      printf '%s\n' "$n" > "$RUN_DIR/job_seq"
-      if [[ "$n" == "1" ]]; then
-        printf '{"jobId":"018f0e0a-0000-7000-8000-000000000101"}\nHTTP_CODE=202\n'
+      if [[ "$NCM_SCENARIO" == scheduled_409 && "$n" == "1" ]]; then
+        printf '1\n' > "$RUN_DIR/job_seq"
+        printf '{"code":"NCM_ACTIVE_JOB","message":"Backup already in progress"}\nHTTP_CODE=409\n'
       else
-        printf '{"jobId":"018f0e0a-0000-7000-8000-000000000102"}\nHTTP_CODE=202\n'
+        printf '%s\n' "$n" > "$RUN_DIR/job_seq"
+        if [[ "$n" == "1" ]]; then
+          printf '{"jobId":"018f0e0a-0000-7000-8000-000000000101"}\nHTTP_CODE=202\n'
+        else
+          printf '{"jobId":"018f0e0a-0000-7000-8000-000000000102"}\nHTTP_CODE=202\n'
+        fi
       fi ;;
     GET:*/ncm/jobs)
-      local n=1
+      local n=0 poll=1
       [[ -f "$RUN_DIR/job_seq" ]] && n=$(cat "$RUN_DIR/job_seq")
-      if [[ "$n" == "1" ]]; then
-        printf '[{"jobId":"018f0e0a-0000-7000-8000-000000000101","state":"SUCCEEDED","targetState":"STORED","resultConfigVersionId":"018f0e0a-0000-7000-8000-000000000201","errorCode":null}]\nHTTP_CODE=200\n'
+      [[ -f "$RUN_DIR/job_poll" ]] && poll=$(( $(cat "$RUN_DIR/job_poll") + 1 ))
+      printf '%s\n' "$poll" > "$RUN_DIR/job_poll"
+      if [[ "$NCM_SCENARIO" == scheduled_409 && "$n" == "1" ]]; then
+        if (( poll <= 2 )); then
+          printf '[{"jobId":"018f0e0a-0000-7000-8000-000000000199","entityId":"018f0e0a-0000-7000-8000-0000000000aa","mode":"SCHEDULED","state":"RUNNING","targetState":"CAPTURING","resultConfigVersionId":null,"errorCode":null}]\nHTTP_CODE=200\n'
+        else
+          printf '[{"jobId":"018f0e0a-0000-7000-8000-000000000199","entityId":"018f0e0a-0000-7000-8000-0000000000aa","mode":"SCHEDULED","state":"SUCCEEDED","targetState":"STORED","resultConfigVersionId":"018f0e0a-0000-7000-8000-000000000201","errorCode":null}]\nHTTP_CODE=200\n'
+        fi
+      elif [[ "$n" == "1" ]]; then
+        local st="STORED"
+        [[ "$NCM_SCENARIO" == scheduled_unchanged ]] && st="UNCHANGED"
+        printf '[{"jobId":"018f0e0a-0000-7000-8000-000000000101","entityId":"018f0e0a-0000-7000-8000-0000000000aa","mode":"ON_DEMAND","state":"SUCCEEDED","targetState":"%s","resultConfigVersionId":"018f0e0a-0000-7000-8000-000000000201","errorCode":null}]\nHTTP_CODE=200\n' "$st"
       elif [[ "$NCM_SCENARIO" == job2_failed ]]; then
-        printf '[{"jobId":"018f0e0a-0000-7000-8000-000000000102","state":"FAILED","targetState":"FAILED","resultConfigVersionId":null,"errorCode":"NCM_AUTH_FAILED"}]\nHTTP_CODE=200\n'
+        printf '[{"jobId":"018f0e0a-0000-7000-8000-000000000102","entityId":"018f0e0a-0000-7000-8000-0000000000aa","mode":"ON_DEMAND","state":"FAILED","targetState":"FAILED","resultConfigVersionId":null,"errorCode":"NCM_AUTH_FAILED"}]\nHTTP_CODE=200\n'
       else
-        printf '[{"jobId":"018f0e0a-0000-7000-8000-000000000102","state":"SUCCEEDED","targetState":"STORED","resultConfigVersionId":"018f0e0a-0000-7000-8000-000000000202","errorCode":null}]\nHTTP_CODE=200\n'
+        printf '[{"jobId":"018f0e0a-0000-7000-8000-000000000102","entityId":"018f0e0a-0000-7000-8000-0000000000aa","mode":"ON_DEMAND","state":"SUCCEEDED","targetState":"STORED","resultConfigVersionId":"018f0e0a-0000-7000-8000-000000000202","errorCode":null}]\nHTTP_CODE=200\n'
       fi ;;
     GET:*/entities/*/configs/018f0e0a-0000-7000-8000-000000000201)
-      printf '{"version":{"configVersionId":"018f0e0a-0000-7000-8000-000000000201"},"redactedContent":"hostname poc-ncm-sw-01\\nsnmp-server community <redacted:1234abcd>\\n description simulated-uplink-v1\\n"}\nHTTP_CODE=200\n' ;;
+      if [[ "$NCM_SCENARIO" == cfg1_leak ]]; then
+        printf '{"version":{"configVersionId":"018f0e0a-0000-7000-8000-000000000201"},"redactedContent":"hostname poc-ncm-sw-01\\nsnmp-server community inv-comm-99 RO\\nenable secret 5 $1$inv$EnableSecret99\\nusername ops password 7 inv-line-pass-99\\n description simulated-uplink-v1\\nsnmp-server community sim-ro-marker-v1 RO\\n"}\nHTTP_CODE=200\n'
+      else
+        printf '{"version":{"configVersionId":"018f0e0a-0000-7000-8000-000000000201"},"redactedContent":"hostname poc-ncm-sw-01\\nsnmp-server community <redacted:1234abcd>\\n description simulated-uplink-v1\\n"}\nHTTP_CODE=200\n'
+      fi ;;
     GET:*/ncm/diffs*)
-      printf '{"from":"018f0e0a-0000-7000-8000-000000000201","to":"018f0e0a-0000-7000-8000-000000000202","unifiedDiff":"--- v1\\n+++ v2\\n@@ -7,3 +7,6 @@\\n interface GigabitEthernet0/1\\n- description simulated-uplink-v1\\n+ description simulated-uplink-v2\\n+interface Loopback0\\n"}\nHTTP_CODE=200\n' ;;
+      if [[ "$NCM_SCENARIO" == diff_leak ]]; then
+        printf '{"from":"018f0e0a-0000-7000-8000-000000000201","to":"018f0e0a-0000-7000-8000-000000000202","unifiedDiff":"--- v1\\n+++ v2\\n@@ -1,4 +1,4 @@\\n+snmp-server community inv-diff-comm-77 RO\\n+enable secret 5 $1$inv$DiffSecret77\\n+username ops password 7 inv-diff-pass-77\\n"}\nHTTP_CODE=200\n'
+      else
+        printf '{"from":"018f0e0a-0000-7000-8000-000000000201","to":"018f0e0a-0000-7000-8000-000000000202","unifiedDiff":"--- v1\\n+++ v2\\n@@ -7,3 +7,6 @@\\n interface GigabitEthernet0/1\\n- description simulated-uplink-v1\\n+ description simulated-uplink-v2\\n+interface Loopback0\\n"}\nHTTP_CODE=200\n'
+      fi ;;
     GET:*/ncm/devices*)
       if [[ "$NCM_SCENARIO" == other_device_current ]]; then
         printf '{"items":[{"entityId":"018f0e0a-0000-7000-8000-0000000000ff","status":"CURRENT","versionCount":3},{"entityId":"018f0e0a-0000-7000-8000-0000000000aa","status":"FAILING","versionCount":1}],"total":2,"hasMore":false}\nHTTP_CODE=200\n'
@@ -328,6 +367,51 @@ class NcmSmokeTest(unittest.TestCase):
         self.assertEqual(res_mismatch.returncode, 0, res_mismatch.stderr)
         self.assertIn("NCM sealing key missing or mismatched", res_mismatch.stdout)
         self.assertNotIn("PASS step7a", res_mismatch.stdout)
+
+    def test_config_and_diff_failures_never_log_secrets_or_bodies(self):
+        for scenario, tokens, expected_step in [
+            ("cfg1_leak", ["inv-comm-99", "$1$inv$EnableSecret99", "inv-line-pass-99", "sim-ro-marker-v1", "poc-ncm-sw-01"], "FAIL step7b_ncm_backup_one"),
+            ("diff_leak", ["inv-diff-comm-77", "$1$inv$DiffSecret77", "inv-diff-pass-77"], "FAIL step7c_ncm_backup_two_and_diff"),
+        ]:
+            with self.subTest(scenario=scenario):
+                self.run_dir.mkdir(exist_ok=True)
+                res = self.run_bash('create_runtime_artifacts\n' + STEP7_NCM, scenario=scenario)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(expected_step, res.stdout)
+                self.assertIn("HTTP=200", res.stdout)
+                combined = res.stdout + res.stderr
+                for secret_tok in tokens:
+                    self.assertNotIn(secret_tok, combined)
+
+    def test_ncm_password_and_sealing_key_never_passed_on_docker_cli(self):
+        self.run_dir.mkdir()
+        res = self.run_bash('create_runtime_artifacts\n' + STEP7_NCM, scenario="success")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        docker_argv = (self.root / "requests.docker_argv").read_text(encoding="utf-8")
+        key_b64 = (self.state_dir / "ncm-key-g2.b64").read_text(encoding="utf-8").strip()
+        sent_secret = json.loads((self.root / "requests").read_text().splitlines()[2].split("\t")[2])["secret"]
+        self.assertNotIn(key_b64, docker_argv)
+        self.assertNotIn("KEY_B64", docker_argv)
+        self.assertNotIn(sent_secret, docker_argv)
+
+    def test_scheduled_backup_conflict_and_unchanged_are_tolerated(self):
+        for scenario, wait_secs in [("scheduled_409", "10"), ("scheduled_unchanged", "10")]:
+            with self.subTest(scenario=scenario):
+                req_log = self.root / "requests"
+                req_log.unlink(missing_ok=True)
+                if self.run_dir.exists():
+                    subprocess.run(["rm", "-rf", str(self.run_dir)], check=False)
+                self.run_dir.mkdir()
+                res = self.run_bash(
+                    'create_runtime_artifacts\n' + STEP7_NCM,
+                    scenario=scenario,
+                    extra_env={"STAGE1_WAIT_NCM_SECONDS": wait_secs, "WAIT_NCM_SECONDS": wait_secs},
+                )
+                self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+                self.assertIn("PASS step7a_ncm_register", res.stdout)
+                self.assertIn("PASS step7b_ncm_backup_one", res.stdout)
+                self.assertIn("PASS step7c_ncm_backup_two_and_diff", res.stdout)
+                self.assertNotIn("FAIL", res.stdout)
 
 
 if __name__ == "__main__":

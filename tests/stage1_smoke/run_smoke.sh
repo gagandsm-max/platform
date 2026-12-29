@@ -1521,18 +1521,19 @@ fi
 # STEP 7a: Register simulated SSH device, backup v1, mutate config, backup v2, and read diff (SMOKE 4; requires #505, #507, #508)
 ncm_operator_request() {
   local method="$1" path="$2" body="${3:-}"
-  local extra_args=()
+  local docker_flags=(--rm --pull=never) curl_args=(-X "$method")
   if [[ -n "$body" ]]; then
-    extra_args=(-H 'Content-Type: application/json' -d "$body")
+    docker_flags=(-i --rm --pull=never)
+    curl_args+=(-H 'Content-Type: application/json' --data-binary @-)
   fi
-  docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+  docker run "${docker_flags[@]}" --network "${PROJECT_NAME}-net" \
     -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
     -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
     --user "$(id -u):$(id -g)" \
     "$CURL_IMAGE" -K /client/auth.conf \
     -sS -w '\nHTTP_CODE=%{http_code}\n' --max-time 15 --cacert /certs/ca.crt \
-    -X "$method" "${extra_args[@]}" \
-    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/${path}" 2>&1 || true
+    "${curl_args[@]}" \
+    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/${path}" <<<"$body" 2>&1 || true
 }
 
 ncm_json_field() {
@@ -1594,8 +1595,13 @@ sys.exit(1)
 ' <<<"$ncm_jobs_resp" 2>/dev/null || true)"
       if [[ -n "$parsed" ]]; then
         IFS='|' read -r ncm_job_status ncm_target_state ncm_job_version_id ncm_job_error <<<"$parsed"
-        if [[ "$ncm_job_status" == "SUCCEEDED" && "$ncm_target_state" == "STORED" && "$ncm_job_version_id" =~ ^[0-9a-fA-F-]{36}$ && "$ncm_job_version_id" != "$prev_version_id" ]]; then
-          return 0
+        if [[ "$ncm_job_status" == "SUCCEEDED" ]]; then
+          if [[ "$ncm_job_version_id" =~ ^[0-9a-fA-F-]{36}$ ]] \
+            && { { [[ -z "$prev_version_id" ]] && [[ "$ncm_target_state" == "STORED" || "$ncm_target_state" == "UNCHANGED" ]]; } \
+                 || { [[ -n "$prev_version_id" && "$ncm_target_state" == "STORED" && "$ncm_job_version_id" != "$prev_version_id" ]]; }; }; then
+            return 0
+          fi
+          return 1
         fi
         if [[ "$ncm_job_status" == "FAILED" || "$ncm_job_status" == "CANCELLED" || "$ncm_job_status" == "TIMED_OUT" || "$ncm_target_state" == "FAILED" ]]; then
           return 1
@@ -1607,14 +1613,97 @@ sys.exit(1)
   return 1
 }
 
+ncm_find_open_job() {
+  local entity_id="$1" jobs_resp jobs_code
+  jobs_resp="$(ncm_operator_request GET "ncm/jobs")"
+  jobs_code="$(printf '%s\n' "$jobs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+  [[ "$jobs_code" == "200" ]] || return 1
+  docker run -i --rm --pull=never --network none --read-only \
+    -e ENTITY_ID="$entity_id" "$PY_IMAGE" python3 -B -c '
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+body = raw[:idx] if idx >= 0 else raw
+try:
+    items = json.loads(body)
+except Exception:
+    sys.exit(1)
+if not isinstance(items, list):
+    sys.exit(1)
+target = os.environ["ENTITY_ID"]
+for row in items:
+    if not isinstance(row, dict) or str(row.get("entityId") or "") != target:
+        continue
+    if str(row.get("targetState") or "") in ("PENDING", "CAPTURING"):
+        print("|".join([
+            str(row.get("jobId") or ""),
+            str(row.get("mode") or ""),
+            str(row.get("targetState") or ""),
+        ]))
+        sys.exit(0)
+' <<<"$jobs_resp" 2>/dev/null
+}
+
+ncm_wait_entity_idle() {
+  local entity_id="$1" deadline open_info=""
+  deadline=$(( $(date +%s) + WAIT_NCM_SECONDS ))
+  while (( $(date +%s) < deadline )); do
+    open_info="$(ncm_find_open_job "$entity_id" || true)"
+    if [[ -z "$open_info" ]]; then
+      return 0
+    fi
+    sleep 3
+  done
+  return 1
+}
+
+ncm_trigger_or_adopt_job() {
+  local entity_id="$1" reason="$2" prev_version_id="${3:-}"
+  local attempt open_info open_id open_mode open_state
+  ncm_active_job_id=""
+  ncm_active_post_code=""
+  ncm_active_post_resp=""
+  for attempt in 1 2 3; do
+    ncm_active_post_resp="$(ncm_operator_request POST "ncm/jobs" "{\"entityId\":\"${entity_id}\",\"reason\":\"${reason}\"}")"
+    ncm_active_post_code="$(printf '%s\n' "$ncm_active_post_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+    ncm_active_job_id="$(ncm_json_field "$ncm_active_post_resp" "jobId" || true)"
+    if [[ "$ncm_active_post_code" == "202" && "$ncm_active_job_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+      ncm_wait_job "$ncm_active_job_id" "$prev_version_id"
+      return $?
+    fi
+    if [[ "$ncm_active_post_code" == "409" ]]; then
+      open_info="$(ncm_find_open_job "$entity_id" || true)"
+      IFS='|' read -r open_id open_mode open_state <<<"$open_info"
+      if [[ "$open_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+        ncm_active_job_id="$open_id"
+        if ncm_wait_job "$open_id" "$prev_version_id"; then
+          return 0
+        fi
+        # An in-flight scheduled job may have finished with a failure or with prev_version_id
+        # before v2 was captured; fail closed on non-transient job failure, otherwise retry once idle.
+        if [[ "$ncm_job_status" == "FAILED" || "$ncm_job_status" == "CANCELLED" || "$ncm_job_status" == "TIMED_OUT" || "$ncm_target_state" == "FAILED" ]]; then
+          return 1
+        fi
+        continue
+      fi
+      # No open job found by the time GET ran: wait briefly if needed and retry POST.
+      ncm_wait_entity_idle "$entity_id" || return 1
+      continue
+    fi
+    return 1
+  done
+  return 1
+}
+
 ncm_key_id_hex() {
   docker run -i --rm --pull=never --network none --read-only \
-    -e KEY_B64="$NCM_SECRET_KEY_B64" "$PY_IMAGE" python3 -B -c '
-import base64, hashlib, os
-raw = base64.b64decode(os.environ["KEY_B64"].strip(), validate=True)
+    "$PY_IMAGE" python3 -B -c '
+import base64, hashlib, sys
+raw = base64.b64decode(sys.stdin.read().strip(), validate=True)
 assert len(raw) == 32
 print(hashlib.sha256(raw).hexdigest()[:16])
-' 2>/dev/null
+' <<<"$NCM_SECRET_KEY_B64" 2>/dev/null
 }
 
 ncm_verify_sealing_key_matches_db() {
@@ -1639,11 +1728,11 @@ SQL
 ncm_device_is_current() {
   local target_entity="$1" page=1 status_chk=""
   ncm_dev_status_resp=""
+  ncm_dev_code=""
   while (( page <= 20 )); do
     ncm_dev_status_resp="$(ncm_operator_request GET "ncm/devices?page=${page}&limit=100")"
-    local dev_code
-    dev_code="$(printf '%s\n' "$ncm_dev_status_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-    [[ "$dev_code" == "200" ]] || return 1
+    ncm_dev_code="$(printf '%s\n' "$ncm_dev_status_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+    [[ "$ncm_dev_code" == "200" ]] || return 1
     status_chk="$(docker run -i --rm --pull=never --network none --read-only \
       -e TARGET_ENTITY="$target_entity" "$PY_IMAGE" python3 -B -c '
 import json, os, sys
@@ -1673,6 +1762,70 @@ print("MORE" if doc.get("hasMore") else "NOT_FOUND")
     esac
   done
   return 1
+}
+
+ncm_assert_cfg1_response() {
+  local cfg_code="$1" cfg_body="$2"
+  ncm_assert_reason=""
+  if [[ "$cfg_code" != "200" ]]; then
+    ncm_assert_reason="config read failed (HTTP=${cfg_code:-err}, expected 200)"
+    return 1
+  fi
+  if [[ "$cfg_body" != *"simulated-uplink-v1"* ]]; then
+    ncm_assert_reason="missing simulated-uplink-v1 marker (HTTP=${cfg_code})"
+    return 1
+  fi
+  if [[ "$cfg_body" != *"<redacted:"* ]]; then
+    ncm_assert_reason="missing <redacted: placeholder (HTTP=${cfg_code})"
+    return 1
+  fi
+  if [[ "$cfg_body" == *"sim-ro-marker-v1"* ]]; then
+    ncm_assert_reason="unredacted SNMP community marker in config reply (HTTP=${cfg_code})"
+    return 1
+  fi
+  if [[ "$cfg_body" == *"$NCM_PASS"* ]]; then
+    ncm_assert_reason="unredacted NCM password in config reply (HTTP=${cfg_code})"
+    return 1
+  fi
+  if [[ "$cfg_body" == *'"contentDigest"'* ]]; then
+    ncm_assert_reason="unexpected contentDigest field in config reply (HTTP=${cfg_code})"
+    return 1
+  fi
+  return 0
+}
+
+ncm_assert_diff_response() {
+  local diff_code="$1" diff_body="$2"
+  ncm_assert_reason=""
+  if [[ "$diff_code" != "200" ]]; then
+    ncm_assert_reason="diff read failed (HTTP=${diff_code:-err}, expected 200)"
+    return 1
+  fi
+  if [[ "$diff_body" != *"- description simulated-uplink-v1"* ]]; then
+    ncm_assert_reason="diff missing removed simulated-uplink-v1 line (HTTP=${diff_code})"
+    return 1
+  fi
+  if [[ "$diff_body" != *"+ description simulated-uplink-v2"* ]]; then
+    ncm_assert_reason="diff missing added simulated-uplink-v2 line (HTTP=${diff_code})"
+    return 1
+  fi
+  if [[ "$diff_body" != *"+interface Loopback0"* ]]; then
+    ncm_assert_reason="diff missing added Loopback0 line (HTTP=${diff_code})"
+    return 1
+  fi
+  if [[ "$diff_body" == *"sim-ro-marker-v1"* ]]; then
+    ncm_assert_reason="unredacted SNMP community marker in diff reply (HTTP=${diff_code})"
+    return 1
+  fi
+  if [[ "$diff_body" == *"$NCM_PASS"* ]]; then
+    ncm_assert_reason="unredacted NCM password in diff reply (HTTP=${diff_code})"
+    return 1
+  fi
+  if [[ "$diff_body" == *'"contentDigest"'* ]]; then
+    ncm_assert_reason="unexpected contentDigest field in diff reply (HTTP=${diff_code})"
+    return 1
+  fi
+  return 0
 }
 
 if [[ "$ENABLE_NCM" != "1" ]]; then
@@ -1728,7 +1881,7 @@ SQL
         ncm_prof_resp="$(ncm_operator_request POST "credential-profiles" "{\"displayName\":\"${ncm_prof_name}\",\"username\":\"${NCM_USER}\",\"authKind\":\"PASSWORD\",\"secret\":\"${NCM_PASS}\"}")"
         ncm_prof_code="$(printf '%s\n' "$ncm_prof_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
         ncm_profile_id="$(ncm_json_field "$ncm_prof_resp" "profileId" || true)"
-        if printf '%s\n' "$ncm_prof_resp" | grep -qF "$NCM_PASS"; then
+        if [[ "$ncm_prof_resp" == *"$NCM_PASS"* ]]; then
           ncm_secret_echoed=1
         elif [[ "$ncm_prof_code" == "201" && "$ncm_profile_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
           ncm_dev_resp="$(ncm_operator_request PUT "entities/${ncm_entity_id}/ncm" "{\"vendor\":\"cisco_ios\",\"sshPort\":2222,\"credentialProfileId\":\"${ncm_profile_id}\",\"sensorId\":\"sensor-net-01\",\"intervalSeconds\":300,\"hostKeyPolicy\":\"ACCEPT_NEW\",\"enabled\":true}")"
@@ -1749,56 +1902,49 @@ SQL
 
     ncm_v1_id=""
     if (( ncm_registered == 1 )); then
-      job1_resp="$(ncm_operator_request POST "ncm/jobs" "{\"entityId\":\"${ncm_entity_id}\",\"reason\":\"stage1 smoke4 backup 1\"}")"
-      job1_code="$(printf '%s\n' "$job1_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-      job1_id="$(ncm_json_field "$job1_resp" "jobId" || true)"
-      if [[ "$job1_code" == "202" && "$job1_id" =~ ^[0-9a-fA-F-]{36}$ ]] && ncm_wait_job "$job1_id"; then
+      if ncm_trigger_or_adopt_job "$ncm_entity_id" "stage1 smoke4 backup 1"; then
+        job1_id="$ncm_active_job_id"
         ncm_v1_id="$ncm_job_version_id"
         cfg1_resp="$(ncm_operator_request GET "entities/${ncm_entity_id}/configs/${ncm_v1_id}")"
         cfg1_code="$(printf '%s\n' "$cfg1_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-        if [[ "$cfg1_code" == "200" ]] \
-          && printf '%s\n' "$cfg1_resp" | grep -qF "simulated-uplink-v1" \
-          && printf '%s\n' "$cfg1_resp" | grep -qF "<redacted:" \
-          && ! printf '%s\n' "$cfg1_resp" | grep -qF "sim-ro-marker-v1" \
-          && ! printf '%s\n' "$cfg1_resp" | grep -qF "$NCM_PASS" \
-          && ! printf '%s\n' "$cfg1_resp" | grep -qF '"contentDigest"'; then
+        if ncm_assert_cfg1_response "$cfg1_code" "$cfg1_resp"; then
           record_pass "step7b_ncm_backup_one" "job1=${job1_id} stored version=${ncm_v1_id} (redacted, contentDigest absent)"
         else
-          record_fail "step7b_ncm_backup_one" "config read failed or leaked secret/digest (HTTP=${cfg1_code:-err})" "$cfg1_resp"
+          # Never pass config content to record_fail or any log; report HTTP code and assertion failure only.
+          record_fail "step7b_ncm_backup_one" "$ncm_assert_reason"
           ncm_v1_id=""
         fi
       else
         ncm_sensor_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
-        record_fail "step7b_ncm_backup_one" "job1=${job1_id:-err} post=${job1_code:-err} state=${ncm_job_status:-timeout} err=${ncm_job_error:-none}" "${job1_resp}"$'\n'"${ncm_jobs_resp}"$'\n'"${ncm_sensor_logs}"
+        record_fail "step7b_ncm_backup_one" "job1=${ncm_active_job_id:-err} post=${ncm_active_post_code:-err} state=${ncm_job_status:-timeout} err=${ncm_job_error:-none}" "${ncm_active_post_resp}"$'\n'"${ncm_jobs_resp}"$'\n'"${ncm_sensor_logs}"
       fi
     else
       record_fail "step7b_ncm_backup_one" "skipped because step7a_ncm_register failed"
     fi
 
     if [[ -n "$ncm_v1_id" ]]; then
-      write_sim_running_config "${RUN_DIR}/ncm-sim/running-config.txt" "v2"
-      job2_resp="$(ncm_operator_request POST "ncm/jobs" "{\"entityId\":\"${ncm_entity_id}\",\"reason\":\"stage1 smoke4 backup 2\"}")"
-      job2_code="$(printf '%s\n' "$job2_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-      job2_id="$(ncm_json_field "$job2_resp" "jobId" || true)"
-      if [[ "$job2_code" == "202" && "$job2_id" =~ ^[0-9a-fA-F-]{36}$ ]] && ncm_wait_job "$job2_id" "$ncm_v1_id"; then
-        ncm_v2_id="$ncm_job_version_id"
-        diff_resp="$(ncm_operator_request GET "ncm/diffs?from=${ncm_v1_id}&to=${ncm_v2_id}")"
-        diff_code="$(printf '%s\n' "$diff_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-        if [[ "$diff_code" == "200" ]] \
-          && printf '%s\n' "$diff_resp" | grep -qF -- "- description simulated-uplink-v1" \
-          && printf '%s\n' "$diff_resp" | grep -qF -- "+ description simulated-uplink-v2" \
-          && printf '%s\n' "$diff_resp" | grep -qF -- "+interface Loopback0" \
-          && ! printf '%s\n' "$diff_resp" | grep -qF "sim-ro-marker-v1" \
-          && ! printf '%s\n' "$diff_resp" | grep -qF "$NCM_PASS" \
-          && ! printf '%s\n' "$diff_resp" | grep -qF '"contentDigest"' \
-          && ncm_device_is_current "$ncm_entity_id"; then
-          record_pass "step7c_ncm_backup_two_and_diff" "job2=${job2_id} version=${ncm_v2_id} diff verified and status=CURRENT"
-        else
-          record_fail "step7c_ncm_backup_two_and_diff" "diff or device status assertion failed (diff_http=${diff_code:-err})" "${diff_resp}"$'\n'"${ncm_dev_status_resp}"
-        fi
-      else
+      if ! ncm_wait_entity_idle "$ncm_entity_id"; then
         ncm_sensor_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
-        record_fail "step7c_ncm_backup_two_and_diff" "job2=${job2_id:-err} post=${job2_code:-err} state=${ncm_job_status:-timeout} err=${ncm_job_error:-none}" "${job2_resp}"$'\n'"${ncm_jobs_resp}"$'\n'"${ncm_sensor_logs}"
+        record_fail "step7c_ncm_backup_two_and_diff" "timed out waiting for open NCM job to drain before mutating config" "${ncm_sensor_logs}"
+      else
+        write_sim_running_config "${RUN_DIR}/ncm-sim/running-config.txt" "v2"
+        if ncm_trigger_or_adopt_job "$ncm_entity_id" "stage1 smoke4 backup 2" "$ncm_v1_id"; then
+          job2_id="$ncm_active_job_id"
+          ncm_v2_id="$ncm_job_version_id"
+          diff_resp="$(ncm_operator_request GET "ncm/diffs?from=${ncm_v1_id}&to=${ncm_v2_id}")"
+          diff_code="$(printf '%s\n' "$diff_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+          if ! ncm_assert_diff_response "$diff_code" "$diff_resp"; then
+            # Never pass diff content to record_fail or any log; report HTTP code and assertion failure only.
+            record_fail "step7c_ncm_backup_two_and_diff" "$ncm_assert_reason"
+          elif ! ncm_device_is_current "$ncm_entity_id"; then
+            record_fail "step7c_ncm_backup_two_and_diff" "device status not CURRENT or versionCount < 2 (diff_http=${diff_code:-err}, devices_http=${ncm_dev_code:-err})"
+          else
+            record_pass "step7c_ncm_backup_two_and_diff" "job2=${job2_id} version=${ncm_v2_id} diff verified and status=CURRENT"
+          fi
+        else
+          ncm_sensor_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
+          record_fail "step7c_ncm_backup_two_and_diff" "job2=${ncm_active_job_id:-err} post=${ncm_active_post_code:-err} state=${ncm_job_status:-timeout} err=${ncm_job_error:-none}" "${ncm_active_post_resp}"$'\n'"${ncm_jobs_resp}"$'\n'"${ncm_sensor_logs}"
+        fi
       fi
     else
       record_fail "step7c_ncm_backup_two_and_diff" "skipped because step7b_ncm_backup_one failed"
