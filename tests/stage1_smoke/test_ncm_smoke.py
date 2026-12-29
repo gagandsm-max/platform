@@ -1,0 +1,255 @@
+"""Offline checks for the Stage 1 SMOKE 4 NCM secret key, simulator override, and backup/diff steps."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+LAB = ROOT / "tests/poc_lab_isolated"
+sys.path.insert(0, str(LAB))
+import check_isolation  # noqa: E402
+
+SCRIPT = (ROOT / "tests/stage1_smoke/run_smoke.sh").read_text(encoding="utf-8")
+BASE = check_isolation.parse_compose_yaml((LAB / "compose.poc-lab.yaml").read_text(encoding="utf-8"))
+PROTECTED = json.loads((LAB / "protected_stack.json").read_text(encoding="utf-8"))
+
+
+def section(start, end):
+    first = SCRIPT.index(start)
+    return SCRIPT[first:SCRIPT.index(end, first)]
+
+
+VARS = section("UI_PORT=41300", "while (( $# > 0 )); do")
+STATE = section('STATE_GENERATION="', "check_flow_builders_offline() {")
+STEP7_NCM = section("# STEP 7a:", "\n# Tear down the owned")
+
+
+MOCK = r'''
+set -euo pipefail
+PROJECT_NAME=poc-lab
+DEFAULT_TENANT_ID=018f0e0a-0000-7000-8000-000000000001
+PY_IMAGE=python
+ALPINE_IMAGE=alpine
+CURL_IMAGE=curl
+SIM_IMAGE=platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674
+COMPOSE_BASE=base
+OVERRIDE_FILE="$RUN_DIR/override.yaml"
+ENV_FILE="$RUN_DIR/lab.env"
+WAIT_NCM_SECONDS=2
+MODE="${TEST_MODE:-run}"
+RESULTS=()
+obtain_lab_token() { return 0; }
+record_pass() { echo "PASS $1 $2"; }
+record_fail() { echo "FAIL $1 $2"; }
+docker() {
+  if [[ "$1" == run && "$*" == *" python3 "* ]]; then
+    local prev="" py_code="" is_py=0 envs=()
+    for arg in "$@"; do
+      if [[ "$prev" == -e && "$arg" == *=* ]]; then
+        envs+=("$arg")
+      elif [[ "$arg" == python3 ]]; then
+        is_py=1
+      elif [[ "$is_py" == 1 && "$prev" == -c ]]; then
+        py_code="$arg"
+        break
+      fi
+      prev="$arg"
+    done
+    if [[ "$is_py" == 1 ]]; then
+      env "${envs[@]}" python3 -B -c "$py_code"
+      return $?
+    fi
+  fi
+  if [[ "$1" == run && "$*" == *"$ALPINE_IMAGE"* ]]; then
+    return 0
+  fi
+  if [[ "$1" == volume && "$2" == inspect ]]; then
+    return 1
+  fi
+  if [[ "$1" == compose ]]; then
+    shift 9
+    if [[ "$1" == ps && "$2" == -q && "$3" == sim-ssh-01 ]]; then
+      echo sim-ssh-cid
+      return 0
+    elif [[ "$1" == exec && "$3" == postgres ]]; then
+      cat > "$RUN_DIR/allowed.sql"
+      return 0
+    elif [[ "$1" == logs ]]; then
+      echo "sensor-net NCM log"
+      return 0
+    fi
+    return 0
+  fi
+  if [[ "$1" == inspect ]]; then
+    echo 192.0.2.22
+    return 0
+  fi
+
+  local method="GET" url="" body="" previous=""
+  for arg in "$@"; do
+    case "$arg" in
+      https://*) url=$arg ;;
+    esac
+    if [[ "$previous" == -X ]]; then method=$arg; fi
+    if [[ "$previous" == -d ]]; then body=$arg; fi
+    previous=$arg
+  done
+  printf '%s\t%s\t%s\n' "$method" "$url" "$body" >> "$RUN_DIR/requests"
+  case "${method}:${url}" in
+    POST:*/entities)
+      printf '{"entityId":"018f0e0a-0000-7000-8000-0000000000aa"}\nHTTP_CODE=201\n' ;;
+    POST:*/management-endpoints)
+      printf '{"endpointId":"018f0e0a-0000-7000-8000-0000000000bb"}\nHTTP_CODE=201\n' ;;
+    POST:*/credential-profiles)
+      if [[ "$NCM_SCENARIO" == key_503 ]]; then
+        printf '{"code":"NCM_SECRET_KEY_UNAVAILABLE","message":"No secret key is configured"}\nHTTP_CODE=503\n'
+      else
+        printf '{"profileId":"018f0e0a-0000-7000-8000-0000000000cc","username":"pocncm","authKind":"PASSWORD"}\nHTTP_CODE=201\n'
+      fi ;;
+    PUT:*/entities/*/ncm)
+      printf '{"entityId":"018f0e0a-0000-7000-8000-0000000000aa","enabled":true}\nHTTP_CODE=200\n' ;;
+    POST:*/ncm/jobs)
+      local n=1
+      [[ -f "$RUN_DIR/job_seq" ]] && n=$(( $(cat "$RUN_DIR/job_seq") + 1 ))
+      printf '%s\n' "$n" > "$RUN_DIR/job_seq"
+      if [[ "$n" == "1" ]]; then
+        printf '{"jobId":"018f0e0a-0000-7000-8000-000000000101"}\nHTTP_CODE=202\n'
+      else
+        printf '{"jobId":"018f0e0a-0000-7000-8000-000000000102"}\nHTTP_CODE=202\n'
+      fi ;;
+    GET:*/ncm/jobs)
+      local n=1
+      [[ -f "$RUN_DIR/job_seq" ]] && n=$(cat "$RUN_DIR/job_seq")
+      if [[ "$n" == "1" ]]; then
+        printf '[{"jobId":"018f0e0a-0000-7000-8000-000000000101","state":"SUCCEEDED","targetState":"STORED","resultConfigVersionId":"018f0e0a-0000-7000-8000-000000000201","errorCode":null}]\nHTTP_CODE=200\n'
+      elif [[ "$NCM_SCENARIO" == job2_failed ]]; then
+        printf '[{"jobId":"018f0e0a-0000-7000-8000-000000000102","state":"FAILED","targetState":"FAILED","resultConfigVersionId":null,"errorCode":"NCM_AUTH_FAILED"}]\nHTTP_CODE=200\n'
+      else
+        printf '[{"jobId":"018f0e0a-0000-7000-8000-000000000102","state":"SUCCEEDED","targetState":"STORED","resultConfigVersionId":"018f0e0a-0000-7000-8000-000000000202","errorCode":null}]\nHTTP_CODE=200\n'
+      fi ;;
+    GET:*/entities/*/configs/018f0e0a-0000-7000-8000-000000000201)
+      printf '{"version":{"configVersionId":"018f0e0a-0000-7000-8000-000000000201"},"redactedContent":"hostname poc-ncm-sw-01\\nsnmp-server community <redacted:1234abcd>\\n description simulated-uplink-v1\\n"}\nHTTP_CODE=200\n' ;;
+    GET:*/ncm/diffs*)
+      printf '{"from":"018f0e0a-0000-7000-8000-000000000201","to":"018f0e0a-0000-7000-8000-000000000202","unifiedDiff":"--- v1\\n+++ v2\\n@@ -7,3 +7,6 @@\\n interface GigabitEthernet0/1\\n- description simulated-uplink-v1\\n+ description simulated-uplink-v2\\n+interface Loopback0\\n"}\nHTTP_CODE=200\n' ;;
+    GET:*/ncm/devices)
+      printf '{"items":[{"entityId":"018f0e0a-0000-7000-8000-0000000000aa","status":"CURRENT","versionCount":2}],"total":1,"hasMore":false}\nHTTP_CODE=200\n' ;;
+    *)
+      return 1 ;;
+  esac
+}
+'''
+
+
+class NcmSmokeTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.run_dir = self.root / "run"
+        self.state_dir = self.root / "state"
+        self.repo_dir = self.root / "repo"
+        (self.repo_dir / "tests/poc_lab_isolated").mkdir(parents=True)
+        (self.repo_dir / "tests/poc_lab_isolated/ncm_ssh_sim.py").write_text("# sim\n", encoding="utf-8")
+
+    def run_bash(self, body, enable_ncm="1", scenario="success", mode="run"):
+        env = dict(os.environ)
+        env.update(
+            REPO_ROOT=str(self.repo_dir),
+            RUN_DIR=str(self.run_dir),
+            STATE_DIR=str(self.state_dir),
+            STAGE1_ENABLE_NCM=enable_ncm,
+            NCM_SCENARIO=scenario,
+            TEST_MODE=mode,
+        )
+        script = "\n".join([VARS, MOCK, STATE, body])
+        return subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, timeout=20)
+
+    def test_override_mounts_per_run_ncm_key_and_isolated_sim_ssh_service(self):
+        res = self.run_bash("create_runtime_artifacts")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        override_path = Path(res.stdout) if False else None
+        # create_runtime_artifacts creates its own mktemp RUN_DIR; inspect via env override or print RUN_DIR.
+        res2 = self.run_bash('create_runtime_artifacts\necho "OUT_RUN_DIR=$RUN_DIR"\necho "KEY=$(cat "$STATE_DIR/ncm-key-g2.b64")"')
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        lines = dict(line.split("=", 1) for line in res2.stdout.splitlines() if "=" in line)
+        out_dir = Path(lines["OUT_RUN_DIR"])
+        try:
+            self.assertTrue((out_dir / "ncm-core/secret.key").is_file())
+            self.assertTrue((out_dir / "ncm-sim/credentials.json").is_file())
+            self.assertIn("simulated-uplink-v1", (out_dir / "ncm-sim/running-config.txt").read_text(encoding="utf-8"))
+            parsed = check_isolation.parse_compose_yaml((out_dir / "compose.smoke-override.yaml").read_text(encoding="utf-8"))
+            core = parsed["services"]["core"]
+            self.assertEqual(core["environment"]["PLATFORM_SECRET_KEY_FILE"], "/run/poc-ncm/secret.key")
+            self.assertIn(f"{out_dir}/ncm-core/secret.key:/run/poc-ncm/secret.key:ro", core["volumes"])
+            sim = parsed["services"]["sim-ssh-01"]
+            self.assertEqual(sim["environment"]["NCM_RUNNING_CONFIG_FILE"], "/run/poc-ncm/running-config.txt")
+            self.assertFalse(sim.get("ports"))
+
+            sim_for_isolation = {
+                **sim,
+                "volumes": [v for v in sim["volumes"] if not str(v).startswith(str(out_dir))],
+            }
+            merged = {
+                "name": BASE["name"],
+                "networks": dict(BASE.get("networks") or {}),
+                "volumes": dict(BASE.get("volumes") or {}),
+                "services": {**BASE["services"], "sim-ssh-01": sim_for_isolation},
+            }
+            errors = check_isolation.check_isolation(
+                merged,
+                PROTECTED,
+                compose_dir=self.repo_dir / "tests/stage1_smoke",
+                repo_root=self.repo_dir,
+                effective_project="poc-lab",
+            )
+            self.assertEqual(errors, [], errors)
+
+            # Second run on the same STATE_DIR reuses the exact sealing key.
+            res3 = self.run_bash('create_runtime_artifacts\necho "OUT_RUN_DIR=$RUN_DIR"\necho "KEY=$(cat "$STATE_DIR/ncm-key-g2.b64")"')
+            lines3 = dict(line.split("=", 1) for line in res3.stdout.splitlines() if "=" in line)
+            Path(lines3["OUT_RUN_DIR"]).chmod(0o700)
+            subprocess.run(["rm", "-rf", lines3["OUT_RUN_DIR"]], check=True)
+            self.assertEqual(lines["KEY"], lines3["KEY"])
+        finally:
+            subprocess.run(["rm", "-rf", str(out_dir)], check=False)
+
+    def test_smoke_steps_register_backup_mutate_and_diff(self):
+        self.run_dir.mkdir()
+        (self.run_dir / "ncm-sim").mkdir()
+        body = 'create_runtime_artifacts\n' + STEP7_NCM
+        res = self.run_bash(body, scenario="success")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("PASS step7a_ncm_register", res.stdout)
+        self.assertIn("PASS step7b_ncm_backup_one", res.stdout)
+        self.assertIn("PASS step7c_ncm_backup_two_and_diff", res.stdout)
+        self.assertNotIn("FAIL", res.stdout)
+
+    def test_key_unavailable_and_failed_backup_fail_closed(self):
+        self.run_dir.mkdir()
+        res503 = self.run_bash('create_runtime_artifacts\n' + STEP7_NCM, scenario="key_503")
+        self.assertEqual(res503.returncode, 0, res503.stderr)
+        self.assertIn("FAIL step7a_ncm_register", res503.stdout)
+        self.assertIn("FAIL step7b_ncm_backup_one", res503.stdout)
+        self.assertIn("FAIL step7c_ncm_backup_two_and_diff", res503.stdout)
+
+        resfail = self.run_bash('create_runtime_artifacts\n' + STEP7_NCM, scenario="job2_failed")
+        self.assertEqual(resfail.returncode, 0, resfail.stderr)
+        self.assertIn("PASS step7a_ncm_register", resfail.stdout)
+        self.assertIn("PASS step7b_ncm_backup_one", resfail.stdout)
+        self.assertIn("FAIL step7c_ncm_backup_two_and_diff", resfail.stdout)
+        self.assertIn("NCM_AUTH_FAILED", resfail.stdout)
+
+    def test_ncm_opt_out_skips_cleanly(self):
+        res = self.run_bash(STEP7_NCM, enable_ncm="0")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("[SKIP] step7a_ncm_backup", res.stdout)
+        self.assertNotIn("PASS step7a", res.stdout)
+        self.assertNotIn("FAIL step7a", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

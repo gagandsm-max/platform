@@ -17,6 +17,7 @@ PY_IMAGE="python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df
 ALPINE_IMAGE="alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
 KEYTOOL_IMAGE="eclipse-temurin:21-jre-alpine@sha256:974b08960c5d96694c780e65b2d5705268ab1e1ca1a0dd0caf4ba6c3fe34d699"
 CURL_IMAGE="curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058"
+SIM_IMAGE="platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674"
 
 UI_PORT=41300
 CORE_PORT=41443
@@ -25,10 +26,14 @@ DEFAULT_TENANT_ID="018f0e0a-0000-7000-8000-000000000001"
 WAIT_HEALTH_SECONDS="${STAGE1_WAIT_HEALTH_SECONDS:-240}"
 WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-90}"
 WAIT_FLOW_SECONDS="${STAGE1_WAIT_FLOW_SECONDS:-15}"
+WAIT_NCM_SECONDS="${STAGE1_WAIT_NCM_SECONDS:-75}"
 KEEP_UP="${STAGE1_KEEP_UP:-0}"
 ENABLE_FLOW="${STAGE1_ENABLE_FLOW:-0}"
+ENABLE_NCM="${STAGE1_ENABLE_NCM:-1}"
 SMOKE_GO_ID="${STAGE1_SMOKE_GO_COMMENT:-}"
 STATE_DIR="${STAGE1_STATE_DIR:-${HOME}/.cache/poc-lab-smoke}"
+NCM_USER="pocncm"
+NCM_PASS=""
 MODE="run"
 # Owned only once this invocation holds the canonical lock and is starting poc-lab.
 STACK_OWNED=0
@@ -52,7 +57,9 @@ Environment:
   STAGE1_KEEP_UP=1           Keep poc-lab containers running on exit instead of running project-scoped down
   STAGE1_WAIT_HEALTH_SECONDS Bounded wait for service health (default: 240)
   STAGE1_WAIT_METRICS_SECONDS Bounded wait for polled metrics (default: 90)
+  STAGE1_WAIT_NCM_SECONDS     Bounded wait for NCM backup job completion (default: 75)
   STAGE1_ENABLE_FLOW=1       Enable FLOW and step 7 on a separate volume set (default: 0, step 7 skipped)
+  STAGE1_ENABLE_NCM=0        Disable NCM config backup smoke steps (default: 1)
 
 Sensor desired state:
   HTTP 200  Core returned published desired state.
@@ -269,10 +276,10 @@ cleanup() {
     return
   fi
   if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
-    if [[ -d "${RUN_DIR}/certs/readers" || -d "${RUN_DIR}/sim" || -d "${RUN_DIR}/keycloak" ]]; then
+    if [[ -d "${RUN_DIR}/certs/readers" || -d "${RUN_DIR}/sim" || -d "${RUN_DIR}/keycloak" || -d "${RUN_DIR}/ncm-core" || -d "${RUN_DIR}/ncm-sim" ]]; then
       docker run --rm --pull=never --network none \
         -v "${RUN_DIR}:/cleanup" "$ALPINE_IMAGE" \
-        sh -c 'rm -rf /cleanup/certs /cleanup/sim /cleanup/keycloak /cleanup/snmp-sensor' >/dev/null 2>&1 || true
+        sh -c 'rm -rf /cleanup/certs /cleanup/sim /cleanup/keycloak /cleanup/snmp-sensor /cleanup/ncm-core /cleanup/ncm-sim' >/dev/null 2>&1 || true
     fi
     rm -rf "$RUN_DIR" >/dev/null 2>&1 || true
   fi
@@ -309,6 +316,13 @@ configure_lab_state() {
       ;;
     *)
       echo "ERROR: STAGE1_ENABLE_FLOW must be 0 or 1" >&2
+      return 2
+      ;;
+  esac
+  case "${ENABLE_NCM:-1}" in
+    0|1) ;;
+    *)
+      echo "ERROR: STAGE1_ENABLE_NCM must be 0 or 1" >&2
       return 2
       ;;
   esac
@@ -376,6 +390,55 @@ EOF
   chmod 0600 "$db_env"
 }
 
+ensure_persistent_ncm_key() {
+  # Core refuses to decrypt earlier NCM profiles/configs if the sealing key rotates across runs
+  # on the same persistent DB volume set. Keep one base64-encoded 32-byte key per volume set.
+  local key_file="${STATE_DIR}/ncm-key-${STATE_SET}.b64"
+  if [[ -f "$key_file" ]]; then
+    [[ -s "$key_file" ]] || {
+      echo "FATAL: empty saved NCM key at ${key_file}" >&2
+      return 2
+    }
+    NCM_SECRET_KEY_B64="$(tr -d '\r\n' < "$key_file")"
+    return 0
+  fi
+  mkdir -p "$STATE_DIR"
+  chmod 0700 "$STATE_DIR"
+  NCM_SECRET_KEY_B64="$(openssl rand -base64 32 | tr -d '\r\n')"
+  umask 077
+  printf '%s\n' "$NCM_SECRET_KEY_B64" > "$key_file"
+  chmod 0600 "$key_file"
+}
+
+write_sim_running_config() {
+  local dest="$1" version_tag="$2"
+  local dir tmp
+  dir="$(dirname "$dest")"
+  tmp="${dir}/.$(basename "$dest").tmp.$$"
+  cat > "$tmp" <<EOF
+!
+version 15.9
+hostname poc-ncm-sw-01
+!
+snmp-server community sim-ro-marker-v1 RO
+!
+interface GigabitEthernet0/1
+ description simulated-uplink-${version_tag}
+ no shutdown
+!
+EOF
+  if [[ "$version_tag" == "v2" ]]; then
+    cat >> "$tmp" <<'EOF'
+interface Loopback0
+ description simulated-loopback-v2
+!
+EOF
+  fi
+  printf 'end\n' >> "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$dest"
+}
+
 create_runtime_artifacts() {
   RUN_DIR="$(mktemp -d /tmp/poc-lab-stage1-smoke-XXXXXX)"
   chmod 0711 "$RUN_DIR"
@@ -385,10 +448,12 @@ create_runtime_artifacts() {
   local ks_pw ts_pw sim_comm sim_user sim_auth sim_priv
   if [[ "$MODE" == "run" ]]; then
     ensure_persistent_db_credentials
+    ensure_persistent_ncm_key
   else
     POC_LAB_POSTGRES_PASSWORD="$(openssl rand -hex 16)"
     POC_LAB_CLICKHOUSE_PASSWORD="$(openssl rand -hex 16)"
     POC_LAB_VALKEY_PASSWORD="$(openssl rand -hex 16)"
+    NCM_SECRET_KEY_B64="$(openssl rand -base64 32 | tr -d '\r\n')"
   fi
   ks_pw="$(openssl rand -hex 16)"
   ts_pw="$(openssl rand -hex 16)"
@@ -437,11 +502,80 @@ EOF
       sh -c 'chown 100:101 /snmp /snmp/community && chmod 0700 /snmp && chmod 0400 /snmp/community' >/dev/null
   fi
 
+  mkdir -p "${RUN_DIR}/ncm-core"
+  chmod 0700 "${RUN_DIR}/ncm-core"
+  (umask 077 && printf '%s\n' "$NCM_SECRET_KEY_B64" > "${RUN_DIR}/ncm-core/secret.key")
+  chmod 0600 "${RUN_DIR}/ncm-core/secret.key"
+  if [[ "$MODE" == "run" ]]; then
+    # Core runs as UID/GID 100:101 (platform); keep key private to Core and read-only.
+    docker run --rm --pull=never --network none -v "${RUN_DIR}/ncm-core:/ncm-core" "$ALPINE_IMAGE" \
+      sh -c 'chown 100:101 /ncm-core /ncm-core/secret.key && chmod 0700 /ncm-core && chmod 0400 /ncm-core/secret.key' >/dev/null
+  fi
+
+  local ncm_sim_override=""
+  if [[ "$ENABLE_NCM" == "1" ]]; then
+    NCM_PASS="$(openssl rand -hex 16)"
+    mkdir -p "${RUN_DIR}/ncm-sim"
+    chmod 0755 "${RUN_DIR}/ncm-sim"
+    (umask 077 && cat > "${RUN_DIR}/ncm-sim/credentials.json" <<EOF
+{
+  "username": "${NCM_USER}",
+  "password": "${NCM_PASS}"
+}
+EOF
+)
+    chmod 0600 "${RUN_DIR}/ncm-sim/credentials.json"
+    if [[ "$MODE" == "run" ]]; then
+      docker run --rm --pull=never --network none -v "${RUN_DIR}/ncm-sim:/ncm-sim" "$ALPINE_IMAGE" \
+        sh -c 'chown 10001:10001 /ncm-sim/credentials.json && chmod 0600 /ncm-sim/credentials.json' >/dev/null
+    fi
+    write_sim_running_config "${RUN_DIR}/ncm-sim/running-config.txt" "v1"
+    ncm_sim_override=$(cat <<EOF
+  sim-ssh-01:
+    image: ${SIM_IMAGE}
+    entrypoint: ["python", "-B", "/opt/lab/ncm_ssh_sim.py"]
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      NCM_SSH_BIND: 0.0.0.0
+      NCM_SSH_PORT: "2222"
+      NCM_CREDENTIALS_FILE: /run/poc-ncm/credentials.json
+      NCM_RUNNING_CONFIG_FILE: /run/poc-ncm/running-config.txt
+    volumes:
+      - ${REPO_ROOT}/tests/poc_lab_isolated/ncm_ssh_sim.py:/opt/lab/ncm_ssh_sim.py:ro
+      - ${RUN_DIR}/ncm-sim:/run/poc-ncm:ro
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD", "python", "-B", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 2222), 2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+          memory: 128M
+        reservations:
+          cpus: "0.05"
+          memory: 48M
+EOF
+)
+  fi
+
   cat > "$OVERRIDE_FILE" <<EOF
 services:
   core:
     environment:
       PLATFORM_LAB_POLLING_ENABLED: "true"
+      PLATFORM_SECRET_KEY_FILE: /run/poc-ncm/secret.key
       CORE_KEYSTORE_PASSWORD: \${POC_LAB_KEYSTORE_PASSWORD}
       CORE_TRUSTSTORE_PASSWORD: \${POC_LAB_TRUSTSTORE_PASSWORD}
     volumes:
@@ -450,6 +584,7 @@ services:
       - ${RUN_DIR}/certs/readers/core/core-truststore.p12:/certs/core-truststore.p12:ro
       - ${RUN_DIR}/certs/readers/core/sensor-net.crt:/certs/sensor-net.crt:ro
       - ${RUN_DIR}/certs/readers/core/sensor-infra.crt:/certs/sensor-infra.crt:ro
+      - ${RUN_DIR}/ncm-core/secret.key:/run/poc-ncm/secret.key:ro
   ui:
     volumes:
       - ${RUN_DIR}/certs/readers/ui/platform-dev.crt:/etc/nginx/certs/platform-dev.crt:ro
@@ -482,8 +617,11 @@ services:
       POC_CREDENTIALS_FILE: /run/poc/credentials.json
     volumes:
       - ${RUN_DIR}/sim/sim-creds.json:/run/poc/credentials.json:ro
-$(state_volumes_override)
 EOF
+  if [[ -n "${ncm_sim_override:-}" ]]; then
+    printf '%s\n' "$ncm_sim_override" >> "$OVERRIDE_FILE"
+  fi
+  state_volumes_override >> "$OVERRIDE_FILE"
   chmod 0600 "$OVERRIDE_FILE"
 }
 
@@ -925,7 +1063,11 @@ else
     bad="$(printf '%s\n' "$ps_table" | grep -Ev '^(clickhouse-migrate\|exited\|)|.*\|running\|healthy$|simulator\|running\|' || true)"
     exited_nonzero="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -a --format '{{.Service}}|{{.State}}|{{.Status}}' | grep -E '\|exited\|' | grep -v 'Exited (0)' || true)"
     actual_services="$(printf '%s\n' "$ps_table" | cut -d'|' -f1 | LC_ALL=C sort)"
-    expected_services="$(printf '%s\n' analytics clickhouse clickhouse-migrate core kafka keycloak postgres sensor-infra sensor-net simulator ui valkey | LC_ALL=C sort)"
+    expected_list=(analytics clickhouse clickhouse-migrate core kafka keycloak postgres sensor-infra sensor-net simulator ui valkey)
+    if [[ "$ENABLE_NCM" == "1" ]]; then
+      expected_list+=(sim-ssh-01)
+    fi
+    expected_services="$(printf '%s\n' "${expected_list[@]}" | LC_ALL=C sort)"
     if [[ "$actual_services" == "$expected_services" && -z "$bad" && -z "$exited_nonzero" ]]; then
       all_up=1
       break
@@ -935,7 +1077,7 @@ else
 
   ps_final="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -a --format '{{.Service}}|{{.State}}|{{.Health}}|{{.Status}}')"
   if (( all_up == 1 )); then
-    record_pass "step1_stack_health" "all 12 isolated poc-lab services running/healthy"
+    record_pass "step1_stack_health" "all ${#expected_list[@]} isolated poc-lab services running/healthy"
   else
     first_bad="$(printf '%s\n' "$ps_final" | grep -E 'unhealthy|exited|created|dead|restarting' | head -n 1 || true)"
     bad_svc="${first_bad%%|*}"
@@ -1353,6 +1495,218 @@ else
   fi
 fi
 fi
+fi
+
+# STEP 7a: Register simulated SSH device, backup v1, mutate config, backup v2, and read diff (SMOKE 4; requires #505, #507, #508)
+ncm_operator_request() {
+  local method="$1" path="$2" body="${3:-}"
+  local extra_args=()
+  if [[ -n "$body" ]]; then
+    extra_args=(-H 'Content-Type: application/json' -d "$body")
+  fi
+  docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
+    -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+    -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+    --user "$(id -u):$(id -g)" \
+    "$CURL_IMAGE" -K /client/auth.conf \
+    -sS -w '\nHTTP_CODE=%{http_code}\n' --max-time 15 --cacert /certs/ca.crt \
+    -X "$method" "${extra_args[@]}" \
+    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/${path}" 2>&1 || true
+}
+
+ncm_json_field() {
+  local raw_resp="$1" field="$2"
+  docker run -i --rm --pull=never --network none --read-only \
+    -e FIELD_NAME="$field" "$PY_IMAGE" python3 -B -c '
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+body = raw[:idx] if idx >= 0 else raw
+try:
+    doc = json.loads(body)
+except Exception:
+    sys.exit(1)
+val = doc.get(os.environ["FIELD_NAME"])
+if val is None or val == "":
+    sys.exit(1)
+print(val)
+' <<<"$raw_resp" 2>/dev/null
+}
+
+ncm_wait_job() {
+  local job_id="$1" prev_version_id="${2:-}"
+  local deadline=$(( $(date +%s) + WAIT_NCM_SECONDS ))
+  ncm_job_status=""
+  ncm_job_version_id=""
+  ncm_job_error=""
+  ncm_jobs_resp=""
+  while (( $(date +%s) < deadline )); do
+    ncm_jobs_resp="$(ncm_operator_request GET "ncm/jobs")"
+    local jobs_code parsed
+    jobs_code="$(printf '%s\n' "$ncm_jobs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+    if [[ "$jobs_code" == "200" ]]; then
+      parsed="$(docker run -i --rm --pull=never --network none --read-only \
+        -e JOB_ID="$job_id" "$PY_IMAGE" python3 -B -c '
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+body = raw[:idx] if idx >= 0 else raw
+try:
+    items = json.loads(body)
+except Exception:
+    sys.exit(1)
+if not isinstance(items, list):
+    sys.exit(1)
+target = os.environ["JOB_ID"]
+for row in items:
+    if isinstance(row, dict) and str(row.get("jobId") or "") == target:
+        print("|".join([
+            str(row.get("state") or ""),
+            str(row.get("targetState") or ""),
+            str(row.get("resultConfigVersionId") or ""),
+            str(row.get("errorCode") or ""),
+        ]))
+        sys.exit(0)
+sys.exit(1)
+' <<<"$ncm_jobs_resp" 2>/dev/null || true)"
+      if [[ -n "$parsed" ]]; then
+        IFS='|' read -r ncm_job_status ncm_target_state ncm_job_version_id ncm_job_error <<<"$parsed"
+        if [[ "$ncm_job_status" == "SUCCEEDED" && "$ncm_target_state" == "STORED" && "$ncm_job_version_id" =~ ^[0-9a-fA-F-]{36}$ && "$ncm_job_version_id" != "$prev_version_id" ]]; then
+          return 0
+        fi
+        if [[ "$ncm_job_status" == "FAILED" || "$ncm_job_status" == "CANCELLED" || "$ncm_job_status" == "TIMED_OUT" || "$ncm_target_state" == "FAILED" ]]; then
+          return 1
+        fi
+      fi
+    fi
+    sleep 3
+  done
+  return 1
+}
+
+if [[ "$ENABLE_NCM" != "1" ]]; then
+  local_ncm_skip="NCM disabled (STAGE1_ENABLE_NCM=0)"
+  RESULTS+=("SKIP | step7a_ncm_backup | ${local_ncm_skip}")
+  printf '[SKIP] step7a_ncm_backup: %s\n' "$local_ncm_skip"
+else
+  if ! obtain_lab_token operator; then
+    record_fail "step7a_ncm_register" "could not renew the lab operator token for NCM"
+  else
+    ncm_registered=0
+    ncm_entity_id=""
+    ncm_profile_id=""
+    sim_ssh_cid="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -q sim-ssh-01 2>/dev/null || true)"
+    sim_ssh_ip=""
+    if [[ -n "$sim_ssh_cid" ]]; then
+      sim_ssh_ip="$(docker inspect -f '{{(index .NetworkSettings.Networks "poc-lab-net").IPAddress}}' "$sim_ssh_cid" 2>/dev/null || true)"
+    fi
+    if [[ ! "$sim_ssh_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      record_fail "step7a_ncm_register" "sim-ssh-01 address on poc-lab-net is unavailable"
+    else
+      ncm_ent_resp="$(ncm_operator_request POST "entities" '{"entityType":"NETWORK_DEVICE","displayName":"poc-sim-ssh-01","lifecycleState":"ACTIVE"}')"
+      ncm_ent_code="$(printf '%s\n' "$ncm_ent_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+      ncm_entity_id="$(ncm_json_field "$ncm_ent_resp" "entityId" || true)"
+      ncm_ep_code=""
+      ncm_allow_ok=0
+      if [[ ( "$ncm_ent_code" == "201" || "$ncm_ent_code" == "200" ) && "$ncm_entity_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+        ncm_ep_resp="$(ncm_operator_request POST "entities/${ncm_entity_id}/management-endpoints" "{\"addressType\":\"IPV4\",\"address\":\"${sim_ssh_ip}\",\"primary\":true}")"
+        ncm_ep_code="$(printf '%s\n' "$ncm_ep_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+        if [[ "$ncm_ep_code" == "201" || "$ncm_ep_code" == "200" ]] && docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
+            exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null 2>&1 <<SQL
+INSERT INTO platform.sensor_allowed_entity (tenant_id, sensor_id, entity_id, created_at)
+SELECT tenant_id, sensor_id, '${ncm_entity_id}'::uuid, NOW()
+  FROM platform.sensor
+ WHERE tenant_id = '${DEFAULT_TENANT_ID}'::uuid AND sensor_id = 'sensor-net-01'
+ON CONFLICT DO NOTHING;
+SQL
+        then
+          ncm_allow_ok=1
+        fi
+      fi
+      ncm_prof_code=""
+      ncm_dev_code=""
+      ncm_prof_resp=""
+      ncm_dev_resp=""
+      if (( ncm_allow_ok == 1 )); then
+        ncm_prof_name="poc-ssh-sim-$(date -u +%s)-$$"
+        ncm_prof_resp="$(ncm_operator_request POST "credential-profiles" "{\"displayName\":\"${ncm_prof_name}\",\"username\":\"${NCM_USER}\",\"authKind\":\"PASSWORD\",\"secret\":\"${NCM_PASS}\"}")"
+        ncm_prof_code="$(printf '%s\n' "$ncm_prof_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+        ncm_profile_id="$(ncm_json_field "$ncm_prof_resp" "profileId" || true)"
+        if [[ "$ncm_prof_code" == "201" && "$ncm_profile_id" =~ ^[0-9a-fA-F-]{36}$ ]] && ! printf '%s\n' "$ncm_prof_resp" | grep -qF "$NCM_PASS"; then
+          ncm_dev_resp="$(ncm_operator_request PUT "entities/${ncm_entity_id}/ncm" "{\"vendor\":\"cisco_ios\",\"sshPort\":2222,\"credentialProfileId\":\"${ncm_profile_id}\",\"sensorId\":\"sensor-net-01\",\"intervalSeconds\":300,\"hostKeyPolicy\":\"ACCEPT_NEW\",\"enabled\":true}")"
+          ncm_dev_code="$(printf '%s\n' "$ncm_dev_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+          if [[ "$ncm_dev_code" == "200" ]]; then
+            ncm_registered=1
+          fi
+        fi
+      fi
+      if (( ncm_registered == 1 )); then
+        record_pass "step7a_ncm_register" "SSH entity=${ncm_entity_id}, profile=${ncm_profile_id}, policy=ACCEPT_NEW"
+      else
+        record_fail "step7a_ncm_register" "entity=${ncm_ent_code:-err} ep=${ncm_ep_code:-err} allow=${ncm_allow_ok} prof=${ncm_prof_code:-err} dev=${ncm_dev_code:-err}" "${ncm_prof_resp}"$'\n'"${ncm_dev_resp}"
+      fi
+    fi
+
+    ncm_v1_id=""
+    if (( ncm_registered == 1 )); then
+      job1_resp="$(ncm_operator_request POST "ncm/jobs" "{\"entityId\":\"${ncm_entity_id}\",\"reason\":\"stage1 smoke4 backup 1\"}")"
+      job1_code="$(printf '%s\n' "$job1_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+      job1_id="$(ncm_json_field "$job1_resp" "jobId" || true)"
+      if [[ "$job1_code" == "202" && "$job1_id" =~ ^[0-9a-fA-F-]{36}$ ]] && ncm_wait_job "$job1_id"; then
+        ncm_v1_id="$ncm_job_version_id"
+        cfg1_resp="$(ncm_operator_request GET "entities/${ncm_entity_id}/configs/${ncm_v1_id}")"
+        cfg1_code="$(printf '%s\n' "$cfg1_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+        if [[ "$cfg1_code" == "200" ]] \
+          && printf '%s\n' "$cfg1_resp" | grep -qF "simulated-uplink-v1" \
+          && printf '%s\n' "$cfg1_resp" | grep -qF "<redacted:" \
+          && ! printf '%s\n' "$cfg1_resp" | grep -qF "sim-ro-marker-v1" \
+          && ! printf '%s\n' "$cfg1_resp" | grep -qF "$NCM_PASS" \
+          && ! printf '%s\n' "$cfg1_resp" | grep -qF '"contentDigest"'; then
+          record_pass "step7b_ncm_backup_one" "job1=${job1_id} stored version=${ncm_v1_id} (redacted, contentDigest absent)"
+        else
+          record_fail "step7b_ncm_backup_one" "config read failed or leaked secret/digest (HTTP=${cfg1_code:-err})" "$cfg1_resp"
+          ncm_v1_id=""
+        fi
+      else
+        ncm_sensor_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
+        record_fail "step7b_ncm_backup_one" "job1=${job1_id:-err} post=${job1_code:-err} state=${ncm_job_status:-timeout} err=${ncm_job_error:-none}" "${job1_resp}"$'\n'"${ncm_jobs_resp}"$'\n'"${ncm_sensor_logs}"
+      fi
+    else
+      record_fail "step7b_ncm_backup_one" "skipped because step7a_ncm_register failed"
+    fi
+
+    if [[ -n "$ncm_v1_id" ]]; then
+      write_sim_running_config "${RUN_DIR}/ncm-sim/running-config.txt" "v2"
+      job2_resp="$(ncm_operator_request POST "ncm/jobs" "{\"entityId\":\"${ncm_entity_id}\",\"reason\":\"stage1 smoke4 backup 2\"}")"
+      job2_code="$(printf '%s\n' "$job2_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+      job2_id="$(ncm_json_field "$job2_resp" "jobId" || true)"
+      if [[ "$job2_code" == "202" && "$job2_id" =~ ^[0-9a-fA-F-]{36}$ ]] && ncm_wait_job "$job2_id" "$ncm_v1_id"; then
+        ncm_v2_id="$ncm_job_version_id"
+        diff_resp="$(ncm_operator_request GET "ncm/diffs?from=${ncm_v1_id}&to=${ncm_v2_id}")"
+        diff_code="$(printf '%s\n' "$diff_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+        dev_status_resp="$(ncm_operator_request GET "ncm/devices")"
+        if [[ "$diff_code" == "200" ]] \
+          && printf '%s\n' "$diff_resp" | grep -qF -- "- description simulated-uplink-v1" \
+          && printf '%s\n' "$diff_resp" | grep -qF -- "+ description simulated-uplink-v2" \
+          && printf '%s\n' "$diff_resp" | grep -qF -- "+interface Loopback0" \
+          && ! printf '%s\n' "$diff_resp" | grep -qF "sim-ro-marker-v1" \
+          && ! printf '%s\n' "$diff_resp" | grep -qF "$NCM_PASS" \
+          && ! printf '%s\n' "$diff_resp" | grep -qF '"contentDigest"' \
+          && printf '%s\n' "$dev_status_resp" | grep -qF '"status":"CURRENT"'; then
+          record_pass "step7c_ncm_backup_two_and_diff" "job2=${job2_id} version=${ncm_v2_id} diff verified and status=CURRENT"
+        else
+          record_fail "step7c_ncm_backup_two_and_diff" "diff or device status assertion failed (diff_http=${diff_code:-err})" "${diff_resp}"$'\n'"${dev_status_resp}"
+        fi
+      else
+        ncm_sensor_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
+        record_fail "step7c_ncm_backup_two_and_diff" "job2=${job2_id:-err} post=${job2_code:-err} state=${ncm_job_status:-timeout} err=${ncm_job_error:-none}" "${job2_resp}"$'\n'"${ncm_jobs_resp}"$'\n'"${ncm_sensor_logs}"
+      fi
+    else
+      record_fail "step7c_ncm_backup_two_and_diff" "skipped because step7b_ncm_backup_one failed"
+    fi
+  fi
 fi
 
 # Tear down the owned isolated lab before final protected-stack verification (unless KEEP_UP=1).
