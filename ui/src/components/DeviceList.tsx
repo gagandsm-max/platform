@@ -26,6 +26,7 @@ type ListState =
       readonly devices: readonly DeviceRow[];
       readonly total: number;
       readonly hasMore: boolean;
+      readonly page: number;
       readonly tenantsTruncated: boolean;
     };
 
@@ -51,11 +52,19 @@ const TenantSelector: React.FC<{
 
 export const DeviceList: React.FC = () => {
   const [tenantId, setTenantId] = useState<string>('');
+  const [page, setPage] = useState(1);
   const [state, setState] = useState<ListState>({ kind: 'loading' });
+
+  const chooseTenant = (nextTenantId: string) => {
+    setTenantId(nextTenantId);
+    setPage(1);
+  };
 
   useEffect(() => {
     const controller = new AbortController();
-    setState({ kind: 'loading' });
+    setState((current) => (
+      current.kind === 'ready' && current.tenantId === tenantId ? current : { kind: 'loading' }
+    ));
 
     const run = async () => {
       const tenants = await loadTenants(controller.signal);
@@ -79,6 +88,7 @@ export const DeviceList: React.FC = () => {
           devices: [],
           total: 0,
           hasMore: false,
+          page: 1,
           tenantsTruncated: tenants.value.hasMore,
         });
         return;
@@ -89,7 +99,7 @@ export const DeviceList: React.FC = () => {
       if (selected !== tenantId) {
         setTenantId(selected);
       }
-      const devices = await loadDevices(selected, controller.signal);
+      const devices = await loadDevices(selected, controller.signal, fetch, page);
       if (controller.signal.aborted) return;
       if (!devices.ok) {
         setState({
@@ -109,6 +119,7 @@ export const DeviceList: React.FC = () => {
         devices: devices.value.items,
         total: devices.value.total,
         hasMore: devices.value.hasMore,
+        page: devices.value.page,
         tenantsTruncated: tenants.value.hasMore,
       });
     };
@@ -125,7 +136,7 @@ export const DeviceList: React.FC = () => {
       });
     });
     return () => controller.abort();
-  }, [tenantId]);
+  }, [tenantId, page]);
 
   if (state.kind === 'loading') {
     return (
@@ -138,7 +149,7 @@ export const DeviceList: React.FC = () => {
   if (state.kind === 'failed') {
     return (
       <div className="device-list__status" role="alert" data-device-list-state={state.failure}>
-        <TenantSelector tenants={state.tenants} tenantId={state.tenantId} onTenant={setTenantId} />
+        <TenantSelector tenants={state.tenants} tenantId={state.tenantId} onTenant={chooseTenant} />
         {state.tenantsTruncated ? (
           <p role="status">Only the first page of authorized tenants is listed.</p>
         ) : null}
@@ -153,10 +164,21 @@ export const DeviceList: React.FC = () => {
       <p className="device-list__status" role="status">
         Rows below are the authorized Core entity list. Health panels on this page stay unbound.
       </p>
-      <TenantSelector tenants={state.tenants} tenantId={state.tenantId} onTenant={setTenantId} />
+      <TenantSelector tenants={state.tenants} tenantId={state.tenantId} onTenant={chooseTenant} />
       {state.tenantsTruncated ? (
         <p role="status">Only the first page of authorized tenants is listed.</p>
       ) : null}
+      <p className="device-list__status" role="status">
+        Device page {state.page}. Core orders this list by creation time and entity id.
+      </p>
+      <div className="device-list__pages">
+        <button type="button" disabled={state.page <= 1} onClick={() => setPage(state.page - 1)}>
+          Previous page
+        </button>
+        <button type="button" disabled={!state.hasMore} onClick={() => setPage(state.page + 1)}>
+          Next page
+        </button>
+      </div>
       <div className="health-overview__table-scroll" role="region" tabIndex={0} aria-label="Device list">
         <table className="health-overview__table">
           <caption>

@@ -273,6 +273,8 @@ public class ClickHouseMetricObservationReader {
                 WHERE tenant_id = {tenant_id:String}
                   AND entity_id = {entity_id:String}
                   AND metric_id = {metric_id:String}
+                  AND (metric_id NOT IN ('icmp.evidence', 'icmp.packet_loss_pct', 'icmp.rtt_avg_micros')
+                       OR source_protocol = 'icmp')
                   AND ts >= toDateTime64({from_ts:String}, 3, 'UTC')
                   AND ts < toDateTime64({to_ts:String}, 3, 'UTC')
                 ORDER BY ts DESC, sensor_id DESC, sequence_id DESC

@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { InterfaceCharts } from './InterfaceCharts';
 import {
   failureMessage,
   loadDevices,
@@ -311,13 +312,14 @@ export const DeviceCharts: React.FC = () => {
           <SeriesChart title="Memory utilization" series={state.memory} error={state.memoryError} />
         </>
       )}
-      <section className="device-chart" aria-label="Interface charts">
-        <h3>Interface charts</h3>
-        <p role="status">
-          Interface counter reads need an interface index. Core on this release has no interface inventory read,
-          so no interface chart is requested and no interface series is drawn.
-        </p>
-      </section>
+      {state.kind === 'ready' && state.entityId && tenantId ? (
+        <InterfaceCharts key={`${tenantId}:${state.entityId}`} tenantId={tenantId} entityId={state.entityId} />
+      ) : (
+        <section className="device-chart" aria-label="Interface charts">
+          <h3>Interface charts</h3>
+          <p role="status">Select a device to read stored interfaces from Core. No interface chart is drawn.</p>
+        </section>
+      )}
     </div>
   );
 };
