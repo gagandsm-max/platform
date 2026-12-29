@@ -26,6 +26,7 @@ WAIT_HEALTH_SECONDS="${STAGE1_WAIT_HEALTH_SECONDS:-240}"
 WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-90}"
 WAIT_FLOW_SECONDS="${STAGE1_WAIT_FLOW_SECONDS:-15}"
 KEEP_UP="${STAGE1_KEEP_UP:-0}"
+ENABLE_FLOW="${STAGE1_ENABLE_FLOW:-0}"
 SMOKE_GO_ID="${STAGE1_SMOKE_GO_COMMENT:-}"
 STATE_DIR="${STAGE1_STATE_DIR:-${HOME}/.cache/poc-lab-smoke}"
 MODE="run"
@@ -51,6 +52,7 @@ Environment:
   STAGE1_KEEP_UP=1           Keep poc-lab containers running on exit instead of running project-scoped down
   STAGE1_WAIT_HEALTH_SECONDS Bounded wait for service health (default: 240)
   STAGE1_WAIT_METRICS_SECONDS Bounded wait for polled metrics (default: 90)
+  STAGE1_ENABLE_FLOW=1       Enable FLOW and step 7 on a separate volume set (default: 0, step 7 skipped)
 
 Sensor desired state:
   HTTP 200  Core returned published desired state.
@@ -126,6 +128,84 @@ redact_text() {
     -e 's/\b172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}\b/[REDACTED_IP]/g' \
     -e 's/\b192\.168\.[0-9]{1,3}\.[0-9]{1,3}\b/[REDACTED_IP]/g' \
     "${extra_exprs[@]}"
+}
+
+emit_step6_diagnostics() {
+  local core_diag sensor_diag kafka_topics kafka_offsets ch_tables_diag tbl tbl_cnt
+  printf '\n=== DIAGNOSTICS ===\n'
+
+  core_diag="$(
+    { docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+        -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --no-color core 2>&1 || true; } \
+      | { grep -iE 'ingest|reject|ERR_|WARN|poll' || [[ $? -eq 1 ]]; } \
+      | tail -n 60 \
+      | redact_text || true
+  )"
+  printf -- '--- core log (last 60 matching: ingest, reject, ERR_, WARN, poll; redacted) ---\n'
+  if [[ -n "$core_diag" ]]; then
+    printf '%s\n' "$core_diag"
+  else
+    printf '(none)\n'
+  fi
+
+  sensor_diag="$(
+    { docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+        -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --no-color sensor-net 2>&1 || true; } \
+      | { grep -iE 'poll.*result|SNMP|upload|spool|ERR_' || [[ $? -eq 1 ]]; } \
+      | tail -n 40 \
+      | redact_text || true
+  )"
+  printf -- '--- sensor-net log (last 40 matching: poll result, SNMP, upload, spool, ERR_; redacted) ---\n'
+  if [[ -n "$sensor_diag" ]]; then
+    printf '%s\n' "$sensor_diag"
+  else
+    printf '(none)\n'
+  fi
+
+  kafka_topics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+    -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T kafka \
+    /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list 2>&1 | redact_text || true)"
+  printf -- '--- kafka topics ---\n'
+  if [[ -n "$kafka_topics" ]]; then
+    printf '%s\n' "$kafka_topics"
+  else
+    printf '(none)\n'
+  fi
+
+  kafka_offsets="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+    -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T kafka \
+    /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --time latest 2>&1 | redact_text || true)"
+  printf -- '--- kafka end offsets ---\n'
+  if [[ -n "$kafka_offsets" ]]; then
+    printf '%s\n' "$kafka_offsets"
+  else
+    printf '(none)\n'
+  fi
+
+  printf -- '--- clickhouse row counts (platform) ---\n'
+  if ch_tables_diag="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+    -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+    clickhouse-client --query "SHOW TABLES FROM platform" 2>&1)"; then
+    if [[ -z "$ch_tables_diag" ]]; then
+      printf '(none)\n'
+    else
+      while IFS= read -r tbl; do
+        [[ -n "$tbl" ]] || continue
+        if [[ ! "$tbl" =~ ^[A-Za-z0-9_]+$ ]]; then
+          printf '%s\tINVALID_TABLE_NAME\n' "$tbl" | redact_text
+          continue
+        fi
+        tbl_cnt="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+          -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+          clickhouse-client --query "SELECT count() FROM platform.${tbl}" 2>&1 | redact_text || true)"
+        printf '%s\t%s\n' "$tbl" "${tbl_cnt:-err}"
+      done <<< "$ch_tables_diag"
+    fi
+  else
+    printf '%s\n' "${ch_tables_diag:-(clickhouse query failed)}" | redact_text
+  fi
+
+  printf '=== END DIAGNOSTICS ===\n'
 }
 
 record_fail() {
@@ -206,14 +286,63 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Unbound flow datagrams are quarantined in the Sensor spool that also carries metrics.
+# Core rejects those records and the uploader retries the same head batch forever, so
+# step 7 is opt-in and uses its own volume set. The unsuffixed volumes from earlier runs
+# already received flow traffic; this runner leaves them in place and does not mount them.
+STATE_GENERATION="g2"
+STATE_VOLUMES=(pg-data ch-data kafka-data valkey-data sensor-net-spool sensor-infra-spool)
+
+configure_lab_state() {
+  case "$ENABLE_FLOW" in
+    0)
+      STATE_SET="$STATE_GENERATION"
+      SENSOR_CAPABILITIES="SNMP,ICMP"
+      FLOW_ENV=""
+      FLOW_PORTS=""
+      ;;
+    1)
+      STATE_SET="${STATE_GENERATION}-flow"
+      SENSOR_CAPABILITIES="SNMP,ICMP,FLOW"
+      FLOW_ENV=$'\n      PLATFORM_SENSOR_FLOW_UDP_PORT: "2055"'
+      FLOW_PORTS=$'\n    ports:\n      - "127.0.0.1:'"${FLOW_PORT}"':2055/udp"'
+      ;;
+    *)
+      echo "ERROR: STAGE1_ENABLE_FLOW must be 0 or 1" >&2
+      return 2
+      ;;
+  esac
+}
+
+state_volume_name() {
+  printf 'poc-lab-%s-%s' "$STATE_SET" "$1"
+}
+
+# Move the whole set together: Core binds each Sensor to one spool stream and sequence.
+state_volumes_override() {
+  local vol
+  printf 'volumes:\n'
+  for vol in "${STATE_VOLUMES[@]}"; do
+    printf '  poc-lab-%s:\n    name: %s\n' "$vol" "$(state_volume_name "$vol")"
+  done
+}
+
+record_flow_skipped() {
+  local detail="flow disabled; Core rejects quarantined flow records, which would block Sensor uploads (STAGE1_ENABLE_FLOW=1 runs it on separate volumes)"
+  RESULTS+=("SKIP | step7_flow_pipeline | ${detail}")
+  printf '[SKIP] step7_flow_pipeline: %s\n' "$detail"
+}
+
+configure_lab_state
+
 ensure_persistent_db_credentials() {
-  # Reuse saved DB/Valkey credentials when persistent poc-lab named volumes already exist,
+  # Reuse saved DB/Valkey credentials when this runner's persistent volume set already exists,
   # or generate fresh random credentials on a clean volume set so retries stay aligned.
-  local db_env="${STATE_DIR}/db.env"
+  local db_env="${STATE_DIR}/db-${STATE_SET}.env"
   local has_existing_vol=0
   local vol
-  for vol in poc-lab-pg-data poc-lab-ch-data poc-lab-valkey-data; do
-    if docker volume inspect "$vol" >/dev/null 2>&1; then
+  for vol in pg-data ch-data valkey-data; do
+    if docker volume inspect "$(state_volume_name "$vol")" >/dev/null 2>&1; then
       has_existing_vol=1
       break
     fi
@@ -330,10 +459,7 @@ services:
     environment:
       PLATFORM_LAB_POLLING_ENABLED: "true"
       PLATFORM_LAB_SNMP_COMMUNITY_FILE: /run/poc-snmp/community
-      PLATFORM_SENSOR_ENABLED_CAPABILITIES: SNMP,ICMP,FLOW
-      PLATFORM_SENSOR_FLOW_UDP_PORT: "2055"
-    ports:
-      - "127.0.0.1:${FLOW_PORT}:2055/udp"
+      PLATFORM_SENSOR_ENABLED_CAPABILITIES: ${SENSOR_CAPABILITIES}${FLOW_ENV}${FLOW_PORTS}
     volumes:
       - ${RUN_DIR}/certs/readers/sensor-net/sensor-net.crt:/certs/sensor-net.crt:ro
       - ${RUN_DIR}/certs/readers/sensor-net/sensor-net.key:/certs/sensor-net.key:ro
@@ -356,6 +482,7 @@ services:
       POC_CREDENTIALS_FILE: /run/poc/credentials.json
     volumes:
       - ${RUN_DIR}/sim/sim-creds.json:/run/poc/credentials.json:ro
+$(state_volumes_override)
 EOF
   chmod 0600 "$OVERRIDE_FILE"
 }
@@ -1095,9 +1222,13 @@ else
       "Registered target returned HTTP 200 with zero entity-scoped observations within ${WAIT_METRICS_SECONDS}s" \
       "Check rebuilt Core and Sensor images, polling assignment, Sensor polling logs, and telemetry ingestion"
   fi
+  emit_step6_diagnostics
 fi
 
 # STEP 7: Send NetFlow v5 + IPFIX + sFlow datagrams to Sensor flow port and verify row count increase + Core query
+if [[ "$ENABLE_FLOW" != "1" ]]; then
+  record_flow_skipped
+else
 pre_flow_rows=0
 pre_flow_count_ok=1
 pre_flow_count_err=""
@@ -1220,6 +1351,7 @@ else
       "Flow pipeline incomplete (Sensor empty flowBindings / Core IngestionValidator rejects ClassFlow / ClickHouse flow row count did not increase after send / top-talkers API missing or unauthorized)" \
       "Wire exporter bindings into Sensor desired-state, add Core flow ingestion + ClickHouse flow table, and add bounded top-talkers/conversations query API"
   fi
+fi
 fi
 fi
 

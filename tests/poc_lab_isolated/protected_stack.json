@@ -40,7 +40,8 @@
   "allowed_readonly_bind_paths": [
     "deploy/docker/postgres/init.sql",
     "deploy/docker/clickhouse/init.sql",
-    "deploy/docker/clickhouse/migrations"
+    "deploy/docker/clickhouse/migrations",
+    "tests/poc_lab_isolated/ncm_ssh_sim.py"
   ],
   "host_capacity_budget": {
     "host_cpus": 8.0,
