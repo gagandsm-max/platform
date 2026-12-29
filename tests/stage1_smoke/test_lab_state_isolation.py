@@ -62,6 +62,7 @@ class LabStateIsolationTest(unittest.TestCase):
     def run_bash(self, body, flow=None, existing=()):
         env = {k: v for k, v in os.environ.items() if k != "STAGE1_ENABLE_FLOW"}
         env.update(RUN_DIR=str(self.run_dir), STATE_DIR=str(self.state_dir),
+                   STAGE1_STATE_DIR=str(self.state_dir), MODE="run",
                    EXISTING_VOLUMES=" ".join(existing))
         if flow is not None:
             env["STAGE1_ENABLE_FLOW"] = flow
@@ -141,8 +142,26 @@ class LabStateIsolationTest(unittest.TestCase):
         self.assertEqual(self.ok(show, existing=[polling_pg]).strip(), first)
         self.assertEqual(legacy.read_text(), "POC_LAB_POSTGRES_PASSWORD=earlier\n")
 
-        (self.state_dir / "db-g2-flow.env").unlink()
-        self.assertEqual(self.run_bash(show, flow="1", existing=[flow_pg]).returncode, 2)
+        gen = re.search(r'^STATE_GENERATION="([^"]+)"$', SCRIPT, re.M).group(1)
+        self.assertEqual(gen, "g3")
+        (self.state_dir / f"db-{gen}-flow.env").unlink()
+        missing = self.run_bash(show, flow="1", existing=[flow_pg])
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("FATAL:", missing.stderr)
+
+    def test_existing_db_env_is_never_overwritten_even_without_volumes(self):
+        self.state_dir.mkdir()
+        gen = re.search(r'^STATE_GENERATION="([^"]+)"$', SCRIPT, re.M).group(1)
+        db_env = self.state_dir / f"db-{gen}.env"
+        original = (
+            "POC_LAB_POSTGRES_PASSWORD=keep-pg-pass\n"
+            "POC_LAB_CLICKHOUSE_PASSWORD=keep-ch-pass\n"
+            "POC_LAB_VALKEY_PASSWORD=keep-vk-pass\n"
+        )
+        db_env.write_text(original)
+        out = self.ok('ensure_persistent_db_credentials\necho "$POC_LAB_POSTGRES_PASSWORD"', existing=()).strip()
+        self.assertEqual(out, "keep-pg-pass")
+        self.assertEqual(db_env.read_text(), original)
 
 
 if __name__ == "__main__":

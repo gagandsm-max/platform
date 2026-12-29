@@ -1,8 +1,8 @@
 package com.platform.core.ingestion.icmp;
 
 /**
- * Fail-closed decode/validation failure for the unwired ICMP typed contract.
- * Not an ingestion ACK path exception; production admission remains unchanged.
+ * Fail-closed decode/validation failure for the ICMP typed contract.
+ * Ingestion rejects the batch before durable publication.
  */
 public final class IcmpDecodeException extends RuntimeException {
     public enum Code {

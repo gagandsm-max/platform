@@ -29,8 +29,7 @@ import java.util.Set;
 /**
  * Deterministic decoder for BUILD-020 / PR #217 {@code icmp_observation_v1}.
  *
- * <p><b>NOT_WIRED</b> into {@link com.platform.core.ingestion.IngestionValidator}
- * or any production admission/ACK path. Slice A contract only.
+ * <p>Used by {@link com.platform.core.ingestion.IngestionValidator} before durable publication.
  */
 public final class IcmpObservationDecoder {
 
