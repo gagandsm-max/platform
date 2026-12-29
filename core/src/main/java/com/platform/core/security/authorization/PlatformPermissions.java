@@ -43,6 +43,9 @@ public final class PlatformPermissions {
     public static final Permission CAPABILITY_PACK_READ = Permission.of("capability_pack.read");
     public static final Permission CAPABILITY_PACK_MANAGE = Permission.of("capability_pack.manage");
 
+    public static final Permission NCM_READ = Permission.of("ncm.read");
+    public static final Permission NCM_BACKUP = Permission.of("ncm.backup");
+
     private PlatformPermissions() {
     }
 }
