@@ -45,6 +45,9 @@ public final class PlatformPermissions {
 
     public static final Permission ALERTS_READ = Permission.of("alerts.read");
 
+    public static final Permission NCM_READ = Permission.of("ncm.read");
+    public static final Permission NCM_BACKUP = Permission.of("ncm.backup");
+
     private PlatformPermissions() {
     }
 }

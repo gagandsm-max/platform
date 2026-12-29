@@ -26,6 +26,9 @@ public class AuthorizationRouteMapper {
             "^/api/v1/tenants/([0-9a-fA-F-]{36})(/.*)?$"
     );
 
+    // Any id segment: UUID parsing downstream also accepts short forms, which must not fall through to entity.read.
+    private static final Pattern NCM_ENTITY_ROUTE = Pattern.compile("^/entities/[^/]+/(ncm|configs)(/[^/]+)?/?$");
+
     private final AuthorizationEvaluator evaluator = new AuthorizationEvaluator();
 
     public Optional<AuthorizationDecision> evaluate(PrincipalContext principal, String method, String path) {
@@ -134,6 +137,24 @@ public class AuthorizationRouteMapper {
             }
             if (isPost) {
                 return PlatformPermissions.TAG_CREATE;
+            }
+            return null;
+        }
+        if (NCM_ENTITY_ROUTE.matcher(remainder).matches() || remainder.equals("/ncm") || remainder.startsWith("/ncm/")) {
+            if (isGet) {
+                return PlatformPermissions.NCM_READ;
+            }
+            if (isPost || isPut) {
+                return PlatformPermissions.NCM_BACKUP;
+            }
+            return null;
+        }
+        if (remainder.equals("/credential-profiles")) {
+            if (isGet) {
+                return PlatformPermissions.CREDENTIAL_USE;
+            }
+            if (isPost) {
+                return PlatformPermissions.CREDENTIAL_EDIT;
             }
             return null;
         }
