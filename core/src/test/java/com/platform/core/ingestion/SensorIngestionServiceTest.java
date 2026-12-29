@@ -458,15 +458,7 @@ class SensorIngestionServiceTest {
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString(), any(), anyLong());
     }
 
-    // =========================================================================
-    // ISSUE #218 — BUILD-020 icmp_observation_v1 CHARACTERIZATION (service path)
-    //
-    // CURRENT IMPLEMENTATION CHARACTERIZATION ONLY — not intended permanent
-    // product behavior. Validation fails before reserve/finalize/Kafka/ACK when
-    // authentic Go spool.Record wire (base64 payload) carries icmp_observation_v1.
-    // Helpers mirror Sensor uploader serialization for future typed-acceptance reuse.
-    // =========================================================================
-
+    // ISSUE #218 — BUILD-020 icmp_observation_v1 acceptance on the service path.
     private static final String GO_SPOOL_CREATED_AT = "2026-10-11T14:00:00Z";
 
     private SensorIngestionService serviceWithRealValidator() {
@@ -638,18 +630,6 @@ class SensorIngestionServiceTest {
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString(), any(), anyLong());
     }
 
-    private void assertUnsupportedIcmpBeforeDurableSideEffects(IngestionException ex) {
-        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
-        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", ex.getCode(),
-                "CURRENT CHARACTERIZATION: authentic Go-wire ICMP rejected after decode/identity, before durable side effects.");
-        assertTrue(ex.getMessage().contains("unsupported telemetry payload shape"));
-        assertNotEquals("ERR_MALFORMED_RECORD_PAYLOAD", ex.getCode());
-        assertNotEquals("ERR_CHECKSUM_MISMATCH", ex.getCode());
-        assertNotEquals("ERR_ENTITY_ID_REQUIRED", ex.getCode());
-        assertNotEquals("ERR_INVALID_TIMESTAMP", ex.getCode());
-        assertNoDurableSideEffects();
-    }
-
     @Test
     void issue218_goStyleSnmpNumericControlAcceptedWithNoIcmpRegression() throws Exception {
         SensorIngestionService realService = serviceWithRealValidator();
@@ -692,63 +672,52 @@ class SensorIngestionServiceTest {
         assertNoDurableSideEffects();
     }
 
-    @Test
-    void issue218_sourceFaithfulIcmpBatchRejectedWithNoAckNoPgAdvanceNoKafka() throws Exception {
-        SensorIngestionService realService = serviceWithRealValidator();
-        X509Certificate cert = createMockCert("sensor-net-01");
-
-        String icmp = build020IcmpRecordJson(1);
-        assertTrue(icmp.contains("\"payload\":\""), "Go wire payload must be base64 text");
-        assertFalse(icmp.contains("\"payload\":{"), "must not embed JSON object under payload");
-        String checksum = sha256Of(icmp);
+    private TelemetryAckResponse ingestIcmpTestBatch(SensorIngestionService realService, String batchId,
+                                                     String... records) throws Exception {
         String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\","
-                + "\"batchId\":\"b-icmp-svc\",\"firstSequence\":1,\"lastSequence\":1,\"checksum\":\""
-                + checksum + "\",\"records\":[" + icmp + "]}";
+                + "\"batchId\":\"" + batchId + "\",\"firstSequence\":1,\"lastSequence\":" + records.length
+                + ",\"checksum\":\"" + sha256Of(records) + "\",\"records\":["
+                + String.join(",", records) + "]}";
         TelemetryBatchRequest req = new ObjectMapper().readValue(json, TelemetryBatchRequest.class);
-        byte[] rawBody = json.getBytes(StandardCharsets.UTF_8);
-
-        IngestionException ex = assertThrows(IngestionException.class, () ->
-                realService.ingestTelemetry(rawBody, req, "b-icmp-svc", cert));
-        assertUnsupportedIcmpBeforeDurableSideEffects(ex);
+        return realService.ingestTelemetry(json.getBytes(StandardCharsets.UTF_8), req, batchId,
+                createMockCert("sensor-net-01"));
     }
 
     @Test
-    void issue218_mixedAndReverseOrderIcmpBatchesRejectWithoutPartialPublishOrDurableAdvance() throws Exception {
+    void issue218_sourceFaithfulIcmpBatchPublishedAndAcknowledged() throws Exception {
+        TelemetryAckResponse ack = ingestIcmpTestBatch(serviceWithRealValidator(), "b-icmp-svc",
+                build020IcmpRecordJson(1));
+        assertEquals("ACCEPTED", ack.status());
+        assertEquals(1, ack.acceptedThroughSequence());
+        var captor = org.mockito.ArgumentCaptor.forClass(TelemetryObservationBatch.class);
+        verify(kafkaProducer, times(1)).publishBatchTransactionally(captor.capture());
+        assertEquals(3, captor.getValue().numericObservations().size());
+        verify(watermarkStore, times(1)).finalizeReservedBatch(
+                any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString(), any(), anyLong());
+    }
+
+    @Test
+    void issue218_mixedAndReverseOrderIcmpBatchesPublishedAtomically() throws Exception {
         SensorIngestionService realService = serviceWithRealValidator();
-        X509Certificate cert = createMockCert("sensor-net-01");
-        ObjectMapper mapper = new ObjectMapper();
+        assertEquals("ACCEPTED", ingestIcmpTestBatch(realService, "b-icmp-mixed",
+                snmpNumericGoStyleRecordJson(1, 12345), build020IcmpRecordJson(2)).status());
+        assertEquals("ACCEPTED", ingestIcmpTestBatch(realService, "b-icmp-rev",
+                build020IcmpRecordJson(1), snmpNumericGoStyleRecordJson(2, 67890)).status());
+        var captor = org.mockito.ArgumentCaptor.forClass(TelemetryObservationBatch.class);
+        verify(kafkaProducer, times(2)).publishBatchTransactionally(captor.capture());
+        for (TelemetryObservationBatch batch : captor.getAllValues()) {
+            assertEquals(4, batch.numericObservations().size());
+        }
+    }
 
-        // Mixed permutation: SNMP numeric sibling first, ICMP second — whole batch rejected.
-        String snmpFirst = snmpNumericGoStyleRecordJson(1, 12345);
-        String icmpSecond = build020IcmpRecordJson(2);
-        String mixedChecksum = sha256Of(snmpFirst, icmpSecond);
-        String mixedJson = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\","
-                + "\"batchId\":\"b-icmp-mixed\",\"firstSequence\":1,\"lastSequence\":2,\"checksum\":\""
-                + mixedChecksum + "\",\"records\":[" + snmpFirst + "," + icmpSecond + "]}";
-        TelemetryBatchRequest mixedReq = mapper.readValue(mixedJson, TelemetryBatchRequest.class);
-
-        IngestionException mixedEx = assertThrows(IngestionException.class, () ->
-                realService.ingestTelemetry(mixedJson.getBytes(StandardCharsets.UTF_8), mixedReq, "b-icmp-mixed", cert));
-        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", mixedEx.getCode());
-        assertTrue(mixedEx.getMessage().contains("unsupported telemetry payload shape"));
-
-        // Authentic Go spool ascending wire order: ICMP seq=1 then SNMP seq=2 (ICMP-first vs mixed above).
-        // CURRENT LIMITATION: characterization only — does not certify typed ICMP delivery.
-        String icmpFirst = build020IcmpRecordJson(1);
-        String snmpSecond = snmpNumericGoStyleRecordJson(2, 67890);
-        String reverseChecksum = sha256Of(icmpFirst, snmpSecond);
-        String reverseJson = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\","
-                + "\"batchId\":\"b-icmp-rev\",\"firstSequence\":1,\"lastSequence\":2,\"checksum\":\""
-                + reverseChecksum + "\",\"records\":[" + icmpFirst + "," + snmpSecond + "]}";
-        TelemetryBatchRequest reverseReq = mapper.readValue(reverseJson, TelemetryBatchRequest.class);
-        assertEquals("icmp_observation_v1", reverseReq.records().get(0).path("type").asText(),
-                "records[] must be ascending spool order [icmpFirst, snmpSecond]");
-
-        IngestionException reverseEx = assertThrows(IngestionException.class, () ->
-                realService.ingestTelemetry(reverseJson.getBytes(StandardCharsets.UTF_8), reverseReq, "b-icmp-rev", cert));
-        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", reverseEx.getCode());
-        assertTrue(reverseEx.getMessage().contains("unsupported telemetry payload shape"));
-
+    @Test
+    void issue218_invalidIcmpInMixedBatchRejectedBeforeDurableSideEffects() throws Exception {
+        String invalid = build020IcmpObservationEnvelopePayload().replace("\"packetLossPct\":0.0", "\"packetLossPct\":50.0");
+        String record = goStyleSpoolRecordJson(2, "icmp_observation_v1", invalid);
+        IngestionException ex = assertThrows(IngestionException.class, () ->
+                ingestIcmpTestBatch(serviceWithRealValidator(), "b-icmp-invalid",
+                        snmpNumericGoStyleRecordJson(1, 12345), record));
+        assertEquals("ERR_ICMP_INCONSISTENT_SAMPLES", ex.getCode());
         assertNoDurableSideEffects();
     }
 }

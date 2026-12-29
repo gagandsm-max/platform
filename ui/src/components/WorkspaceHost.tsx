@@ -183,7 +183,7 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             dataState={dataState}
             dataBound={dataState !== undefined}
           />
-        ) : workspace.id === 'ui-010' && (activeTabLabel === 'Overview' || activeTabLabel === 'Hardware') ? (
+        ) : workspace.id === 'ui-010' && (activeTabLabel === 'Overview' || activeTabLabel === 'Hardware' || activeTabLabel === 'Interfaces') ? (
           <DeviceCharts />
         ) : workspace.id === 'ui-029' ? (
           <InfrastructureHealthOverview
