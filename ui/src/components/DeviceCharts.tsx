@@ -6,12 +6,14 @@ import {
   loadMetricSeries,
   type MetricSeries,
 } from '../platform/metric-read';
+import { InterfaceCharts } from './InterfaceCharts';
 
 type ChartState =
   | { readonly kind: 'loading' }
   | { readonly kind: 'failed'; readonly message: string }
   | {
       readonly kind: 'ready';
+      readonly tenantId: string;
       readonly devices: readonly DeviceRow[];
       readonly entityId: string;
       readonly cpu: MetricSeries | null;
@@ -99,6 +101,7 @@ export const DeviceCharts: React.FC = () => {
       if (tenants.value.items.length === 0) {
         setState({
           kind: 'ready',
+          tenantId: '',
           devices: [],
           entityId: '',
           cpu: null,
@@ -121,6 +124,7 @@ export const DeviceCharts: React.FC = () => {
       if (!selected) {
         setState({
           kind: 'ready',
+          tenantId,
           devices: devices.value.items,
           entityId: '',
           cpu: null,
@@ -137,6 +141,7 @@ export const DeviceCharts: React.FC = () => {
       if (controller.signal.aborted) return;
       setState({
         kind: 'ready',
+        tenantId,
         devices: devices.value.items,
         entityId: selected,
         cpu: cpu.ok ? cpu.value : null,
@@ -180,13 +185,14 @@ export const DeviceCharts: React.FC = () => {
       )}
       <SeriesChart title="CPU utilization" series={state.cpu} error={state.cpuError} />
       <SeriesChart title="Memory utilization" series={state.memory} error={state.memoryError} />
-      <section className="device-chart" aria-label="Interface charts">
-        <h3>Interface charts</h3>
-        <p role="status">
-          Interface counter reads need an interface index. Core on this release has no interface inventory read,
-          so no interface chart is requested and no interface series is drawn.
-        </p>
-      </section>
+      {state.entityId && state.tenantId ? (
+        <InterfaceCharts key={`${state.tenantId}:${state.entityId}`} tenantId={state.tenantId} entityId={state.entityId} />
+      ) : (
+        <section className="device-chart" aria-label="Interface charts">
+          <h3>Interface charts</h3>
+          <p role="status">Select a device to read stored interfaces from Core. No interface chart is drawn.</p>
+        </section>
+      )}
     </div>
   );
 };

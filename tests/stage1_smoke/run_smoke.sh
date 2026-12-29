@@ -298,7 +298,7 @@ trap cleanup EXIT
 # Core rejects those records and the uploader retries the same head batch forever, so
 # step 7 is opt-in and uses its own volume set. The unsuffixed volumes from earlier runs
 # already received flow traffic; this runner leaves them in place and does not mount them.
-STATE_GENERATION="g2"
+STATE_GENERATION="g3"
 STATE_VOLUMES=(pg-data ch-data kafka-data valkey-data sensor-net-spool sensor-infra-spool)
 
 configure_lab_state() {
@@ -351,11 +351,25 @@ record_flow_skipped() {
 configure_lab_state
 
 ensure_persistent_db_credentials() {
-  # Reuse saved DB/Valkey credentials when this runner's persistent volume set already exists,
-  # or generate fresh random credentials on a clean volume set so retries stay aligned.
+  if [[ "$MODE" != "run" ]]; then
+    echo "FATAL: ensure_persistent_db_credentials must not run in ${MODE} mode" >&2
+    return 2
+  fi
+  # Reuse saved DB/Valkey credentials when db-<set>.env exists (never overwrite it, even if volumes do not exist yet).
+  # If volumes already exist without a saved db-<set>.env, stop instead of silently rotating passwords.
   local db_env="${STATE_DIR}/db-${STATE_SET}.env"
   local has_existing_vol=0
   local vol
+  if [[ -f "$db_env" ]]; then
+    # shellcheck disable=SC1090
+    source "$db_env"
+    [[ -n "${POC_LAB_POSTGRES_PASSWORD:-}" && -n "${POC_LAB_CLICKHOUSE_PASSWORD:-}" && -n "${POC_LAB_VALKEY_PASSWORD:-}" ]] || {
+      echo "FATAL: incomplete saved credentials in ${db_env}" >&2
+      return 2
+    }
+    return 0
+  fi
+
   for vol in pg-data ch-data valkey-data; do
     if docker volume inspect "$(state_volume_name "$vol")" >/dev/null 2>&1; then
       has_existing_vol=1
@@ -364,17 +378,8 @@ ensure_persistent_db_credentials() {
   done
 
   if (( has_existing_vol == 1 )); then
-    if [[ ! -f "$db_env" ]]; then
-      echo "FATAL: existing poc-lab volume found without saved credentials at ${db_env} (cannot safely rotate DB password on initialized volume)" >&2
-      return 2
-    fi
-    # shellcheck disable=SC1090
-    source "$db_env"
-    [[ -n "${POC_LAB_POSTGRES_PASSWORD:-}" && -n "${POC_LAB_CLICKHOUSE_PASSWORD:-}" && -n "${POC_LAB_VALKEY_PASSWORD:-}" ]] || {
-      echo "FATAL: incomplete saved credentials in ${db_env}" >&2
-      return 2
-    }
-    return 0
+    echo "FATAL: existing poc-lab volume found without saved credentials at ${db_env} (cannot safely rotate DB password on initialized volume)" >&2
+    return 2
   fi
 
   mkdir -p "$STATE_DIR"
@@ -392,6 +397,10 @@ EOF
 }
 
 ensure_persistent_ncm_key() {
+  if [[ "$MODE" != "run" ]]; then
+    echo "FATAL: ensure_persistent_ncm_key must not run in ${MODE} mode" >&2
+    return 2
+  fi
   # Core refuses to decrypt earlier NCM profiles/configs if the sealing key rotates across runs
   # on the same persistent DB volume set. Keep one base64-encoded 32-byte key per volume set.
   local key_file="${STATE_DIR}/ncm-key-${STATE_SET}.b64"
@@ -459,6 +468,8 @@ create_runtime_artifacts() {
     ensure_persistent_db_credentials
     ensure_persistent_ncm_key
   else
+    # Preflight and non-live modes never touch the persistent host state folder.
+    STATE_DIR="${RUN_DIR}/preflight-state"
     POC_LAB_POSTGRES_PASSWORD="$(openssl rand -hex 16)"
     POC_LAB_CLICKHOUSE_PASSWORD="$(openssl rand -hex 16)"
     POC_LAB_VALKEY_PASSWORD="$(openssl rand -hex 16)"
@@ -1706,23 +1717,36 @@ print(hashlib.sha256(raw).hexdigest()[:16])
 ' <<<"$NCM_SECRET_KEY_B64" 2>/dev/null
 }
 
+ncm_psql_scalar() {
+  docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
+    exec -T postgres sh -c 'psql -t -A -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' 2>/dev/null || echo "ERR"
+}
+
 ncm_verify_sealing_key_matches_db() {
-  local expected_key_id mismatched
+  local expected_key_id table_flags has_prof has_cfg pair tbl mismatched
   expected_key_id="$(ncm_key_id_hex || true)"
   [[ "$expected_key_id" =~ ^[0-9a-f]{16}$ ]] || return 1
-  mismatched="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
-    exec -T postgres sh -c 'psql -t -A -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' 2>/dev/null <<SQL || echo "ERR"
-SELECT CASE
-  WHEN to_regclass('platform.credential_profile') IS NULL THEN 0
-  ELSE (
-    (SELECT count(*) FROM platform.credential_profile WHERE key_id <> '${expected_key_id}') +
-    (SELECT count(*) FROM platform.ncm_config_content WHERE key_id <> '${expected_key_id}')
-  )
-END;
+  # Check table existence in a separate to_regclass query before referencing NCM tables in FROM clauses.
+  table_flags="$(ncm_psql_scalar <<'SQL'
+SELECT (to_regclass('platform.credential_profile') IS NOT NULL)::int
+    || '|' ||
+       (to_regclass('platform.ncm_config_content') IS NOT NULL)::int;
 SQL
 )"
-  mismatched="$(printf '%s\n' "$mismatched" | tr -d '[:space:]')"
-  [[ "$mismatched" == "0" ]]
+  table_flags="$(printf '%s\n' "$table_flags" | tr -d '[:space:]')"
+  [[ "$table_flags" =~ ^[01]\|[01]$ ]] || return 1
+  IFS='|' read -r has_prof has_cfg <<<"$table_flags"
+  for pair in "credential_profile:${has_prof}" "ncm_config_content:${has_cfg}"; do
+    tbl="${pair%%:*}"
+    [[ "${pair#*:}" == "1" ]] || continue
+    mismatched="$(ncm_psql_scalar <<SQL
+SELECT count(*) FROM platform.${tbl} WHERE key_id <> '${expected_key_id}';
+SQL
+)"
+    mismatched="$(printf '%s\n' "$mismatched" | tr -d '[:space:]')"
+    [[ "$mismatched" == "0" ]] || return 1
+  done
+  return 0
 }
 
 ncm_device_is_current() {
