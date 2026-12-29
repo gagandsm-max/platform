@@ -2,7 +2,11 @@
  * Bounded Core alert reads for the Stage 1 Alert Console.
  * Uses the tenant alert list contract. Does not invent rows.
  * A failed read is not an empty alert estate.
+ * An authorized empty page means no alerts yet. That is a normal state.
  */
+
+export const ALERT_EMPTY_STATE =
+  'No alerts yet. Core returned an authorized empty alert list for this tenant and filter. This is a normal state, not an all-clear.';
 
 import {
   getJson,
