@@ -39,9 +39,9 @@ Logs are written via `tee` to `~/poc-lab-logs/smoke-<YYYYmmdd_HHMM>.log` (direct
 ## Persistent State and Flow Isolation
 The Sensor writes unbound flow datagrams as `FLOW_QUARANTINE_UNBOUND` records into the same spool that carries polled metrics. Core rejects that record type, and the uploader keeps retrying the rejected head batch without logging, so metrics queued behind it are never delivered.
 
-- By default the runner leaves FLOW off and mounts a separate set of volumes named `poc-lab-g2-*`.
-- `STAGE1_ENABLE_FLOW=1` enables FLOW and step 7 on its own set, `poc-lab-g2-flow-*`. Flow runs can still block metrics within that set.
+- By default the runner leaves FLOW off and mounts a separate set of volumes named `poc-lab-g3-*`.
+- `STAGE1_ENABLE_FLOW=1` enables FLOW and step 7 on its own set, `poc-lab-g3-flow-*`. Flow runs can still block metrics within that set.
 - Each set moves the database, Kafka, Valkey and both spool volumes together, because Core ties each Sensor to one spool stream and sequence. Each set has its own credentials in `${STAGE1_STATE_DIR}/db-<set>.env`.
-- The unsuffixed volumes and `db.env` used by earlier runs are left untouched. The runner deletes no volumes.
+- Earlier `poc-lab-g2-*` and unsuffixed volumes and their `db*.env` files are left untouched. The runner never overwrites an existing `db-<set>.env` or deletes any volumes.
 
 A set is reused across runs. If a metric record is still unacknowledged at teardown and the next run starts after its 24-hour grant and drain window have passed, Core rejects that backlog with `ERR_SENSOR_POLL_DRAIN_EXPIRED`. Look for `Ingestion rejected` in the Core log when step 6 finds no data.
