@@ -216,6 +216,12 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
+        if (remainder.startsWith("/alerts")) {
+            if (isGet) {
+                return PlatformPermissions.ALERTS_READ;
+            }
+            return null;
+        }
         if (remainder.startsWith("/capability-packs")) {
             if (isGet) {
                 return PlatformPermissions.CAPABILITY_PACK_READ;
