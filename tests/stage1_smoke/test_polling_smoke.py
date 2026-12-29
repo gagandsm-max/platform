@@ -159,6 +159,142 @@ class PollingSmokeTest(unittest.TestCase):
         cleanup = section("cleanup() {", "trap cleanup EXIT")
         self.assertIn("/cleanup/snmp-sensor", cleanup)
 
+    def test_step6_diagnostics_filters_redacts_and_counts_read_only(self):
+        redact = section("redact_text() {", "\nrecord_fail()")
+        step6_tail = section(
+            "if (( entity_registered == 1 && obs_has_data == 1 )); then",
+            "# STEP 7:",
+        )
+        self.assertIn("emit_step6_diagnostics", step6_tail)
+        self.assertLess(
+            SCRIPT.index("emit_step6_diagnostics\nfi"),
+            SCRIPT.rindex("if ! teardown_lab; then"),
+        )
+
+        mock_diag = r'''
+set -euo pipefail
+PROJECT_NAME=poc-lab
+COMPOSE_BASE=base
+OVERRIDE_FILE=override
+ENV_FILE=env
+docker() {
+  if [[ "$1" == compose ]]; then
+    shift 9
+    if [[ "$1" == logs ]]; then
+      local svc="${@: -1}"
+      if [[ "$svc" == core ]]; then
+        for i in $(seq 1 70); do
+          echo "core ingest line $i token=secret-core-$i 10.1.2.3"
+        done
+        echo "unrelated actuator health ok"
+        echo "WARN poll consumer paused Authorization: Bearer abc.def.ghi"
+        echo "ERR_INGEST reject community=private_secret aa:bb:cc:dd:ee:ff"
+      elif [[ "$svc" == sensor-net ]]; then
+        for i in $(seq 1 50); do
+          echo "sensor-net upload line $i auth_key=topsecret-$i 192.168.1.5"
+        done
+        echo "unrelated heartbeat ok"
+        echo "sensor poll result ok SNMP spool ERR_TIMEOUT password=hunter"
+      fi
+      return 0
+    elif [[ "$1" == exec && "$3" == kafka ]]; then
+      if [[ "$4" == *kafka-topics.sh ]]; then
+        printf 'telemetry.raw.v1\nsensor.poll.v1\n'
+      elif [[ "$4" == *kafka-get-offsets.sh ]]; then
+        printf 'telemetry.raw.v1:0:12\nsensor.poll.v1:0:3\n'
+      fi
+      return 0
+    elif [[ "$1" == exec && "$3" == clickhouse ]]; then
+      printf '%s\n' "$6" >> "$DIAG_QUERIES"
+      if [[ "$6" == "SHOW TABLES FROM platform" ]]; then
+        printf 'metric_numeric_raw\nmetric_numeric\nbad;drop\n'
+      elif [[ "$6" == "SELECT count() FROM platform.metric_numeric_raw" ]]; then
+        echo 7
+      elif [[ "$6" == "SELECT count() FROM platform.metric_numeric" ]]; then
+        echo 7
+      fi
+      return 0
+    fi
+  fi
+  return 1
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            qfile = Path(tmp) / "queries.txt"
+            run = subprocess.run(
+                ["bash", "-c", mock_diag + redact + "\nemit_step6_diagnostics\n"],
+                env=dict(os.environ, DIAG_QUERIES=str(qfile)),
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            out = run.stdout
+            self.assertIn("=== DIAGNOSTICS ===", out)
+            self.assertIn("=== END DIAGNOSTICS ===", out)
+
+            core_sec = out[out.index("--- core log"):out.index("--- sensor-net log")].splitlines()[1:]
+            self.assertEqual(len(core_sec), 60)
+            self.assertNotIn("unrelated actuator", "\n".join(core_sec))
+            self.assertNotIn("secret-core", "\n".join(core_sec))
+            self.assertNotIn("private_secret", "\n".join(core_sec))
+            self.assertNotIn("10.1.2.3", "\n".join(core_sec))
+            self.assertNotIn("aa:bb:cc:dd:ee:ff", "\n".join(core_sec))
+            self.assertIn("[REDACTED]", "\n".join(core_sec))
+            self.assertIn("[REDACTED_IP]", "\n".join(core_sec))
+            self.assertIn("[REDACTED_MAC]", "\n".join(core_sec))
+
+            sensor_sec = out[out.index("--- sensor-net log"):out.index("--- kafka topics")].splitlines()[1:]
+            self.assertEqual(len(sensor_sec), 40)
+            self.assertNotIn("unrelated heartbeat", "\n".join(sensor_sec))
+            self.assertNotIn("topsecret", "\n".join(sensor_sec))
+            self.assertNotIn("hunter", "\n".join(sensor_sec))
+            self.assertNotIn("192.168.1.5", "\n".join(sensor_sec))
+            self.assertIn("poll result", "\n".join(sensor_sec))
+
+            self.assertIn("telemetry.raw.v1:0:12", out)
+            self.assertIn("metric_numeric_raw\t7", out)
+            self.assertIn("bad;drop\tINVALID_TABLE_NAME", out)
+            queries = qfile.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                queries,
+                [
+                    "SHOW TABLES FROM platform",
+                    "SELECT count() FROM platform.metric_numeric_raw",
+                    "SELECT count() FROM platform.metric_numeric",
+                ],
+            )
+
+    def test_step6_diagnostics_handles_empty_matches_without_aborting(self):
+        redact = section("redact_text() {", "\nrecord_fail()")
+        mock_empty = r'''
+set -euo pipefail
+PROJECT_NAME=poc-lab
+COMPOSE_BASE=base
+OVERRIDE_FILE=override
+ENV_FILE=env
+docker() {
+  if [[ "$1" == compose ]]; then
+    shift 9
+    if [[ "$1" == logs ]]; then
+      echo "completely unrelated startup message"
+      return 0
+    elif [[ "$1" == exec ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+'''
+        run = subprocess.run(
+            ["bash", "-c", mock_empty + redact + "\nemit_step6_diagnostics\n"],
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.count("(none)"), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

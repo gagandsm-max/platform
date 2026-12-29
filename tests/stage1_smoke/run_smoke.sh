@@ -130,6 +130,84 @@ redact_text() {
     "${extra_exprs[@]}"
 }
 
+emit_step6_diagnostics() {
+  local core_diag sensor_diag kafka_topics kafka_offsets ch_tables_diag tbl tbl_cnt
+  printf '\n=== DIAGNOSTICS ===\n'
+
+  core_diag="$(
+    { docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+        -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --no-color core 2>&1 || true; } \
+      | { grep -iE 'ingest|reject|ERR_|WARN|poll' || [[ $? -eq 1 ]]; } \
+      | tail -n 60 \
+      | redact_text || true
+  )"
+  printf -- '--- core log (last 60 matching: ingest, reject, ERR_, WARN, poll; redacted) ---\n'
+  if [[ -n "$core_diag" ]]; then
+    printf '%s\n' "$core_diag"
+  else
+    printf '(none)\n'
+  fi
+
+  sensor_diag="$(
+    { docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+        -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --no-color sensor-net 2>&1 || true; } \
+      | { grep -iE 'poll.*result|SNMP|upload|spool|ERR_' || [[ $? -eq 1 ]]; } \
+      | tail -n 40 \
+      | redact_text || true
+  )"
+  printf -- '--- sensor-net log (last 40 matching: poll result, SNMP, upload, spool, ERR_; redacted) ---\n'
+  if [[ -n "$sensor_diag" ]]; then
+    printf '%s\n' "$sensor_diag"
+  else
+    printf '(none)\n'
+  fi
+
+  kafka_topics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+    -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T kafka \
+    /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list 2>&1 | redact_text || true)"
+  printf -- '--- kafka topics ---\n'
+  if [[ -n "$kafka_topics" ]]; then
+    printf '%s\n' "$kafka_topics"
+  else
+    printf '(none)\n'
+  fi
+
+  kafka_offsets="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+    -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T kafka \
+    /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --time latest 2>&1 | redact_text || true)"
+  printf -- '--- kafka end offsets ---\n'
+  if [[ -n "$kafka_offsets" ]]; then
+    printf '%s\n' "$kafka_offsets"
+  else
+    printf '(none)\n'
+  fi
+
+  printf -- '--- clickhouse row counts (platform) ---\n'
+  if ch_tables_diag="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+    -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+    clickhouse-client --query "SHOW TABLES FROM platform" 2>&1)"; then
+    if [[ -z "$ch_tables_diag" ]]; then
+      printf '(none)\n'
+    else
+      while IFS= read -r tbl; do
+        [[ -n "$tbl" ]] || continue
+        if [[ ! "$tbl" =~ ^[A-Za-z0-9_]+$ ]]; then
+          printf '%s\tINVALID_TABLE_NAME\n' "$tbl" | redact_text
+          continue
+        fi
+        tbl_cnt="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+          -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+          clickhouse-client --query "SELECT count() FROM platform.${tbl}" 2>&1 | redact_text || true)"
+        printf '%s\t%s\n' "$tbl" "${tbl_cnt:-err}"
+      done <<< "$ch_tables_diag"
+    fi
+  else
+    printf '%s\n' "${ch_tables_diag:-(clickhouse query failed)}" | redact_text
+  fi
+
+  printf '=== END DIAGNOSTICS ===\n'
+}
+
 record_fail() {
   local step="$1" err="$2" log_tail="${3:-}"
   FAIL_COUNT=$((FAIL_COUNT + 1))
@@ -1144,6 +1222,7 @@ else
       "Registered target returned HTTP 200 with zero entity-scoped observations within ${WAIT_METRICS_SECONDS}s" \
       "Check rebuilt Core and Sensor images, polling assignment, Sensor polling logs, and telemetry ingestion"
   fi
+  emit_step6_diagnostics
 fi
 
 # STEP 7: Send NetFlow v5 + IPFIX + sFlow datagrams to Sensor flow port and verify row count increase + Core query
