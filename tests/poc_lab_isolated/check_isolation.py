@@ -406,6 +406,7 @@ def check_isolation(
     compose_dir: Path | None = None,
     repo_root: Path | None = None,
     effective_project: str | None = None,
+    require_sensor_separation: bool = True,
 ) -> list[str]:
     """Return a list of violation strings; empty list means all checks passed."""
     errors: list[str] = []
@@ -651,14 +652,15 @@ def check_isolation(
     if total_mem_limit > max_mem_sum:
         errors.append(f"MEMORY_BUDGET_EXCEEDED: sum of memory limits {total_mem_limit} B > budget {max_mem_sum} B")
 
-    if not sensor_services or not simulator_nets:
-        errors.append("SENSOR_SIMULATOR_SEPARATION: separate sensor-* and simulator services must share a poc-lab network")
-    else:
-        for sensor_name, s_nets in sensor_services.items():
-            if not (s_nets & simulator_nets):
-                errors.append(
-                    f"SENSOR_SIMULATOR_SEPARATION: sensor service {sensor_name!r} shares no poc-lab network with simulator"
-                )
+    if require_sensor_separation:
+        if not sensor_services or not simulator_nets:
+            errors.append("SENSOR_SIMULATOR_SEPARATION: separate sensor-* and simulator services must share a poc-lab network")
+        else:
+            for sensor_name, s_nets in sensor_services.items():
+                if not (s_nets & simulator_nets):
+                    errors.append(
+                        f"SENSOR_SIMULATOR_SEPARATION: sensor service {sensor_name!r} shares no poc-lab network with simulator"
+                    )
 
     return errors
 
@@ -688,6 +690,11 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("COMPOSE_PROJECT_NAME"),
         help="Effective Compose project name (defaults to COMPOSE_PROJECT_NAME; must be 'poc-lab' when set)",
     )
+    parser.add_argument(
+        "--targets-only",
+        action="store_true",
+        help="Validate a standalone target-only compose file without requiring sensor-* services",
+    )
     args = parser.parse_args(argv)
     try:
         protected = json.loads(args.protected.read_text(encoding="utf-8"))
@@ -701,6 +708,7 @@ def main(argv: list[str] | None = None) -> int:
         compose_dir=args.compose.resolve().parent,
         repo_root=args.repo_root.resolve(),
         effective_project=args.project_name,
+        require_sensor_separation=not args.targets_only,
     )
     if errors:
         for err in errors:
