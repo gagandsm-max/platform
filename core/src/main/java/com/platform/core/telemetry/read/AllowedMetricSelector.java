@@ -83,6 +83,13 @@ public final class AllowedMetricSelector {
             }
         }
 
+        if (valueKind == MetricValueKind.NUMERIC
+                && (trimmed.equals("icmp.evidence")
+                || trimmed.equals("icmp.packet_loss_pct")
+                || trimmed.equals("icmp.rtt_avg_micros"))) {
+            return Optional.of(new AllowedMetricSelector(trimmed, valueKind));
+        }
+
         // SNMP metric ids are case-sensitive numeric OID arcs as persisted by Core ingestion.
         // Do not lowercase — OID identity must match the stored key exactly.
         for (SnmpOidFamily family : SNMP_FAMILIES) {
