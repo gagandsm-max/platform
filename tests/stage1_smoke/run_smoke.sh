@@ -128,6 +128,7 @@ redact_text() {
   sed -E \
     -e 's/(Authorization:[[:space:]]*(Bearer|Basic)[[:space:]]+)[^[:space:]]+/\1[REDACTED]/Ig' \
     -e 's/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/[REDACTED_JWT]/g' \
+    -e 's/("(password|passwd|secret|token|auth_key|privacy_key|community|secret_b64)"[[:space:]]*:[[:space:]]*")[^"]*(")/\1[REDACTED]\3/Ig' \
     -e 's/((password|passwd|secret|token|auth_key|privacy_key|community|POC_LAB_[A-Z_]*PASSWORD)[[:space:]]*[:=][[:space:]]*["'\'']?)[^[:space:]"'\'',}]+/\1[REDACTED]/Ig' \
     -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED_PRIVATE_KEY]' \
     -e 's/\b([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b/[REDACTED_MAC]/g' \
@@ -394,20 +395,28 @@ ensure_persistent_ncm_key() {
   # Core refuses to decrypt earlier NCM profiles/configs if the sealing key rotates across runs
   # on the same persistent DB volume set. Keep one base64-encoded 32-byte key per volume set.
   local key_file="${STATE_DIR}/ncm-key-${STATE_SET}.b64"
+  local init_marker="${STATE_DIR}/ncm-key-${STATE_SET}.initialized"
   if [[ -f "$key_file" ]]; then
     [[ -s "$key_file" ]] || {
       echo "FATAL: empty saved NCM key at ${key_file}" >&2
       return 2
     }
     NCM_SECRET_KEY_B64="$(tr -d '\r\n' < "$key_file")"
+    touch "$init_marker"
+    chmod 0600 "$init_marker"
     return 0
+  fi
+  if [[ -f "$init_marker" ]] && docker volume inspect "$(state_volume_name pg-data)" >/dev/null 2>&1; then
+    echo "FATAL: persistent NCM sealing key missing at ${key_file} while DB volume $(state_volume_name pg-data) already exists; restore ${key_file} or reset the poc-lab-${STATE_SET}-* volume set" >&2
+    return 2
   fi
   mkdir -p "$STATE_DIR"
   chmod 0700 "$STATE_DIR"
   NCM_SECRET_KEY_B64="$(openssl rand -base64 32 | tr -d '\r\n')"
   umask 077
   printf '%s\n' "$NCM_SECRET_KEY_B64" > "$key_file"
-  chmod 0600 "$key_file"
+  : > "$init_marker"
+  chmod 0600 "$key_file" "$init_marker"
 }
 
 write_sim_running_config() {
@@ -763,7 +772,19 @@ check_response_validators_offline() {
   echo "RESPONSE_VALIDATORS_OK obs=1/0 flow=1/0"
 }
 
+verify_ncm_prerequisites() {
+  if [[ "${ENABLE_NCM:-1}" == "1" ]]; then
+    if [[ ! -f "${REPO_ROOT}/core/src/main/java/com/platform/core/api/NcmController.java" \
+       || ! -f "${REPO_ROOT}/core/src/main/resources/db/migrations/V023__ncm_config_backup.sql" ]]; then
+      echo "FATAL: STAGE1_ENABLE_NCM=1 requires NCM v1 (#505/#507/#508) in REPO_ROOT; set STAGE1_ENABLE_NCM=0 to skip NCM steps" >&2
+      return 2
+    fi
+  fi
+  return 0
+}
+
 verify_smoke_go_authorization() {
+  verify_ncm_prerequisites || return $?
   if [[ ! "$SMOKE_GO_ID" =~ ^[0-9]{6,15}$ ]]; then
     echo "FATAL: live smoke run refused without explicit Lead SMOKE GO comment id (--smoke-go <id> or STAGE1_SMOKE_GO_COMMENT)" >&2
     return 2
@@ -1586,6 +1607,74 @@ sys.exit(1)
   return 1
 }
 
+ncm_key_id_hex() {
+  docker run -i --rm --pull=never --network none --read-only \
+    -e KEY_B64="$NCM_SECRET_KEY_B64" "$PY_IMAGE" python3 -B -c '
+import base64, hashlib, os
+raw = base64.b64decode(os.environ["KEY_B64"].strip(), validate=True)
+assert len(raw) == 32
+print(hashlib.sha256(raw).hexdigest()[:16])
+' 2>/dev/null
+}
+
+ncm_verify_sealing_key_matches_db() {
+  local expected_key_id mismatched
+  expected_key_id="$(ncm_key_id_hex || true)"
+  [[ "$expected_key_id" =~ ^[0-9a-f]{16}$ ]] || return 1
+  mismatched="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
+    exec -T postgres sh -c 'psql -t -A -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' 2>/dev/null <<SQL || echo "ERR"
+SELECT CASE
+  WHEN to_regclass('platform.credential_profile') IS NULL THEN 0
+  ELSE (
+    (SELECT count(*) FROM platform.credential_profile WHERE key_id <> '${expected_key_id}') +
+    (SELECT count(*) FROM platform.ncm_config_content WHERE key_id <> '${expected_key_id}')
+  )
+END;
+SQL
+)"
+  mismatched="$(printf '%s\n' "$mismatched" | tr -d '[:space:]')"
+  [[ "$mismatched" == "0" ]]
+}
+
+ncm_device_is_current() {
+  local target_entity="$1" page=1 status_chk=""
+  ncm_dev_status_resp=""
+  while (( page <= 20 )); do
+    ncm_dev_status_resp="$(ncm_operator_request GET "ncm/devices?page=${page}&limit=100")"
+    local dev_code
+    dev_code="$(printf '%s\n' "$ncm_dev_status_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+    [[ "$dev_code" == "200" ]] || return 1
+    status_chk="$(docker run -i --rm --pull=never --network none --read-only \
+      -e TARGET_ENTITY="$target_entity" "$PY_IMAGE" python3 -B -c '
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+body = raw[:idx] if idx >= 0 else raw
+try:
+    doc = json.loads(body)
+except Exception:
+    sys.exit(2)
+items = doc.get("items")
+if not isinstance(items, list):
+    sys.exit(2)
+target = os.environ["TARGET_ENTITY"]
+for item in items:
+    if isinstance(item, dict) and str(item.get("entityId") or "") == target:
+        ok = (str(item.get("status") or "") == "CURRENT" and int(item.get("versionCount") or 0) >= 2)
+        print("MATCH" if ok else "MISMATCH")
+        sys.exit(0)
+print("MORE" if doc.get("hasMore") else "NOT_FOUND")
+' <<<"$ncm_dev_status_resp" 2>/dev/null || echo "ERR")"
+    case "$status_chk" in
+      MATCH) return 0 ;;
+      MORE) page=$((page + 1)) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
 if [[ "$ENABLE_NCM" != "1" ]]; then
   local_ncm_skip="NCM disabled (STAGE1_ENABLE_NCM=0)"
   RESULTS+=("SKIP | step7a_ncm_backup | ${local_ncm_skip}")
@@ -1593,6 +1682,10 @@ if [[ "$ENABLE_NCM" != "1" ]]; then
 else
   if ! obtain_lab_token operator; then
     record_fail "step7a_ncm_register" "could not renew the lab operator token for NCM"
+  elif ! ncm_verify_sealing_key_matches_db; then
+    record_fail "step7a_ncm_register" "NCM sealing key missing or mismatched against persisted NCM rows in postgres; restore ${STATE_DIR}/ncm-key-${STATE_SET}.b64 or reset poc-lab-${STATE_SET}-* volumes"
+    record_fail "step7b_ncm_backup_one" "skipped because NCM sealing key verification failed"
+    record_fail "step7c_ncm_backup_two_and_diff" "skipped because NCM sealing key verification failed"
   else
     ncm_registered=0
     ncm_entity_id=""
@@ -1629,12 +1722,15 @@ SQL
       ncm_dev_code=""
       ncm_prof_resp=""
       ncm_dev_resp=""
+      ncm_secret_echoed=0
       if (( ncm_allow_ok == 1 )); then
         ncm_prof_name="poc-ssh-sim-$(date -u +%s)-$$"
         ncm_prof_resp="$(ncm_operator_request POST "credential-profiles" "{\"displayName\":\"${ncm_prof_name}\",\"username\":\"${NCM_USER}\",\"authKind\":\"PASSWORD\",\"secret\":\"${NCM_PASS}\"}")"
         ncm_prof_code="$(printf '%s\n' "$ncm_prof_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
         ncm_profile_id="$(ncm_json_field "$ncm_prof_resp" "profileId" || true)"
-        if [[ "$ncm_prof_code" == "201" && "$ncm_profile_id" =~ ^[0-9a-fA-F-]{36}$ ]] && ! printf '%s\n' "$ncm_prof_resp" | grep -qF "$NCM_PASS"; then
+        if printf '%s\n' "$ncm_prof_resp" | grep -qF "$NCM_PASS"; then
+          ncm_secret_echoed=1
+        elif [[ "$ncm_prof_code" == "201" && "$ncm_profile_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
           ncm_dev_resp="$(ncm_operator_request PUT "entities/${ncm_entity_id}/ncm" "{\"vendor\":\"cisco_ios\",\"sshPort\":2222,\"credentialProfileId\":\"${ncm_profile_id}\",\"sensorId\":\"sensor-net-01\",\"intervalSeconds\":300,\"hostKeyPolicy\":\"ACCEPT_NEW\",\"enabled\":true}")"
           ncm_dev_code="$(printf '%s\n' "$ncm_dev_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
           if [[ "$ncm_dev_code" == "200" ]]; then
@@ -1644,6 +1740,8 @@ SQL
       fi
       if (( ncm_registered == 1 )); then
         record_pass "step7a_ncm_register" "SSH entity=${ncm_entity_id}, profile=${ncm_profile_id}, policy=ACCEPT_NEW"
+      elif (( ncm_secret_echoed == 1 )); then
+        record_fail "step7a_ncm_register" "credential-profiles response echoed secret (body omitted)"
       else
         record_fail "step7a_ncm_register" "entity=${ncm_ent_code:-err} ep=${ncm_ep_code:-err} allow=${ncm_allow_ok} prof=${ncm_prof_code:-err} dev=${ncm_dev_code:-err}" "${ncm_prof_resp}"$'\n'"${ncm_dev_resp}"
       fi
@@ -1686,7 +1784,6 @@ SQL
         ncm_v2_id="$ncm_job_version_id"
         diff_resp="$(ncm_operator_request GET "ncm/diffs?from=${ncm_v1_id}&to=${ncm_v2_id}")"
         diff_code="$(printf '%s\n' "$diff_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
-        dev_status_resp="$(ncm_operator_request GET "ncm/devices")"
         if [[ "$diff_code" == "200" ]] \
           && printf '%s\n' "$diff_resp" | grep -qF -- "- description simulated-uplink-v1" \
           && printf '%s\n' "$diff_resp" | grep -qF -- "+ description simulated-uplink-v2" \
@@ -1694,10 +1791,10 @@ SQL
           && ! printf '%s\n' "$diff_resp" | grep -qF "sim-ro-marker-v1" \
           && ! printf '%s\n' "$diff_resp" | grep -qF "$NCM_PASS" \
           && ! printf '%s\n' "$diff_resp" | grep -qF '"contentDigest"' \
-          && printf '%s\n' "$dev_status_resp" | grep -qF '"status":"CURRENT"'; then
+          && ncm_device_is_current "$ncm_entity_id"; then
           record_pass "step7c_ncm_backup_two_and_diff" "job2=${job2_id} version=${ncm_v2_id} diff verified and status=CURRENT"
         else
-          record_fail "step7c_ncm_backup_two_and_diff" "diff or device status assertion failed (diff_http=${diff_code:-err})" "${diff_resp}"$'\n'"${dev_status_resp}"
+          record_fail "step7c_ncm_backup_two_and_diff" "diff or device status assertion failed (diff_http=${diff_code:-err})" "${diff_resp}"$'\n'"${ncm_dev_status_resp}"
         fi
       else
         ncm_sensor_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"

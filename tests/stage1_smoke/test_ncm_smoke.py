@@ -24,7 +24,9 @@ def section(start, end):
 
 
 VARS = section("UI_PORT=41300", "while (( $# > 0 )); do")
+REDACT = section("redact_text() {", "\nemit_step6_diagnostics()")
 STATE = section('STATE_GENERATION="', "check_flow_builders_offline() {")
+PREREQS = section("verify_ncm_prerequisites() {", "\nverify_smoke_go_authorization()")
 STEP7_NCM = section("# STEP 7a:", "\n# Tear down the owned")
 
 
@@ -68,6 +70,7 @@ docker() {
     return 0
   fi
   if [[ "$1" == volume && "$2" == inspect ]]; then
+    [[ -n "${SIM_PG_VOL_EXISTS:-}" ]] && return 0
     return 1
   fi
   if [[ "$1" == compose ]]; then
@@ -76,7 +79,12 @@ docker() {
       echo sim-ssh-cid
       return 0
     elif [[ "$1" == exec && "$3" == postgres ]]; then
-      cat > "$RUN_DIR/allowed.sql"
+      local sql_in
+      sql_in="$(cat)"
+      printf '%s\n' "$sql_in" > "${REQ_LOG}.last.sql"
+      if [[ "$sql_in" == *"SELECT CASE"* ]]; then
+        echo "${SIM_KEY_MISMATCH_COUNT:-0}"
+      fi
       return 0
     elif [[ "$1" == logs ]]; then
       echo "sensor-net NCM log"
@@ -98,7 +106,7 @@ docker() {
     if [[ "$previous" == -d ]]; then body=$arg; fi
     previous=$arg
   done
-  printf '%s\t%s\t%s\n' "$method" "$url" "$body" >> "$RUN_DIR/requests"
+  printf '%s\t%s\t%s\n' "$method" "$url" "$body" >> "$REQ_LOG"
   case "${method}:${url}" in
     POST:*/entities)
       printf '{"entityId":"018f0e0a-0000-7000-8000-0000000000aa"}\nHTTP_CODE=201\n' ;;
@@ -107,6 +115,10 @@ docker() {
     POST:*/credential-profiles)
       if [[ "$NCM_SCENARIO" == key_503 ]]; then
         printf '{"code":"NCM_SECRET_KEY_UNAVAILABLE","message":"No secret key is configured"}\nHTTP_CODE=503\n'
+      elif [[ "$NCM_SCENARIO" == echo_secret ]]; then
+        local sent_secret
+        sent_secret="$(printf '%s' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin)["secret"])')"
+        printf '{"profileId":"018f0e0a-0000-7000-8000-0000000000cc","secret":"%s"}\nHTTP_CODE=201\n' "$sent_secret"
       else
         printf '{"profileId":"018f0e0a-0000-7000-8000-0000000000cc","username":"pocncm","authKind":"PASSWORD"}\nHTTP_CODE=201\n'
       fi ;;
@@ -135,8 +147,14 @@ docker() {
       printf '{"version":{"configVersionId":"018f0e0a-0000-7000-8000-000000000201"},"redactedContent":"hostname poc-ncm-sw-01\\nsnmp-server community <redacted:1234abcd>\\n description simulated-uplink-v1\\n"}\nHTTP_CODE=200\n' ;;
     GET:*/ncm/diffs*)
       printf '{"from":"018f0e0a-0000-7000-8000-000000000201","to":"018f0e0a-0000-7000-8000-000000000202","unifiedDiff":"--- v1\\n+++ v2\\n@@ -7,3 +7,6 @@\\n interface GigabitEthernet0/1\\n- description simulated-uplink-v1\\n+ description simulated-uplink-v2\\n+interface Loopback0\\n"}\nHTTP_CODE=200\n' ;;
-    GET:*/ncm/devices)
-      printf '{"items":[{"entityId":"018f0e0a-0000-7000-8000-0000000000aa","status":"CURRENT","versionCount":2}],"total":1,"hasMore":false}\nHTTP_CODE=200\n' ;;
+    GET:*/ncm/devices*)
+      if [[ "$NCM_SCENARIO" == other_device_current ]]; then
+        printf '{"items":[{"entityId":"018f0e0a-0000-7000-8000-0000000000ff","status":"CURRENT","versionCount":3},{"entityId":"018f0e0a-0000-7000-8000-0000000000aa","status":"FAILING","versionCount":1}],"total":2,"hasMore":false}\nHTTP_CODE=200\n'
+      elif [[ "$NCM_SCENARIO" == paginated_current && "$url" == *"page=1"* ]]; then
+        printf '{"items":[{"entityId":"018f0e0a-0000-7000-8000-0000000000ff","status":"CURRENT","versionCount":2}],"total":2,"hasMore":true}\nHTTP_CODE=200\n'
+      else
+        printf '{"items":[{"entityId":"018f0e0a-0000-7000-8000-0000000000aa","status":"CURRENT","versionCount":2}],"total":1,"hasMore":false}\nHTTP_CODE=200\n'
+      fi ;;
     *)
       return 1 ;;
   esac
@@ -155,17 +173,21 @@ class NcmSmokeTest(unittest.TestCase):
         (self.repo_dir / "tests/poc_lab_isolated").mkdir(parents=True)
         (self.repo_dir / "tests/poc_lab_isolated/ncm_ssh_sim.py").write_text("# sim\n", encoding="utf-8")
 
-    def run_bash(self, body, enable_ncm="1", scenario="success", mode="run"):
+    def run_bash(self, body, enable_ncm="1", scenario="success", mode="run", extra_env=None):
         env = dict(os.environ)
         env.update(
             REPO_ROOT=str(self.repo_dir),
             RUN_DIR=str(self.run_dir),
             STATE_DIR=str(self.state_dir),
+            STAGE1_STATE_DIR=str(self.state_dir),
+            REQ_LOG=str(self.root / "requests"),
             STAGE1_ENABLE_NCM=enable_ncm,
             NCM_SCENARIO=scenario,
             TEST_MODE=mode,
         )
-        script = "\n".join([VARS, MOCK, STATE, body])
+        if extra_env:
+            env.update(extra_env)
+        script = "\n".join([VARS, REDACT, MOCK, STATE, PREREQS, body])
         return subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, timeout=20)
 
     def test_override_mounts_per_run_ncm_key_and_isolated_sim_ssh_service(self):
@@ -249,6 +271,63 @@ class NcmSmokeTest(unittest.TestCase):
         self.assertIn("[SKIP] step7a_ncm_backup", res.stdout)
         self.assertNotIn("PASS step7a", res.stdout)
         self.assertNotIn("FAIL step7a", res.stdout)
+
+    def test_prerequisites_require_ncm_sources_unless_opted_out(self):
+        res_missing = self.run_bash("verify_ncm_prerequisites")
+        self.assertEqual(res_missing.returncode, 2)
+        self.assertIn("STAGE1_ENABLE_NCM=1 requires", res_missing.stderr)
+
+        res_skip = self.run_bash("verify_ncm_prerequisites", enable_ncm="0")
+        self.assertEqual(res_skip.returncode, 0, res_skip.stderr)
+
+        (self.repo_dir / "core/src/main/java/com/platform/core/api").mkdir(parents=True)
+        (self.repo_dir / "core/src/main/resources/db/migrations").mkdir(parents=True)
+        (self.repo_dir / "core/src/main/java/com/platform/core/api/NcmController.java").write_text("// ok\n")
+        (self.repo_dir / "core/src/main/resources/db/migrations/V023__ncm_config_backup.sql").write_text("-- ok\n")
+        res_ok = self.run_bash("verify_ncm_prerequisites")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+
+    def test_device_status_matches_registered_entity_across_pages(self):
+        self.run_dir.mkdir()
+        res_other = self.run_bash('create_runtime_artifacts\n' + STEP7_NCM, scenario="other_device_current")
+        self.assertEqual(res_other.returncode, 0, res_other.stderr)
+        self.assertIn("PASS step7b_ncm_backup_one", res_other.stdout)
+        self.assertIn("FAIL step7c_ncm_backup_two_and_diff", res_other.stdout)
+
+        res_paged = self.run_bash('create_runtime_artifacts\n' + STEP7_NCM, scenario="paginated_current")
+        self.assertEqual(res_paged.returncode, 0, res_paged.stderr)
+        self.assertIn("PASS step7c_ncm_backup_two_and_diff", res_paged.stdout)
+
+    def test_echoed_json_secret_is_never_logged(self):
+        self.run_dir.mkdir()
+        res = self.run_bash('create_runtime_artifacts\n' + STEP7_NCM, scenario="echo_secret")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("FAIL step7a_ncm_register credential-profiles response echoed secret", res.stdout)
+        sent = json.loads((self.root / "requests").read_text().splitlines()[2].split("\t")[2])["secret"]
+        self.assertNotIn(sent, res.stdout)
+
+        redacted = self.run_bash('printf \'%s\\n\' \'{"secret":"top-json-secret"}\' | redact_text')
+        self.assertEqual(redacted.returncode, 0, redacted.stderr)
+        self.assertNotIn("top-json-secret", redacted.stdout)
+        self.assertIn('"secret":"[REDACTED]"', redacted.stdout)
+
+    def test_missing_or_mismatched_persistent_ncm_key_fails_closed(self):
+        res_init = self.run_bash("create_runtime_artifacts")
+        self.assertEqual(res_init.returncode, 0, res_init.stderr)
+        (self.state_dir / "ncm-key-g2.b64").unlink()
+
+        res_lost = self.run_bash("ensure_persistent_ncm_key", extra_env={"SIM_PG_VOL_EXISTS": "1"})
+        self.assertEqual(res_lost.returncode, 2)
+        self.assertIn("persistent NCM sealing key missing", res_lost.stderr)
+
+        self.run_dir.mkdir()
+        res_mismatch = self.run_bash(
+            'create_runtime_artifacts\n' + STEP7_NCM,
+            extra_env={"SIM_KEY_MISMATCH_COUNT": "1"},
+        )
+        self.assertEqual(res_mismatch.returncode, 0, res_mismatch.stderr)
+        self.assertIn("NCM sealing key missing or mismatched", res_mismatch.stdout)
+        self.assertNotIn("PASS step7a", res_mismatch.stdout)
 
 
 if __name__ == "__main__":
