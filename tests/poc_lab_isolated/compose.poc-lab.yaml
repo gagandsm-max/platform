@@ -239,8 +239,8 @@ services:
           memory: 64M
 
   core:
-    # Local host image id/RepoDigest rebuilt from main 700743c4ea718eb8a11f5c83f0ffdad2a76fc0db.
-    image: platform-core:dev@sha256:0aa29ba62e2aaa3f728b08f969aef4b1dd6a8a80f7ebbdfee1facaca3780aa51
+    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
+    image: platform-core:dev@sha256:e8483c4ab03c5be70391fcae7be66852a98743a705e63122aa17abe71f4143bc
     restart: "no"
     privileged: false
     read_only: true
@@ -307,8 +307,8 @@ services:
           memory: 512M
 
   ui:
-    # Local host image id/RepoDigest rebuilt from main 8485480d5a348586325015605f319b7c6b118839.
-    image: platform-ui:dev@sha256:38ee3a98c914fdc278d9daa1d1582da76dc640e32c6e2fdac262896ae3184fbf
+    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
+    image: platform-ui:dev@sha256:880aafc7ba3c6ce94d4b5077688962681663c31ba736be56a430f638e2f74e2c
     restart: "no"
     privileged: false
     read_only: true
@@ -345,8 +345,8 @@ services:
           memory: 64M
 
   sensor-net:
-    # Local host image id/RepoDigest rebuilt from main 700743c4ea718eb8a11f5c83f0ffdad2a76fc0db.
-    image: platform-sensor:dev@sha256:9ec3c9cc6151aedb326e93933979191b875748eedca690dc92e2e978a943ff26
+    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
+    image: platform-sensor:dev@sha256:62f3f74045ebc09807b16f432b8db34d4492b240c216cfedab16cdf97d32b117
     restart: "no"
     privileged: false
     read_only: true
@@ -409,8 +409,8 @@ services:
           memory: 128M
 
   sensor-infra:
-    # Local host image id/RepoDigest rebuilt from main 700743c4ea718eb8a11f5c83f0ffdad2a76fc0db.
-    image: platform-sensor:dev@sha256:9ec3c9cc6151aedb326e93933979191b875748eedca690dc92e2e978a943ff26
+    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
+    image: platform-sensor:dev@sha256:62f3f74045ebc09807b16f432b8db34d4492b240c216cfedab16cdf97d32b117
     restart: "no"
     privileged: false
     read_only: true
