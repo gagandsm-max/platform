@@ -133,9 +133,12 @@ func TestLabPollingRepeatsAndRetiresAssignments(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if req.Port != 1161 || req.Target != "2001:db8::aa" || len(req.OIDs) != 3 ||
+		if req.Port != 1161 || req.Target != "2001:db8::aa" || len(req.OIDs) != len(labPollOIDs) ||
 			string(job.TenantID) != f.response.TenantID || job.Class != scheduler.ClassNetworkPoll {
 			t.Fatalf("unexpected polling job: port=%d oids=%v", req.Port, req.OIDs)
+		}
+		if req.OIDs[3] != ".1.3.6.1.2.1.25.3.3.1.2.1" || req.OIDs[6] != ".1.3.6.1.2.1.25.2.3.1.6.1" {
+			t.Fatalf("HOST-RESOURCES OIDs missing from lab poll: %v", req.OIDs)
 		}
 		if !job.LeaseExpiresAt.Before(f.now.Add(offset + labPollInterval)) {
 			t.Fatal("job lease extends into the next poll")

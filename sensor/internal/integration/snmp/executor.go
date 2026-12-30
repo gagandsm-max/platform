@@ -294,7 +294,14 @@ func (e *Executor) Execute(ctx context.Context, job scheduler.Job) (scheduler.Ex
 		e.counterTracker.ProcessObservations(tenantID, entityID, decoded.Observations)
 	}
 
-	envelope := buildEnvelope(e.cfg.SensorID, job, decoded, result.Payload)
+	decoded, protocolPayload, err := applyHostResourcePercentages(decoded)
+	if err != nil {
+		mapped := &Error{Code: CodeInvalidResult, Message: "HOST-RESOURCES percentages could not be stored", Cause: err}
+		e.component.recordFailure(string(mapped.Code), false)
+		return scheduler.ExecutionResult{}, scheduler.Permanent(mapped)
+	}
+
+	envelope := buildEnvelope(e.cfg.SensorID, job, decoded, protocolPayload)
 	encodedLimit := e.cfg.MaxEnvelopeBytes
 	if sinkLimit := e.sink.MaxPayloadBytes(); sinkLimit < encodedLimit {
 		encodedLimit = sinkLimit
@@ -519,6 +526,7 @@ type valueWire struct {
 	Integer   *int64                 `json:"integer,omitempty"`
 	Unsigned  *uint64                `json:"unsigned,omitempty"`
 	Counter64 *string                `json:"counter64,omitempty"`
+	Number    *float64               `json:"number,omitempty"`
 	Bytes     []byte                 `json:"bytes,omitempty"`
 	Text      *string                `json:"text,omitempty"`
 	BitLength *int                   `json:"bitLength,omitempty"`

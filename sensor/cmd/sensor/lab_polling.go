@@ -42,6 +42,10 @@ var (
 		".1.3.6.1.2.1.2.2.1.8.1",
 		".1.3.6.1.2.1.31.1.1.1.6.1",
 		".1.3.6.1.2.1.31.1.1.1.10.1",
+		".1.3.6.1.2.1.25.3.3.1.2.1",
+		".1.3.6.1.2.1.25.2.3.1.2.1",
+		".1.3.6.1.2.1.25.2.3.1.5.1",
+		".1.3.6.1.2.1.25.2.3.1.6.1",
 	}
 )
 
@@ -441,8 +445,8 @@ func (p *labPoller) submitOne(state *labPollState, key scheduler.AssignmentKey, 
 			ExecutionTimeout: timeout,
 			Retry:            protocolsnmp.RetryPolicy{MaxAttempts: 1},
 			Limits: protocolsnmp.Limits{
-				MaxOIDs: 3, MaxWalkEntries: 3, MaxBulkRepetitions: 1,
-				MaxResults: 3, MaxResultBytes: 65536,
+				MaxOIDs: len(labPollOIDs), MaxWalkEntries: len(labPollOIDs), MaxBulkRepetitions: 1,
+				MaxResults: len(labPollOIDs), MaxResultBytes: 65536,
 			},
 			CorrelationID: jobID,
 		})

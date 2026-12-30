@@ -25,7 +25,7 @@ The request body must be JSON and no larger than 4096 bytes. Duplicate fields an
 
 The entity and endpoint must be `ACTIVE`, and the Sensor must be an `ACTIVE` `NETWORK` Sensor in the same tenant. `port` defaults to 161. Core adds only that entity to the Sensor's allowlist and issues a grant through `SensorPollGrantIssuer` in the same transaction. An identical request returns the existing grant while it remains deliverable.
 
-Each grant lasts 24 hours. The fixed plan polls interface 1 every 30 seconds for ifOperStatus, ifHCInOctets, and ifHCOutOctets. Each Sensor can have at most eight deliverable assignments. The grant stores the plan and port in `profile_plan_id` as `stage1-lab-snmp-interface-1-port-<port>`, with `profile_plan_version` `stage1-lab-v1`. No database migration is required.
+Each grant lasts 24 hours. The fixed plan polls interface 1 every 30 seconds for ifOperStatus, ifHCInOctets, and ifHCOutOctets, and reads HOST-RESOURCES-MIB processor load and memory use when the device provides them. Each Sensor can have at most eight deliverable assignments. The grant stores the plan and port in `profile_plan_id` as `stage1-lab-snmp-interface-1-port-<port>`, with `profile_plan_version` `stage1-lab-v1`. No database migration is required.
 
 Revocation stops delivery of the assignment. After revocation, reassignment, or natural expiry, the previous Sensor can upload telemetry for that entity during one drain window. `PLATFORM_LAB_POLLING_DRAIN_MINUTES` sets the window to an integer from 1 to 60 minutes; the default is 15. Core refuses to start with a value outside this range.
 
