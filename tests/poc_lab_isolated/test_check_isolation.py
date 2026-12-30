@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -388,6 +389,9 @@ class IsolationCheckerTests(unittest.TestCase):
             # Pin all NOT_PINNED lines and materialize repo bind mounts as absolute repo paths for /tmp test copy
             pinned_yaml = clean_yaml.replace("image: NOT_PINNED", f"image: example/pinned@{PINNED_DIGEST}").replace(
                 "../../deploy/", f"{HERE.parents[1].as_posix()}/deploy/"
+            ).replace(
+                "../../tests/poc_lab_isolated/ui-oidc-config.json",
+                f"{HERE.as_posix()}/ui-oidc-config.json",
             )
             pinned_path = tmp / "clean.yaml"
             pinned_path.write_text(pinned_yaml, encoding="utf-8")
@@ -419,7 +423,10 @@ class IsolationCheckerTests(unittest.TestCase):
                 clean_yaml.replace(
                     f"image: platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674",
                     "image: NOT_PINNED",
-                ).replace("../../deploy/", f"{HERE.parents[1].as_posix()}/deploy/"),
+                ).replace("../../deploy/", f"{HERE.parents[1].as_posix()}/deploy/").replace(
+                    "../../tests/poc_lab_isolated/ui-oidc-config.json",
+                    f"{HERE.as_posix()}/ui-oidc-config.json",
+                ),
                 encoding="utf-8",
             )
             unpinned_proc = subprocess.run(
@@ -484,6 +491,188 @@ class OperatorLoginConfigurationTests(unittest.TestCase):
             self.assertIn(user["id"], seed)
         self.assertNotIn("credential.reveal", seed)
         self.assertNotIn("DO UPDATE", seed)
+        self.assertRegex(seed, r"\('018f0e12-0000-7000-8000-000000000211',\s*'alerts\.read',\s*'TENANT'\)")
+        ui_client = realm["clients"][1]
+        self.assertEqual(ui_client["clientId"], "poc-lab-ui")
+        self.assertTrue(ui_client["publicClient"])
+        self.assertNotIn("secret", ui_client)
+        self.assertTrue(ui_client["standardFlowEnabled"])
+        self.assertFalse(ui_client["implicitFlowEnabled"])
+        self.assertFalse(ui_client["directAccessGrantsEnabled"])
+        self.assertEqual(ui_client["redirectUris"], ["https://127.0.0.1:41300/oidc/callback"])
+        self.assertEqual(ui_client["webOrigins"], ["https://127.0.0.1:41300"])
+        self.assertEqual(ui_client["attributes"]["pkce.code.challenge.method"], "S256")
+        audience = ui_client["protocolMappers"][0]["config"]["included.custom.audience"]
+        self.assertEqual(audience, "platform-core-api")
+        config = json.loads((HERE / "ui-oidc-config.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["issuer"], "https://keycloak:8443/realms/poc-lab")
+        self.assertEqual(config["audience"], "platform-core-api")
+        self.assertEqual(config["redirectUri"], "https://127.0.0.1:41300/oidc/callback")
+        self.assertTrue(config["authorizationEndpoint"].startswith("https://127.0.0.1:41300/idp/"))
+        nginx = (HERE.parents[1] / "ui" / "nginx.conf").read_text(encoding="utf-8")
+        self.assertIn("location = /idp {", nginx)
+        self.assertIn("location /idp/ {", nginx)
+        self.assertIn("return 404;", nginx)
+        self.assertIn("proxy_ssl_verify on;", nginx)
+        self.assertIn("proxy_ssl_name keycloak;", nginx)
+        self.assertIn("proxy_cookie_path ~^/(.*)$ /idp/$1;", nginx)
+        self.assertNotIn("proxy_hide_header Content-Security-Policy", nginx)
+        self.assertIn('"$request_method $uri $server_protocol"', nginx)
+        self.assertNotIn('"$request"', nginx)
+        self.assertIn('"$safe_http_referer"', nginx)
+        self.assertNotIn('"$http_referer"', nginx)
+        self.assertNotIn("login-actions/.+", nginx)
+        self.assertNotIn("resources/.+", nginx)
+        self.assertNotIn("client_secret", config)
+
+    def test_nginx_idp_allowlist_and_csp_preservation(self):
+        if not shutil.which("docker") or not shutil.which("openssl"):
+            self.skipTest("docker or openssl CLI unavailable")
+        img = "nginx:1.27-alpine"
+        if subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", img], capture_output=True).returncode != 0:
+            self.skipTest(f"{img} not present locally")
+        nginx_src = (HERE.parents[1] / "ui" / "nginx.conf").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            certs = root / "certs"
+            html = root / "html"
+            certs.mkdir(mode=0o755)
+            html.mkdir(mode=0o755)
+            root.chmod(0o755)
+            (html / "index.html").write_text("<html>UI_INDEX</html>", encoding="utf-8")
+            (root / "oidc-config.json").write_text('{"issuer":"https://keycloak:8443/realms/poc-lab"}', encoding="utf-8")
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", str(certs / "ca.key"), "-out", str(certs / "ca.crt"),
+                 "-days", "1", "-subj", "/CN=LabCA", "-addext", "basicConstraints=critical,CA:TRUE"],
+                check=True, capture_output=True,
+            )
+            for cn, san in [("localhost", "DNS:localhost,IP:127.0.0.1"), ("keycloak", "DNS:keycloak")]:
+                ext = f"subjectAltName={san}\nextendedKeyUsage=serverAuth\n"
+                (certs / f"{cn}.ext").write_text(ext, encoding="utf-8")
+                subprocess.run(
+                    ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                     "-keyout", str(certs / f"{cn}.key"), "-out", str(certs / f"{cn}.csr"),
+                     "-subj", f"/CN={cn}"],
+                    check=True, capture_output=True,
+                )
+                subprocess.run(
+                    ["openssl", "x509", "-req", "-in", str(certs / f"{cn}.csr"),
+                     "-CA", str(certs / "ca.crt"), "-CAkey", str(certs / "ca.key"), "-CAcreateserial",
+                     "-out", str(certs / f"{cn}.crt"), "-days", "1", "-extfile", str(certs / f"{cn}.ext")],
+                    check=True, capture_output=True,
+                )
+            (certs / "platform-dev.crt").write_text((certs / "localhost.crt").read_text(encoding="utf-8"), encoding="utf-8")
+            (certs / "platform-dev.key").write_text((certs / "localhost.key").read_text(encoding="utf-8"), encoding="utf-8")
+
+            # Use a second server block on 127.0.0.1:19443 inside the same --network none nginx to emulate keycloak:8443 TLS + CSP.
+            mock_upstream = (
+                "\n    server {\n"
+                "        listen 19443 ssl;\n"
+                "        server_name keycloak;\n"
+                "        ssl_certificate /work/certs/keycloak.crt;\n"
+                "        ssl_certificate_key /work/certs/keycloak.key;\n"
+                "        location / {\n"
+                '            add_header Content-Security-Policy "frame-src \'self\'; frame-ancestors \'self\'; object-src \'none\';" always;\n'
+                '            return 200 "KC:$request_uri";\n'
+                "        }\n"
+                "    }\n"
+            )
+            patched = (
+                "pid /tmp/nginx.pid;\n"
+                + nginx_src
+                .replace("/var/log/nginx/access.log", "/tmp/access.log")
+                .replace("/var/log/nginx/error.log", "/tmp/error.log")
+                .replace("/etc/nginx/certs/", "/work/certs/")
+                .replace("/etc/nginx/oidc-config.json", "/work/oidc-config.json")
+                .replace("/usr/share/nginx/html", "/work/html")
+                .replace('set $idp_backend "keycloak:8443";', 'set $idp_backend "127.0.0.1:19443";')
+                .replace("listen 443 ssl;", "listen 18443 ssl;")
+            )
+            idx = patched.rfind("}")
+            patched = patched[:idx] + mock_upstream + "}\n"
+            (root / "nginx.conf").write_text(patched, encoding="utf-8")
+
+            probe_sh = r'''
+set -euo pipefail
+nginx -t -c /work/nginx.conf
+nginx -c /work/nginx.conf
+trap 'nginx -s quit -c /work/nginx.conf >/dev/null 2>&1 || true' EXIT
+for _ in $(seq 1 30); do
+  if curl -sS --cacert /work/certs/ca.crt https://127.0.0.1:18443/ >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+for denied in \
+  "/idp" \
+  "/idp/" \
+  "/idp/admin" \
+  "/idp/admin/" \
+  "/idp/admin/master/console/" \
+  "/idp/realms/master" \
+  "/idp/realms/master/" \
+  "/idp/realms/poc-lab/account" \
+  "/idp/realms/poc-lab/protocol/openid-connect/userinfo" \
+  "/idp/realms/poc-lab/protocol/openid-connect/certs" \
+  "/idp/realms/poc-lab/.well-known/openid-configuration" \
+  "/idp/resources/../admin" \
+  "/idp/realms/poc-lab/login-actions/../../admin" \
+  "/idp/resources/..;/admin" \
+  "/idp/resources/..%3B/admin" \
+  "/idp/resources/foo;jsessionid=1/login.css" \
+  "/idp/realms/poc-lab/login-actions/..;/admin" \
+  "/idp/realms/poc-lab/protocol/openid-connect/auth;jsessionid=1" \
+  "/idp/realms/poc-lab/protocol/openid-connect/auth/extra"
+do
+  code="$(curl -sS --cacert /work/certs/ca.crt -o /dev/null -w '%{http_code}' "https://127.0.0.1:18443${denied}")"
+  if [[ "$code" != "404" ]]; then
+    echo "FAIL_DENIED ${denied} code=${code}"
+    exit 1
+  fi
+done
+for item in \
+  "/idp/realms/poc-lab/protocol/openid-connect/auth?client_id=poc-lab-ui|KC:/realms/poc-lab/protocol/openid-connect/auth?client_id=poc-lab-ui" \
+  "/idp/realms/poc-lab/protocol/openid-connect/token|KC:/realms/poc-lab/protocol/openid-connect/token" \
+  "/idp/realms/poc-lab/protocol/openid-connect/logout|KC:/realms/poc-lab/protocol/openid-connect/logout" \
+  "/idp/realms/poc-lab/protocol/openid-connect/logout/logout-confirm|KC:/realms/poc-lab/protocol/openid-connect/logout/logout-confirm" \
+  "/idp/realms/poc-lab/login-actions/authenticate?session_code=abc|KC:/realms/poc-lab/login-actions/authenticate?session_code=abc" \
+  "/idp/resources/ab12/login/keycloak/css/login.css|KC:/resources/ab12/login/keycloak/css/login.css"
+do
+  p="${item%%|*}"
+  expect="${item#*|}"
+  hdrs="/tmp/hdrs"
+  body="$(curl -sS --cacert /work/certs/ca.crt -D "$hdrs" -w '\nHTTP=%{http_code}' "https://127.0.0.1:18443${p}")"
+  echo "$body" | grep -q "HTTP=200" || { echo "FAIL_ALLOWED_STATUS ${p}: ${body}"; cat /tmp/error.log || true; exit 1; }
+  echo "$body" | grep -qF "$expect" || { echo "FAIL_ALLOWED_BODY ${p}: ${body}"; exit 1; }
+  grep -iq "Content-Security-Policy:.*frame-ancestors 'self'" "$hdrs" || { echo "FAIL_CSP ${p}"; cat "$hdrs"; exit 1; }
+done
+curl -sS --cacert /work/certs/ca.crt -o /dev/null "https://127.0.0.1:18443/oidc/callback?state=MARK_STATE_123&code=MARK_QUERY_SECRET_777"
+curl -sS --cacert /work/certs/ca.crt -o /dev/null \
+  -H "Referer: https://127.0.0.1:18443/oidc/callback?state=MARK_STATE_123&code=MARK_REFERER_SECRET_888#fragment=MARK_FRAG_999" \
+  "https://127.0.0.1:18443/"
+nginx -s quit -c /work/nginx.conf
+for _ in $(seq 1 20); do
+  [[ -s /tmp/access.log ]] && grep -q "https://127.0.0.1:18443/oidc/callback" /tmp/access.log && break
+  sleep 0.1
+done
+grep -q '"http_referrer":"https://127.0.0.1:18443/oidc/callback"' /tmp/access.log || { echo "FAIL_SAFE_REFERER"; cat /tmp/access.log; exit 1; }
+for leaked in "MARK_STATE_123" "MARK_QUERY_SECRET_777" "MARK_REFERER_SECRET_888" "MARK_FRAG_999"; do
+  if grep -qF "$leaked" /tmp/access.log; then
+    echo "FAIL_LOG_LEAK ${leaked}"
+    cat /tmp/access.log
+    exit 1
+  fi
+done
+echo "NGINX_ALLOWLIST_AND_CSP_OK"
+'''
+            res = subprocess.run(
+                ["docker", "run", "--rm", "--pull=never", "--network", "none",
+                 "-v", f"{root}:/work:ro", "-i", img, "sh", "-s"],
+                input=probe_sh, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+            self.assertIn("NGINX_ALLOWLIST_AND_CSP_OK", res.stdout)
 
     def test_smoke_runner_sends_operator_token_to_tenant_requests(self):
         smoke = HERE.parent / "stage1_smoke" / "run_smoke.sh"
@@ -494,9 +683,15 @@ class OperatorLoginConfigurationTests(unittest.TestCase):
         self.assertIn("operator-directory.sql", text)
         tenant_requests = [line for line in text.splitlines() if "https://core:8443/api/v1/tenants/" in line]
         self.assertGreaterEqual(len(tenant_requests), 5)
-        self.assertEqual(text.count("-K /client/auth.conf"), 7)
+        self.assertEqual(text.count("-K /client/auth.conf"), 8)
         polling = text[text.index("# STEP 5a:"):text.index("# STEP 6:")]
         self.assertIn("-K /client/auth.conf", polling)
+        self.assertIn('\\"protocol\\":\\"ICMP\\"', polling)
+        self.assertIn("created_icmp_entity_id", polling)
+        step6ab = text[text.index("# STEP 6a:"):text.index("# STEP 7:")]
+        self.assertIn("stage1_tenant_get", step6ab)
+        self.assertIn("icmp.packet_loss_pct", step6ab)
+        self.assertNotIn("SKIP | step6a_icmp_metrics", step6ab)
 
 
 class SensorIdentityConfigurationTests(unittest.TestCase):
@@ -546,6 +741,143 @@ record_defect() { :; }
                 result = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), expected, result.stderr)
+
+    def test_unit_test_scripts_never_retag_lab_pinned_images(self) -> None:
+        import re
+
+        repo_root = HERE.parent.parent
+        lab_compose = ci.parse_compose_yaml((HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8"))
+        lab_targets = ci.parse_compose_yaml((HERE / "compose.lab-targets.yaml").read_text(encoding="utf-8"))
+
+        for svc_name in ("core", "ui", "sensor-net", "sensor-infra", "analytics"):
+            tag = str(lab_compose["services"][svc_name]["image"]).split("@", 1)[0]
+            self.assertTrue(
+                tag.endswith(":poc-lab"),
+                f"compose.poc-lab.yaml service {svc_name} must use a :poc-lab tag, got {tag}",
+            )
+
+        pinned_tags: set[str] = set()
+        for parsed in (lab_compose, lab_targets):
+            for svc in parsed["services"].values():
+                pinned_tags.add(str(svc["image"]).split("@", 1)[0])
+
+        compose_files = [
+            repo_root / "compose.yaml",
+            repo_root / "compose.kafka-guarded.yaml",
+        ]
+        for candidate in sorted((repo_root / "tests").glob("*/compose*.yaml")):
+            if candidate.parent != HERE:
+                compose_files.append(candidate)
+
+        def extract_compose_service_images(text: str) -> list[tuple[str, bool, str]]:
+            services: list[tuple[str, bool, str]] = []
+            in_services = False
+            svc_indent: int | None = None
+            attr_indent: int | None = None
+            cur_svc: str | None = None
+            has_build = False
+            cur_image = ""
+
+            def flush() -> None:
+                if cur_svc is not None and cur_image:
+                    services.append((cur_svc, has_build, cur_image))
+
+            for raw_line in text.splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                indent = len(raw_line) - len(raw_line.lstrip(" "))
+                if not in_services:
+                    if indent == 0 and stripped.startswith("services:"):
+                        in_services = True
+                    continue
+                if indent == 0:
+                    break
+                if svc_indent is None or indent <= svc_indent:
+                    flush()
+                    svc_indent = indent
+                    attr_indent = None
+                    cur_svc = stripped.split(":", 1)[0].strip()
+                    has_build = False
+                    cur_image = ""
+                    continue
+                if attr_indent is None:
+                    attr_indent = indent
+                if indent == attr_indent:
+                    key, _, val = stripped.partition(":")
+                    key = key.strip()
+                    val = val.split("#", 1)[0].strip().strip("\"'")
+                    if key == "build":
+                        has_build = True
+                    elif key == "image" and val:
+                        cur_image = val
+            flush()
+            return services
+
+        for compose_file in compose_files:
+            if not compose_file.exists():
+                continue
+            for svc_name, has_build, image_ref in extract_compose_service_images(
+                compose_file.read_text(encoding="utf-8")
+            ):
+                tag = image_ref.split("@", 1)[0]
+                if has_build or tag.startswith("platform-"):
+                    self.assertNotIn(
+                        tag,
+                        pinned_tags,
+                        f"{compose_file.relative_to(repo_root)} service {svc_name} uses overwritable lab tag {tag}",
+                    )
+
+        script_files = [
+            repo_root / "Makefile",
+            *sorted((repo_root / "scripts").glob("*.sh")),
+            *sorted((repo_root / "tests").glob("*.sh")),
+            *sorted((repo_root / "tests").glob("*/*.sh")),
+            *sorted((repo_root / ".github" / "workflows").glob("*.yml")),
+        ]
+        assign_re = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)=["\']?([^"\'\s#]+)["\']?')
+        build_tag_re = re.compile(
+            r'(?:^|[\s;|&])docker\s+(?:buildx\s+)?build\b[^\n]*?(?:-t|--tag)(?:=|\s+)["\']?([^"\'\s]+)["\']?'
+        )
+        retag_re = re.compile(
+            r'(?:^|[\s;|&])docker\s+tag\s+["\']?[^"\'\s]+["\']?\s+["\']?([^"\'\s]+)["\']?'
+        )
+
+        def expand_vars(token: str, env_map: dict[str, str]) -> str:
+            for key, val in env_map.items():
+                token = token.replace(f"${{{key}}}", val).replace(f"${key}", val)
+            return token
+
+        for script in script_files:
+            if not script.exists():
+                continue
+            body = script.read_text(encoding="utf-8")
+            env_map: dict[str, str] = {}
+            for line in body.splitlines():
+                m = assign_re.match(line)
+                if m:
+                    env_map[m.group(1)] = m.group(2)
+
+            joined = body.replace("\\\n", " ")
+            rel = script.relative_to(repo_root)
+            for pattern in (build_tag_re, retag_re):
+                for match in pattern.finditer(joined):
+                    target = expand_vars(match.group(1), env_map).split("@", 1)[0]
+                    self.assertNotIn(
+                        target,
+                        pinned_tags,
+                        f"{rel} builds or retags lab-pinned image {target}",
+                    )
+            for tag in pinned_tags:
+                self.assertNotIn(f"-t {tag}", joined, f"{rel} overwrites lab tag {tag}")
+                self.assertNotIn(f'-t "{tag}"', joined, f"{rel} overwrites lab tag {tag}")
+                self.assertNotIn(f"--tag {tag}", joined, f"{rel} overwrites lab tag {tag}")
+                self.assertNotIn(f"--tag={tag}", joined, f"{rel} overwrites lab tag {tag}")
+                self.assertNotIn(f"docker tag {tag}", joined, f"{rel} retags {tag}")
+
+        ui_test = (HERE.parent / "test-ui-core-unavailable-resilience.sh").read_text(encoding="utf-8")
+        self.assertIn('UI_IMAGE="platform-ui:resilience-test-$$"', ui_test)
+        self.assertIn('docker rmi "${UI_IMAGE}"', ui_test)
 
 
 if __name__ == "__main__":
