@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { alertTabPlan, loadAlerts, type AlertRow } from '../platform/alert-read';
+import { ALERT_EMPTY_STATE, alertTabPlan, loadAlerts, type AlertRow } from '../platform/alert-read';
 import {
   loadTenants,
   tenantOptionLabel,
@@ -256,7 +256,7 @@ export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ active
                   <tr>
                     <td colSpan={6}>
                       <div className="health-overview__empty-rows" role="status">
-                        Core returned no alerts for this tenant and filter. This is an authorized empty page, not a fabricated console. Alert generation is not connected.
+                        {ALERT_EMPTY_STATE}
                       </div>
                     </td>
                   </tr>

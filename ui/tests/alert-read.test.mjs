@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { alertListPath, alertTabPlan, loadAlerts, parseAlertPage } from '../.test-dist/platform/alert-read.js';
+import { ALERT_EMPTY_STATE, alertListPath, alertTabPlan, loadAlerts, parseAlertPage } from '../.test-dist/platform/alert-read.js';
 
 const tenantId = '11111111-1111-4111-8111-111111111111';
 const alertId = '22222222-2222-4222-8222-222222222222';
@@ -50,6 +50,35 @@ test('a missing alert route is unavailable, not an empty console', async () => {
   const result = await loadAlerts(tenantId, {}, new AbortController().signal, async () => new Response('', { status: 404 }));
   assert.equal(result.ok, false);
   if (!result.ok) assert.equal(result.kind, 'unavailable');
+});
+
+test('an authorized empty alert page is a normal no-alerts-yet state', async () => {
+  const result = await loadAlerts(tenantId, {}, new AbortController().signal, async () =>
+    new Response(JSON.stringify({
+      items: [],
+      page: 1,
+      limit: 50,
+      total: 0,
+      hasMore: false,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+  );
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.equal(result.value.items.length, 0);
+    assert.equal(result.value.total, 0);
+  }
+  assert.match(ALERT_EMPTY_STATE, /No alerts yet/);
+  assert.match(ALERT_EMPTY_STATE, /normal state/);
+  assert.doesNotMatch(ALERT_EMPTY_STATE, /unavailable|failed|not connected/i);
+});
+
+test('a failed alert read is not the no-alerts-yet empty state', async () => {
+  const result = await loadAlerts(tenantId, {}, new AbortController().signal, async () =>
+    new Response('no', { status: 401 }),
+  );
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.kind, 'unauthorized');
+  assert.match(ALERT_EMPTY_STATE, /No alerts yet/);
 });
 
 test('alert read returns only rows from the Core page', async () => {
