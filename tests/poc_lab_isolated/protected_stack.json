@@ -41,7 +41,8 @@
     "deploy/docker/postgres/init.sql",
     "deploy/docker/clickhouse/init.sql",
     "deploy/docker/clickhouse/migrations",
-    "tests/poc_lab_isolated/ncm_ssh_sim.py"
+    "tests/poc_lab_isolated/ncm_ssh_sim.py",
+    "tests/poc_lab_isolated/ui-oidc-config.json"
   ],
   "host_capacity_budget": {
     "host_cpus": 8.0,
