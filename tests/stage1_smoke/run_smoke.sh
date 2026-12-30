@@ -18,6 +18,7 @@ ALPINE_IMAGE="alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be1
 KEYTOOL_IMAGE="eclipse-temurin:21-jre-alpine@sha256:974b08960c5d96694c780e65b2d5705268ab1e1ca1a0dd0caf4ba6c3fe34d699"
 CURL_IMAGE="curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058"
 SIM_IMAGE="platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674"
+BROWSER_IMAGE="mcr.microsoft.com/playwright:v1.55.0-jammy@sha256:55db7b712a981e9cc1ec757a4511cd01c5ed4e20bd7c84b2dee4e1d320102b9d"
 
 UI_PORT=41300
 CORE_PORT=41443
@@ -27,9 +28,11 @@ WAIT_HEALTH_SECONDS="${STAGE1_WAIT_HEALTH_SECONDS:-240}"
 WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-90}"
 WAIT_FLOW_SECONDS="${STAGE1_WAIT_FLOW_SECONDS:-15}"
 WAIT_NCM_SECONDS="${STAGE1_WAIT_NCM_SECONDS:-75}"
+WAIT_BROWSER_SECONDS="${STAGE1_WAIT_BROWSER_SECONDS:-15}"
 KEEP_UP="${STAGE1_KEEP_UP:-0}"
 ENABLE_FLOW="${STAGE1_ENABLE_FLOW:-0}"
 ENABLE_NCM="${STAGE1_ENABLE_NCM:-1}"
+ENABLE_BROWSER="${STAGE1_ENABLE_BROWSER:-0}"
 SMOKE_GO_ID="${STAGE1_SMOKE_GO_COMMENT:-}"
 STATE_DIR="${STAGE1_STATE_DIR:-${HOME}/.cache/poc-lab-smoke}"
 NCM_USER="pocncm"
@@ -60,6 +63,7 @@ Environment:
   STAGE1_WAIT_NCM_SECONDS     Bounded wait for NCM backup job completion (default: 75)
   STAGE1_ENABLE_FLOW=1       Enable FLOW and step 7 on a separate volume set (default: 0, step 7 skipped)
   STAGE1_ENABLE_NCM=0        Disable NCM config backup smoke steps (default: 1)
+  STAGE1_ENABLE_BROWSER=1    Enable Playwright Firefox browser smoke checks across UI screens (default: 0, skipped)
 
 Sensor desired state:
   HTTP 200  Core returned published desired state.
@@ -324,6 +328,13 @@ configure_lab_state() {
     0|1) ;;
     *)
       echo "ERROR: STAGE1_ENABLE_NCM must be 0 or 1" >&2
+      return 2
+      ;;
+  esac
+  case "${ENABLE_BROWSER:-0}" in
+    0|1) ;;
+    *)
+      echo "ERROR: STAGE1_ENABLE_BROWSER must be 0 or 1" >&2
       return 2
       ;;
   esac
@@ -1024,12 +1035,15 @@ done < <(
     -v "${REPO_ROOT}:/work:ro" -w /work "$PY_IMAGE" \
     python3 -c 'import sys; sys.path.insert(0,"tests/poc_lab_isolated"); import check_isolation as ci; d=ci.parse_compose_yaml(open("tests/poc_lab_isolated/compose.poc-lab.yaml").read()); print("\n".join(s["image"] for s in d["services"].values()))'
   printf '%s\n%s\n%s\n%s\n' "$PY_IMAGE" "$ALPINE_IMAGE" "$KEYTOOL_IMAGE" "$CURL_IMAGE"
+  if [[ "$ENABLE_BROWSER" == "1" ]]; then
+    printf '%s\n' "$BROWSER_IMAGE"
+  fi
 )
 if (( ${#missing_imgs[@]} > 0 )); then
   record_fail "step0_local_images" "missing local pinned images: ${missing_imgs[*]}"
   exit 1
 fi
-record_pass "step0_local_images" "all 12 service digests + 4 helper digests present locally"
+record_pass "step0_local_images" "all 12 service digests + required helper digests present locally"
 
 if [[ "$MODE" == "preflight" ]]; then
   flow_chk="$(check_flow_builders_offline)"
@@ -1044,6 +1058,15 @@ if [[ "$MODE" == "preflight" ]]; then
     exit 1
   fi
   record_pass "step0_response_validators" "$resp_chk"
+  if [[ "$ENABLE_BROWSER" == "1" ]]; then
+    if [[ ! -f "${SCRIPT_DIR}/browser_check.mjs" ]] || ! docker run --rm --pull=never --network none --read-only \
+      --user "$(id -u):$(id -g)" -v "${SCRIPT_DIR}/browser_check.mjs:/work/browser_check.mjs:ro" \
+      "$BROWSER_IMAGE" node --check /work/browser_check.mjs >/dev/null 2>&1; then
+      record_fail "step0_browser_harness" "browser_check.mjs missing or failed node --check"
+      exit 1
+    fi
+    record_pass "step0_browser_harness" "browser_check.mjs syntax verified under pinned non-root Playwright image"
+  fi
   echo "PREFLIGHT_OK (nothing started)"
   exit 0
 fi
@@ -1973,6 +1996,75 @@ SQL
     else
       record_fail "step7c_ncm_backup_two_and_diff" "skipped because step7b_ncm_backup_one failed"
     fi
+  fi
+fi
+
+# STEP 9: Headless browser verification across operator screens (gated behind STAGE1_ENABLE_BROWSER=1)
+if [[ "${ENABLE_BROWSER:-0}" != "1" ]]; then
+  RESULTS+=("SKIP | step9_browser | STAGE1_ENABLE_BROWSER!=1 (set STAGE1_ENABLE_BROWSER=1 to enable)")
+  printf '[SKIP] step9_browser: STAGE1_ENABLE_BROWSER!=1 (set STAGE1_ENABLE_BROWSER=1 to enable)\n'
+else
+  if [[ ! -f "${SCRIPT_DIR}/browser_check.mjs" ]]; then
+    record_fail "step9_browser_harness" "missing ${SCRIPT_DIR}/browser_check.mjs"
+  else
+    browser_shot_prefix="${LOG_NAME%.log}"
+    browser_shot_prefix="smoke-browser-${browser_shot_prefix#smoke-}"
+    browser_op_pass="$(grep '^POC_LAB_OIDC_OPERATOR_PASSWORD=' "$ENV_FILE" | cut -d= -f2- || true)"
+    browser_cfg="$(STAGE1_OP_PASS="$browser_op_pass" STAGE1_NCM_PASS="${NCM_PASS:-}" STAGE1_SHOT_PREFIX="$browser_shot_prefix" STAGE1_TIMEOUT_MS="$((WAIT_BROWSER_SECONDS * 1000))" python3 -B -c '
+import json, os
+print(json.dumps({
+    "uiUrl": "https://ui:443",
+    "username": "poc-lab-operator",
+    "password": os.environ.get("STAGE1_OP_PASS", ""),
+    "deviceName": "poc-sim-d01",
+    "ncmDeviceName": "poc-sim-ssh-01",
+    "caPath": "/certs/ca.crt",
+    "outDir": "/out",
+    "shotPrefix": os.environ["STAGE1_SHOT_PREFIX"],
+    "timeoutMs": int(os.environ.get("STAGE1_TIMEOUT_MS", "15000")),
+    "forbiddenTokens": [t for t in (os.environ.get("STAGE1_NCM_PASS", ""), "sim-ro-marker-v1") if t],
+}))
+')"
+    unset browser_op_pass
+    browser_err_file="$(mktemp "${RUN_DIR}/browser-stderr.XXXXXX")"
+    chmod 0600 "$browser_err_file"
+    browser_out=""
+    browser_rc=0
+    browser_out="$(docker run -i --rm --pull=never --network "${PROJECT_NAME}-net" \
+      --user "$(id -u):$(id -g)" \
+      --read-only \
+      --tmpfs /tmp:rw,nosuid,nodev,size=192m \
+      --tmpfs /dev/shm:rw,nosuid,nodev,size=256m \
+      --cap-drop=ALL \
+      --security-opt=no-new-privileges:true \
+      -e HOME=/tmp/pw-home \
+      -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+      -v "${SCRIPT_DIR}/browser_check.mjs:/work/browser_check.mjs:ro" \
+      -v "${LOG_DIR}:/out:rw" \
+      "$BROWSER_IMAGE" \
+      node /work/browser_check.mjs <<<"$browser_cfg" 2>"$browser_err_file")" || browser_rc=$?
+    unset browser_cfg
+
+    browser_step_count=0
+    while IFS= read -r b_line; do
+      [[ "$b_line" == STEP_RESULT$'\t'* ]] || continue
+      browser_step_count=$((browser_step_count + 1))
+      b_json="${b_line#STEP_RESULT$'\t'}"
+      parsed_step="$(printf '%s' "$b_json" | python3 -B -c 'import json,sys; d=json.load(sys.stdin); print(d.get("step",""), d.get("status","FAIL"), d.get("screenshot") or "", sep="\t")')"
+      IFS=$'\t' read -r b_step b_status b_shot <<<"$parsed_step"
+      b_detail="$(printf '%s' "$b_json" | python3 -B -c 'import json,sys; print(json.load(sys.stdin).get("detail",""))')"
+      if [[ "$b_status" == "PASS" ]]; then
+        record_pass "$b_step" "${b_detail}${b_shot:+ (screenshot=${b_shot})}"
+      else
+        record_fail "$b_step" "${b_detail}${b_shot:+ (screenshot=${b_shot})}"
+      fi
+    done <<<"$browser_out"
+
+    if (( browser_step_count == 0 )); then
+      b_err_tail="$(tail -n 20 "$browser_err_file" 2>/dev/null || true)"
+      record_fail "step9_browser_harness" "browser harness exited rc=${browser_rc} with zero step results" "$b_err_tail"
+    fi
+    rm -f "$browser_err_file"
   fi
 fi
 
