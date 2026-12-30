@@ -39,7 +39,7 @@ public class ThresholdAlertService {
         this.clock = clock;
     }
 
-    @Transactional
+    @Transactional("transactionManager")
     public void evaluate(List<CanonicalObservation> observations) {
         if (observations == null || observations.isEmpty()) {
             return;
