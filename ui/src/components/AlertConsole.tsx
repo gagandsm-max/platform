@@ -10,7 +10,7 @@ import {
 const STATES = ['', 'NEW', 'ACKNOWLEDGED', 'ASSIGNED', 'INVESTIGATING', 'MONITORING_RECOVERY', 'RESOLVED', 'CLOSED'] as const;
 const SEVERITY_TOKEN = /^[A-Za-z][A-Za-z0-9_]{0,11}$/;
 const GENERATION_NOTICE =
-  'Alert generation is not connected. This console only reads alerts already stored in Core. An empty list is not an all-clear.';
+  'Core raises and clears threshold alerts from qualified measurements. This console reads those stored alerts. An empty list is not an all-clear.';
 
 type ConsoleState =
   | { readonly kind: 'loading' }

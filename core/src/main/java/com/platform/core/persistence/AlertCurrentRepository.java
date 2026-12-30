@@ -104,6 +104,9 @@ public class AlertCurrentRepository {
         StringBuilder sql = new StringBuilder(" WHERE tenant_id = :tenantId");
         if (state != null) {
             sql.append(" AND lifecycle_state = :state");
+        } else {
+            // A cleared threshold alert is CLOSED and leaves the default current list.
+            sql.append(" AND lifecycle_state <> 'CLOSED'");
         }
         if (severity != null) {
             sql.append(" AND severity = :severity");
