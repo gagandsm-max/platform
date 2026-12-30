@@ -59,6 +59,7 @@ export const NCM_REFUSED =
   'Core refused this configuration read. The account may lack permission, or the resource is concealed. No configuration is shown.';
 
 const PAGE_LIMIT = 50;
+const MAX_DEVICE_SCAN_PAGES = 100;
 const MAX_CONTENT_CHARS = 4 * 1024 * 1024 + 64;
 const MAX_DIFF_CHARS = 8 * 1024 * 1024;
 const STATUS_SET = new Set<string>(NCM_DEVICE_STATUSES);
@@ -360,4 +361,323 @@ export const recalledNcmDevice = (): RememberedDevice | null => rememberedDevice
 
 export const clearRememberedNcmDevice = (): void => {
   rememberedDevice = null;
+};
+
+export interface NcmDeviceScreenParams {
+  readonly tenantId: string;
+  readonly entityId: string;
+  readonly devicePage: number;
+  readonly viewVersionId: string;
+  readonly fromVersionId: string;
+  readonly toVersionId: string;
+  readonly tabPlan: NcmDeviceTabPlan;
+}
+
+export type NcmDeviceScreenState =
+  | {
+      readonly kind: 'failed';
+      readonly failure: NcmFailureKind;
+      readonly message: string;
+      readonly tenants: readonly TenantChoice[];
+      readonly tenantId: string;
+      readonly devices: readonly NcmDeviceRow[];
+      readonly devicePage: number;
+      readonly devicesHasMore: boolean;
+      readonly entityId: string;
+    }
+  | { readonly kind: 'unavailable-tab'; readonly message: string }
+  | {
+      readonly kind: 'ready';
+      readonly tenants: readonly TenantChoice[];
+      readonly tenantId: string;
+      readonly devices: readonly NcmDeviceRow[];
+      readonly devicePage: number;
+      readonly deviceTotal: number;
+      readonly devicesHasMore: boolean;
+      readonly entityId: string;
+      readonly versions: readonly NcmVersionRow[];
+      readonly displayedVersion: NcmVersionRow | null;
+      readonly redactedContent: string | null;
+      readonly unifiedDiff: string | null;
+      readonly fromVersionId: string;
+      readonly toVersionId: string;
+      readonly tenantReadEmpty: boolean;
+      readonly deviceReadEmpty: boolean;
+    };
+
+const failedDeviceScreen = (
+  failure: NcmFailureKind,
+  message: string,
+  tenants: readonly TenantChoice[] = [],
+  tenantId = '',
+  devices: readonly NcmDeviceRow[] = [],
+  devicePage = 1,
+  devicesHasMore = false,
+  entityId = '',
+): NcmDeviceScreenState => ({
+  kind: 'failed',
+  failure,
+  message,
+  tenants,
+  tenantId,
+  devices,
+  devicePage,
+  devicesHasMore,
+  entityId,
+});
+
+export const resolveNcmDeviceConfiguration = async (
+  params: NcmDeviceScreenParams,
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<NcmDeviceScreenState> => {
+  if (params.tabPlan.kind === 'unavailable') {
+    return { kind: 'unavailable-tab', message: params.tabPlan.message };
+  }
+  const tenants = await loadNcmTenants(signal, fetcher);
+  if (tenants.ok !== true) {
+    return failedDeviceScreen(tenants.kind, tenants.message);
+  }
+  if (signal.aborted) {
+    return failedDeviceScreen('unavailable', ncmFailureMessage('unavailable'));
+  }
+  if (tenants.value.items.length === 0) {
+    return {
+      kind: 'ready',
+      tenants: [],
+      tenantId: '',
+      devices: [],
+      devicePage: 1,
+      deviceTotal: 0,
+      devicesHasMore: false,
+      entityId: '',
+      versions: [],
+      displayedVersion: null,
+      redactedContent: null,
+      unifiedDiff: null,
+      fromVersionId: '',
+      toVersionId: '',
+      tenantReadEmpty: true,
+      deviceReadEmpty: false,
+    };
+  }
+  const matchedTenant = tenants.value.items.some((tenant) => tenant.tenantId === params.tenantId);
+  const selectedTenant = matchedTenant
+    ? params.tenantId
+    : tenants.value.items[0].tenantId;
+  const requestedPage = Number.isInteger(params.devicePage) && params.devicePage >= 1 ? params.devicePage : 1;
+  const requestedEntity =
+    (params.tenantId === '' || matchedTenant) && params.entityId ? params.entityId : '';
+
+  const firstPage = await loadNcmDevices(selectedTenant, requestedPage, signal, fetcher);
+  if (firstPage.ok !== true) {
+    return failedDeviceScreen(firstPage.kind, firstPage.message, tenants.value.items, selectedTenant);
+  }
+  if (signal.aborted) {
+    return failedDeviceScreen('unavailable', ncmFailureMessage('unavailable'), tenants.value.items, selectedTenant);
+  }
+
+  let activePage = firstPage.value;
+  let selectedEntity = '';
+  let scannedAllPages = !activePage.hasMore && activePage.page === 1;
+
+  if (requestedEntity === '') {
+    if (activePage.items.length === 0 && activePage.total === 0 && requestedPage === 1) {
+      return {
+        kind: 'ready',
+        tenants: tenants.value.items,
+        tenantId: selectedTenant,
+        devices: [],
+        devicePage: 1,
+        deviceTotal: 0,
+        devicesHasMore: false,
+        entityId: '',
+        versions: [],
+        displayedVersion: null,
+        redactedContent: null,
+        unifiedDiff: null,
+        fromVersionId: '',
+        toVersionId: '',
+        tenantReadEmpty: false,
+        deviceReadEmpty: true,
+      };
+    }
+    selectedEntity = activePage.items[0]?.entityId ?? '';
+  } else if (activePage.items.some((device) => device.entityId === requestedEntity)) {
+    selectedEntity = requestedEntity;
+  } else {
+    let found = false;
+    let reachedEnd = false;
+    for (let page = 1; page <= MAX_DEVICE_SCAN_PAGES; page++) {
+      if (signal.aborted) break;
+      let candidate = activePage;
+      if (page !== requestedPage) {
+        const res = await loadNcmDevices(selectedTenant, page, signal, fetcher);
+        if (res.ok !== true) {
+          return failedDeviceScreen(
+            res.kind,
+            res.message,
+            tenants.value.items,
+            selectedTenant,
+            activePage.items,
+            activePage.page,
+            activePage.hasMore,
+            requestedEntity,
+          );
+        }
+        candidate = res.value;
+      }
+      if (candidate.items.some((device) => device.entityId === requestedEntity)) {
+        activePage = candidate;
+        found = true;
+        break;
+      }
+      if (!candidate.hasMore) {
+        reachedEnd = true;
+        break;
+      }
+    }
+    scannedAllPages = !found && reachedEnd;
+    // Never substitute devices[0] when a specific entity was requested.
+    selectedEntity = requestedEntity;
+  }
+
+  if (selectedEntity === '') {
+    return {
+      kind: 'ready',
+      tenants: tenants.value.items,
+      tenantId: selectedTenant,
+      devices: activePage.items,
+      devicePage: activePage.page,
+      deviceTotal: activePage.total,
+      devicesHasMore: activePage.hasMore,
+      entityId: '',
+      versions: [],
+      displayedVersion: null,
+      redactedContent: null,
+      unifiedDiff: null,
+      fromVersionId: '',
+      toVersionId: '',
+      tenantReadEmpty: false,
+      deviceReadEmpty: activePage.total === 0,
+    };
+  }
+
+  const versions = await loadNcmVersions(selectedTenant, selectedEntity, signal, fetcher);
+  if (versions.ok !== true) {
+    return failedDeviceScreen(
+      versions.kind,
+      versions.message,
+      tenants.value.items,
+      selectedTenant,
+      activePage.items,
+      activePage.page,
+      activePage.hasMore,
+      selectedEntity,
+    );
+  }
+  if (signal.aborted) {
+    return failedDeviceScreen('unavailable', ncmFailureMessage('unavailable'), tenants.value.items, selectedTenant);
+  }
+
+  const notInDevicesList =
+    requestedEntity !== '' &&
+    scannedAllPages &&
+    !activePage.items.some((device) => device.entityId === selectedEntity);
+  if (notInDevicesList && versions.value.length === 0) {
+    return failedDeviceScreen(
+      'refused',
+      NCM_REFUSED,
+      tenants.value.items,
+      selectedTenant,
+      activePage.items,
+      activePage.page,
+      activePage.hasMore,
+      selectedEntity,
+    );
+  }
+
+  const newest = versions.value[0]?.configVersionId ?? '';
+  const previous = versions.value[1]?.configVersionId ?? '';
+  const selectedView = versions.value.some((version) => version.configVersionId === params.viewVersionId)
+    ? params.viewVersionId
+    : newest;
+  // Current Configuration always reads the newest version, never an older version left selected on Versions.
+  const targetContentVersion = params.tabPlan.kind === 'current' ? newest : selectedView;
+  const selectedTo = versions.value.some((version) => version.configVersionId === params.toVersionId)
+    ? params.toVersionId
+    : newest;
+  const selectedFrom = versions.value.some((version) => version.configVersionId === params.fromVersionId)
+    ? params.fromVersionId
+    : previous;
+
+  let displayedVersion: NcmVersionRow | null = null;
+  let redactedContent: string | null = null;
+  let unifiedDiff: string | null = null;
+
+  if ((params.tabPlan.kind === 'current' || params.tabPlan.kind === 'versions') && targetContentVersion) {
+    const content = await loadNcmVersionContent(
+      selectedTenant,
+      selectedEntity,
+      targetContentVersion,
+      signal,
+      fetcher,
+    );
+    if (content.ok !== true) {
+      return failedDeviceScreen(
+        content.kind,
+        content.message,
+        tenants.value.items,
+        selectedTenant,
+        activePage.items,
+        activePage.page,
+        activePage.hasMore,
+        selectedEntity,
+      );
+    }
+    if (signal.aborted) {
+      return failedDeviceScreen('unavailable', ncmFailureMessage('unavailable'), tenants.value.items, selectedTenant);
+    }
+    displayedVersion = content.value.version;
+    redactedContent = content.value.redactedContent;
+  }
+
+  if (params.tabPlan.kind === 'diff' && selectedFrom && selectedTo && selectedFrom !== selectedTo) {
+    const diff = await loadNcmDiff(selectedTenant, selectedFrom, selectedTo, signal, fetcher);
+    if (diff.ok !== true) {
+      return failedDeviceScreen(
+        diff.kind,
+        diff.message,
+        tenants.value.items,
+        selectedTenant,
+        activePage.items,
+        activePage.page,
+        activePage.hasMore,
+        selectedEntity,
+      );
+    }
+    if (signal.aborted) {
+      return failedDeviceScreen('unavailable', ncmFailureMessage('unavailable'), tenants.value.items, selectedTenant);
+    }
+    unifiedDiff = diff.value.unifiedDiff;
+  }
+
+  return {
+    kind: 'ready',
+    tenants: tenants.value.items,
+    tenantId: selectedTenant,
+    devices: activePage.items,
+    devicePage: activePage.page,
+    deviceTotal: activePage.total,
+    devicesHasMore: activePage.hasMore,
+    entityId: selectedEntity,
+    versions: versions.value,
+    displayedVersion,
+    redactedContent,
+    unifiedDiff,
+    fromVersionId: selectedFrom,
+    toVersionId: selectedTo,
+    tenantReadEmpty: false,
+    deviceReadEmpty: false,
+  };
 };

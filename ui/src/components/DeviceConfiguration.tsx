@@ -1,43 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { tenantOptionLabel, type TenantChoice } from '../platform/entity-read';
+import { tenantOptionLabel } from '../platform/entity-read';
 import {
   NCM_EMPTY_DEVICES,
   NCM_EMPTY_VERSIONS,
-  loadNcmDevices,
-  loadNcmDiff,
-  loadNcmTenants,
-  loadNcmVersionContent,
-  loadNcmVersions,
+  clearRememberedNcmDevice,
   ncmDeviceTabPlan,
+  ncmFailureMessage,
   recalledNcmDevice,
-  type NcmDeviceRow,
-  type NcmFailureKind,
-  type NcmVersionRow,
+  resolveNcmDeviceConfiguration,
+  type NcmDeviceScreenState,
 } from '../platform/ncm-read';
 
-type ConfigState =
-  | { readonly kind: 'loading' }
-  | {
-      readonly kind: 'failed';
-      readonly failure: NcmFailureKind;
-      readonly message: string;
-      readonly tenants: readonly TenantChoice[];
-      readonly tenantId: string;
-      readonly devices: readonly NcmDeviceRow[];
-    }
-  | { readonly kind: 'unavailable-tab'; readonly message: string }
-  | {
-      readonly kind: 'ready';
-      readonly tenants: readonly TenantChoice[];
-      readonly tenantId: string;
-      readonly devices: readonly NcmDeviceRow[];
-      readonly entityId: string;
-      readonly versions: readonly NcmVersionRow[];
-      readonly redactedContent: string | null;
-      readonly unifiedDiff: string | null;
-      readonly tenantReadEmpty: boolean;
-      readonly deviceReadEmpty: boolean;
-    };
+type ConfigState = { readonly kind: 'loading' } | NcmDeviceScreenState;
 
 export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
   activeTab = 'Current Configuration',
@@ -45,6 +19,7 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
   const recalled = recalledNcmDevice();
   const [tenantId, setTenantId] = useState(recalled?.tenantId ?? '');
   const [entityId, setEntityId] = useState(recalled?.entityId ?? '');
+  const [devicePage, setDevicePage] = useState(1);
   const [viewVersionId, setViewVersionId] = useState('');
   const [fromVersionId, setFromVersionId] = useState('');
   const [toVersionId, setToVersionId] = useState('');
@@ -55,169 +30,40 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
     const controller = new AbortController();
     setState({ kind: 'loading' });
     const run = async () => {
-      if (tabPlan.kind === 'unavailable') {
-        setState({ kind: 'unavailable-tab', message: tabPlan.message });
-        return;
-      }
-      const tenants = await loadNcmTenants(controller.signal);
+      const nextState = await resolveNcmDeviceConfiguration(
+        {
+          tenantId,
+          entityId,
+          devicePage,
+          viewVersionId,
+          fromVersionId,
+          toVersionId,
+          tabPlan,
+        },
+        controller.signal,
+      );
       if (controller.signal.aborted) return;
-      if (!tenants.ok) {
-        setState({
-          kind: 'failed',
-          failure: tenants.kind,
-          message: tenants.message,
-          tenants: [],
-          tenantId: '',
-          devices: [],
-        });
-        return;
-      }
-      const selectedTenant = tenants.value.items.some((tenant) => tenant.tenantId === tenantId)
-        ? tenantId
-        : tenants.value.items[0]?.tenantId ?? '';
-      if (selectedTenant !== tenantId) setTenantId(selectedTenant);
-      if (tenants.value.items.length === 0) {
-        setState({
-          kind: 'ready',
-          tenants: [],
-          tenantId: '',
-          devices: [],
-          entityId: '',
-          versions: [],
-          redactedContent: null,
-          unifiedDiff: null,
-          tenantReadEmpty: true,
-          deviceReadEmpty: false,
-        });
-        return;
-      }
-      const devices = await loadNcmDevices(selectedTenant, 1, controller.signal);
-      if (controller.signal.aborted) return;
-      if (!devices.ok) {
-        setState({
-          kind: 'failed',
-          failure: devices.kind,
-          message: devices.message,
-          tenants: tenants.value.items,
-          tenantId: selectedTenant,
-          devices: [],
-        });
-        return;
-      }
-      const selectedEntity = devices.value.items.some((device) => device.entityId === entityId)
-        ? entityId
-        : devices.value.items[0]?.entityId ?? '';
-      if (selectedEntity !== entityId) setEntityId(selectedEntity);
-      if (devices.value.items.length === 0) {
-        setState({
-          kind: 'ready',
-          tenants: tenants.value.items,
-          tenantId: selectedTenant,
-          devices: [],
-          entityId: '',
-          versions: [],
-          redactedContent: null,
-          unifiedDiff: null,
-          tenantReadEmpty: false,
-          deviceReadEmpty: true,
-        });
-        return;
-      }
-      const versions = await loadNcmVersions(selectedTenant, selectedEntity, controller.signal);
-      if (controller.signal.aborted) return;
-      if (!versions.ok) {
-        setState({
-          kind: 'failed',
-          failure: versions.kind,
-          message: versions.message,
-          tenants: tenants.value.items,
-          tenantId: selectedTenant,
-          devices: devices.value.items,
-        });
-        return;
-      }
-      const newest = versions.value[0]?.configVersionId ?? '';
-      const previous = versions.value[1]?.configVersionId ?? '';
-      const selectedView = versions.value.some((version) => version.configVersionId === viewVersionId)
-        ? viewVersionId
-        : newest;
-      const selectedTo = versions.value.some((version) => version.configVersionId === toVersionId)
-        ? toVersionId
-        : newest;
-      const selectedFrom = versions.value.some((version) => version.configVersionId === fromVersionId)
-        ? fromVersionId
-        : previous;
-      if (selectedView !== viewVersionId) setViewVersionId(selectedView);
-      if (selectedTo !== toVersionId) setToVersionId(selectedTo);
-      if (selectedFrom !== fromVersionId) setFromVersionId(selectedFrom);
-
-      let redactedContent: string | null = null;
-      let unifiedDiff: string | null = null;
-      if ((tabPlan.kind === 'current' || tabPlan.kind === 'versions') && selectedView) {
-        const content = await loadNcmVersionContent(
-          selectedTenant,
-          selectedEntity,
-          selectedView,
-          controller.signal,
-        );
-        if (controller.signal.aborted) return;
-        if (!content.ok) {
-          setState({
-            kind: 'failed',
-            failure: content.kind,
-            message: content.message,
-            tenants: tenants.value.items,
-            tenantId: selectedTenant,
-            devices: devices.value.items,
-          });
-          return;
-        }
-        redactedContent = content.value.redactedContent;
-      }
-      if (tabPlan.kind === 'diff' && selectedFrom && selectedTo && selectedFrom !== selectedTo) {
-        const diff = await loadNcmDiff(selectedTenant, selectedFrom, selectedTo, controller.signal);
-        if (controller.signal.aborted) return;
-        if (!diff.ok) {
-          setState({
-            kind: 'failed',
-            failure: diff.kind,
-            message: diff.message,
-            tenants: tenants.value.items,
-            tenantId: selectedTenant,
-            devices: devices.value.items,
-          });
-          return;
-        }
-        unifiedDiff = diff.value.unifiedDiff;
-      }
-      setState({
-        kind: 'ready',
-        tenants: tenants.value.items,
-        tenantId: selectedTenant,
-        devices: devices.value.items,
-        entityId: selectedEntity,
-        versions: versions.value,
-        redactedContent,
-        unifiedDiff,
-        tenantReadEmpty: false,
-        deviceReadEmpty: false,
-      });
+      setState(nextState);
     };
     void run().catch(() => {
       if (controller.signal.aborted) return;
       setState({
         kind: 'failed',
         failure: 'unavailable',
-        message: 'The configuration read could not be completed. No configuration is shown.',
+        message: ncmFailureMessage('unavailable'),
         tenants: [],
         tenantId: '',
         devices: [],
+        devicePage: 1,
+        devicesHasMore: false,
+        entityId: '',
       });
     });
     return () => controller.abort();
   }, [
     tenantId,
     entityId,
+    devicePage,
     viewVersionId,
     fromVersionId,
     toVersionId,
@@ -228,6 +74,11 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
   const tenants = state.kind === 'ready' || state.kind === 'failed' ? state.tenants : [];
   const selectedTenant = state.kind === 'ready' || state.kind === 'failed' ? state.tenantId : tenantId;
   const devices = state.kind === 'ready' || state.kind === 'failed' ? state.devices : [];
+  const activeDevicePage = state.kind === 'ready' || state.kind === 'failed' ? state.devicePage : devicePage;
+  const devicesHasMore = (state.kind === 'ready' || state.kind === 'failed') && state.devicesHasMore;
+  const selectedEntity = state.kind === 'ready' || state.kind === 'failed' ? state.entityId : entityId;
+  const activeFrom = fromVersionId || (state.kind === 'ready' ? state.fromVersionId : '');
+  const activeTo = toVersionId || (state.kind === 'ready' ? state.toVersionId : '');
 
   return (
     <div className="device-list" data-ncm-device-state={state.kind === 'failed' ? state.failure : state.kind}>
@@ -241,6 +92,8 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
           <select
             value={selectedTenant}
             onChange={(event) => {
+              clearRememberedNcmDevice();
+              setDevicePage(1);
               setEntityId('');
               setViewVersionId('');
               setFromVersionId('');
@@ -256,25 +109,63 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
           </select>
         </label>
       ) : null}
-      {devices.length > 0 ? (
-        <label className="device-list__tenant">
-          Device
-          <select
-            value={state.kind === 'ready' ? state.entityId : entityId}
-            onChange={(event) => {
-              setViewVersionId('');
-              setFromVersionId('');
-              setToVersionId('');
-              setEntityId(event.target.value);
-            }}
-          >
-            {devices.map((device) => (
-              <option key={device.entityId} value={device.entityId}>
-                {device.displayName}
-              </option>
-            ))}
-          </select>
-        </label>
+      {devices.length > 0 || activeDevicePage > 1 ? (
+        <>
+          {devices.length > 0 ? (
+            <label className="device-list__tenant">
+              Device
+              <select
+                value={selectedEntity}
+                onChange={(event) => {
+                  clearRememberedNcmDevice();
+                  setViewVersionId('');
+                  setFromVersionId('');
+                  setToVersionId('');
+                  setEntityId(event.target.value);
+                }}
+              >
+                {devices.map((device) => (
+                  <option key={device.entityId} value={device.entityId}>
+                    {device.displayName}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          {activeDevicePage > 1 || devicesHasMore ? (
+            <div className="device-list__pager">
+              <button
+                type="button"
+                disabled={activeDevicePage <= 1}
+                onClick={() => {
+                  clearRememberedNcmDevice();
+                  setEntityId('');
+                  setViewVersionId('');
+                  setFromVersionId('');
+                  setToVersionId('');
+                  setDevicePage(activeDevicePage - 1);
+                }}
+              >
+                Previous devices
+              </button>
+              <span>Page {activeDevicePage}</span>
+              <button
+                type="button"
+                disabled={!devicesHasMore}
+                onClick={() => {
+                  clearRememberedNcmDevice();
+                  setEntityId('');
+                  setViewVersionId('');
+                  setFromVersionId('');
+                  setToVersionId('');
+                  setDevicePage(activeDevicePage + 1);
+                }}
+              >
+                Next devices
+              </button>
+            </div>
+          ) : null}
+        </>
       ) : null}
       {state.kind === 'loading' ? (
         <p className="device-list__status" role="status">Reading redacted configuration from Core.</p>
@@ -331,6 +222,12 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
           {(tabPlan.kind === 'current' || tabPlan.kind === 'versions') && state.redactedContent !== null ? (
             <section aria-label="Redacted configuration">
               <h2>Redacted configuration</h2>
+              {state.displayedVersion ? (
+                <p className="device-list__status">
+                  Captured at {state.displayedVersion.capturedAt} · Scope {state.displayedVersion.scope} · Version{' '}
+                  {state.displayedVersion.configVersionId}
+                </p>
+              ) : null}
               <p>Only the redacted text returned by Core is shown.</p>
               <pre className="ncm-config" tabIndex={0}>{state.redactedContent}</pre>
             </section>
@@ -339,7 +236,7 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
             <>
               <label className="device-list__tenant">
                 From version
-                <select value={fromVersionId} onChange={(event) => setFromVersionId(event.target.value)}>
+                <select value={activeFrom} onChange={(event) => setFromVersionId(event.target.value)}>
                   <option value="">Select a version</option>
                   {state.versions.map((version) => (
                     <option key={version.configVersionId} value={version.configVersionId}>
@@ -350,7 +247,7 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
               </label>
               <label className="device-list__tenant">
                 To version
-                <select value={toVersionId} onChange={(event) => setToVersionId(event.target.value)}>
+                <select value={activeTo} onChange={(event) => setToVersionId(event.target.value)}>
                   <option value="">Select a version</option>
                   {state.versions.map((version) => (
                     <option key={version.configVersionId} value={version.configVersionId}>
@@ -359,7 +256,7 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
                   ))}
                 </select>
               </label>
-              {fromVersionId && toVersionId && fromVersionId === toVersionId ? (
+              {activeFrom && activeTo && activeFrom === activeTo ? (
                 <p role="status">Choose two different versions to read a diff. No diff was requested.</p>
               ) : null}
               {state.versions.length < 2 ? (

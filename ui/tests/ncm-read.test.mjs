@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   NCM_EMPTY_DEVICES,
   NCM_EMPTY_VERSIONS,
@@ -21,6 +22,7 @@ import {
   parseNcmDiff,
   parseNcmVersionContent,
   parseNcmVersions,
+  resolveNcmDeviceConfiguration,
 } from '../.test-dist/platform/ncm-read.js';
 
 const tenantId = '11111111-1111-4111-8111-111111111111';
@@ -179,4 +181,201 @@ test('unsupported NCM tabs stay unavailable', () => {
   assert.equal(ncmOverviewTabPlan('Compliance').kind, 'unavailable');
   assert.deepEqual(ncmDeviceTabPlan('Diff'), { kind: 'diff' });
   assert.equal(ncmDeviceTabPlan('Jobs').kind, 'unavailable');
+});
+
+const deviceUuid = (index) => `33333333-3333-4333-8333-${String(index).padStart(12, '0')}`;
+
+const make51DevicesFetcher = ({ failEntityId = '', failStatus = 404 } = {}) => {
+  const page1 = Array.from({ length: 50 }, (_, idx) => ({
+    entityId: deviceUuid(idx + 1),
+    displayName: `dev-${String(idx + 1).padStart(2, '0')}`,
+    status: 'CURRENT',
+    lastSuccessAt: '2026-12-30T00:00:00Z',
+    versionCount: 2,
+  }));
+  const page2 = [
+    {
+      entityId: deviceUuid(51),
+      displayName: 'dev-51',
+      status: 'CURRENT',
+      lastSuccessAt: '2026-12-30T02:00:00Z',
+      versionCount: 2,
+    },
+  ];
+  return async (path) => {
+    const url = String(path);
+    if (url.startsWith('/api/v1/tenants?')) {
+      return json({
+        items: [{ tenantId, name: 'default', mode: 'SINGLE', status: 'ACTIVE', timezone: 'UTC' }],
+        page: 1,
+        limit: 50,
+        total: 1,
+        hasMore: false,
+      });
+    }
+    if (url === `/api/v1/tenants/${tenantId}/ncm/devices?page=1&limit=50`) {
+      return json({ items: page1, page: 1, limit: 50, total: 51, hasMore: true });
+    }
+    if (url === `/api/v1/tenants/${tenantId}/ncm/devices?page=2&limit=50`) {
+      return json({ items: page2, page: 2, limit: 50, total: 51, hasMore: false });
+    }
+    const versionsMatch = url.match(new RegExp(`^/api/v1/tenants/${tenantId}/entities/([^/]+)/configs$`));
+    if (versionsMatch) {
+      const targetEntity = versionsMatch[1];
+      if (targetEntity === failEntityId) return json({ code: 'RESOURCE_NOT_FOUND' }, failStatus);
+      return json([
+        {
+          configVersionId: versionId,
+          entityId: targetEntity,
+          scope: 'RUNNING',
+          sizeBytes: 120,
+          previousVersionId: olderId,
+          capturedAt: '2026-12-30T02:00:00Z',
+        },
+        {
+          configVersionId: olderId,
+          entityId: targetEntity,
+          scope: 'RUNNING',
+          sizeBytes: 110,
+          previousVersionId: null,
+          capturedAt: '2026-12-30T01:00:00Z',
+        },
+      ]);
+    }
+    const contentMatch = url.match(new RegExp(`^/api/v1/tenants/${tenantId}/entities/([^/]+)/configs/([^/]+)$`));
+    if (contentMatch) {
+      const targetEntity = contentMatch[1];
+      const targetVer = contentMatch[2];
+      if (targetEntity === failEntityId) return json({ code: 'RESOURCE_NOT_FOUND' }, failStatus);
+      return json({
+        version: {
+          configVersionId: targetVer,
+          entityId: targetEntity,
+          scope: 'RUNNING',
+          sizeBytes: 120,
+          previousVersionId: targetVer === versionId ? olderId : null,
+          capturedAt: targetVer === versionId ? '2026-12-30T02:00:00Z' : '2026-12-30T01:00:00Z',
+        },
+        redactedContent: `hostname ${targetEntity === deviceUuid(51) ? 'dev-51' : 'dev-01'} version=${targetVer === versionId ? 'newest' : 'older'}\n`,
+      });
+    }
+    throw new Error(`unexpected path: ${url}`);
+  };
+};
+
+test('opens device beyond first 50 on its real page without substituting device 1', async () => {
+  const state = await resolveNcmDeviceConfiguration(
+    {
+      tenantId,
+      entityId: deviceUuid(51),
+      devicePage: 1,
+      viewVersionId: '',
+      fromVersionId: '',
+      toVersionId: '',
+      tabPlan: ncmDeviceTabPlan('Current Configuration'),
+    },
+    new AbortController().signal,
+    make51DevicesFetcher(),
+  );
+  assert.equal(state.kind, 'ready');
+  if (state.kind === 'ready') {
+    assert.equal(state.entityId, deviceUuid(51));
+    assert.equal(state.devicePage, 2);
+    assert.equal(state.devices[0].displayName, 'dev-51');
+    assert.match(state.redactedContent ?? '', /hostname dev-51 version=newest/);
+  }
+});
+
+test('never substitutes another device when the requested device cannot be read', async () => {
+  const missingEntity = deviceUuid(999);
+  const state = await resolveNcmDeviceConfiguration(
+    {
+      tenantId,
+      entityId: missingEntity,
+      devicePage: 1,
+      viewVersionId: '',
+      fromVersionId: '',
+      toVersionId: '',
+      tabPlan: ncmDeviceTabPlan('Current Configuration'),
+    },
+    new AbortController().signal,
+    make51DevicesFetcher({ failEntityId: missingEntity, failStatus: 404 }),
+  );
+  assert.equal(state.kind, 'failed');
+  if (state.kind === 'failed') {
+    assert.equal(state.failure, 'refused');
+    assert.equal(state.message, NCM_REFUSED);
+    assert.equal(state.entityId, missingEntity);
+  }
+});
+
+test('device list pagination exposes devices past page 1', async () => {
+  const state = await resolveNcmDeviceConfiguration(
+    {
+      tenantId,
+      entityId: '',
+      devicePage: 2,
+      viewVersionId: '',
+      fromVersionId: '',
+      toVersionId: '',
+      tabPlan: ncmDeviceTabPlan('Current Configuration'),
+    },
+    new AbortController().signal,
+    make51DevicesFetcher(),
+  );
+  assert.equal(state.kind, 'ready');
+  if (state.kind === 'ready') {
+    assert.equal(state.devicePage, 2);
+    assert.equal(state.entityId, deviceUuid(51));
+    assert.equal(state.devices[0].displayName, 'dev-51');
+  }
+});
+
+test('Current Configuration always shows the newest version with capturedAt even after viewing an old version', async () => {
+  const fetcher = make51DevicesFetcher();
+  const versionsTabState = await resolveNcmDeviceConfiguration(
+    {
+      tenantId,
+      entityId: deviceUuid(51),
+      devicePage: 2,
+      viewVersionId: olderId,
+      fromVersionId: '',
+      toVersionId: '',
+      tabPlan: ncmDeviceTabPlan('Versions'),
+    },
+    new AbortController().signal,
+    fetcher,
+  );
+  assert.equal(versionsTabState.kind, 'ready');
+  if (versionsTabState.kind === 'ready') {
+    assert.equal(versionsTabState.displayedVersion?.configVersionId, olderId);
+    assert.equal(versionsTabState.displayedVersion?.capturedAt, '2026-12-30T01:00:00Z');
+    assert.match(versionsTabState.redactedContent ?? '', /version=older/);
+  }
+
+  const currentTabState = await resolveNcmDeviceConfiguration(
+    {
+      tenantId,
+      entityId: deviceUuid(51),
+      devicePage: 2,
+      viewVersionId: olderId,
+      fromVersionId: '',
+      toVersionId: '',
+      tabPlan: ncmDeviceTabPlan('Current Configuration'),
+    },
+    new AbortController().signal,
+    fetcher,
+  );
+  assert.equal(currentTabState.kind, 'ready');
+  if (currentTabState.kind === 'ready') {
+    assert.equal(currentTabState.displayedVersion?.configVersionId, versionId);
+    assert.equal(currentTabState.displayedVersion?.capturedAt, '2026-12-30T02:00:00Z');
+    assert.match(currentTabState.redactedContent ?? '', /version=newest/);
+  }
+
+  const componentSrc = fs.readFileSync(new URL('../src/components/DeviceConfiguration.tsx', import.meta.url), 'utf8');
+  assert.match(componentSrc, /resolveNcmDeviceConfiguration/);
+  assert.match(componentSrc, /state\.displayedVersion\.capturedAt/);
+  assert.match(componentSrc, /Previous devices/);
+  assert.match(componentSrc, /Next devices/);
 });
