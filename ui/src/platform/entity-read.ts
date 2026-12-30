@@ -4,6 +4,8 @@
  * Core remains the authorization authority. A 401/404 is not an empty estate.
  */
 
+import { currentAccessToken } from './oidc-session.js';
+
 export type ReadFailureKind = 'unauthorized' | 'not-found' | 'unavailable' | 'invalid';
 
 export interface TenantChoice {
@@ -150,11 +152,14 @@ export const getJson = async (
   fetcher: typeof fetch = fetch,
 ): Promise<ReadResult<unknown>> => {
   let response: Response;
+  const token = currentAccessToken();
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
   try {
     response = await fetcher(path, {
       method: 'GET',
       credentials: 'same-origin',
-      headers: { Accept: 'application/json' },
+      headers,
       signal,
     });
   } catch {
