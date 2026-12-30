@@ -17,6 +17,7 @@ PY_IMAGE="python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df
 ALPINE_IMAGE="alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
 KEYTOOL_IMAGE="eclipse-temurin:21-jre-alpine@sha256:974b08960c5d96694c780e65b2d5705268ab1e1ca1a0dd0caf4ba6c3fe34d699"
 CURL_IMAGE="curlimages/curl:8.5.0@sha256:08e466006f0860e54fc299378de998935333e0e130a15f6f98482e9f8dab3058"
+SIM_IMAGE="platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674"
 
 UI_PORT=41300
 CORE_PORT=41443
@@ -25,9 +26,14 @@ DEFAULT_TENANT_ID="018f0e0a-0000-7000-8000-000000000001"
 WAIT_HEALTH_SECONDS="${STAGE1_WAIT_HEALTH_SECONDS:-240}"
 WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-90}"
 WAIT_FLOW_SECONDS="${STAGE1_WAIT_FLOW_SECONDS:-15}"
+WAIT_NCM_SECONDS="${STAGE1_WAIT_NCM_SECONDS:-75}"
 KEEP_UP="${STAGE1_KEEP_UP:-0}"
+ENABLE_FLOW="${STAGE1_ENABLE_FLOW:-0}"
+ENABLE_NCM="${STAGE1_ENABLE_NCM:-1}"
 SMOKE_GO_ID="${STAGE1_SMOKE_GO_COMMENT:-}"
 STATE_DIR="${STAGE1_STATE_DIR:-${HOME}/.cache/poc-lab-smoke}"
+NCM_USER="pocncm"
+NCM_PASS=""
 MODE="run"
 # Owned only once this invocation holds the canonical lock and is starting poc-lab.
 STACK_OWNED=0
@@ -51,6 +57,9 @@ Environment:
   STAGE1_KEEP_UP=1           Keep poc-lab containers running on exit instead of running project-scoped down
   STAGE1_WAIT_HEALTH_SECONDS Bounded wait for service health (default: 240)
   STAGE1_WAIT_METRICS_SECONDS Bounded wait for polled metrics (default: 90)
+  STAGE1_WAIT_NCM_SECONDS     Bounded wait for NCM backup job completion (default: 75)
+  STAGE1_ENABLE_FLOW=1       Enable FLOW and step 7 on a separate volume set (default: 0, step 7 skipped)
+  STAGE1_ENABLE_NCM=0        Disable NCM config backup smoke steps (default: 1)
 
 Sensor desired state:
   HTTP 200  Core returned published desired state.
@@ -119,6 +128,7 @@ redact_text() {
   sed -E \
     -e 's/(Authorization:[[:space:]]*(Bearer|Basic)[[:space:]]+)[^[:space:]]+/\1[REDACTED]/Ig' \
     -e 's/eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/[REDACTED_JWT]/g' \
+    -e 's/("(password|passwd|secret|token|auth_key|privacy_key|community|secret_b64)"[[:space:]]*:[[:space:]]*")[^"]*(")/\1[REDACTED]\3/Ig' \
     -e 's/((password|passwd|secret|token|auth_key|privacy_key|community|POC_LAB_[A-Z_]*PASSWORD)[[:space:]]*[:=][[:space:]]*["'\'']?)[^[:space:]"'\'',}]+/\1[REDACTED]/Ig' \
     -e '/-----BEGIN [A-Z ]*PRIVATE KEY-----/,/-----END [A-Z ]*PRIVATE KEY-----/c\[REDACTED_PRIVATE_KEY]' \
     -e 's/\b([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}\b/[REDACTED_MAC]/g' \
@@ -126,6 +136,84 @@ redact_text() {
     -e 's/\b172\.(1[6-9]|2[0-9]|3[01])\.[0-9]{1,3}\.[0-9]{1,3}\b/[REDACTED_IP]/g' \
     -e 's/\b192\.168\.[0-9]{1,3}\.[0-9]{1,3}\b/[REDACTED_IP]/g' \
     "${extra_exprs[@]}"
+}
+
+emit_step6_diagnostics() {
+  local core_diag sensor_diag kafka_topics kafka_offsets ch_tables_diag tbl tbl_cnt
+  printf '\n=== DIAGNOSTICS ===\n'
+
+  core_diag="$(
+    { docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+        -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --no-color core 2>&1 || true; } \
+      | { grep -iE 'ingest|reject|ERR_|WARN|poll' || [[ $? -eq 1 ]]; } \
+      | tail -n 60 \
+      | redact_text || true
+  )"
+  printf -- '--- core log (last 60 matching: ingest, reject, ERR_, WARN, poll; redacted) ---\n'
+  if [[ -n "$core_diag" ]]; then
+    printf '%s\n' "$core_diag"
+  else
+    printf '(none)\n'
+  fi
+
+  sensor_diag="$(
+    { docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+        -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --no-color sensor-net 2>&1 || true; } \
+      | { grep -iE 'poll.*result|SNMP|upload|spool|ERR_' || [[ $? -eq 1 ]]; } \
+      | tail -n 40 \
+      | redact_text || true
+  )"
+  printf -- '--- sensor-net log (last 40 matching: poll result, SNMP, upload, spool, ERR_; redacted) ---\n'
+  if [[ -n "$sensor_diag" ]]; then
+    printf '%s\n' "$sensor_diag"
+  else
+    printf '(none)\n'
+  fi
+
+  kafka_topics="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+    -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T kafka \
+    /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list 2>&1 | redact_text || true)"
+  printf -- '--- kafka topics ---\n'
+  if [[ -n "$kafka_topics" ]]; then
+    printf '%s\n' "$kafka_topics"
+  else
+    printf '(none)\n'
+  fi
+
+  kafka_offsets="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+    -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T kafka \
+    /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 --time latest 2>&1 | redact_text || true)"
+  printf -- '--- kafka end offsets ---\n'
+  if [[ -n "$kafka_offsets" ]]; then
+    printf '%s\n' "$kafka_offsets"
+  else
+    printf '(none)\n'
+  fi
+
+  printf -- '--- clickhouse row counts (platform) ---\n'
+  if ch_tables_diag="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+    -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+    clickhouse-client --query "SHOW TABLES FROM platform" 2>&1)"; then
+    if [[ -z "$ch_tables_diag" ]]; then
+      printf '(none)\n'
+    else
+      while IFS= read -r tbl; do
+        [[ -n "$tbl" ]] || continue
+        if [[ ! "$tbl" =~ ^[A-Za-z0-9_]+$ ]]; then
+          printf '%s\tINVALID_TABLE_NAME\n' "$tbl" | redact_text
+          continue
+        fi
+        tbl_cnt="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" \
+          -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
+          clickhouse-client --query "SELECT count() FROM platform.${tbl}" 2>&1 | redact_text || true)"
+        printf '%s\t%s\n' "$tbl" "${tbl_cnt:-err}"
+      done <<< "$ch_tables_diag"
+    fi
+  else
+    printf '%s\n' "${ch_tables_diag:-(clickhouse query failed)}" | redact_text
+  fi
+
+  printf '=== END DIAGNOSTICS ===\n'
 }
 
 record_fail() {
@@ -189,10 +277,10 @@ cleanup() {
     return
   fi
   if [[ -n "$RUN_DIR" && -d "$RUN_DIR" ]]; then
-    if [[ -d "${RUN_DIR}/certs/readers" || -d "${RUN_DIR}/sim" || -d "${RUN_DIR}/keycloak" ]]; then
+    if [[ -d "${RUN_DIR}/certs/readers" || -d "${RUN_DIR}/sim" || -d "${RUN_DIR}/keycloak" || -d "${RUN_DIR}/ncm-core" || -d "${RUN_DIR}/ncm-sim" ]]; then
       docker run --rm --pull=never --network none \
         -v "${RUN_DIR}:/cleanup" "$ALPINE_IMAGE" \
-        sh -c 'rm -rf /cleanup/certs /cleanup/sim /cleanup/keycloak /cleanup/snmp-sensor' >/dev/null 2>&1 || true
+        sh -c 'rm -rf /cleanup/certs /cleanup/sim /cleanup/keycloak /cleanup/snmp-sensor /cleanup/ncm-core /cleanup/ncm-sim' >/dev/null 2>&1 || true
     fi
     rm -rf "$RUN_DIR" >/dev/null 2>&1 || true
   fi
@@ -206,24 +294,73 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Unbound flow datagrams are quarantined in the Sensor spool that also carries metrics.
+# Core rejects those records and the uploader retries the same head batch forever, so
+# step 7 is opt-in and uses its own volume set. The unsuffixed volumes from earlier runs
+# already received flow traffic; this runner leaves them in place and does not mount them.
+STATE_GENERATION="g3"
+STATE_VOLUMES=(pg-data ch-data kafka-data valkey-data sensor-net-spool sensor-infra-spool)
+
+configure_lab_state() {
+  case "$ENABLE_FLOW" in
+    0)
+      STATE_SET="$STATE_GENERATION"
+      SENSOR_CAPABILITIES="SNMP,ICMP"
+      FLOW_ENV=""
+      FLOW_PORTS=""
+      ;;
+    1)
+      STATE_SET="${STATE_GENERATION}-flow"
+      SENSOR_CAPABILITIES="SNMP,ICMP,FLOW"
+      FLOW_ENV=$'\n      PLATFORM_SENSOR_FLOW_UDP_PORT: "2055"'
+      FLOW_PORTS=$'\n    ports:\n      - "127.0.0.1:'"${FLOW_PORT}"':2055/udp"'
+      ;;
+    *)
+      echo "ERROR: STAGE1_ENABLE_FLOW must be 0 or 1" >&2
+      return 2
+      ;;
+  esac
+  case "${ENABLE_NCM:-1}" in
+    0|1) ;;
+    *)
+      echo "ERROR: STAGE1_ENABLE_NCM must be 0 or 1" >&2
+      return 2
+      ;;
+  esac
+}
+
+state_volume_name() {
+  printf 'poc-lab-%s-%s' "$STATE_SET" "$1"
+}
+
+# Move the whole set together: Core binds each Sensor to one spool stream and sequence.
+state_volumes_override() {
+  local vol
+  printf 'volumes:\n'
+  for vol in "${STATE_VOLUMES[@]}"; do
+    printf '  poc-lab-%s:\n    name: %s\n' "$vol" "$(state_volume_name "$vol")"
+  done
+}
+
+record_flow_skipped() {
+  local detail="flow disabled; Core rejects quarantined flow records, which would block Sensor uploads (STAGE1_ENABLE_FLOW=1 runs it on separate volumes)"
+  RESULTS+=("SKIP | step7_flow_pipeline | ${detail}")
+  printf '[SKIP] step7_flow_pipeline: %s\n' "$detail"
+}
+
+configure_lab_state
+
 ensure_persistent_db_credentials() {
-  # Reuse saved DB/Valkey credentials when persistent poc-lab named volumes already exist,
-  # or generate fresh random credentials on a clean volume set so retries stay aligned.
-  local db_env="${STATE_DIR}/db.env"
+  if [[ "$MODE" != "run" ]]; then
+    echo "FATAL: ensure_persistent_db_credentials must not run in ${MODE} mode" >&2
+    return 2
+  fi
+  # Reuse saved DB/Valkey credentials when db-<set>.env exists (never overwrite it, even if volumes do not exist yet).
+  # If volumes already exist without a saved db-<set>.env, stop instead of silently rotating passwords.
+  local db_env="${STATE_DIR}/db-${STATE_SET}.env"
   local has_existing_vol=0
   local vol
-  for vol in poc-lab-pg-data poc-lab-ch-data poc-lab-valkey-data; do
-    if docker volume inspect "$vol" >/dev/null 2>&1; then
-      has_existing_vol=1
-      break
-    fi
-  done
-
-  if (( has_existing_vol == 1 )); then
-    if [[ ! -f "$db_env" ]]; then
-      echo "FATAL: existing poc-lab volume found without saved credentials at ${db_env} (cannot safely rotate DB password on initialized volume)" >&2
-      return 2
-    fi
+  if [[ -f "$db_env" ]]; then
     # shellcheck disable=SC1090
     source "$db_env"
     [[ -n "${POC_LAB_POSTGRES_PASSWORD:-}" && -n "${POC_LAB_CLICKHOUSE_PASSWORD:-}" && -n "${POC_LAB_VALKEY_PASSWORD:-}" ]] || {
@@ -231,6 +368,18 @@ ensure_persistent_db_credentials() {
       return 2
     }
     return 0
+  fi
+
+  for vol in pg-data ch-data valkey-data; do
+    if docker volume inspect "$(state_volume_name "$vol")" >/dev/null 2>&1; then
+      has_existing_vol=1
+      break
+    fi
+  done
+
+  if (( has_existing_vol == 1 )); then
+    echo "FATAL: existing poc-lab volume found without saved credentials at ${db_env} (cannot safely rotate DB password on initialized volume)" >&2
+    return 2
   fi
 
   mkdir -p "$STATE_DIR"
@@ -247,6 +396,67 @@ EOF
   chmod 0600 "$db_env"
 }
 
+ensure_persistent_ncm_key() {
+  if [[ "$MODE" != "run" ]]; then
+    echo "FATAL: ensure_persistent_ncm_key must not run in ${MODE} mode" >&2
+    return 2
+  fi
+  # Core refuses to decrypt earlier NCM profiles/configs if the sealing key rotates across runs
+  # on the same persistent DB volume set. Keep one base64-encoded 32-byte key per volume set.
+  local key_file="${STATE_DIR}/ncm-key-${STATE_SET}.b64"
+  local init_marker="${STATE_DIR}/ncm-key-${STATE_SET}.initialized"
+  if [[ -f "$key_file" ]]; then
+    [[ -s "$key_file" ]] || {
+      echo "FATAL: empty saved NCM key at ${key_file}" >&2
+      return 2
+    }
+    NCM_SECRET_KEY_B64="$(tr -d '\r\n' < "$key_file")"
+    touch "$init_marker"
+    chmod 0600 "$init_marker"
+    return 0
+  fi
+  if [[ -f "$init_marker" ]] && docker volume inspect "$(state_volume_name pg-data)" >/dev/null 2>&1; then
+    echo "FATAL: persistent NCM sealing key missing at ${key_file} while DB volume $(state_volume_name pg-data) already exists; restore ${key_file} or reset the poc-lab-${STATE_SET}-* volume set" >&2
+    return 2
+  fi
+  mkdir -p "$STATE_DIR"
+  chmod 0700 "$STATE_DIR"
+  NCM_SECRET_KEY_B64="$(openssl rand -base64 32 | tr -d '\r\n')"
+  umask 077
+  printf '%s\n' "$NCM_SECRET_KEY_B64" > "$key_file"
+  : > "$init_marker"
+  chmod 0600 "$key_file" "$init_marker"
+}
+
+write_sim_running_config() {
+  local dest="$1" version_tag="$2"
+  local dir tmp
+  dir="$(dirname "$dest")"
+  tmp="${dir}/.$(basename "$dest").tmp.$$"
+  cat > "$tmp" <<EOF
+!
+version 15.9
+hostname poc-ncm-sw-01
+!
+snmp-server community sim-ro-marker-v1 RO
+!
+interface GigabitEthernet0/1
+ description simulated-uplink-${version_tag}
+ no shutdown
+!
+EOF
+  if [[ "$version_tag" == "v2" ]]; then
+    cat >> "$tmp" <<'EOF'
+interface Loopback0
+ description simulated-loopback-v2
+!
+EOF
+  fi
+  printf 'end\n' >> "$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$dest"
+}
+
 create_runtime_artifacts() {
   RUN_DIR="$(mktemp -d /tmp/poc-lab-stage1-smoke-XXXXXX)"
   chmod 0711 "$RUN_DIR"
@@ -256,10 +466,14 @@ create_runtime_artifacts() {
   local ks_pw ts_pw sim_comm sim_user sim_auth sim_priv
   if [[ "$MODE" == "run" ]]; then
     ensure_persistent_db_credentials
+    ensure_persistent_ncm_key
   else
+    # Preflight and non-live modes never touch the persistent host state folder.
+    STATE_DIR="${RUN_DIR}/preflight-state"
     POC_LAB_POSTGRES_PASSWORD="$(openssl rand -hex 16)"
     POC_LAB_CLICKHOUSE_PASSWORD="$(openssl rand -hex 16)"
     POC_LAB_VALKEY_PASSWORD="$(openssl rand -hex 16)"
+    NCM_SECRET_KEY_B64="$(openssl rand -base64 32 | tr -d '\r\n')"
   fi
   ks_pw="$(openssl rand -hex 16)"
   ts_pw="$(openssl rand -hex 16)"
@@ -308,11 +522,80 @@ EOF
       sh -c 'chown 100:101 /snmp /snmp/community && chmod 0700 /snmp && chmod 0400 /snmp/community' >/dev/null
   fi
 
+  mkdir -p "${RUN_DIR}/ncm-core"
+  chmod 0700 "${RUN_DIR}/ncm-core"
+  (umask 077 && printf '%s\n' "$NCM_SECRET_KEY_B64" > "${RUN_DIR}/ncm-core/secret.key")
+  chmod 0600 "${RUN_DIR}/ncm-core/secret.key"
+  if [[ "$MODE" == "run" ]]; then
+    # Core runs as UID/GID 100:101 (platform); keep key private to Core and read-only.
+    docker run --rm --pull=never --network none -v "${RUN_DIR}/ncm-core:/ncm-core" "$ALPINE_IMAGE" \
+      sh -c 'chown 100:101 /ncm-core /ncm-core/secret.key && chmod 0700 /ncm-core && chmod 0400 /ncm-core/secret.key' >/dev/null
+  fi
+
+  local ncm_sim_override=""
+  if [[ "$ENABLE_NCM" == "1" ]]; then
+    NCM_PASS="$(openssl rand -hex 16)"
+    mkdir -p "${RUN_DIR}/ncm-sim"
+    chmod 0755 "${RUN_DIR}/ncm-sim"
+    (umask 077 && cat > "${RUN_DIR}/ncm-sim/credentials.json" <<EOF
+{
+  "username": "${NCM_USER}",
+  "password": "${NCM_PASS}"
+}
+EOF
+)
+    chmod 0600 "${RUN_DIR}/ncm-sim/credentials.json"
+    if [[ "$MODE" == "run" ]]; then
+      docker run --rm --pull=never --network none -v "${RUN_DIR}/ncm-sim:/ncm-sim" "$ALPINE_IMAGE" \
+        sh -c 'chown 10001:10001 /ncm-sim/credentials.json && chmod 0600 /ncm-sim/credentials.json' >/dev/null
+    fi
+    write_sim_running_config "${RUN_DIR}/ncm-sim/running-config.txt" "v1"
+    ncm_sim_override=$(cat <<EOF
+  sim-ssh-01:
+    image: ${SIM_IMAGE}
+    entrypoint: ["python", "-B", "/opt/lab/ncm_ssh_sim.py"]
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      NCM_SSH_BIND: 0.0.0.0
+      NCM_SSH_PORT: "2222"
+      NCM_CREDENTIALS_FILE: /run/poc-ncm/credentials.json
+      NCM_RUNNING_CONFIG_FILE: /run/poc-ncm/running-config.txt
+    volumes:
+      - ${REPO_ROOT}/tests/poc_lab_isolated/ncm_ssh_sim.py:/opt/lab/ncm_ssh_sim.py:ro
+      - ${RUN_DIR}/ncm-sim:/run/poc-ncm:ro
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=16m
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD", "python", "-B", "-c", "import socket; s=socket.create_connection(('127.0.0.1', 2222), 2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.15"
+          memory: 128M
+        reservations:
+          cpus: "0.05"
+          memory: 48M
+EOF
+)
+  fi
+
   cat > "$OVERRIDE_FILE" <<EOF
 services:
   core:
     environment:
       PLATFORM_LAB_POLLING_ENABLED: "true"
+      PLATFORM_SECRET_KEY_FILE: /run/poc-ncm/secret.key
       CORE_KEYSTORE_PASSWORD: \${POC_LAB_KEYSTORE_PASSWORD}
       CORE_TRUSTSTORE_PASSWORD: \${POC_LAB_TRUSTSTORE_PASSWORD}
     volumes:
@@ -321,6 +604,7 @@ services:
       - ${RUN_DIR}/certs/readers/core/core-truststore.p12:/certs/core-truststore.p12:ro
       - ${RUN_DIR}/certs/readers/core/sensor-net.crt:/certs/sensor-net.crt:ro
       - ${RUN_DIR}/certs/readers/core/sensor-infra.crt:/certs/sensor-infra.crt:ro
+      - ${RUN_DIR}/ncm-core/secret.key:/run/poc-ncm/secret.key:ro
   ui:
     volumes:
       - ${RUN_DIR}/certs/readers/ui/platform-dev.crt:/etc/nginx/certs/platform-dev.crt:ro
@@ -330,10 +614,7 @@ services:
     environment:
       PLATFORM_LAB_POLLING_ENABLED: "true"
       PLATFORM_LAB_SNMP_COMMUNITY_FILE: /run/poc-snmp/community
-      PLATFORM_SENSOR_ENABLED_CAPABILITIES: SNMP,ICMP,FLOW
-      PLATFORM_SENSOR_FLOW_UDP_PORT: "2055"
-    ports:
-      - "127.0.0.1:${FLOW_PORT}:2055/udp"
+      PLATFORM_SENSOR_ENABLED_CAPABILITIES: ${SENSOR_CAPABILITIES}${FLOW_ENV}${FLOW_PORTS}
     volumes:
       - ${RUN_DIR}/certs/readers/sensor-net/sensor-net.crt:/certs/sensor-net.crt:ro
       - ${RUN_DIR}/certs/readers/sensor-net/sensor-net.key:/certs/sensor-net.key:ro
@@ -357,6 +638,10 @@ services:
     volumes:
       - ${RUN_DIR}/sim/sim-creds.json:/run/poc/credentials.json:ro
 EOF
+  if [[ -n "${ncm_sim_override:-}" ]]; then
+    printf '%s\n' "$ncm_sim_override" >> "$OVERRIDE_FILE"
+  fi
+  state_volumes_override >> "$OVERRIDE_FILE"
   chmod 0600 "$OVERRIDE_FILE"
 }
 
@@ -498,7 +783,19 @@ check_response_validators_offline() {
   echo "RESPONSE_VALIDATORS_OK obs=1/0 flow=1/0"
 }
 
+verify_ncm_prerequisites() {
+  if [[ "${ENABLE_NCM:-1}" == "1" ]]; then
+    if [[ ! -f "${REPO_ROOT}/core/src/main/java/com/platform/core/api/NcmController.java" \
+       || ! -f "${REPO_ROOT}/core/src/main/resources/db/migrations/V023__ncm_config_backup.sql" ]]; then
+      echo "FATAL: STAGE1_ENABLE_NCM=1 requires NCM v1 (#505/#507/#508) in REPO_ROOT; set STAGE1_ENABLE_NCM=0 to skip NCM steps" >&2
+      return 2
+    fi
+  fi
+  return 0
+}
+
 verify_smoke_go_authorization() {
+  verify_ncm_prerequisites || return $?
   if [[ ! "$SMOKE_GO_ID" =~ ^[0-9]{6,15}$ ]]; then
     echo "FATAL: live smoke run refused without explicit Lead SMOKE GO comment id (--smoke-go <id> or STAGE1_SMOKE_GO_COMMENT)" >&2
     return 2
@@ -798,7 +1095,11 @@ else
     bad="$(printf '%s\n' "$ps_table" | grep -Ev '^(clickhouse-migrate\|exited\|)|.*\|running\|healthy$|simulator\|running\|' || true)"
     exited_nonzero="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -a --format '{{.Service}}|{{.State}}|{{.Status}}' | grep -E '\|exited\|' | grep -v 'Exited (0)' || true)"
     actual_services="$(printf '%s\n' "$ps_table" | cut -d'|' -f1 | LC_ALL=C sort)"
-    expected_services="$(printf '%s\n' analytics clickhouse clickhouse-migrate core kafka keycloak postgres sensor-infra sensor-net simulator ui valkey | LC_ALL=C sort)"
+    expected_list=(analytics clickhouse clickhouse-migrate core kafka keycloak postgres sensor-infra sensor-net simulator ui valkey)
+    if [[ "$ENABLE_NCM" == "1" ]]; then
+      expected_list+=(sim-ssh-01)
+    fi
+    expected_services="$(printf '%s\n' "${expected_list[@]}" | LC_ALL=C sort)"
     if [[ "$actual_services" == "$expected_services" && -z "$bad" && -z "$exited_nonzero" ]]; then
       all_up=1
       break
@@ -808,7 +1109,7 @@ else
 
   ps_final="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -a --format '{{.Service}}|{{.State}}|{{.Health}}|{{.Status}}')"
   if (( all_up == 1 )); then
-    record_pass "step1_stack_health" "all 12 isolated poc-lab services running/healthy"
+    record_pass "step1_stack_health" "all ${#expected_list[@]} isolated poc-lab services running/healthy"
   else
     first_bad="$(printf '%s\n' "$ps_final" | grep -E 'unhealthy|exited|created|dead|restarting' | head -n 1 || true)"
     bad_svc="${first_bad%%|*}"
@@ -1095,9 +1396,13 @@ else
       "Registered target returned HTTP 200 with zero entity-scoped observations within ${WAIT_METRICS_SECONDS}s" \
       "Check rebuilt Core and Sensor images, polling assignment, Sensor polling logs, and telemetry ingestion"
   fi
+  emit_step6_diagnostics
 fi
 
 # STEP 7: Send NetFlow v5 + IPFIX + sFlow datagrams to Sensor flow port and verify row count increase + Core query
+if [[ "$ENABLE_FLOW" != "1" ]]; then
+  record_flow_skipped
+else
 pre_flow_rows=0
 pre_flow_count_ok=1
 pre_flow_count_err=""
@@ -1221,6 +1526,454 @@ else
       "Wire exporter bindings into Sensor desired-state, add Core flow ingestion + ClickHouse flow table, and add bounded top-talkers/conversations query API"
   fi
 fi
+fi
+fi
+
+# STEP 7a: Register simulated SSH device, backup v1, mutate config, backup v2, and read diff (SMOKE 4; requires #505, #507, #508)
+ncm_operator_request() {
+  local method="$1" path="$2" body="${3:-}"
+  local docker_flags=(--rm --pull=never) curl_args=(-X "$method")
+  if [[ -n "$body" ]]; then
+    docker_flags=(-i --rm --pull=never)
+    curl_args+=(-H 'Content-Type: application/json' --data-binary @-)
+  fi
+  docker run "${docker_flags[@]}" --network "${PROJECT_NAME}-net" \
+    -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
+    -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
+    --user "$(id -u):$(id -g)" \
+    "$CURL_IMAGE" -K /client/auth.conf \
+    -sS -w '\nHTTP_CODE=%{http_code}\n' --max-time 15 --cacert /certs/ca.crt \
+    "${curl_args[@]}" \
+    "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/${path}" <<<"$body" 2>&1 || true
+}
+
+ncm_json_field() {
+  local raw_resp="$1" field="$2"
+  docker run -i --rm --pull=never --network none --read-only \
+    -e FIELD_NAME="$field" "$PY_IMAGE" python3 -B -c '
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+body = raw[:idx] if idx >= 0 else raw
+try:
+    doc = json.loads(body)
+except Exception:
+    sys.exit(1)
+val = doc.get(os.environ["FIELD_NAME"])
+if val is None or val == "":
+    sys.exit(1)
+print(val)
+' <<<"$raw_resp" 2>/dev/null
+}
+
+ncm_wait_job() {
+  local job_id="$1" prev_version_id="${2:-}"
+  local deadline=$(( $(date +%s) + WAIT_NCM_SECONDS ))
+  ncm_job_status=""
+  ncm_job_version_id=""
+  ncm_job_error=""
+  ncm_jobs_resp=""
+  while (( $(date +%s) < deadline )); do
+    ncm_jobs_resp="$(ncm_operator_request GET "ncm/jobs")"
+    local jobs_code parsed
+    jobs_code="$(printf '%s\n' "$ncm_jobs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+    if [[ "$jobs_code" == "200" ]]; then
+      parsed="$(docker run -i --rm --pull=never --network none --read-only \
+        -e JOB_ID="$job_id" "$PY_IMAGE" python3 -B -c '
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+body = raw[:idx] if idx >= 0 else raw
+try:
+    items = json.loads(body)
+except Exception:
+    sys.exit(1)
+if not isinstance(items, list):
+    sys.exit(1)
+target = os.environ["JOB_ID"]
+for row in items:
+    if isinstance(row, dict) and str(row.get("jobId") or "") == target:
+        print("|".join([
+            str(row.get("state") or ""),
+            str(row.get("targetState") or ""),
+            str(row.get("resultConfigVersionId") or ""),
+            str(row.get("errorCode") or ""),
+        ]))
+        sys.exit(0)
+sys.exit(1)
+' <<<"$ncm_jobs_resp" 2>/dev/null || true)"
+      if [[ -n "$parsed" ]]; then
+        IFS='|' read -r ncm_job_status ncm_target_state ncm_job_version_id ncm_job_error <<<"$parsed"
+        if [[ "$ncm_job_status" == "SUCCEEDED" ]]; then
+          if [[ "$ncm_job_version_id" =~ ^[0-9a-fA-F-]{36}$ ]] \
+            && { { [[ -z "$prev_version_id" ]] && [[ "$ncm_target_state" == "STORED" || "$ncm_target_state" == "UNCHANGED" ]]; } \
+                 || { [[ -n "$prev_version_id" && "$ncm_target_state" == "STORED" && "$ncm_job_version_id" != "$prev_version_id" ]]; }; }; then
+            return 0
+          fi
+          return 1
+        fi
+        if [[ "$ncm_job_status" == "FAILED" || "$ncm_job_status" == "CANCELLED" || "$ncm_job_status" == "TIMED_OUT" || "$ncm_target_state" == "FAILED" ]]; then
+          return 1
+        fi
+      fi
+    fi
+    sleep 3
+  done
+  return 1
+}
+
+ncm_find_open_job() {
+  local entity_id="$1" jobs_resp jobs_code
+  jobs_resp="$(ncm_operator_request GET "ncm/jobs")"
+  jobs_code="$(printf '%s\n' "$jobs_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+  [[ "$jobs_code" == "200" ]] || return 1
+  docker run -i --rm --pull=never --network none --read-only \
+    -e ENTITY_ID="$entity_id" "$PY_IMAGE" python3 -B -c '
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+body = raw[:idx] if idx >= 0 else raw
+try:
+    items = json.loads(body)
+except Exception:
+    sys.exit(1)
+if not isinstance(items, list):
+    sys.exit(1)
+target = os.environ["ENTITY_ID"]
+for row in items:
+    if not isinstance(row, dict) or str(row.get("entityId") or "") != target:
+        continue
+    if str(row.get("targetState") or "") in ("PENDING", "CAPTURING"):
+        print("|".join([
+            str(row.get("jobId") or ""),
+            str(row.get("mode") or ""),
+            str(row.get("targetState") or ""),
+        ]))
+        sys.exit(0)
+' <<<"$jobs_resp" 2>/dev/null
+}
+
+ncm_wait_entity_idle() {
+  local entity_id="$1" deadline open_info=""
+  deadline=$(( $(date +%s) + WAIT_NCM_SECONDS ))
+  while (( $(date +%s) < deadline )); do
+    open_info="$(ncm_find_open_job "$entity_id" || true)"
+    if [[ -z "$open_info" ]]; then
+      return 0
+    fi
+    sleep 3
+  done
+  return 1
+}
+
+ncm_trigger_or_adopt_job() {
+  local entity_id="$1" reason="$2" prev_version_id="${3:-}"
+  local attempt open_info open_id open_mode open_state
+  ncm_active_job_id=""
+  ncm_active_post_code=""
+  ncm_active_post_resp=""
+  for attempt in 1 2 3; do
+    ncm_active_post_resp="$(ncm_operator_request POST "ncm/jobs" "{\"entityId\":\"${entity_id}\",\"reason\":\"${reason}\"}")"
+    ncm_active_post_code="$(printf '%s\n' "$ncm_active_post_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+    ncm_active_job_id="$(ncm_json_field "$ncm_active_post_resp" "jobId" || true)"
+    if [[ "$ncm_active_post_code" == "202" && "$ncm_active_job_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+      ncm_wait_job "$ncm_active_job_id" "$prev_version_id"
+      return $?
+    fi
+    if [[ "$ncm_active_post_code" == "409" ]]; then
+      open_info="$(ncm_find_open_job "$entity_id" || true)"
+      IFS='|' read -r open_id open_mode open_state <<<"$open_info"
+      if [[ "$open_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+        ncm_active_job_id="$open_id"
+        if ncm_wait_job "$open_id" "$prev_version_id"; then
+          return 0
+        fi
+        # An in-flight scheduled job may have finished with a failure or with prev_version_id
+        # before v2 was captured; fail closed on non-transient job failure, otherwise retry once idle.
+        if [[ "$ncm_job_status" == "FAILED" || "$ncm_job_status" == "CANCELLED" || "$ncm_job_status" == "TIMED_OUT" || "$ncm_target_state" == "FAILED" ]]; then
+          return 1
+        fi
+        continue
+      fi
+      # No open job found by the time GET ran: wait briefly if needed and retry POST.
+      ncm_wait_entity_idle "$entity_id" || return 1
+      continue
+    fi
+    return 1
+  done
+  return 1
+}
+
+ncm_key_id_hex() {
+  docker run -i --rm --pull=never --network none --read-only \
+    "$PY_IMAGE" python3 -B -c '
+import base64, hashlib, sys
+raw = base64.b64decode(sys.stdin.read().strip(), validate=True)
+assert len(raw) == 32
+print(hashlib.sha256(raw).hexdigest()[:16])
+' <<<"$NCM_SECRET_KEY_B64" 2>/dev/null
+}
+
+ncm_psql_scalar() {
+  docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
+    exec -T postgres sh -c 'psql -t -A -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' 2>/dev/null || echo "ERR"
+}
+
+ncm_verify_sealing_key_matches_db() {
+  local expected_key_id table_flags has_prof has_cfg pair tbl mismatched
+  expected_key_id="$(ncm_key_id_hex || true)"
+  [[ "$expected_key_id" =~ ^[0-9a-f]{16}$ ]] || return 1
+  # Check table existence in a separate to_regclass query before referencing NCM tables in FROM clauses.
+  table_flags="$(ncm_psql_scalar <<'SQL'
+SELECT (to_regclass('platform.credential_profile') IS NOT NULL)::int
+    || '|' ||
+       (to_regclass('platform.ncm_config_content') IS NOT NULL)::int;
+SQL
+)"
+  table_flags="$(printf '%s\n' "$table_flags" | tr -d '[:space:]')"
+  [[ "$table_flags" =~ ^[01]\|[01]$ ]] || return 1
+  IFS='|' read -r has_prof has_cfg <<<"$table_flags"
+  for pair in "credential_profile:${has_prof}" "ncm_config_content:${has_cfg}"; do
+    tbl="${pair%%:*}"
+    [[ "${pair#*:}" == "1" ]] || continue
+    mismatched="$(ncm_psql_scalar <<SQL
+SELECT count(*) FROM platform.${tbl} WHERE key_id <> '${expected_key_id}';
+SQL
+)"
+    mismatched="$(printf '%s\n' "$mismatched" | tr -d '[:space:]')"
+    [[ "$mismatched" == "0" ]] || return 1
+  done
+  return 0
+}
+
+ncm_device_is_current() {
+  local target_entity="$1" page=1 status_chk=""
+  ncm_dev_status_resp=""
+  ncm_dev_code=""
+  while (( page <= 20 )); do
+    ncm_dev_status_resp="$(ncm_operator_request GET "ncm/devices?page=${page}&limit=100")"
+    ncm_dev_code="$(printf '%s\n' "$ncm_dev_status_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+    [[ "$ncm_dev_code" == "200" ]] || return 1
+    status_chk="$(docker run -i --rm --pull=never --network none --read-only \
+      -e TARGET_ENTITY="$target_entity" "$PY_IMAGE" python3 -B -c '
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+body = raw[:idx] if idx >= 0 else raw
+try:
+    doc = json.loads(body)
+except Exception:
+    sys.exit(2)
+items = doc.get("items")
+if not isinstance(items, list):
+    sys.exit(2)
+target = os.environ["TARGET_ENTITY"]
+for item in items:
+    if isinstance(item, dict) and str(item.get("entityId") or "") == target:
+        ok = (str(item.get("status") or "") == "CURRENT" and int(item.get("versionCount") or 0) >= 2)
+        print("MATCH" if ok else "MISMATCH")
+        sys.exit(0)
+print("MORE" if doc.get("hasMore") else "NOT_FOUND")
+' <<<"$ncm_dev_status_resp" 2>/dev/null || echo "ERR")"
+    case "$status_chk" in
+      MATCH) return 0 ;;
+      MORE) page=$((page + 1)) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 1
+}
+
+ncm_assert_cfg1_response() {
+  local cfg_code="$1" cfg_body="$2"
+  ncm_assert_reason=""
+  if [[ "$cfg_code" != "200" ]]; then
+    ncm_assert_reason="config read failed (HTTP=${cfg_code:-err}, expected 200)"
+    return 1
+  fi
+  if [[ "$cfg_body" != *"simulated-uplink-v1"* ]]; then
+    ncm_assert_reason="missing simulated-uplink-v1 marker (HTTP=${cfg_code})"
+    return 1
+  fi
+  if [[ "$cfg_body" != *"<redacted:"* ]]; then
+    ncm_assert_reason="missing <redacted: placeholder (HTTP=${cfg_code})"
+    return 1
+  fi
+  if [[ "$cfg_body" == *"sim-ro-marker-v1"* ]]; then
+    ncm_assert_reason="unredacted SNMP community marker in config reply (HTTP=${cfg_code})"
+    return 1
+  fi
+  if [[ "$cfg_body" == *"$NCM_PASS"* ]]; then
+    ncm_assert_reason="unredacted NCM password in config reply (HTTP=${cfg_code})"
+    return 1
+  fi
+  if [[ "$cfg_body" == *'"contentDigest"'* ]]; then
+    ncm_assert_reason="unexpected contentDigest field in config reply (HTTP=${cfg_code})"
+    return 1
+  fi
+  return 0
+}
+
+ncm_assert_diff_response() {
+  local diff_code="$1" diff_body="$2"
+  ncm_assert_reason=""
+  if [[ "$diff_code" != "200" ]]; then
+    ncm_assert_reason="diff read failed (HTTP=${diff_code:-err}, expected 200)"
+    return 1
+  fi
+  if [[ "$diff_body" != *"- description simulated-uplink-v1"* ]]; then
+    ncm_assert_reason="diff missing removed simulated-uplink-v1 line (HTTP=${diff_code})"
+    return 1
+  fi
+  if [[ "$diff_body" != *"+ description simulated-uplink-v2"* ]]; then
+    ncm_assert_reason="diff missing added simulated-uplink-v2 line (HTTP=${diff_code})"
+    return 1
+  fi
+  if [[ "$diff_body" != *"+interface Loopback0"* ]]; then
+    ncm_assert_reason="diff missing added Loopback0 line (HTTP=${diff_code})"
+    return 1
+  fi
+  if [[ "$diff_body" == *"sim-ro-marker-v1"* ]]; then
+    ncm_assert_reason="unredacted SNMP community marker in diff reply (HTTP=${diff_code})"
+    return 1
+  fi
+  if [[ "$diff_body" == *"$NCM_PASS"* ]]; then
+    ncm_assert_reason="unredacted NCM password in diff reply (HTTP=${diff_code})"
+    return 1
+  fi
+  if [[ "$diff_body" == *'"contentDigest"'* ]]; then
+    ncm_assert_reason="unexpected contentDigest field in diff reply (HTTP=${diff_code})"
+    return 1
+  fi
+  return 0
+}
+
+if [[ "$ENABLE_NCM" != "1" ]]; then
+  local_ncm_skip="NCM disabled (STAGE1_ENABLE_NCM=0)"
+  RESULTS+=("SKIP | step7a_ncm_backup | ${local_ncm_skip}")
+  printf '[SKIP] step7a_ncm_backup: %s\n' "$local_ncm_skip"
+else
+  if ! obtain_lab_token operator; then
+    record_fail "step7a_ncm_register" "could not renew the lab operator token for NCM"
+  elif ! ncm_verify_sealing_key_matches_db; then
+    record_fail "step7a_ncm_register" "NCM sealing key missing or mismatched against persisted NCM rows in postgres; restore ${STATE_DIR}/ncm-key-${STATE_SET}.b64 or reset poc-lab-${STATE_SET}-* volumes"
+    record_fail "step7b_ncm_backup_one" "skipped because NCM sealing key verification failed"
+    record_fail "step7c_ncm_backup_two_and_diff" "skipped because NCM sealing key verification failed"
+  else
+    ncm_registered=0
+    ncm_entity_id=""
+    ncm_profile_id=""
+    sim_ssh_cid="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -q sim-ssh-01 2>/dev/null || true)"
+    sim_ssh_ip=""
+    if [[ -n "$sim_ssh_cid" ]]; then
+      sim_ssh_ip="$(docker inspect -f '{{(index .NetworkSettings.Networks "poc-lab-net").IPAddress}}' "$sim_ssh_cid" 2>/dev/null || true)"
+    fi
+    if [[ ! "$sim_ssh_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      record_fail "step7a_ncm_register" "sim-ssh-01 address on poc-lab-net is unavailable"
+    else
+      ncm_ent_resp="$(ncm_operator_request POST "entities" '{"entityType":"NETWORK_DEVICE","displayName":"poc-sim-ssh-01","lifecycleState":"ACTIVE"}')"
+      ncm_ent_code="$(printf '%s\n' "$ncm_ent_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+      ncm_entity_id="$(ncm_json_field "$ncm_ent_resp" "entityId" || true)"
+      ncm_ep_code=""
+      ncm_allow_ok=0
+      if [[ ( "$ncm_ent_code" == "201" || "$ncm_ent_code" == "200" ) && "$ncm_entity_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+        ncm_ep_resp="$(ncm_operator_request POST "entities/${ncm_entity_id}/management-endpoints" "{\"addressType\":\"IPV4\",\"address\":\"${sim_ssh_ip}\",\"primary\":true}")"
+        ncm_ep_code="$(printf '%s\n' "$ncm_ep_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+        if [[ "$ncm_ep_code" == "201" || "$ncm_ep_code" == "200" ]] && docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" \
+            exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null 2>&1 <<SQL
+INSERT INTO platform.sensor_allowed_entity (tenant_id, sensor_id, entity_id, created_at)
+SELECT tenant_id, sensor_id, '${ncm_entity_id}'::uuid, NOW()
+  FROM platform.sensor
+ WHERE tenant_id = '${DEFAULT_TENANT_ID}'::uuid AND sensor_id = 'sensor-net-01'
+ON CONFLICT DO NOTHING;
+SQL
+        then
+          ncm_allow_ok=1
+        fi
+      fi
+      ncm_prof_code=""
+      ncm_dev_code=""
+      ncm_prof_resp=""
+      ncm_dev_resp=""
+      ncm_secret_echoed=0
+      if (( ncm_allow_ok == 1 )); then
+        ncm_prof_name="poc-ssh-sim-$(date -u +%s)-$$"
+        ncm_prof_resp="$(ncm_operator_request POST "credential-profiles" "{\"displayName\":\"${ncm_prof_name}\",\"username\":\"${NCM_USER}\",\"authKind\":\"PASSWORD\",\"secret\":\"${NCM_PASS}\"}")"
+        ncm_prof_code="$(printf '%s\n' "$ncm_prof_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+        ncm_profile_id="$(ncm_json_field "$ncm_prof_resp" "profileId" || true)"
+        if [[ "$ncm_prof_resp" == *"$NCM_PASS"* ]]; then
+          ncm_secret_echoed=1
+        elif [[ "$ncm_prof_code" == "201" && "$ncm_profile_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+          ncm_dev_resp="$(ncm_operator_request PUT "entities/${ncm_entity_id}/ncm" "{\"vendor\":\"cisco_ios\",\"sshPort\":2222,\"credentialProfileId\":\"${ncm_profile_id}\",\"sensorId\":\"sensor-net-01\",\"intervalSeconds\":300,\"hostKeyPolicy\":\"ACCEPT_NEW\",\"enabled\":true}")"
+          ncm_dev_code="$(printf '%s\n' "$ncm_dev_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+          if [[ "$ncm_dev_code" == "200" ]]; then
+            ncm_registered=1
+          fi
+        fi
+      fi
+      if (( ncm_registered == 1 )); then
+        record_pass "step7a_ncm_register" "SSH entity=${ncm_entity_id}, profile=${ncm_profile_id}, policy=ACCEPT_NEW"
+      elif (( ncm_secret_echoed == 1 )); then
+        record_fail "step7a_ncm_register" "credential-profiles response echoed secret (body omitted)"
+      else
+        record_fail "step7a_ncm_register" "entity=${ncm_ent_code:-err} ep=${ncm_ep_code:-err} allow=${ncm_allow_ok} prof=${ncm_prof_code:-err} dev=${ncm_dev_code:-err}" "${ncm_prof_resp}"$'\n'"${ncm_dev_resp}"
+      fi
+    fi
+
+    ncm_v1_id=""
+    if (( ncm_registered == 1 )); then
+      if ncm_trigger_or_adopt_job "$ncm_entity_id" "stage1 smoke4 backup 1"; then
+        job1_id="$ncm_active_job_id"
+        ncm_v1_id="$ncm_job_version_id"
+        cfg1_resp="$(ncm_operator_request GET "entities/${ncm_entity_id}/configs/${ncm_v1_id}")"
+        cfg1_code="$(printf '%s\n' "$cfg1_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+        if ncm_assert_cfg1_response "$cfg1_code" "$cfg1_resp"; then
+          record_pass "step7b_ncm_backup_one" "job1=${job1_id} stored version=${ncm_v1_id} (redacted, contentDigest absent)"
+        else
+          # Never pass config content to record_fail or any log; report HTTP code and assertion failure only.
+          record_fail "step7b_ncm_backup_one" "$ncm_assert_reason"
+          ncm_v1_id=""
+        fi
+      else
+        ncm_sensor_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
+        record_fail "step7b_ncm_backup_one" "job1=${ncm_active_job_id:-err} post=${ncm_active_post_code:-err} state=${ncm_job_status:-timeout} err=${ncm_job_error:-none}" "${ncm_active_post_resp}"$'\n'"${ncm_jobs_resp}"$'\n'"${ncm_sensor_logs}"
+      fi
+    else
+      record_fail "step7b_ncm_backup_one" "skipped because step7a_ncm_register failed"
+    fi
+
+    if [[ -n "$ncm_v1_id" ]]; then
+      if ! ncm_wait_entity_idle "$ncm_entity_id"; then
+        ncm_sensor_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
+        record_fail "step7c_ncm_backup_two_and_diff" "timed out waiting for open NCM job to drain before mutating config" "${ncm_sensor_logs}"
+      else
+        write_sim_running_config "${RUN_DIR}/ncm-sim/running-config.txt" "v2"
+        if ncm_trigger_or_adopt_job "$ncm_entity_id" "stage1 smoke4 backup 2" "$ncm_v1_id"; then
+          job2_id="$ncm_active_job_id"
+          ncm_v2_id="$ncm_job_version_id"
+          diff_resp="$(ncm_operator_request GET "ncm/diffs?from=${ncm_v1_id}&to=${ncm_v2_id}")"
+          diff_code="$(printf '%s\n' "$diff_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+          if ! ncm_assert_diff_response "$diff_code" "$diff_resp"; then
+            # Never pass diff content to record_fail or any log; report HTTP code and assertion failure only.
+            record_fail "step7c_ncm_backup_two_and_diff" "$ncm_assert_reason"
+          elif ! ncm_device_is_current "$ncm_entity_id"; then
+            record_fail "step7c_ncm_backup_two_and_diff" "device status not CURRENT or versionCount < 2 (diff_http=${diff_code:-err}, devices_http=${ncm_dev_code:-err})"
+          else
+            record_pass "step7c_ncm_backup_two_and_diff" "job2=${job2_id} version=${ncm_v2_id} diff verified and status=CURRENT"
+          fi
+        else
+          ncm_sensor_logs="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" logs --tail=30 sensor-net 2>&1 || true)"
+          record_fail "step7c_ncm_backup_two_and_diff" "job2=${ncm_active_job_id:-err} post=${ncm_active_post_code:-err} state=${ncm_job_status:-timeout} err=${ncm_job_error:-none}" "${ncm_active_post_resp}"$'\n'"${ncm_jobs_resp}"$'\n'"${ncm_sensor_logs}"
+        fi
+      fi
+    else
+      record_fail "step7c_ncm_backup_two_and_diff" "skipped because step7b_ncm_backup_one failed"
+    fi
+  fi
 fi
 
 # Tear down the owned isolated lab before final protected-stack verification (unless KEEP_UP=1).

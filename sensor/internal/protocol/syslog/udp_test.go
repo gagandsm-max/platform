@@ -291,7 +291,11 @@ func TestUDPQueueFullDropsNewDatagram(t *testing.T) {
 	sendUDP(t, port, []byte("<13>second"))
 	waitFor(t, func() bool { return r.Snapshot().QueueDepth == 1 })
 	sendUDP(t, port, []byte("<13>third"))
-	waitFor(t, func() bool { return r.Snapshot().QueueFullDrops == 1 })
+	// The receiver records the drop count before it records the corresponding error.
+	waitFor(t, func() bool {
+		s := r.Snapshot()
+		return s.QueueFullDrops == 1 && s.LastErrorCode == CodeQueueFull
+	})
 	if s := r.Snapshot(); s.QueueCapacity != 1 || s.QueueFullDrops != 1 || s.LastErrorCode != CodeQueueFull {
 		t.Fatalf("snapshot=%+v", s)
 	}
