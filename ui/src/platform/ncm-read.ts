@@ -1,0 +1,363 @@
+/**
+ * Read-only NCM configuration reads for UI-062 and UI-063.
+ * Calls only the existing redacted GET routes. Does not trigger backup,
+ * push, restore, or compliance. Core remains the authorization authority.
+ * A 401 is signed out. Core conceals a refused read as 404. Neither is an empty estate.
+ * Responses are never logged.
+ */
+
+import { currentAccessToken } from './oidc-session.js';
+import { isUuid, loadTenants, type PageSlice, type ReadResult, type TenantChoice } from './entity-read.js';
+
+export type NcmFailureKind = 'signed-out' | 'refused' | 'unavailable' | 'invalid';
+
+export type NcmReadResult<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly kind: NcmFailureKind; readonly message: string };
+
+export const NCM_DEVICE_STATUSES = ['DISABLED', 'FAILING', 'NEVER_BACKED_UP', 'STALE', 'CURRENT'] as const;
+export type NcmDeviceStatus = (typeof NCM_DEVICE_STATUSES)[number];
+
+export interface NcmDeviceRow {
+  readonly entityId: string;
+  readonly displayName: string;
+  readonly status: NcmDeviceStatus;
+  readonly lastSuccessAt: string | null;
+  readonly versionCount: number;
+}
+
+export interface NcmVersionRow {
+  readonly configVersionId: string;
+  readonly entityId: string;
+  readonly scope: string;
+  readonly sizeBytes: number;
+  readonly previousVersionId: string | null;
+  readonly capturedAt: string;
+}
+
+export interface NcmVersionContent {
+  readonly version: NcmVersionRow;
+  readonly redactedContent: string;
+}
+
+export interface NcmDiff {
+  readonly from: string;
+  readonly to: string;
+  readonly unifiedDiff: string;
+}
+
+export const NCM_EMPTY_DEVICES =
+  'No configured backup devices. Core returned an authorized empty device page for this tenant. This is a normal state.';
+
+export const NCM_EMPTY_VERSIONS =
+  'No configuration versions. Core returned an authorized empty version list for this device. This is a normal state.';
+
+export const NCM_SIGNED_OUT =
+  'Core rejected the configuration read because the browser session is not authenticated. Sign in to read configuration backups. No configuration is shown.';
+
+export const NCM_REFUSED =
+  'Core refused this configuration read. The account may lack permission, or the resource is concealed. No configuration is shown.';
+
+const PAGE_LIMIT = 50;
+const MAX_CONTENT_CHARS = 4 * 1024 * 1024 + 64;
+const MAX_DIFF_CHARS = 8 * 1024 * 1024;
+const STATUS_SET = new Set<string>(NCM_DEVICE_STATUSES);
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value);
+
+const readString = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() !== '' ? value : null;
+
+const readUuid = (value: unknown): string | null => {
+  const text = readString(value);
+  return text && isUuid(text) ? text : null;
+};
+
+const readOptionalTime = (value: unknown): string | null | undefined => {
+  if (value == null) return null;
+  return readString(value) ?? undefined;
+};
+
+export const ncmFailureMessage = (kind: NcmFailureKind): string => {
+  switch (kind) {
+    case 'signed-out':
+      return NCM_SIGNED_OUT;
+    case 'refused':
+      return NCM_REFUSED;
+    case 'invalid':
+      return 'Core returned a configuration payload that does not match the redacted read contract. No configuration is shown.';
+    default:
+      return 'The configuration read could not be completed. No configuration is shown.';
+  }
+};
+
+export const classifyNcmStatus = (status: number): NcmFailureKind | null => {
+  if (status === 401) return 'signed-out';
+  if (status === 403 || status === 404) return 'refused';
+  if (status >= 200 && status < 300) return null;
+  return 'unavailable';
+};
+
+export const lastBackupLabel = (lastSuccessAt: string | null): string =>
+  lastSuccessAt ?? 'No successful backup';
+
+export type NcmOverviewTabPlan =
+  | { readonly kind: 'devices' }
+  | { readonly kind: 'unavailable'; readonly message: string };
+
+export type NcmDeviceTabPlan =
+  | { readonly kind: 'current' }
+  | { readonly kind: 'versions' }
+  | { readonly kind: 'diff' }
+  | { readonly kind: 'unavailable'; readonly message: string };
+
+export const ncmOverviewTabPlan = (tab: string): NcmOverviewTabPlan => {
+  if (tab === '' || tab === 'Overview' || tab === 'Devices' || tab === 'Backups') return { kind: 'devices' };
+  return {
+    kind: 'unavailable',
+    message: `The ${tab || 'selected'} view is not part of this read-only backup screen. Backup, compliance, jobs, and approvals are not requested.`,
+  };
+};
+
+export const ncmDeviceTabPlan = (tab: string): NcmDeviceTabPlan => {
+  if (tab === '' || tab === 'Current Configuration') return { kind: 'current' };
+  if (tab === 'Versions') return { kind: 'versions' };
+  if (tab === 'Diff') return { kind: 'diff' };
+  return {
+    kind: 'unavailable',
+    message: `The ${tab || 'selected'} view is not part of this read-only configuration screen. Compliance, history jobs, and changes are not requested.`,
+  };
+};
+
+export const ncmDevicesPath = (tenantId: string, page: number): string =>
+  `/api/v1/tenants/${tenantId}/ncm/devices?page=${page}&limit=${PAGE_LIMIT}`;
+
+export const ncmVersionsPath = (tenantId: string, entityId: string): string =>
+  `/api/v1/tenants/${tenantId}/entities/${entityId}/configs`;
+
+export const ncmVersionPath = (tenantId: string, entityId: string, versionId: string): string =>
+  `/api/v1/tenants/${tenantId}/entities/${entityId}/configs/${versionId}`;
+
+export const ncmDiffPath = (tenantId: string, from: string, to: string): string =>
+  `/api/v1/tenants/${tenantId}/ncm/diffs?from=${from}&to=${to}`;
+
+const parseDevice = (item: unknown): NcmDeviceRow | null => {
+  if (!isRecord(item)) return null;
+  const entityId = readUuid(item.entityId);
+  const displayName = readString(item.displayName);
+  const status = readString(item.status);
+  const lastSuccessAt = readOptionalTime(item.lastSuccessAt);
+  if (!entityId || !displayName || !status || !STATUS_SET.has(status) || lastSuccessAt === undefined) return null;
+  if (typeof item.versionCount !== 'number' || !Number.isInteger(item.versionCount) || item.versionCount < 0) return null;
+  return {
+    entityId,
+    displayName,
+    status: status as NcmDeviceStatus,
+    lastSuccessAt,
+    versionCount: item.versionCount,
+  };
+};
+
+export const parseNcmDevicePage = (payload: unknown): PageSlice<NcmDeviceRow> | null => {
+  if (!isRecord(payload) || !Array.isArray(payload.items)) return null;
+  if (typeof payload.page !== 'number' || typeof payload.limit !== 'number') return null;
+  if (typeof payload.total !== 'number' || typeof payload.hasMore !== 'boolean') return null;
+  const items: NcmDeviceRow[] = [];
+  for (const item of payload.items) {
+    const parsed = parseDevice(item);
+    if (!parsed) return null;
+    items.push(parsed);
+  }
+  return {
+    items,
+    page: payload.page,
+    limit: payload.limit,
+    total: payload.total,
+    hasMore: payload.hasMore,
+  };
+};
+
+const parseVersion = (item: unknown): NcmVersionRow | null => {
+  if (!isRecord(item)) return null;
+  const configVersionId = readUuid(item.configVersionId);
+  const entityId = readUuid(item.entityId);
+  const scope = readString(item.scope);
+  const capturedAt = readString(item.capturedAt);
+  if (!configVersionId || !entityId || !scope || !capturedAt) return null;
+  if (typeof item.sizeBytes !== 'number' || !Number.isInteger(item.sizeBytes) || item.sizeBytes < 0) return null;
+  const previousVersionId = item.previousVersionId == null ? null : readUuid(item.previousVersionId);
+  if (item.previousVersionId != null && previousVersionId == null) return null;
+  return { configVersionId, entityId, scope, sizeBytes: item.sizeBytes, previousVersionId, capturedAt };
+};
+
+export const parseNcmVersions = (payload: unknown, entityId: string): readonly NcmVersionRow[] | null => {
+  if (!Array.isArray(payload)) return null;
+  const items: NcmVersionRow[] = [];
+  for (const item of payload) {
+    const parsed = parseVersion(item);
+    if (!parsed || parsed.entityId !== entityId) return null;
+    items.push(parsed);
+  }
+  return items;
+};
+
+const carriesUnredactedField = (payload: Record<string, unknown>): boolean =>
+  'content' in payload || 'rawContent' in payload || 'configuration' in payload || 'secret' in payload;
+
+export const parseNcmVersionContent = (
+  payload: unknown,
+  entityId: string,
+  versionId: string,
+): NcmVersionContent | null => {
+  if (!isRecord(payload) || carriesUnredactedField(payload)) return null;
+  if (typeof payload.redactedContent !== 'string' || payload.redactedContent.length > MAX_CONTENT_CHARS) return null;
+  const version = parseVersion(payload.version);
+  if (!version || version.entityId !== entityId || version.configVersionId !== versionId) return null;
+  if (isRecord(payload.version) && carriesUnredactedField(payload.version)) return null;
+  return { version, redactedContent: payload.redactedContent };
+};
+
+export const parseNcmDiff = (payload: unknown, from: string, to: string): NcmDiff | null => {
+  if (!isRecord(payload) || carriesUnredactedField(payload)) return null;
+  const responseFrom = readUuid(payload.from);
+  const responseTo = readUuid(payload.to);
+  if (responseFrom !== from || responseTo !== to) return null;
+  if (typeof payload.unifiedDiff !== 'string' || payload.unifiedDiff.length > MAX_DIFF_CHARS) return null;
+  return { from, to, unifiedDiff: payload.unifiedDiff };
+};
+
+const readJson = async (response: Response): Promise<unknown> => {
+  const text = await response.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+};
+
+const ncmGet = async (
+  path: string,
+  signal: AbortSignal,
+  fetcher: typeof fetch,
+): Promise<NcmReadResult<unknown>> => {
+  let response: Response;
+  const token = currentAccessToken();
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  try {
+    response = await fetcher(path, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers,
+      signal,
+    });
+  } catch {
+    return { ok: false, kind: 'unavailable', message: ncmFailureMessage('unavailable') };
+  }
+  const failure = classifyNcmStatus(response.status);
+  if (failure) return { ok: false, kind: failure, message: ncmFailureMessage(failure) };
+  const contentType = response.headers.get('content-type') ?? '';
+  if (!contentType.toLowerCase().includes('application/json')) {
+    return { ok: false, kind: 'unavailable', message: ncmFailureMessage('unavailable') };
+  }
+  let payload: unknown;
+  try {
+    payload = await readJson(response);
+  } catch {
+    return { ok: false, kind: 'unavailable', message: ncmFailureMessage('unavailable') };
+  }
+  if (payload == null) return { ok: false, kind: 'invalid', message: ncmFailureMessage('invalid') };
+  return { ok: true, value: payload };
+};
+
+const invalid = <T>(): NcmReadResult<T> => ({ ok: false, kind: 'invalid', message: ncmFailureMessage('invalid') });
+
+export const loadNcmDevices = async (
+  tenantId: string,
+  page: number,
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<NcmReadResult<PageSlice<NcmDeviceRow>>> => {
+  if (!isUuid(tenantId) || !Number.isInteger(page) || page < 1) return invalid();
+  const result = await ncmGet(ncmDevicesPath(tenantId, page), signal, fetcher);
+  if (result.ok !== true) return result;
+  const parsed = parseNcmDevicePage(result.value);
+  if (!parsed || parsed.page !== page) return invalid();
+  return { ok: true, value: parsed };
+};
+
+export const loadNcmVersions = async (
+  tenantId: string,
+  entityId: string,
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<NcmReadResult<readonly NcmVersionRow[]>> => {
+  if (!isUuid(tenantId) || !isUuid(entityId)) return invalid();
+  const result = await ncmGet(ncmVersionsPath(tenantId, entityId), signal, fetcher);
+  if (result.ok !== true) return result;
+  const parsed = parseNcmVersions(result.value, entityId);
+  if (!parsed) return invalid();
+  return { ok: true, value: parsed };
+};
+
+export const loadNcmVersionContent = async (
+  tenantId: string,
+  entityId: string,
+  versionId: string,
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<NcmReadResult<NcmVersionContent>> => {
+  if (!isUuid(tenantId) || !isUuid(entityId) || !isUuid(versionId)) return invalid();
+  const result = await ncmGet(ncmVersionPath(tenantId, entityId, versionId), signal, fetcher);
+  if (result.ok !== true) return result;
+  const parsed = parseNcmVersionContent(result.value, entityId, versionId);
+  if (!parsed) return invalid();
+  return { ok: true, value: parsed };
+};
+
+export const loadNcmDiff = async (
+  tenantId: string,
+  from: string,
+  to: string,
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<NcmReadResult<NcmDiff>> => {
+  if (!isUuid(tenantId) || !isUuid(from) || !isUuid(to) || from === to) return invalid();
+  const result = await ncmGet(ncmDiffPath(tenantId, from, to), signal, fetcher);
+  if (result.ok !== true) return result;
+  const parsed = parseNcmDiff(result.value, from, to);
+  if (!parsed) return invalid();
+  return { ok: true, value: parsed };
+};
+
+export const loadNcmTenants = async (
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<NcmReadResult<PageSlice<TenantChoice>>> => {
+  const result: ReadResult<PageSlice<TenantChoice>> = await loadTenants(signal, fetcher);
+  if (result.ok === true) return result;
+  if (result.kind === 'unauthorized') return { ok: false, kind: 'signed-out', message: NCM_SIGNED_OUT };
+  if (result.kind === 'not-found') return { ok: false, kind: 'refused', message: NCM_REFUSED };
+  if (result.kind === 'invalid') return { ok: false, kind: 'invalid', message: ncmFailureMessage('invalid') };
+  return { ok: false, kind: 'unavailable', message: ncmFailureMessage('unavailable') };
+};
+
+interface RememberedDevice {
+  readonly tenantId: string;
+  readonly entityId: string;
+}
+
+let rememberedDevice: RememberedDevice | null = null;
+
+export const rememberNcmDevice = (tenantId: string, entityId: string): void => {
+  if (!isUuid(tenantId) || !isUuid(entityId)) return;
+  rememberedDevice = { tenantId, entityId };
+};
+
+export const recalledNcmDevice = (): RememberedDevice | null => rememberedDevice;
+
+export const clearRememberedNcmDevice = (): void => {
+  rememberedDevice = null;
+};
