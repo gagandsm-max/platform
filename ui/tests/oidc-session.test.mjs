@@ -77,6 +77,7 @@ test('signed-in reads send the in-memory bearer token', async () => {
   });
   const id = jwt({
     iss: config.issuer,
+    aud: config.clientId,
     nonce: transaction.nonce,
     exp: Math.floor(Date.now() / 1000) + 300,
   });
@@ -159,6 +160,7 @@ test('a refused callback or wrong audience stores no token', async () => {
       access_token: wrongAudience,
       id_token: jwt({
         iss: config.issuer,
+        aud: config.clientId,
         nonce: transaction.nonce,
         exp: Math.floor(Date.now() / 1000) + 300,
       }),
@@ -171,4 +173,64 @@ test('a refused callback or wrong audience stores no token', async () => {
   assert.equal(currentAccessToken(), null);
   const logout = signOut(config);
   assert.equal(logout?.includes('client_secret'), false);
+});
+
+test('refuses missing state, wrong state, wrong nonce, wrong issuer, and wrong id token audience', async () => {
+  const validAccess = (overrides = {}) => jwt({
+    iss: config.issuer,
+    aud: config.audience,
+    exp: Math.floor(Date.now() / 1000) + 300,
+    ...overrides,
+  });
+  const validId = (nonce, overrides = {}) => jwt({
+    iss: config.issuer,
+    aud: config.clientId,
+    nonce,
+    exp: Math.floor(Date.now() / 1000) + 300,
+    ...overrides,
+  });
+
+  // Missing state
+  {
+    const storage = memoryStorage();
+    await beginLogin(config, storage, '/');
+    const res = await completeLogin(config, storage, '?code=lab-code');
+    assert.deepEqual(res, { kind: 'signed-out', reason: 'refused', returnPath: '/' });
+    assert.equal(currentAccessToken(), null);
+  }
+
+  // Wrong state without error parameter
+  {
+    const storage = memoryStorage();
+    await beginLogin(config, storage, '/');
+    const res = await completeLogin(config, storage, '?code=lab-code&state=wrong-state');
+    assert.deepEqual(res, { kind: 'signed-out', reason: 'refused', returnPath: '/' });
+    assert.equal(currentAccessToken(), null);
+  }
+
+  // Wrong nonce, wrong issuer (access/id), wrong/missing ID token audience
+  for (const [label, makeTokens] of [
+    ['wrong nonce', (nonce) => ({ access_token: validAccess(), id_token: validId(`${nonce}-other`) })],
+    ['wrong access issuer', (nonce) => ({ access_token: validAccess({ iss: 'https://other:8443/realms/poc-lab' }), id_token: validId(nonce) })],
+    ['wrong id issuer', (nonce) => ({ access_token: validAccess(), id_token: validId(nonce, { iss: 'https://other:8443/realms/poc-lab' }) })],
+    ['wrong id audience', (nonce) => ({ access_token: validAccess(), id_token: validId(nonce, { aud: 'other-client' }) })],
+    ['missing id audience', (nonce) => ({ access_token: validAccess(), id_token: jwt({ iss: config.issuer, nonce, exp: Math.floor(Date.now() / 1000) + 300 }) })],
+  ]) {
+    const storage = memoryStorage();
+    await beginLogin(config, storage, '/');
+    const tx = JSON.parse(storage.getItem('platform.oidc.login'));
+    const tokens = makeTokens(tx.nonce);
+    const res = await completeLogin(
+      config,
+      storage,
+      `?code=lab-code&state=${tx.state}`,
+      async () => new Response(JSON.stringify({ token_type: 'Bearer', ...tokens }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    assert.equal(res.kind, 'signed-out', label);
+    assert.equal(res.reason, 'refused', label);
+    assert.equal(currentAccessToken(), null, label);
+  }
 });
