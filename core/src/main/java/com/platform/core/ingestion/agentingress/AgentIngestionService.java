@@ -47,6 +47,19 @@ public class AgentIngestionService {
     private final KafkaTelemetryProducer kafkaProducer;
     private final IngestionMetrics metrics;
 
+    private com.platform.core.domain.alert.ThresholdAlertService thresholdAlerts;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setThresholdAlerts(com.platform.core.domain.alert.ThresholdAlertService thresholdAlerts) {
+        this.thresholdAlerts = thresholdAlerts;
+    }
+
+    private void evaluateThresholdAlerts(java.util.List<com.platform.core.ingestion.dto.CanonicalObservation> observations) {
+        if (thresholdAlerts != null) {
+            thresholdAlerts.evaluate(observations);
+        }
+    }
+
     public AgentIngestionService(
             AgentIngestionValidator validator,
             AgentIngressWatermarkStore watermarkStore,
@@ -119,6 +132,9 @@ public class AgentIngestionService {
                     scope.tenantId(), scope.sensorId(),
                     request.firstIngressSequence(), request.lastIngressSequence(),
                     reservation.ackedThroughSequence());
+            if (thresholdAlerts != null) {
+                evaluateThresholdAlerts(validator.validateAndExtract(rawBody, request, scope));
+            }
             return acceptedResponse(scope, request, reservation.ackedThroughSequence());
         }
 
@@ -320,6 +336,7 @@ public class AgentIngestionService {
 
         long acceptedThrough = reservation.ackedThroughSequence() == request.firstIngressSequence() - 1
                 ? request.lastIngressSequence() : reservation.ackedThroughSequence();
+        evaluateThresholdAlerts(observations);
         return acceptedResponse(scope, request, acceptedThrough);
     }
 
