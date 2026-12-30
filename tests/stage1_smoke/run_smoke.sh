@@ -759,10 +759,11 @@ sys.exit(1)
 }
 
 response_is_valid_alert_page() {
-  local raw_resp="$1"
+  local raw_resp="$1" expected_page="${2:-1}"
   docker run -i --rm --pull=never --network none --read-only \
+    -e "EXPECTED_PAGE=${expected_page}" \
     "$PY_IMAGE" python3 -B -c '
-import json, sys
+import json, os, sys
 raw = sys.stdin.read()
 marker = "\nHTTP_CODE="
 idx = raw.rfind(marker)
@@ -779,15 +780,18 @@ except Exception:
     sys.exit(1)
 if not isinstance(doc, dict):
     sys.exit(1)
+expected_page = int(os.environ.get("EXPECTED_PAGE", "1"))
 items = doc.get("items")
 page = doc.get("page")
 if not isinstance(items, list):
     sys.exit(1)
-if isinstance(page, bool) or not isinstance(page, int):
+if isinstance(page, bool) or not isinstance(page, int) or page != expected_page:
     sys.exit(1)
-total = doc.get("total", len(items))
-if isinstance(total, bool) or not isinstance(total, int):
-    total = len(items)
+if "total" not in doc:
+    sys.exit(1)
+total = doc.get("total")
+if isinstance(total, bool) or not isinstance(total, int) or total < len(items):
+    sys.exit(1)
 print(f"{total} {len(items)}")
 ' <<<"$raw_resp" 2>/dev/null
 }
@@ -796,11 +800,13 @@ sanitize_api_error_summary() {
   local raw_resp="$1"
   docker run -i --rm --pull=never --network none --read-only \
     "$PY_IMAGE" python3 -B -c '
-import json, sys
+import json, re, sys
+SAFE_TOKEN = re.compile(r"^[A-Z][A-Z0-9_]{1,47}$")
 raw = sys.stdin.read()
 marker = "\nHTTP_CODE="
 idx = raw.rfind(marker)
-status = raw[idx + len(marker):].strip().splitlines()[0] if idx >= 0 else "err"
+status_raw = raw[idx + len(marker):].strip().splitlines()[0] if idx >= 0 else ""
+status = status_raw if re.fullmatch(r"[0-9]{3}", status_raw) else "err"
 body = raw[:idx] if idx >= 0 else raw
 summary = f"HTTP={status}"
 try:
@@ -809,9 +815,9 @@ except Exception:
     doc = None
 if isinstance(doc, dict):
     parts = [summary]
-    for key in ("code", "error", "observationState", "status"):
+    for key in ("code", "observationState"):
         val = doc.get(key)
-        if isinstance(val, (str, int, float)) and val != "":
+        if isinstance(val, str) and SAFE_TOKEN.fullmatch(val):
             parts.append(f"{key}={val}")
     print(" ".join(parts))
 else:

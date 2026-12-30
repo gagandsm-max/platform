@@ -86,7 +86,7 @@ docker() {
         wrong_entity)
           printf '{"tenantId":"%s","entityId":"018f0e0a-0000-7000-8000-000000000099","metricId":"icmp.evidence","valueKind":"NUMERIC","observationState":"OK","observations":[{"timestamp":"2026-12-30T01:00:00Z","value":1}],"truncated":false}\nHTTP_CODE=200\n' "$DEFAULT_TENANT_ID" ;;
         unauth)
-          printf '{"code":"AUTH_REQUIRED","secret":"leak-icmp-secret-99"}\nHTTP_CODE=401\n' ;;
+          printf '{"code":"AUTH_REQUIRED","error":"leak-error-secret-77","secret":"leak-icmp-secret-99"}\nHTTP_CODE=401\n' ;;
         err500)
           printf '{"code":"INTERNAL_ERROR","password":"leak-icmp-password-99"}\nHTTP_CODE=500\n' ;;
       esac ;;
@@ -97,11 +97,19 @@ docker() {
         non_empty)
           printf '{"items":[{"alertId":"018f0e0a-0000-7000-8000-000000000a01","severity":"MAJOR"}],"page":1,"limit":50,"total":1,"hasMore":false}\nHTTP_CODE=200\n' ;;
         unauth)
-          printf '{"code":"AUTH_REQUIRED","token":"leak-alert-token-99"}\nHTTP_CODE=401\n' ;;
+          printf '{"code":"AUTH_REQUIRED","error":"leak-error-secret-77","token":"leak-alert-token-99"}\nHTTP_CODE=401\n' ;;
         err500)
           printf '{"code":"INTERNAL_ERROR","secret":"leak-alert-secret-99"}\nHTTP_CODE=500\n' ;;
         invalid_json)
           printf '{"not_items":true}\nHTTP_CODE=200\n' ;;
+        missing_total)
+          printf '{"items":[],"page":1,"limit":50,"hasMore":false}\nHTTP_CODE=200\n' ;;
+        non_int_total)
+          printf '{"items":[],"page":1,"limit":50,"total":"0","hasMore":false}\nHTTP_CODE=200\n' ;;
+        bool_total)
+          printf '{"items":[],"page":1,"limit":50,"total":true,"hasMore":false}\nHTTP_CODE=200\n' ;;
+        wrong_page)
+          printf '{"items":[],"page":2,"limit":50,"total":0,"hasMore":false}\nHTTP_CODE=200\n' ;;
       esac ;;
     *) return 1 ;;
   esac
@@ -143,17 +151,19 @@ class IcmpAlertSmokeTest(unittest.TestCase):
                 self.assertNotIn("PASS step6a_icmp_metrics", out)
                 self.assertNotIn("leak-icmp-secret-99", out + err)
                 self.assertNotIn("leak-icmp-password-99", out + err)
+                self.assertNotIn("leak-error-secret-77", out + err)
                 if scen == "empty":
                     self.assertIn("DEFECT 4a", out)
 
-    def test_alert_401_500_and_invalid_payload_fail_without_secrets(self):
-        for scen in ("unauth", "err500", "invalid_json"):
+    def test_alert_401_500_invalid_page_and_wrong_shape_fail_without_secrets(self):
+        for scen in ("unauth", "err500", "invalid_json", "missing_total", "non_int_total", "bool_total", "wrong_page"):
             with self.subTest(alert_scenario=scen):
                 out, err, _ = self.run_steps({"ICMP_SCENARIO": "ok", "ALERT_SCENARIO": scen})
                 self.assertIn("FAIL step6b_alert_list", out)
                 self.assertNotIn("PASS step6b_alert_list", out)
                 self.assertNotIn("leak-alert-token-99", out + err)
                 self.assertNotIn("leak-alert-secret-99", out + err)
+                self.assertNotIn("leak-error-secret-77", out + err)
 
 
 if __name__ == "__main__":
