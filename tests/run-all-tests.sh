@@ -535,11 +535,7 @@ fi
 TEST_NUM=15
 TEST_DESC="Sensor 80% Storage Watermark Protection Logic"
 GUARD_STATUS=0
-if ! platform_docker_pull_retry golang:1.27.1-alpine3.24; then
-    fail ${TEST_NUM} "${TEST_DESC}" "Docker pull failed after 3 attempts: golang:1.27.1-alpine3.24"
-    exit 1
-fi
-GUARD_TEST=$(docker run --rm --pull=never -v "${ROOT_DIR}/sensor:/app:ro" -w /app golang:1.27.1-alpine3.24 go test -v -count=1 -run "^(TestProtectionAndRecoveryAfterFreeSpace|TestFixedWatermarkCannotBeChanged)$" ./internal/... 2>&1) || GUARD_STATUS=$?
+GUARD_TEST=$(docker run --rm -v "${ROOT_DIR}/sensor:/app:ro" -w /app golang:1.27.1-alpine3.24 go test -v -count=1 -run "^(TestProtectionAndRecoveryAfterFreeSpace|TestFixedWatermarkCannotBeChanged)$" ./internal/... 2>&1) || GUARD_STATUS=$?
 if [ "${GUARD_STATUS}" -eq 0 ] && \
    grep -Eq '^--- PASS: TestProtectionAndRecoveryAfterFreeSpace [(]' <<< "${GUARD_TEST}" && \
    grep -Eq '^--- PASS: TestFixedWatermarkCannotBeChanged [(]' <<< "${GUARD_TEST}"; then
