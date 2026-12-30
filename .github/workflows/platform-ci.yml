@@ -223,7 +223,14 @@ jobs:
           mkdir -p "${HOME}/.m2"
 
       - name: Run containerized unit tests
-        run: make test-unit
+        run: |
+          set -euo pipefail
+          # shellcheck source=tests/docker-pull-retry.sh
+          source tests/docker-pull-retry.sh
+          platform_docker_pull_retry golang:1.27.1-alpine3.24
+          platform_docker_pull_retry maven:3.9.9-eclipse-temurin-21-alpine
+          platform_docker_pull_retry node:20-alpine
+          make test-unit
 
       - name: Run Engineering Orchestrator Phase 1 tests
         env:
@@ -263,7 +270,10 @@ jobs:
       - name: Fresh lockfile install, UI tests, and build
         run: |
           set -euo pipefail
-          docker run --rm \
+          # shellcheck source=tests/docker-pull-retry.sh
+          source tests/docker-pull-retry.sh
+          platform_docker_pull_retry node:20-alpine
+          docker run --rm --pull=never \
             -v "$PWD/ui:/src:ro" \
             node:20-alpine \
             sh -lc 'cp -a /src /app && cd /app && npm ci && npm run test:unit && npm run build'
@@ -807,8 +817,25 @@ jobs:
           BASH
           chmod 0755 "$RUNNER_TEMP/platform-ci-disk"
           "$RUNNER_TEMP/platform-ci-disk" --initial bash -e -c '
-            docker pull node:20-alpine
-            docker pull apache/kafka:3.8.0
+            retry_pull() {
+              image="$1"
+              attempt=2
+              delay=5
+              while [ "$attempt" -le 3 ]; do
+                echo "docker pull ${image} retry ${attempt} in ${delay}s" >&2
+                sleep "$delay"
+                if docker pull "$image"; then
+                  return 0
+                fi
+                delay=$((delay * 2))
+                attempt=$((attempt + 1))
+              done
+              echo "docker pull ${image} failed after 3 attempts" >&2
+              return 1
+            }
+            docker pull node:20-alpine || retry_pull node:20-alpine
+            docker pull apache/kafka:3.8.0 || retry_pull apache/kafka:3.8.0
+            docker pull golang:1.27.1-alpine3.24 || retry_pull golang:1.27.1-alpine3.24
             docker image inspect --format "{{.Id}} {{json .RepoDigests}}" node:20-alpine apache/kafka:3.8.0
           '
 

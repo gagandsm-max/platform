@@ -15,6 +15,12 @@ cd "${ROOT_DIR}"
 # changing product storage-protection behavior.
 GO_TEST_TMPFS="/tmp:rw,exec,size=1073741824,mode=1777"
 
+# shellcheck source=tests/docker-pull-retry.sh
+source "${ROOT_DIR}/tests/docker-pull-retry.sh"
+platform_docker_pull_retry golang:1.27.1-alpine3.24
+platform_docker_pull_retry maven:3.9.9-eclipse-temurin-21-alpine
+platform_docker_pull_retry node:20-alpine
+
 echo "========================================================================"
 echo "Running Platform Containerized Unit Tests"
 echo "========================================================================"
