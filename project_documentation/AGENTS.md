@@ -59,7 +59,7 @@ If documents conflict, stop and resolve through the precedence defined in `Platf
 
 ## POC period — tool authority (dated, temporary)
 
-Issued 27 Dec 2026 (IST) under the Founder delegation of 23 Dec 2026 14:12 IST (Issue #391, comment 7985962975). **Valid from merge until the Founder's 31 Dec 2026 decision or the Founder's earlier written revocation, whichever comes first.** After that this section has no effect and the "Tool authority model" section above applies as written.
+Issued 27 Dec 2026 (IST) under the Founder delegation of 23 Dec 2026 14:12 IST (Issue #391, comment 7985962975). Extended by the Founder on 30 Dec 2026 15:26 IST: "I extend the POC period rules until 11 Jan 2027" (recorded in Issue #391 Lead Note 57, comment 8217139660). **Valid from merge until the Founder's 11 Jan 2027 pilot decision, the end of 11 Jan 2027 IST, or the Founder's earlier written revocation, whichever comes first.** The extension does not cover spend, licensing or any formal gate. After that this section has no effect and the "Tool authority model" section above applies as written.
 
 During the POC period this section **takes precedence over the "Tool authority model" section above** where the two differ. Everything in that section that is not changed here continues to apply.
 
