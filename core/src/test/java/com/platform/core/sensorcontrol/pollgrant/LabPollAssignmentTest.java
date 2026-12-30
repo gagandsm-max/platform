@@ -50,9 +50,18 @@ class LabPollAssignmentTest {
     @Test
     void validatesRequestFields() throws Exception {
         String base = "{\"sensorId\":\"sensor-net-01\",\"endpointId\":\"018f0e0a-0000-7000-8000-000000000401\",";
-        assertEquals(161, LabPollAssignmentService.parse(mapper.readTree(base + "\"protocol\":\"SNMP\"}")).port());
+        var snmp = LabPollAssignmentService.parse(mapper.readTree(base + "\"protocol\":\"SNMP\"}"));
+        assertEquals(SensorPollGrant.Protocol.SNMP, snmp.protocol());
+        assertEquals(161, snmp.port());
+        var icmp = LabPollAssignmentService.parse(mapper.readTree(base + "\"protocol\":\"ICMP\"}"));
+        assertEquals(SensorPollGrant.Protocol.ICMP, icmp.protocol());
+        assertEquals(0, icmp.port());
+        var icmpZero = LabPollAssignmentService.parse(mapper.readTree(base + "\"protocol\":\"ICMP\",\"port\":0}"));
+        assertEquals(SensorPollGrant.Protocol.ICMP, icmpZero.protocol());
         for (String extra : List.of(
-                "\"protocol\":\"ICMP\"",
+                "\"protocol\":\"SSH\"",
+                "\"protocol\":\"ICMP\",\"port\":161",
+                "\"protocol\":\"ICMP\",\"port\":\"0\"",
                 "\"protocol\":\"SNMP\",\"port\":0",
                 "\"protocol\":\"SNMP\",\"port\":65536",
                 "\"protocol\":\"SNMP\",\"port\":\"161\"",
