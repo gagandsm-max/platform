@@ -16,7 +16,9 @@ Core keeps its normal OpenID Connect validation: RS256 signature, issuer, audien
 - Each smoke run generates a client secret and two user passwords. The committed realm template contains placeholders only.
 - Keycloak's database is ephemeral. The named volume stores only Keycloak build artifacts and preserves the read-only root filesystem.
 - No Keycloak administrator account is created.
-- The confidential client enables the password grant only for automated lab login. Browser login is outside this change.
+- The confidential client enables the password grant only for automated lab login. A separate public client, `poc-lab-ui`, uses authorization code with PKCE for browser sign-in. Its only redirect is `https://127.0.0.1:41300/oidc/callback`.
+- Browser sign-in stays on that loopback UI origin. The UI proxy forwards `/idp/` to Keycloak and keeps the issuer and audience Core already expects. Keycloak still publishes no host port.
+- The public client has no secret. Access tokens stay in browser memory. The login transaction uses session storage only until the callback finishes.
 - Access tokens expire after 300 seconds.
 - `poc-lab-operator` can read the default tenant, create, read and update its entities, and read and create entity identifiers. It has no credential, tenant-administration, or other-tenant permissions.
 - `poc-lab-denied` is authenticated but has no permissions.
