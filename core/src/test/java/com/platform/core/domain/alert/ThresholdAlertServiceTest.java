@@ -4,11 +4,15 @@ import com.platform.core.ingestion.dto.CanonicalObservation;
 import com.platform.core.persistence.ThresholdAlertRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Modifier;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,6 +20,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -117,6 +122,17 @@ class ThresholdAlertServiceTest {
         assertEquals(1, store.openAlerts(TENANT_A).size());
         assertTrue(store.openAlerts(TENANT_B).isEmpty());
         assertNull(store.state(TENANT_B, ENTITY_A, PING_RULE));
+    }
+
+    @Test
+    void productionConstructorIsTheSpringInjectionPoint() throws Exception {
+        Constructor<ThresholdAlertService> production =
+                ThresholdAlertService.class.getConstructor(ThresholdAlertRepository.class);
+        assertNotNull(production.getAnnotation(Autowired.class));
+        long publicConstructors = Arrays.stream(ThresholdAlertService.class.getDeclaredConstructors())
+                .filter(constructor -> Modifier.isPublic(constructor.getModifiers()))
+                .count();
+        assertEquals(1, publicConstructors);
     }
 
     private static CanonicalObservation sample(

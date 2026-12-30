@@ -3,6 +3,7 @@ package com.platform.core.domain.alert;
 import com.platform.core.ingestion.dto.CanonicalObservation;
 import com.platform.core.persistence.ThresholdAlertRepository;
 import com.platform.core.persistence.ThresholdAlertRepository.EvalState;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -28,6 +29,7 @@ public class ThresholdAlertService {
     private final ThresholdAlertRepository store;
     private final Clock clock;
 
+    @Autowired
     public ThresholdAlertService(ThresholdAlertRepository store) {
         this(store, Clock.systemUTC());
     }
