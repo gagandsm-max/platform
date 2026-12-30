@@ -27,6 +27,8 @@ import {
   demoLandingPath,
   demoModeEnabled,
   demoSignedInPath,
+  demoSignedInStatusNotice,
+  demoSignedOutStatusNotice,
 } from './platform/demo-mode';
 import './App.css';
 import './demo-mode.css';
@@ -101,7 +103,10 @@ const applyTheme = (mode: ThemeMode): (() => void) => {
 };
 
 export const App: React.FC = () => {
-  const [currentPath, setCurrentPath] = useState(window.location.pathname || '/');
+  const demoMode = demoModeEnabled();
+  const [currentPath, setCurrentPath] = useState(() =>
+    (window.location.pathname || '/') + (demoMode ? window.location.search : ''),
+  );
   const [theme, setTheme] = useState<ThemeMode>(readThemePreference);
   const [density, setDensity] = useState<DensityMode>(readDensityPreference);
   const [oidcConfig, setOidcConfig] = useState<OidcBrowserConfig | null>(null);
@@ -142,10 +147,11 @@ export const App: React.FC = () => {
       : undefined;
 
   useEffect(() => {
-    const onPopState = () => setCurrentPath(window.location.pathname || '/');
+    const onPopState = () =>
+      setCurrentPath((window.location.pathname || '/') + (demoMode ? window.location.search : ''));
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [demoMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -232,7 +238,8 @@ export const App: React.FC = () => {
   };
 
   const navigateTo = (path: string) => {
-    if (path !== window.location.pathname) {
+    const currentUrl = window.location.pathname + (demoMode ? window.location.search : '');
+    if (path !== currentUrl) {
       window.history.pushState({}, '', path);
     }
     setCurrentPath(path);
@@ -259,6 +266,12 @@ export const App: React.FC = () => {
     );
   }
 
+  const signedInNotice = demoSignedInStatusNotice(demoMode);
+  const locationSearch = (() => {
+    const q = currentPath.indexOf('?');
+    return q >= 0 ? currentPath.slice(q) : '';
+  })();
+
   return (
     <ErrorBoundary>
       <AppShell
@@ -273,7 +286,7 @@ export const App: React.FC = () => {
         onDensityChange={changeDensity}
         sessionLabel={
           session.kind === 'signed-in'
-            ? 'Signed in. Tenant access is decided by Core.'
+            ? (demoMode ? 'Signed in' : 'Signed in. Tenant access is decided by Core.')
             : session.kind === 'unconfigured'
               ? 'Sign-in is not configured for this UI.'
               : 'Signed out'
@@ -283,7 +296,7 @@ export const App: React.FC = () => {
           if (session.kind === 'signed-in') {
             const logout = signOut(oidcConfig);
             setSession(sessionView(oidcConfig !== null));
-            setSessionNotice('Signed out. Tenant data is hidden until the next sign-in.');
+            setSessionNotice(demoMode ? 'Signed out.' : 'Signed out. Tenant data is hidden until the next sign-in.');
             if (logout) window.location.assign(logout);
             return;
           }
@@ -297,15 +310,17 @@ export const App: React.FC = () => {
         {sessionNotice ? (
           <p role="status">{sessionNotice}</p>
         ) : session.kind === 'signed-out' ? (
-          <p role="status">Signed out. Sign in to read tenant data. Core decides access.</p>
-        ) : session.kind === 'signed-in' ? (
-          <p role="status">Signed in. The tenant list comes from Core for this account.</p>
+          <p role="status">{demoSignedOutStatusNotice(demoMode)}</p>
+        ) : session.kind === 'signed-in' && signedInNotice ? (
+          <p role="status">{signedInNotice}</p>
         ) : null}
         {session.kind === 'loading' || (oidcConfig !== null && session.kind !== 'signed-in') ? null : routeResolution.kind === 'workspace' ? (
           <WorkspacePage
             workspace={routeResolution.workspace}
             access={FOUNDATION_ACCESS}
+            locationSearch={locationSearch}
             onNavigate={(workspace) => navigateTo(workspace.path)}
+            onNavigatePath={navigateTo}
           />
         ) : routeResolution.kind === 'primary' ? (
           <CategoryLanding

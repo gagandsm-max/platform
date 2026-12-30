@@ -110,3 +110,61 @@ export const demoSignedInPath = (path: string, enabled: boolean = demoModeEnable
   if (pathOnly === '/' || pathOnly === '') return demoLandingPath();
   return path;
 };
+
+export const demoShellHidesPlaceholderActions = (enabled: boolean = demoModeEnabled()): boolean =>
+  enabled;
+
+export const demoHidesUnboundOverviewChrome = (
+  enabled: boolean = demoModeEnabled(),
+  dataBound: boolean = false,
+): boolean => enabled && !dataBound;
+
+export const demoShouldHideEmptyMetricChart = (
+  enabled: boolean = demoModeEnabled(),
+  pointCount: number = 0,
+  error: string | null = null,
+): boolean => enabled && !error && pointCount <= 0;
+
+export const demoDeviceDetailPath = (
+  entityId: string,
+  tenantId?: string,
+  page?: number,
+): string => {
+  const base = WORKSPACES.find((workspace) => workspace.id === 'ui-010')?.path ?? '/network-device-detail';
+  const trimmedEntity = entityId.trim();
+  if (!trimmedEntity) return base;
+  const params = new URLSearchParams();
+  params.set('entityId', trimmedEntity);
+  if (tenantId && tenantId.trim()) {
+    params.set('tenantId', tenantId.trim());
+  }
+  if (page && Number.isInteger(page) && page > 1) {
+    params.set('page', String(page));
+  }
+  return `${base}?${params.toString()}`;
+};
+
+export interface DemoDeviceSelection {
+  readonly tenantId: string;
+  readonly entityId: string;
+  readonly page: number;
+}
+
+export const readDemoDeviceSelection = (search: string): DemoDeviceSelection => {
+  const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  const rawPage = Number(params.get('page') ?? '1');
+  const page = Number.isInteger(rawPage) && rawPage > 0 ? rawPage : 1;
+  return {
+    tenantId: (params.get('tenantId') ?? '').trim(),
+    entityId: (params.get('entityId') ?? '').trim(),
+    page,
+  };
+};
+
+export const demoSignedInStatusNotice = (enabled: boolean = demoModeEnabled()): string | null =>
+  enabled ? null : 'Signed in. The tenant list comes from Core for this account.';
+
+export const demoSignedOutStatusNotice = (enabled: boolean = demoModeEnabled()): string =>
+  enabled
+    ? 'Signed out. Sign in to view monitoring data.'
+    : 'Signed out. Sign in to read tenant data. Core decides access.';

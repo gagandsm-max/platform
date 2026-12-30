@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { demoModeEnabled } from '../platform/demo-mode';
 import {
   interfaceKey,
   interfaceLabel,
@@ -32,6 +33,7 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
   tenantId,
   entityId,
 }) => {
+  const demoMode = demoModeEnabled();
   const [inventory, setInventory] = useState<Load<InterfaceInventory>>({ kind: 'loading' });
   const [selectedKey, setSelectedKey] = useState('');
   const [selectedMetric, setSelectedMetric] = useState('');
@@ -48,7 +50,12 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
         setInventory(result.ok ? { kind: 'ready', value: result.value } : { kind: 'failed', message: result.message });
       })
       .catch(() => {
-        if (!controller.signal.aborted) setInventory({ kind: 'failed', message: 'Interface data could not be read from Core.' });
+        if (!controller.signal.aborted) {
+          setInventory({
+            kind: 'failed',
+            message: demoMode ? 'Interface telemetry could not be loaded.' : 'Interface data could not be read from Core.',
+          });
+        }
       });
     return () => controller.abort();
   }, [tenantId, entityId]);
@@ -67,14 +74,19 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
         setSeries(result.ok ? { kind: 'ready', value: result.value } : { kind: 'failed', message: result.message });
       })
       .catch(() => {
-        if (!controller.signal.aborted) setSeries({ kind: 'failed', message: 'Interface data could not be read from Core.' });
+        if (!controller.signal.aborted) {
+          setSeries({
+            kind: 'failed',
+            message: demoMode ? 'Interface telemetry could not be loaded.' : 'Interface data could not be read from Core.',
+          });
+        }
       });
     return () => controller.abort();
   }, [tenantId, entityId, data, item, metric]);
 
   const renderSeries = () => {
     if (!item || !metric) return null;
-    if (series.kind === 'loading') return <p role="status">Reading interface observations from Core.</p>;
+    if (series.kind === 'loading') return <p role="status">{demoMode ? 'Loading interface metrics...' : 'Reading interface observations from Core.'}</p>;
     if (series.kind === 'failed') return <p role="alert">{series.message} No interface chart is shown.</p>;
     const value = series.value;
     const plot = interfacePlot(value.points, metric.valueKind, WIDTH, HEIGHT);
@@ -96,12 +108,21 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
     return (
       <>
         <p role="status">
-          {item.source === 'AGENT' ? 'Shared Agent metric response' : 'Observation response'}: state {value.observationState}.
-          Freshness {value.freshness}.
-          {value.truncated ? ' Core truncated this window to the latest observations.' : ''}
-          {value.qualityNote ? ` ${value.qualityNote}` : ''}
+          {demoMode ? (
+            <>
+              Status: {value.observationState} · Freshness: {value.freshness}.
+              {value.qualityNote ? ` ${value.qualityNote}` : ''}
+            </>
+          ) : (
+            <>
+              {item.source === 'AGENT' ? 'Shared Agent metric response' : 'Observation response'}: state {value.observationState}.
+              Freshness {value.freshness}.
+              {value.truncated ? ' Core truncated this window to the latest observations.' : ''}
+              {value.qualityNote ? ` ${value.qualityNote}` : ''}
+            </>
+          )}
         </p>
-        {item.source === 'AGENT' ? (
+        {item.source === 'AGENT' && !demoMode ? (
           <p>
             Core returns Agent network observations for all interfaces of this device together.
             This chart shows only returned observations labeled for {item.interfaceName}.
@@ -156,10 +177,14 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
   return (
     <section className="device-chart" aria-label="Interface charts">
       <h3>Interface charts</h3>
-      {inventory.kind === 'loading' ? <p role="status">Reading stored interfaces from Core.</p> : null}
+      {inventory.kind === 'loading' ? <p role="status">{demoMode ? 'Loading interfaces...' : 'Reading stored interfaces from Core.'}</p> : null}
       {inventory.kind === 'failed' ? <p role="alert">{inventory.message} No interface chart is shown.</p> : null}
       {data && data.items.length === 0 ? (
-        <p role="status">Core returned no stored interface observations for this device in the last hour.</p>
+        <p role="status">
+          {demoMode
+            ? 'No interface telemetry recorded in the last hour.'
+            : 'Core returned no stored interface observations for this device in the last hour.'}
+        </p>
       ) : null}
       {data && item && metric ? (
         <>
@@ -199,9 +224,10 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
             </select>
           </label>
           <p>
-            Interfaces observed in stored telemetry from {data.from} to {data.to}.
-            SNMP ifIndex values are protocol indexes and can change.
-            {data.truncated ? ' Core truncated the interface list.' : ''}
+            {demoMode
+              ? `Observed from ${data.from} to ${data.to}.`
+              : `Interfaces observed in stored telemetry from ${data.from} to ${data.to}. SNMP ifIndex values are protocol indexes and can change.`}
+            {data.truncated && !demoMode ? ' Core truncated the interface list.' : ''}
           </p>
           {renderSeries()}
         </>

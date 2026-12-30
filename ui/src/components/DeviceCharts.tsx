@@ -1,4 +1,9 @@
 import React, { useEffect, useState } from 'react';
+import {
+  demoModeEnabled,
+  demoShouldHideEmptyMetricChart,
+  readDemoDeviceSelection,
+} from '../platform/demo-mode';
 import { InterfaceCharts } from './InterfaceCharts';
 import {
   failureMessage,
@@ -58,11 +63,20 @@ const emptyReady = (entityId = ''): ChartState => ({
   memoryError: null,
 });
 
-const SeriesChart: React.FC<{ readonly title: string; readonly series: MetricSeries | null; readonly error: string | null }> = ({
+const SeriesChart: React.FC<{
+  readonly title: string;
+  readonly series: MetricSeries | null;
+  readonly error: string | null;
+  readonly demoMode: boolean;
+}> = ({
   title,
   series,
   error,
+  demoMode,
 }) => {
+  if (demoShouldHideEmptyMetricChart(demoMode, series?.points.length ?? 0, error)) {
+    return null;
+  }
   if (error) {
     return (
       <section className="device-chart" aria-label={title}>
@@ -75,7 +89,7 @@ const SeriesChart: React.FC<{ readonly title: string; readonly series: MetricSer
     return (
       <section className="device-chart" aria-label={title}>
         <h3>{title}</h3>
-        <p role="status">Select a device to read this series from Core.</p>
+        <p role="status">{demoMode ? 'Select a device to view telemetry.' : 'Select a device to read this series from Core.'}</p>
       </section>
     );
   }
@@ -99,9 +113,15 @@ const SeriesChart: React.FC<{ readonly title: string; readonly series: MetricSer
     <section className="device-chart" aria-label={title}>
       <h3>{title}</h3>
       <p role="status">
-        Observation state {series.observationState}. Freshness {series.freshness}.
-        {series.truncated ? ' Core truncated this window.' : ''}
-        {series.qualityNote ? ` ${series.qualityNote}` : ''}
+        {demoMode
+          ? `Status: ${series.observationState} · Freshness: ${series.freshness}.${series.qualityNote ? ` ${series.qualityNote}` : ''}`
+          : (
+            <>
+              Observation state {series.observationState}. Freshness {series.freshness}.
+              {series.truncated ? ' Core truncated this window.' : ''}
+              {series.qualityNote ? ` ${series.qualityNote}` : ''}
+            </>
+          )}
       </p>
       {!latest ? (
         <p role="status">Core returned no numeric points for this window. This is not a zero reading.</p>
@@ -114,7 +134,11 @@ const SeriesChart: React.FC<{ readonly title: string; readonly series: MetricSer
             className="device-chart__svg"
             viewBox={`-6 -6 ${CHART_WIDTH + 12} ${CHART_HEIGHT + 12}`}
             role="img"
-            aria-label={`${title} from returned Core points. ${scale} Latest ${latest.value}%.`}
+            aria-label={
+              demoMode
+                ? `${title}. ${scale} Latest ${latest.value}%.`
+                : `${title} from returned Core points. ${scale} Latest ${latest.value}%.`
+            }
           >
             <line x1="0" y1="0" x2={CHART_WIDTH} y2="0" stroke="currentColor" strokeOpacity="0.25" />
             <line x1="0" y1={CHART_HEIGHT} x2={CHART_WIDTH} y2={CHART_HEIGHT} stroke="currentColor" strokeOpacity="0.25" />
@@ -135,17 +159,31 @@ const SeriesChart: React.FC<{ readonly title: string; readonly series: MetricSer
           </svg>
         </>
       )}
-      <p>{series.points.length} points returned by Core.</p>
+      <p>{demoMode ? `${series.points.length} samples` : `${series.points.length} points returned by Core.`}</p>
     </section>
   );
 };
 
-export const DeviceCharts: React.FC = () => {
-  const [selection, setSelection] = useState<Selection>({ tenantId: '', page: 1, entityId: '' });
+export const DeviceCharts: React.FC<{ readonly locationSearch?: string }> = ({ locationSearch = '' }) => {
+  const demoMode = demoModeEnabled();
+  const [selection, setSelection] = useState<Selection>(() =>
+    demoMode ? readDemoDeviceSelection(locationSearch) : { tenantId: '', page: 1, entityId: '' },
+  );
   const [tenants, setTenants] = useState<PageSlice<TenantChoice> | null>(null);
   const [activeTenant, setActiveTenant] = useState('');
   const [inventory, setInventory] = useState<Inventory | null>(null);
   const [state, setState] = useState<ChartState>({ kind: 'loading' });
+
+  useEffect(() => {
+    if (!demoMode) return;
+    const next = readDemoDeviceSelection(locationSearch);
+    if (!next.entityId && !next.tenantId) return;
+    setSelection((prev) =>
+      prev.tenantId === next.tenantId && prev.entityId === next.entityId && prev.page === next.page
+        ? prev
+        : next,
+    );
+  }, [demoMode, locationSearch]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -235,7 +273,7 @@ export const DeviceCharts: React.FC = () => {
 
   return (
     <div className="device-charts" data-device-chart-state={state.kind}>
-      {tenants && tenants.items.length > 0 ? (
+      {tenants && tenants.items.length > 0 && (!demoMode || tenants.items.length > 1) ? (
         <label className="device-list__tenant">
           Tenant
           <select value={tenantId} onChange={(event) => changeTenant(event.target.value)}>
@@ -250,7 +288,7 @@ export const DeviceCharts: React.FC = () => {
           </select>
         </label>
       ) : null}
-      {tenants?.hasMore ? <p role="status">Only the first page of authorized tenants is listed.</p> : null}
+      {tenants?.hasMore && !demoMode ? <p role="status">Only the first page of authorized tenants is listed.</p> : null}
       {devices && devices.items.length > 0 ? (
         <label>
           Device
@@ -297,19 +335,19 @@ export const DeviceCharts: React.FC = () => {
         </nav>
       ) : null}
       {state.kind === 'loading' ? (
-        <p role="status">Reading device CPU and memory observations from Core.</p>
+        <p role="status">{demoMode ? 'Loading device telemetry...' : 'Reading device CPU and memory observations from Core.'}</p>
       ) : state.kind === 'failed' ? (
         <div role="alert" data-device-chart-state="failed">
           <p>{state.message}</p>
-          <p>No CPU or memory chart is shown.</p>
+          <p>{demoMode ? 'Device telemetry could not be loaded.' : 'No CPU or memory chart is shown.'}</p>
         </div>
       ) : (
         <>
           {devices && devices.items.length > 0 ? null : (
-            <p role="status">Core returned no devices for the authorized tenant. No chart is drawn.</p>
+            <p role="status">{demoMode ? 'No devices available.' : 'Core returned no devices for the authorized tenant. No chart is drawn.'}</p>
           )}
-          <SeriesChart title="CPU utilization" series={state.cpu} error={state.cpuError} />
-          <SeriesChart title="Memory utilization" series={state.memory} error={state.memoryError} />
+          <SeriesChart title="CPU utilization" series={state.cpu} error={state.cpuError} demoMode={demoMode} />
+          <SeriesChart title="Memory utilization" series={state.memory} error={state.memoryError} demoMode={demoMode} />
         </>
       )}
       {state.kind === 'ready' && state.entityId && tenantId ? (
@@ -317,7 +355,11 @@ export const DeviceCharts: React.FC = () => {
       ) : (
         <section className="device-chart" aria-label="Interface charts">
           <h3>Interface charts</h3>
-          <p role="status">Select a device to read stored interfaces from Core. No interface chart is drawn.</p>
+          <p role="status">
+            {demoMode
+              ? 'Select a device to view interface telemetry.'
+              : 'Select a device to read stored interfaces from Core. No interface chart is drawn.'}
+          </p>
         </section>
       )}
     </div>

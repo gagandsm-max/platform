@@ -8,10 +8,16 @@ import {
   workspaceTabPanelDomId,
   type WorkspaceDefinition,
 } from '../platform/navigation';
-import { demoInitialTab, demoVisibleTabs } from '../platform/demo-mode';
+import {
+  demoDeviceDetailPath,
+  demoInitialTab,
+  demoVisibleTabs,
+} from '../platform/demo-mode';
 
 interface DemoWorkspaceHostProps {
   workspace: WorkspaceDefinition;
+  locationSearch: string;
+  onNavigatePath: (path: string) => void;
 }
 
 /**
@@ -19,7 +25,11 @@ interface DemoWorkspaceHostProps {
  * Omits capability badges, screen codes and foundation wording.
  * Tab indexes follow the visible demo tabs, not the full registry list.
  */
-export const DemoWorkspaceHost: React.FC<DemoWorkspaceHostProps> = ({ workspace }) => {
+export const DemoWorkspaceHost: React.FC<DemoWorkspaceHostProps> = ({
+  workspace,
+  locationSearch,
+  onNavigatePath,
+}) => {
   const tabs = demoVisibleTabs(workspace.id, workspace.tabs);
   const initial = demoInitialTab(workspace.id, workspace.tabs);
   const initialIndex = Math.max(0, tabs.indexOf(initial ?? ''));
@@ -84,9 +94,15 @@ export const DemoWorkspaceHost: React.FC<DemoWorkspaceHostProps> = ({ workspace 
         aria-labelledby={tabs.length > 0 ? workspaceTabDomId(workspace.id, safeTabIndex) : 'workspace-title'}
       >
         {workspace.id === 'ui-009' ? (
-          <NetworkHealthOverview workspace={workspace} activeTab={activeTabLabel} />
+          <NetworkHealthOverview
+            workspace={workspace}
+            activeTab={activeTabLabel}
+            onSelectDevice={(device, tenantId, page) =>
+              onNavigatePath(demoDeviceDetailPath(device.entityId, tenantId, page))
+            }
+          />
         ) : workspace.id === 'ui-010' ? (
-          <DeviceCharts />
+          <DeviceCharts locationSearch={locationSearch} />
         ) : workspace.id === 'ui-055' ? (
           <AlertConsole activeTab={activeTabLabel} />
         ) : null}

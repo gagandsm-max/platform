@@ -13,6 +13,7 @@ import {
   demoModeEnabled,
   demoMenuWorkspaces,
   demoSearchableWorkspaces,
+  demoShellHidesPlaceholderActions,
 } from '../platform/demo-mode';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
@@ -69,6 +70,7 @@ export const AppShell: React.FC<AppShellProps> = ({
   const paletteDialogRef = useRef<HTMLElement | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
   const demoMode = demoModeEnabled();
+  const hidePlaceholders = demoShellHidesPlaceholderActions(demoMode);
   const sidebarItems = useMemo(() => primarySidebarDestinations(access), [access]);
   const demoMenuItems = useMemo(
     () => (demoMode ? demoMenuWorkspaces(access.workspacePermissions) : []),
@@ -204,24 +206,28 @@ export const AppShell: React.FC<AppShellProps> = ({
               <option value="large">Large</option>
             </select>
           </label>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="Notifications not yet connected"
-            disabled
-            title="Notifications contract is not wired yet"
-          >
-            Notifications
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="Contextual help not yet connected"
-            disabled
-            title="Governed contextual help content is not wired yet"
-          >
-            Help
-          </button>
+          {hidePlaceholders ? null : (
+            <>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Notifications not yet connected"
+                disabled
+                title="Notifications contract is not wired yet"
+              >
+                Notifications
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Contextual help not yet connected"
+                disabled
+                title="Governed contextual help content is not wired yet"
+              >
+                Help
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="user-menu"
@@ -319,31 +325,37 @@ export const AppShell: React.FC<AppShellProps> = ({
               <strong>{activePrimary?.label ?? title}</strong>
             )}
           </nav>
-          <div className="context-controls" role="toolbar" aria-label="Global page context controls">
-            {access.multiTenant ? (
-              <button type="button" className="context-button" disabled title="Authorized tenant context is not wired yet">
-                Tenant
-              </button>
-            ) : null}
-            <button type="button" className="context-button" disabled title="Time context requires real query integration">
-              Time range
-            </button>
-            <button type="button" className="context-button" disabled title="Timezone requires real session/query integration">
-              Timezone
-            </button>
-            <button type="button" className="context-button" disabled title="Comparison requires a bounded query contract">
-              Compare
-            </button>
-            <button type="button" className="context-button" disabled title="Refresh requires real query lifecycle integration">
-              Auto-refresh
-            </button>
-            <button type="button" className="context-button" disabled title="Favorites and recents require persisted user state">
-              Favorites / Recent
-            </button>
-            <button type="button" className="context-button" disabled title="Quick actions require authoritative server authorization">
-              Quick actions
-            </button>
-          </div>
+          {(!hidePlaceholders || access.multiTenant) ? (
+            <div className="context-controls" role="toolbar" aria-label="Global page context controls">
+              {access.multiTenant ? (
+                <button type="button" className="context-button" disabled title="Authorized tenant context is not wired yet">
+                  Tenant
+                </button>
+              ) : null}
+              {hidePlaceholders ? null : (
+                <>
+                  <button type="button" className="context-button" disabled title="Time context requires real query integration">
+                    Time range
+                  </button>
+                  <button type="button" className="context-button" disabled title="Timezone requires real session/query integration">
+                    Timezone
+                  </button>
+                  <button type="button" className="context-button" disabled title="Comparison requires a bounded query contract">
+                    Compare
+                  </button>
+                  <button type="button" className="context-button" disabled title="Refresh requires real query lifecycle integration">
+                    Auto-refresh
+                  </button>
+                  <button type="button" className="context-button" disabled title="Favorites and recents require persisted user state">
+                    Favorites / Recent
+                  </button>
+                  <button type="button" className="context-button" disabled title="Quick actions require authoritative server authorization">
+                    Quick actions
+                  </button>
+                </>
+              )}
+            </div>
+          ) : null}
         </div>
         {children}
       </main>
