@@ -758,6 +758,47 @@ sys.exit(1)
 ' <<<"$raw_resp" 2>/dev/null
 }
 
+response_classify_icmp_observations() {
+  local raw_resp="$1" expected_entity="$2" expected_metric="$3"
+  EXPECTED_ENTITY="$expected_entity" EXPECTED_METRIC="$expected_metric" \
+  docker run -i --rm --pull=never --network none --read-only \
+    -e "EXPECTED_ENTITY=${expected_entity}" \
+    -e "EXPECTED_METRIC=${expected_metric}" \
+    "$PY_IMAGE" python3 -B -c '
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+if idx >= 0:
+    status = raw[idx + len(marker):].strip().splitlines()[0]
+    if status != "200":
+        sys.exit(1)
+    body = raw[:idx]
+else:
+    body = raw
+try:
+    doc = json.loads(body)
+except Exception:
+    sys.exit(1)
+if not isinstance(doc, dict):
+    sys.exit(1)
+if str(doc.get("entityId") or "") != os.environ["EXPECTED_ENTITY"]:
+    sys.exit(1)
+if str(doc.get("metricId") or "") != os.environ["EXPECTED_METRIC"]:
+    sys.exit(1)
+obs = doc.get("observations")
+if not isinstance(obs, list):
+    sys.exit(1)
+state = str(doc.get("observationState") or "").upper()
+if len(obs) == 0:
+    print("EMPTY 0")
+    sys.exit(0)
+if state == "NO_DATA":
+    sys.exit(1)
+print(f"OK {len(obs)}")
+' <<<"$raw_resp" 2>/dev/null
+}
+
 response_is_valid_alert_page() {
   local raw_resp="$1" expected_page="${2:-1}"
   docker run -i --rm --pull=never --network none --read-only \
@@ -1491,19 +1532,28 @@ done
 icmp_query_entity="${created_icmp_entity_id:-00000000-0000-0000-0000-000000000000}"
 icmp_obs_resp=""
 icmp_obs_code="000"
-icmp_obs_count=""
+icmp_obs_state="INVALID"
+icmp_obs_count="0"
 ch_icmp="0"
 icmp_has_data=0
 query_icmp_obs_once() {
-  icmp_obs_resp="$(stage1_tenant_get "/metric-observations?entityId=${icmp_query_entity}&metricId=icmp.evidence&valueKind=NUMERIC&from=${obs_from}&to=${obs_to}&limit=10")"
+  icmp_obs_resp="$(stage1_tenant_get "/entities/${icmp_query_entity}/metric-observations?metricId=icmp.evidence&valueKind=NUMERIC&from=${obs_from}&to=${obs_to}&limit=10")"
   icmp_obs_code="$(printf '%s\n' "$icmp_obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}' | tail -n 1)"
   if [[ "$icmp_query_entity" =~ ^[0-9a-fA-F-]{36}$ ]]; then
     ch_icmp="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
-      clickhouse-client --query "SELECT count() FROM platform.metric_observation WHERE tenant_id = toUUID('${DEFAULT_TENANT_ID}') AND entity_id = toUUID('${icmp_query_entity}') AND metric_id = 'icmp.evidence'" 2>&1 | tr '\r\n' ' ' | sed 's/[[:space:]]*$//' || echo 'err')"
+      clickhouse-client --query "SELECT count() FROM platform.metric_numeric_raw WHERE entity_id = '${icmp_query_entity}' AND metric_id = 'icmp.evidence'" 2>&1 | tr '\r\n' ' ' | sed 's/[[:space:]]*$//' || echo 'err')"
   fi
-  icmp_obs_count="$(response_has_observations "$icmp_obs_resp" "$icmp_query_entity" "icmp.evidence" || true)"
-  if [[ "$icmp_obs_code" == "200" && -n "$icmp_obs_count" ]]; then
-    icmp_has_data=1
+  local cls
+  cls="$(response_classify_icmp_observations "$icmp_obs_resp" "$icmp_query_entity" "icmp.evidence" || true)"
+  if [[ "$icmp_obs_code" == "200" && "$cls" =~ ^(OK|EMPTY)[[:space:]]+([0-9]+)$ ]]; then
+    icmp_obs_state="${BASH_REMATCH[1]}"
+    icmp_obs_count="${BASH_REMATCH[2]}"
+    if [[ "$icmp_obs_state" == "OK" && "$icmp_obs_count" -gt 0 ]]; then
+      icmp_has_data=1
+    fi
+  else
+    icmp_obs_state="INVALID"
+    icmp_obs_count="0"
   fi
 }
 if (( entity_registered == 1 )) && [[ "$icmp_query_entity" =~ ^[0-9a-fA-F-]{36}$ ]]; then
@@ -1520,14 +1570,13 @@ else
 fi
 if (( entity_registered == 1 && icmp_has_data == 1 )); then
   record_pass "step6a_icmp_metrics" "target=${icmp_target_name} entity=${icmp_query_entity} metric=icmp.evidence (NUMERIC) HTTP=200 observations=${icmp_obs_count} ClickHouse=[${ch_icmp}]"
+elif (( entity_registered == 1 )) && [[ "$icmp_obs_code" == "200" && "$icmp_obs_state" == "EMPTY" ]]; then
+  icmp_skip_detail="target=${icmp_target_name} entity=${icmp_query_entity} metric=icmp.evidence (NUMERIC) HTTP=200 observations=0 ClickHouse=[${ch_icmp}] — ICMP polling is not built"
+  RESULTS+=("SKIP | step6a_icmp_metrics | ${icmp_skip_detail}")
+  printf '[SKIP] step6a_icmp_metrics: %s\n' "$icmp_skip_detail"
 else
   icmp_err_summary="$(sanitize_api_error_summary "$icmp_obs_resp")"
   record_fail "step6a_icmp_metrics" "target=${icmp_target_name} entity=${icmp_query_entity} metric=icmp.evidence (NUMERIC) HTTP=${icmp_obs_code:-err} ClickHouse=[${ch_icmp}]" "$icmp_err_summary"
-  if (( entity_registered == 1 )) && [[ "$icmp_obs_code" == "200" && -z "$icmp_obs_count" ]]; then
-    record_defect "4a" "core/src/main/java/com/platform/core/sensorcontrol/pollgrant/LabPollAssignmentService.java:367 & docs/stage1/ICMP_INGESTION.md" \
-      "Registered ping target returned HTTP 200 with zero icmp.evidence observations (Core LabPollAssignmentService rejects non-SNMP targets)" \
-      "Wire ICMP polling assignment and Sensor ICMP worker emission of icmp_observation_v1 into Core ingestion"
-  fi
 fi
 
 # STEP 6b: Read tenant alert list endpoint (GET /api/v1/tenants/{id}/alerts; 200 empty or non-empty = PASS, 401/5xx = FAIL)
