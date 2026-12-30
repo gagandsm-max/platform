@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell, DensityMode, ThemeMode } from './components/AppShell';
 import { CategoryLanding } from './components/CategoryLanding';
 import { ErrorBoundary } from './components/ErrorBoundary';
@@ -13,6 +13,16 @@ import {
   visiblePrimaryNav,
 } from './platform/navigation';
 import type { PrimaryNavDestination } from './platform/navigation';
+import {
+  beginLogin,
+  completeLogin,
+  loadOidcConfig,
+  sessionView,
+  signOut,
+  subscribeSession,
+  type OidcBrowserConfig,
+  type SessionView,
+} from './platform/oidc-session';
 import './App.css';
 
 /**
@@ -88,6 +98,10 @@ export const App: React.FC = () => {
   const [currentPath, setCurrentPath] = useState(window.location.pathname || '/');
   const [theme, setTheme] = useState<ThemeMode>(readThemePreference);
   const [density, setDensity] = useState<DensityMode>(readDensityPreference);
+  const [oidcConfig, setOidcConfig] = useState<OidcBrowserConfig | null>(null);
+  const [session, setSession] = useState<SessionView>({ kind: 'loading' });
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const oidcConfigRef = useRef<OidcBrowserConfig | null>(null);
 
   const routeResolution = useMemo(
     () => resolveAppRoute(currentPath, FOUNDATION_ACCESS),
@@ -126,6 +140,48 @@ export const App: React.FC = () => {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = () => {
+      if (!cancelled) setSession(sessionView(oidcConfigRef.current !== null));
+    };
+    const unsubscribe = subscribeSession(refresh);
+    void loadOidcConfig().then(async (config) => {
+      if (cancelled) return;
+      oidcConfigRef.current = config;
+      setOidcConfig(config);
+      if (!config) {
+        setSession({ kind: 'unconfigured' });
+        return;
+      }
+      if (window.location.pathname === '/oidc/callback') {
+        const result = await completeLogin(config, window.sessionStorage, window.location.search);
+        if (cancelled) return;
+        window.history.replaceState({}, '', result.returnPath);
+        setCurrentPath(result.returnPath);
+        if (result.kind === 'signed-out') {
+          setSession({ kind: 'signed-out', reason: result.reason });
+          setSessionNotice(result.reason === 'expired'
+            ? 'The sign-in session expired. Sign in again to read tenant data.'
+            : 'Sign-in was refused. No tenant data is shown.');
+          return;
+        }
+        setSessionNotice(null);
+      }
+      setSession(sessionView(true));
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (session.kind === 'signed-out' && session.reason === 'expired') {
+      setSessionNotice('The sign-in session expired. Sign in again to read tenant data.');
+    }
+  }, [session]);
 
   useEffect(() => applyTheme(theme), [theme]);
   useEffect(() => applyDensity(density), [density]);
@@ -192,8 +248,37 @@ export const App: React.FC = () => {
         onThemeChange={changeTheme}
         density={density}
         onDensityChange={changeDensity}
+        sessionLabel={
+          session.kind === 'signed-in'
+            ? 'Signed in. Tenant access is decided by Core.'
+            : session.kind === 'unconfigured'
+              ? 'Sign-in is not configured for this UI.'
+              : 'Signed out'
+        }
+        sessionAction={session.kind === 'signed-in' ? 'sign-out' : session.kind === 'signed-out' ? 'sign-in' : 'none'}
+        onSessionAction={() => {
+          if (session.kind === 'signed-in') {
+            const logout = signOut(oidcConfig);
+            setSession(sessionView(oidcConfig !== null));
+            setSessionNotice('Signed out. Tenant data is hidden until the next sign-in.');
+            if (logout) window.location.assign(logout);
+            return;
+          }
+          if (session.kind === 'signed-out' && oidcConfig) {
+            void beginLogin(oidcConfig, window.sessionStorage, window.location.pathname || '/').then((url) => {
+              window.location.assign(url);
+            });
+          }
+        }}
       >
-        {routeResolution.kind === 'workspace' ? (
+        {sessionNotice ? (
+          <p role="status">{sessionNotice}</p>
+        ) : session.kind === 'signed-out' ? (
+          <p role="status">Signed out. Sign in to read tenant data. Core decides access.</p>
+        ) : session.kind === 'signed-in' ? (
+          <p role="status">Signed in. The tenant list comes from Core for this account.</p>
+        ) : null}
+        {session.kind === 'loading' || (oidcConfig !== null && session.kind !== 'signed-in') ? null : routeResolution.kind === 'workspace' ? (
           <WorkspacePage
             workspace={routeResolution.workspace}
             access={FOUNDATION_ACCESS}

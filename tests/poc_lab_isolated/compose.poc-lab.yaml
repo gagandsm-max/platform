@@ -320,8 +320,12 @@ services:
       - /tmp:rw,nosuid,nodev,size=32m
       - /var/cache/nginx:rw,nosuid,nodev,size=32m
       - /var/run:rw,nosuid,nodev,size=16m
+    volumes:
+      - ../../tests/poc_lab_isolated/ui-oidc-config.json:/etc/nginx/oidc-config.json:ro
     depends_on:
       core:
+        condition: service_healthy
+      keycloak:
         condition: service_healthy
     networks:
       - poc-lab-net
