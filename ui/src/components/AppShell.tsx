@@ -9,6 +9,11 @@ import {
   searchableWorkspaces,
   visiblePrimaryNav,
 } from '../platform/navigation';
+import {
+  demoModeEnabled,
+  demoMenuWorkspaces,
+  demoSearchableWorkspaces,
+} from '../platform/demo-mode';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type DensityMode = 'compact' | 'comfortable' | 'large';
@@ -63,7 +68,12 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [query, setQuery] = useState('');
   const paletteDialogRef = useRef<HTMLElement | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const demoMode = demoModeEnabled();
   const sidebarItems = useMemo(() => primarySidebarDestinations(access), [access]);
+  const demoMenuItems = useMemo(
+    () => (demoMode ? demoMenuWorkspaces(access.workspacePermissions) : []),
+    [access, demoMode],
+  );
 
   const openPalette = useCallback(() => {
     restoreFocusRef.current = document.activeElement instanceof HTMLElement
@@ -103,12 +113,14 @@ export const AppShell: React.FC<AppShellProps> = ({
   }, [closePalette, openPalette, paletteOpen]);
 
   const filteredWorkspaces = useMemo(
-    () => searchableWorkspaces(access, query),
-    [access, query],
+    () => (demoMode
+      ? demoSearchableWorkspaces(access.workspacePermissions, query)
+      : searchableWorkspaces(access, query)),
+    [access, demoMode, query],
   );
   const filteredPrimary = useMemo(
-    () => searchablePrimaryNav(access, query),
-    [access, query],
+    () => (demoMode ? [] : searchablePrimaryNav(access, query)),
+    [access, demoMode, query],
   );
 
   const trapPaletteFocus = (event: React.KeyboardEvent<HTMLElement>) => {
@@ -225,7 +237,30 @@ export const AppShell: React.FC<AppShellProps> = ({
 
       <aside className="sidebar" aria-label="Primary navigation">
         <nav>
-          {(Object.keys(GROUP_LABELS) as PrimaryNavGroup[]).map((group) => {
+          {demoMode ? (
+            <section className="nav-group" aria-labelledby="nav-demo">
+              <h2 id="nav-demo" className="nav-group__title">
+                Operate
+              </h2>
+              <div className="nav-group__items">
+                {demoMenuItems.map((workspace) => {
+                  const isActive = activeWorkspace?.id === workspace.id;
+                  return (
+                    <button
+                      type="button"
+                      key={workspace.id}
+                      className={`nav-link ${isActive ? 'nav-link--active' : ''}`}
+                      aria-current={isActive ? 'page' : undefined}
+                      onClick={() => onNavigateWorkspace(workspace)}
+                    >
+                      <span className="nav-link__icon" aria-hidden="true">{workspace.shortLabel}</span>
+                      <span>{workspace.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          ) : (Object.keys(GROUP_LABELS) as PrimaryNavGroup[]).map((group) => {
             const groupItems = sidebarItems.filter((destination) => destination.group === group);
             if (groupItems.length === 0) {
               return null;
@@ -373,7 +408,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                       <span>
                         <strong>{workspace.label}</strong>
                         <small>
-                          {workspace.uiCode} · {workspace.domain}
+                          {demoMode ? workspace.domain : `${workspace.uiCode} · ${workspace.domain}`}
                         </small>
                       </span>
                     </button>

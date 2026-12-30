@@ -23,7 +23,13 @@ import {
   type OidcBrowserConfig,
   type SessionView,
 } from './platform/oidc-session';
+import {
+  demoLandingPath,
+  demoModeEnabled,
+  demoSignedInPath,
+} from './platform/demo-mode';
 import './App.css';
+import './demo-mode.css';
 
 /**
  * Foundation-only presentation context used until the real authenticated session bridge exists.
@@ -158,8 +164,11 @@ export const App: React.FC = () => {
       if (window.location.pathname === '/oidc/callback') {
         const result = await completeLogin(config, window.sessionStorage, window.location.search);
         if (cancelled) return;
-        window.history.replaceState({}, '', result.returnPath);
-        setCurrentPath(result.returnPath);
+        const nextPath = result.kind === 'signed-in' && demoModeEnabled()
+          ? demoLandingPath()
+          : result.returnPath;
+        window.history.replaceState({}, '', nextPath);
+        setCurrentPath(nextPath);
         if (result.kind === 'signed-out') {
           setSession({ kind: 'signed-out', reason: result.reason });
           setSessionNotice(result.reason === 'expired'
@@ -185,6 +194,20 @@ export const App: React.FC = () => {
 
   useEffect(() => applyTheme(theme), [theme]);
   useEffect(() => applyDensity(density), [density]);
+  useEffect(() => {
+    if (demoModeEnabled()) {
+      document.documentElement.dataset.demoMode = 'on';
+    } else {
+      delete document.documentElement.dataset.demoMode;
+    }
+  }, []);
+  useEffect(() => {
+    if (!demoModeEnabled() || session.kind !== 'signed-in') return;
+    const nextPath = demoSignedInPath(currentPath);
+    if (nextPath === currentPath) return;
+    window.history.replaceState({}, '', nextPath);
+    setCurrentPath(nextPath);
+  }, [currentPath, session.kind]);
 
   useEffect(() => {
     if (routeResolution.kind === 'workspace') {

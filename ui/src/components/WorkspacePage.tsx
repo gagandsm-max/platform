@@ -1,5 +1,7 @@
 import React from 'react';
 import { AccessContext, WorkspaceDefinition } from '../platform/navigation';
+import { demoModeEnabled, isDemoWorkspaceId } from '../platform/demo-mode';
+import { DemoWorkspaceHost } from './DemoWorkspaceHost';
 import { WorkspaceHost } from './WorkspaceHost';
 
 interface WorkspacePageProps {
@@ -14,10 +16,14 @@ export const WorkspacePage: React.FC<WorkspacePageProps> = ({
   access,
   onNavigate,
 }) => (
-  <WorkspaceHost
-    key={workspace.id}
-    workspace={workspace}
-    access={access}
-    onNavigate={onNavigate}
-  />
+  demoModeEnabled() && isDemoWorkspaceId(workspace.id) ? (
+    <DemoWorkspaceHost key={workspace.id} workspace={workspace} />
+  ) : (
+    <WorkspaceHost
+      key={workspace.id}
+      workspace={workspace}
+      access={access}
+      onNavigate={onNavigate}
+    />
+  )
 );
