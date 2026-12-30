@@ -388,6 +388,9 @@ class IsolationCheckerTests(unittest.TestCase):
             # Pin all NOT_PINNED lines and materialize repo bind mounts as absolute repo paths for /tmp test copy
             pinned_yaml = clean_yaml.replace("image: NOT_PINNED", f"image: example/pinned@{PINNED_DIGEST}").replace(
                 "../../deploy/", f"{HERE.parents[1].as_posix()}/deploy/"
+            ).replace(
+                "../../tests/poc_lab_isolated/ui-oidc-config.json",
+                f"{HERE.as_posix()}/ui-oidc-config.json",
             )
             pinned_path = tmp / "clean.yaml"
             pinned_path.write_text(pinned_yaml, encoding="utf-8")
@@ -419,7 +422,10 @@ class IsolationCheckerTests(unittest.TestCase):
                 clean_yaml.replace(
                     f"image: platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674",
                     "image: NOT_PINNED",
-                ).replace("../../deploy/", f"{HERE.parents[1].as_posix()}/deploy/"),
+                ).replace("../../deploy/", f"{HERE.parents[1].as_posix()}/deploy/").replace(
+                    "../../tests/poc_lab_isolated/ui-oidc-config.json",
+                    f"{HERE.as_posix()}/ui-oidc-config.json",
+                ),
                 encoding="utf-8",
             )
             unpinned_proc = subprocess.run(
@@ -484,6 +490,31 @@ class OperatorLoginConfigurationTests(unittest.TestCase):
             self.assertIn(user["id"], seed)
         self.assertNotIn("credential.reveal", seed)
         self.assertNotIn("DO UPDATE", seed)
+        ui_client = realm["clients"][1]
+        self.assertEqual(ui_client["clientId"], "poc-lab-ui")
+        self.assertTrue(ui_client["publicClient"])
+        self.assertNotIn("secret", ui_client)
+        self.assertTrue(ui_client["standardFlowEnabled"])
+        self.assertFalse(ui_client["implicitFlowEnabled"])
+        self.assertFalse(ui_client["directAccessGrantsEnabled"])
+        self.assertEqual(ui_client["redirectUris"], ["https://127.0.0.1:41300/oidc/callback"])
+        self.assertEqual(ui_client["webOrigins"], ["https://127.0.0.1:41300"])
+        self.assertEqual(ui_client["attributes"]["pkce.code.challenge.method"], "S256")
+        audience = ui_client["protocolMappers"][0]["config"]["included.custom.audience"]
+        self.assertEqual(audience, "platform-core-api")
+        config = json.loads((HERE / "ui-oidc-config.json").read_text(encoding="utf-8"))
+        self.assertEqual(config["issuer"], "https://keycloak:8443/realms/poc-lab")
+        self.assertEqual(config["audience"], "platform-core-api")
+        self.assertEqual(config["redirectUri"], "https://127.0.0.1:41300/oidc/callback")
+        self.assertTrue(config["authorizationEndpoint"].startswith("https://127.0.0.1:41300/idp/"))
+        nginx = (HERE.parents[1] / "ui" / "nginx.conf").read_text(encoding="utf-8")
+        self.assertIn("location /idp/", nginx)
+        self.assertIn("proxy_ssl_name keycloak", nginx)
+        self.assertIn("location ^~ /idp/admin/", nginx)
+        self.assertIn("proxy_cookie_path ~^/(.*)$ /idp/$1", nginx)
+        self.assertIn('"$request_method $uri $server_protocol"', nginx)
+        self.assertNotIn('"$request"', nginx)
+        self.assertNotIn("client_secret", config)
 
     def test_smoke_runner_sends_operator_token_to_tenant_requests(self):
         smoke = HERE.parent / "stage1_smoke" / "run_smoke.sh"

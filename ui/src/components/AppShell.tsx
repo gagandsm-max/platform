@@ -23,6 +23,9 @@ interface AppShellProps {
   onThemeChange: (theme: ThemeMode) => void;
   density: DensityMode;
   onDensityChange: (density: DensityMode) => void;
+  sessionLabel: string;
+  sessionAction: 'sign-in' | 'sign-out' | 'none';
+  onSessionAction: () => void;
   children: React.ReactNode;
 }
 
@@ -51,6 +54,9 @@ export const AppShell: React.FC<AppShellProps> = ({
   onThemeChange,
   density,
   onDensityChange,
+  sessionLabel,
+  sessionAction,
+  onSessionAction,
   children,
 }) => {
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -207,11 +213,12 @@ export const AppShell: React.FC<AppShellProps> = ({
           <button
             type="button"
             className="user-menu"
-            aria-label="Account menu not yet connected"
-            disabled
-            title="Identity session UI is not wired yet"
+            aria-label={sessionAction === 'sign-out' ? 'Sign out' : sessionAction === 'sign-in' ? 'Sign in' : 'Sign-in unavailable'}
+            disabled={sessionAction === 'none'}
+            title={sessionLabel}
+            onClick={onSessionAction}
           >
-            Account
+            {sessionAction === 'sign-out' ? 'Sign out' : sessionAction === 'sign-in' ? 'Sign in' : 'Account'}
           </button>
         </div>
       </header>

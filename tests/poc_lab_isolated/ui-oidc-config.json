@@ -1,0 +1,10 @@
+{
+  "issuer": "https://keycloak:8443/realms/poc-lab",
+  "audience": "platform-core-api",
+  "clientId": "poc-lab-ui",
+  "redirectUri": "https://127.0.0.1:41300/oidc/callback",
+  "postLogoutRedirectUri": "https://127.0.0.1:41300/",
+  "authorizationEndpoint": "https://127.0.0.1:41300/idp/realms/poc-lab/protocol/openid-connect/auth",
+  "tokenEndpoint": "https://127.0.0.1:41300/idp/realms/poc-lab/protocol/openid-connect/token",
+  "endSessionEndpoint": "https://127.0.0.1:41300/idp/realms/poc-lab/protocol/openid-connect/logout"
+}
