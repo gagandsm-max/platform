@@ -686,8 +686,12 @@ echo "NGINX_ALLOWLIST_AND_CSP_OK"
         self.assertEqual(text.count("-K /client/auth.conf"), 8)
         polling = text[text.index("# STEP 5a:"):text.index("# STEP 6:")]
         self.assertIn("-K /client/auth.conf", polling)
+        self.assertIn('\\"protocol\\":\\"ICMP\\"', polling)
+        self.assertIn("created_icmp_entity_id", polling)
         step6ab = text[text.index("# STEP 6a:"):text.index("# STEP 7:")]
         self.assertIn("stage1_tenant_get", step6ab)
+        self.assertIn("icmp.packet_loss_pct", step6ab)
+        self.assertNotIn("SKIP | step6a_icmp_metrics", step6ab)
 
 
 class SensorIdentityConfigurationTests(unittest.TestCase):
@@ -737,6 +741,143 @@ record_defect() { :; }
                 result = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), expected, result.stderr)
+
+    def test_unit_test_scripts_never_retag_lab_pinned_images(self) -> None:
+        import re
+
+        repo_root = HERE.parent.parent
+        lab_compose = ci.parse_compose_yaml((HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8"))
+        lab_targets = ci.parse_compose_yaml((HERE / "compose.lab-targets.yaml").read_text(encoding="utf-8"))
+
+        for svc_name in ("core", "ui", "sensor-net", "sensor-infra", "analytics"):
+            tag = str(lab_compose["services"][svc_name]["image"]).split("@", 1)[0]
+            self.assertTrue(
+                tag.endswith(":poc-lab"),
+                f"compose.poc-lab.yaml service {svc_name} must use a :poc-lab tag, got {tag}",
+            )
+
+        pinned_tags: set[str] = set()
+        for parsed in (lab_compose, lab_targets):
+            for svc in parsed["services"].values():
+                pinned_tags.add(str(svc["image"]).split("@", 1)[0])
+
+        compose_files = [
+            repo_root / "compose.yaml",
+            repo_root / "compose.kafka-guarded.yaml",
+        ]
+        for candidate in sorted((repo_root / "tests").glob("*/compose*.yaml")):
+            if candidate.parent != HERE:
+                compose_files.append(candidate)
+
+        def extract_compose_service_images(text: str) -> list[tuple[str, bool, str]]:
+            services: list[tuple[str, bool, str]] = []
+            in_services = False
+            svc_indent: int | None = None
+            attr_indent: int | None = None
+            cur_svc: str | None = None
+            has_build = False
+            cur_image = ""
+
+            def flush() -> None:
+                if cur_svc is not None and cur_image:
+                    services.append((cur_svc, has_build, cur_image))
+
+            for raw_line in text.splitlines():
+                stripped = raw_line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                indent = len(raw_line) - len(raw_line.lstrip(" "))
+                if not in_services:
+                    if indent == 0 and stripped.startswith("services:"):
+                        in_services = True
+                    continue
+                if indent == 0:
+                    break
+                if svc_indent is None or indent <= svc_indent:
+                    flush()
+                    svc_indent = indent
+                    attr_indent = None
+                    cur_svc = stripped.split(":", 1)[0].strip()
+                    has_build = False
+                    cur_image = ""
+                    continue
+                if attr_indent is None:
+                    attr_indent = indent
+                if indent == attr_indent:
+                    key, _, val = stripped.partition(":")
+                    key = key.strip()
+                    val = val.split("#", 1)[0].strip().strip("\"'")
+                    if key == "build":
+                        has_build = True
+                    elif key == "image" and val:
+                        cur_image = val
+            flush()
+            return services
+
+        for compose_file in compose_files:
+            if not compose_file.exists():
+                continue
+            for svc_name, has_build, image_ref in extract_compose_service_images(
+                compose_file.read_text(encoding="utf-8")
+            ):
+                tag = image_ref.split("@", 1)[0]
+                if has_build or tag.startswith("platform-"):
+                    self.assertNotIn(
+                        tag,
+                        pinned_tags,
+                        f"{compose_file.relative_to(repo_root)} service {svc_name} uses overwritable lab tag {tag}",
+                    )
+
+        script_files = [
+            repo_root / "Makefile",
+            *sorted((repo_root / "scripts").glob("*.sh")),
+            *sorted((repo_root / "tests").glob("*.sh")),
+            *sorted((repo_root / "tests").glob("*/*.sh")),
+            *sorted((repo_root / ".github" / "workflows").glob("*.yml")),
+        ]
+        assign_re = re.compile(r'^\s*([A-Za-z_][A-Za-z0-9_]*)=["\']?([^"\'\s#]+)["\']?')
+        build_tag_re = re.compile(
+            r'(?:^|[\s;|&])docker\s+(?:buildx\s+)?build\b[^\n]*?(?:-t|--tag)(?:=|\s+)["\']?([^"\'\s]+)["\']?'
+        )
+        retag_re = re.compile(
+            r'(?:^|[\s;|&])docker\s+tag\s+["\']?[^"\'\s]+["\']?\s+["\']?([^"\'\s]+)["\']?'
+        )
+
+        def expand_vars(token: str, env_map: dict[str, str]) -> str:
+            for key, val in env_map.items():
+                token = token.replace(f"${{{key}}}", val).replace(f"${key}", val)
+            return token
+
+        for script in script_files:
+            if not script.exists():
+                continue
+            body = script.read_text(encoding="utf-8")
+            env_map: dict[str, str] = {}
+            for line in body.splitlines():
+                m = assign_re.match(line)
+                if m:
+                    env_map[m.group(1)] = m.group(2)
+
+            joined = body.replace("\\\n", " ")
+            rel = script.relative_to(repo_root)
+            for pattern in (build_tag_re, retag_re):
+                for match in pattern.finditer(joined):
+                    target = expand_vars(match.group(1), env_map).split("@", 1)[0]
+                    self.assertNotIn(
+                        target,
+                        pinned_tags,
+                        f"{rel} builds or retags lab-pinned image {target}",
+                    )
+            for tag in pinned_tags:
+                self.assertNotIn(f"-t {tag}", joined, f"{rel} overwrites lab tag {tag}")
+                self.assertNotIn(f'-t "{tag}"', joined, f"{rel} overwrites lab tag {tag}")
+                self.assertNotIn(f"--tag {tag}", joined, f"{rel} overwrites lab tag {tag}")
+                self.assertNotIn(f"--tag={tag}", joined, f"{rel} overwrites lab tag {tag}")
+                self.assertNotIn(f"docker tag {tag}", joined, f"{rel} retags {tag}")
+
+        ui_test = (HERE.parent / "test-ui-core-unavailable-resilience.sh").read_text(encoding="utf-8")
+        self.assertIn('UI_IMAGE="platform-ui:resilience-test-$$"', ui_test)
+        self.assertIn('docker rmi "${UI_IMAGE}"', ui_test)
 
 
 if __name__ == "__main__":

@@ -22,3 +22,4 @@ V021__agent_ingress_pending_release_guard.sql|Legacy pending preservation, exact
 V022__entity_agent_binding_history.sql|Immutable Agent-to-entity binding intervals for historical ingress authority; no legacy backfill
 V023__ncm_config_backup.sql|NCM v1 credential profiles devices backup jobs and configuration versions
 V024__alert_current_read_foundation.sql|Tenant-scoped current alert table for authorized read; no seeded alert rows
+V025__threshold_alert_rules.sql|POC threshold rules and tenant-scoped evaluation state for current alerts
