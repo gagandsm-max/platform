@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = (ROOT / "tests/stage1_smoke/run_smoke.sh").read_text()
 ENDPOINT = "018f0e0a-0000-7000-8000-000000000010"
+ICMP_ENDPOINT = "018f0e0a-0000-7000-8000-000000000013"
 
 
 def section(start, end):
@@ -19,8 +20,12 @@ def section(start, end):
 MOCK = r'''
 set -euo pipefail
 PROJECT_NAME=poc-lab
+MODE=run
+STATE_SET=g3
+STATE_DIR="${TEST_STATE_DIR:-}"
 DEFAULT_TENANT_ID=018f0e0a-0000-7000-8000-000000000001
 created_entity_id=018f0e0a-0000-7000-8000-000000000011
+created_icmp_entity_id=018f0e0a-0000-7000-8000-000000000012
 query_entity_id=$created_entity_id
 METRIC_SELECTOR_OID=.1.3.6.1.2.1.2.2.1.8.1
 METRIC_VALUE_KIND=NUMERIC
@@ -62,25 +67,42 @@ docker() {
     echo 192.0.2.10
     return 0
   fi
-  local arg url="" body=""
+  local arg url="" method="GET" body=""
   for arg in "$@"; do
     case "$arg" in https://*) url=$arg ;; esac
   done
   local previous=""
   for arg in "$@"; do
+    if [[ "$previous" == -X ]]; then method=$arg; fi
     if [[ "$previous" == -d ]]; then body=$arg; fi
     previous=$arg
   done
-  printf '%s\t%s\n' "$url" "$body" >> "$RUN_DIR/requests"
+  printf '%s\t%s\t%s\n' "$method" "$url" "$body" >> "$RUN_DIR/requests"
   case "$url" in
+    *"/entities?page=1&limit=200")
+      if [[ "$SCENARIO" == rerun ]]; then
+        printf '{"items":[{"entityId":"018f0e0a-0000-7000-8000-000000000001","displayName":"poc-sim-d01"},{"entityId":"018f0e0a-0000-7000-8000-000000000002","displayName":"poc-icmp-d10"},{"entityId":"018f0e0a-0000-7000-8000-000000000090","displayName":"unrelated-prod-device"}],"page":1,"limit":200,"total":4,"hasMore":true}\nHTTP_CODE=200\n'
+      else
+        printf '{"items":[],"page":1,"limit":200,"total":0,"hasMore":false}\nHTTP_CODE=200\n'
+      fi ;;
+    *"/entities?page=2&limit=200")
+      if [[ "$SCENARIO" == rerun ]]; then
+        printf '{"items":[{"entityId":"018f0e0a-0000-7000-8000-000000000003","displayName":"poc-sim-d01"},{"entityId":"018f0e0a-0000-7000-8000-000000000011","displayName":"poc-sim-d01"},{"entityId":"018f0e0a-0000-7000-8000-000000000012","displayName":"poc-icmp-d10"}],"page":2,"limit":200,"total":6,"hasMore":false}\nHTTP_CODE=200\n'
+      else
+        printf '{"items":[],"page":2,"limit":200,"total":0,"hasMore":false}\nHTTP_CODE=200\n'
+      fi ;;
     */management-endpoints)
-      if [[ "$SCENARIO" == endpoint_denied ]]; then
+      if [[ "$SCENARIO" == endpoint_denied ]] || [[ "$SCENARIO" == icmp_endpoint_denied && "$url" == *"/entities/${created_icmp_entity_id}/"* ]]; then
         printf '{}\nHTTP_CODE=404\n'
+      elif [[ "$url" == *"/entities/${created_icmp_entity_id}/"* ]]; then
+        printf '{"endpointId":"018f0e0a-0000-7000-8000-000000000013"}\nHTTP_CODE=201\n'
       else
         printf '{"endpointId":"018f0e0a-0000-7000-8000-000000000010"}\nHTTP_CODE=201\n'
       fi ;;
     */poll-assignments)
-      if [[ "$SCENARIO" == assignment_denied ]]; then
+      if [[ "$method" == DELETE ]]; then
+        printf '\nHTTP_CODE=204\n'
+      elif [[ "$SCENARIO" == assignment_denied ]] || [[ "$SCENARIO" == icmp_assignment_denied && "$url" == *"/entities/${created_icmp_entity_id}/"* ]]; then
         printf '{}\nHTTP_CODE=404\n'
       else
         printf '{}\nHTTP_CODE=200\n'
@@ -100,7 +122,7 @@ docker() {
 
 
 class PollingSmokeTest(unittest.TestCase):
-    def run_scenario(self, scenario, registered=1):
+    def run_scenario(self, scenario, registered=1, state_dir=""):
         helpers = section("response_has_observations() {", "flow_response_has_items() {")
         publish = section("# STEP 5a:", "# STEP 6:")
         query = section("query_obs_once() {", "if (( entity_registered == 1 )); then\n  m_deadline")
@@ -108,9 +130,9 @@ class PollingSmokeTest(unittest.TestCase):
             script = (
                 MOCK + "\nPY_IMAGE=python\n" + helpers + f"\nentity_registered={registered}\n" + publish
                 + "\nobs_has_data=0\n" + query
-                + '\nquery_obs_once\necho "RESULT $poll_published $obs_has_data"\n'
+                + '\nquery_obs_once\necho "RESULT $poll_published $icmp_poll_published $obs_has_data"\n'
             )
-            env = dict(os.environ, RUN_DIR=tmp, SCENARIO=scenario)
+            env = dict(os.environ, RUN_DIR=tmp, SCENARIO=scenario, TEST_STATE_DIR=state_dir)
             result = subprocess.run(
                 ["bash", "-c", script], env=env, text=True, capture_output=True, timeout=20
             )
@@ -122,32 +144,61 @@ class PollingSmokeTest(unittest.TestCase):
     def test_publishes_assignment_and_reads_metric(self):
         output, requests = self.run_scenario("success")
         self.assertIn("PASS step5a_poll_assignment", output)
-        self.assertIn("RESULT 1 1", output)
-        endpoint = json.loads(requests[0].split("\t")[1])
+        self.assertIn("RESULT 1 1 1", output)
+        self.assertIn("/entities?page=1&limit=200", requests[0])
+        endpoint = json.loads(requests[1].split("\t")[2])
         self.assertEqual(endpoint, {"addressType": "IPV4", "address": "192.0.2.10", "primary": True})
-        assignment = json.loads(requests[1].split("\t")[1])
+        assignment = json.loads(requests[2].split("\t")[2])
         self.assertEqual(
             assignment,
             {"sensorId": "sensor-net-01", "endpointId": ENDPOINT, "protocol": "SNMP", "port": 1161},
         )
-        self.assertIn("metricId=.1.3.6.1.2.1.2.2.1.8.1&valueKind=NUMERIC", requests[2])
+        icmp_endpoint = json.loads(requests[3].split("\t")[2])
+        self.assertEqual(icmp_endpoint, {"addressType": "IPV4", "address": "192.0.2.10", "primary": True})
+        icmp_assignment = json.loads(requests[4].split("\t")[2])
+        self.assertEqual(
+            icmp_assignment,
+            {"sensorId": "sensor-net-01", "endpointId": ICMP_ENDPOINT, "protocol": "ICMP", "port": 0},
+        )
+        self.assertIn("metricId=.1.3.6.1.2.1.2.2.1.8.1&valueKind=NUMERIC", requests[5])
 
     def test_publication_failures_do_not_pass(self):
-        for scenario in ("missing", "endpoint_denied", "assignment_denied"):
+        for scenario in ("missing", "endpoint_denied", "assignment_denied", "icmp_endpoint_denied", "icmp_assignment_denied"):
             with self.subTest(scenario=scenario):
                 output, _ = self.run_scenario(scenario)
                 self.assertIn("FAIL step5a_poll_assignment", output)
-                self.assertIn("RESULT 0 0", output)
+                self.assertNotIn("PASS step5a_poll_assignment", output)
+                if scenario in ("icmp_endpoint_denied", "icmp_assignment_denied"):
+                    self.assertIn("RESULT 1 0 1", output)
+                else:
+                    self.assertIn("RESULT 0 0 0", output)
         output, _ = self.run_scenario("success", registered=0)
-        self.assertIn("RESULT 0 0", output)
+        self.assertIn("RESULT 0 0 0", output)
+
+    def test_rerun_revokes_prior_lab_assignments_and_keeps_unrelated_entities(self):
+        with tempfile.TemporaryDirectory() as state_dir:
+            output, requests = self.run_scenario("rerun", state_dir=state_dir)
+            self.assertIn("PASS step5a_poll_assignment", output)
+            self.assertIn("RESULT 1 1 1", output)
+            deletes = [r.split("\t")[1] for r in requests if r.startswith("DELETE\t")]
+            self.assertEqual(len(deletes), 3)
+            self.assertTrue(any("000000000001/poll-assignments" in d for d in deletes))
+            self.assertTrue(any("000000000002/poll-assignments" in d for d in deletes))
+            self.assertTrue(any("000000000003/poll-assignments" in d for d in deletes))
+            self.assertFalse(any("000000000090" in d for d in deletes))
+            self.assertFalse(any("000000000011" in d or "000000000012" in d for d in deletes))
+
+            # Second rerun with persistent state skips already-revoked prior IDs cleanly.
+            _, second_requests = self.run_scenario("rerun", state_dir=state_dir)
+            self.assertEqual([r for r in second_requests if r.startswith("DELETE\t")], [])
 
     def test_empty_api_response_does_not_pass(self):
         output, _ = self.run_scenario("empty")
-        self.assertIn("RESULT 1 0", output)
+        self.assertIn("RESULT 1 1 0", output)
 
     def test_mismatched_entity_api_response_does_not_pass(self):
         output, _ = self.run_scenario("wrong_entity")
-        self.assertIn("RESULT 1 0", output)
+        self.assertIn("RESULT 1 1 0", output)
 
     def test_override_uses_private_read_only_community(self):
         override = section('  cat > "$OVERRIDE_FILE"', '  chmod 0600 "$OVERRIDE_FILE"')
