@@ -240,7 +240,7 @@ services:
 
   core:
     # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
-    image: platform-core:dev@sha256:e8483c4ab03c5be70391fcae7be66852a98743a705e63122aa17abe71f4143bc
+    image: platform-core:poc-lab@sha256:e8483c4ab03c5be70391fcae7be66852a98743a705e63122aa17abe71f4143bc
     restart: "no"
     privileged: false
     read_only: true
@@ -308,7 +308,7 @@ services:
 
   ui:
     # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
-    image: platform-ui:dev@sha256:880aafc7ba3c6ce94d4b5077688962681663c31ba736be56a430f638e2f74e2c
+    image: platform-ui:poc-lab@sha256:880aafc7ba3c6ce94d4b5077688962681663c31ba736be56a430f638e2f74e2c
     restart: "no"
     privileged: false
     read_only: true
@@ -346,7 +346,7 @@ services:
 
   sensor-net:
     # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
-    image: platform-sensor:dev@sha256:62f3f74045ebc09807b16f432b8db34d4492b240c216cfedab16cdf97d32b117
+    image: platform-sensor:poc-lab@sha256:62f3f74045ebc09807b16f432b8db34d4492b240c216cfedab16cdf97d32b117
     restart: "no"
     privileged: false
     read_only: true
@@ -410,7 +410,7 @@ services:
 
   sensor-infra:
     # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
-    image: platform-sensor:dev@sha256:62f3f74045ebc09807b16f432b8db34d4492b240c216cfedab16cdf97d32b117
+    image: platform-sensor:poc-lab@sha256:62f3f74045ebc09807b16f432b8db34d4492b240c216cfedab16cdf97d32b117
     restart: "no"
     privileged: false
     read_only: true
@@ -474,7 +474,7 @@ services:
 
   analytics:
     # Local host image id/RepoDigest verified by Cursor (issue #391 comment 8117520692).
-    image: platform-analytics:dev@sha256:9d01a80ef19ae6c70a6f4a7884a51d8b8e6d6bc2930590c3c111455c901bb83d
+    image: platform-analytics:poc-lab@sha256:9d01a80ef19ae6c70a6f4a7884a51d8b8e6d6bc2930590c3c111455c901bb83d
     restart: "no"
     privileged: false
     read_only: true
