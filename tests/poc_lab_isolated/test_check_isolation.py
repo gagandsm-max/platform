@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -508,13 +509,143 @@ class OperatorLoginConfigurationTests(unittest.TestCase):
         self.assertEqual(config["redirectUri"], "https://127.0.0.1:41300/oidc/callback")
         self.assertTrue(config["authorizationEndpoint"].startswith("https://127.0.0.1:41300/idp/"))
         nginx = (HERE.parents[1] / "ui" / "nginx.conf").read_text(encoding="utf-8")
-        self.assertIn("location /idp/", nginx)
-        self.assertIn("proxy_ssl_name keycloak", nginx)
-        self.assertIn("location ^~ /idp/admin/", nginx)
-        self.assertIn("proxy_cookie_path ~^/(.*)$ /idp/$1", nginx)
+        self.assertIn("location = /idp {", nginx)
+        self.assertIn("location /idp/ {", nginx)
+        self.assertIn("return 404;", nginx)
+        self.assertIn("proxy_ssl_verify on;", nginx)
+        self.assertIn("proxy_ssl_name keycloak;", nginx)
+        self.assertIn("proxy_cookie_path ~^/(.*)$ /idp/$1;", nginx)
+        self.assertNotIn("proxy_hide_header Content-Security-Policy", nginx)
         self.assertIn('"$request_method $uri $server_protocol"', nginx)
         self.assertNotIn('"$request"', nginx)
         self.assertNotIn("client_secret", config)
+
+    def test_nginx_idp_allowlist_and_csp_preservation(self):
+        if not shutil.which("docker") or not shutil.which("openssl"):
+            self.skipTest("docker or openssl CLI unavailable")
+        img = "nginx:1.27-alpine"
+        if subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", img], capture_output=True).returncode != 0:
+            self.skipTest(f"{img} not present locally")
+        nginx_src = (HERE.parents[1] / "ui" / "nginx.conf").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            certs = root / "certs"
+            html = root / "html"
+            certs.mkdir(mode=0o755)
+            html.mkdir(mode=0o755)
+            root.chmod(0o755)
+            (html / "index.html").write_text("<html>UI_INDEX</html>", encoding="utf-8")
+            (root / "oidc-config.json").write_text('{"issuer":"https://keycloak:8443/realms/poc-lab"}', encoding="utf-8")
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", str(certs / "ca.key"), "-out", str(certs / "ca.crt"),
+                 "-days", "1", "-subj", "/CN=LabCA", "-addext", "basicConstraints=critical,CA:TRUE"],
+                check=True, capture_output=True,
+            )
+            for cn, san in [("localhost", "DNS:localhost,IP:127.0.0.1"), ("keycloak", "DNS:keycloak")]:
+                ext = f"subjectAltName={san}\nextendedKeyUsage=serverAuth\n"
+                (certs / f"{cn}.ext").write_text(ext, encoding="utf-8")
+                subprocess.run(
+                    ["openssl", "req", "-newkey", "rsa:2048", "-nodes",
+                     "-keyout", str(certs / f"{cn}.key"), "-out", str(certs / f"{cn}.csr"),
+                     "-subj", f"/CN={cn}"],
+                    check=True, capture_output=True,
+                )
+                subprocess.run(
+                    ["openssl", "x509", "-req", "-in", str(certs / f"{cn}.csr"),
+                     "-CA", str(certs / "ca.crt"), "-CAkey", str(certs / "ca.key"), "-CAcreateserial",
+                     "-out", str(certs / f"{cn}.crt"), "-days", "1", "-extfile", str(certs / f"{cn}.ext")],
+                    check=True, capture_output=True,
+                )
+            (certs / "platform-dev.crt").write_text((certs / "localhost.crt").read_text(encoding="utf-8"), encoding="utf-8")
+            (certs / "platform-dev.key").write_text((certs / "localhost.key").read_text(encoding="utf-8"), encoding="utf-8")
+
+            # Use a second server block on 127.0.0.1:19443 inside the same --network none nginx to emulate keycloak:8443 TLS + CSP.
+            mock_upstream = (
+                "\n    server {\n"
+                "        listen 19443 ssl;\n"
+                "        server_name keycloak;\n"
+                "        ssl_certificate /work/certs/keycloak.crt;\n"
+                "        ssl_certificate_key /work/certs/keycloak.key;\n"
+                "        location / {\n"
+                '            add_header Content-Security-Policy "frame-src \'self\'; frame-ancestors \'self\'; object-src \'none\';" always;\n'
+                '            return 200 "KC:$request_uri";\n'
+                "        }\n"
+                "    }\n"
+            )
+            patched = (
+                "pid /tmp/nginx.pid;\n"
+                + nginx_src
+                .replace("/var/log/nginx/access.log", "/tmp/access.log")
+                .replace("/var/log/nginx/error.log", "/tmp/error.log")
+                .replace("/etc/nginx/certs/", "/work/certs/")
+                .replace("/etc/nginx/oidc-config.json", "/work/oidc-config.json")
+                .replace("/usr/share/nginx/html", "/work/html")
+                .replace('set $idp_backend "keycloak:8443";', 'set $idp_backend "127.0.0.1:19443";')
+                .replace("listen 443 ssl;", "listen 18443 ssl;")
+            )
+            idx = patched.rfind("}")
+            patched = patched[:idx] + mock_upstream + "}\n"
+            (root / "nginx.conf").write_text(patched, encoding="utf-8")
+
+            probe_sh = r'''
+set -euo pipefail
+nginx -t -c /work/nginx.conf
+nginx -c /work/nginx.conf
+trap 'nginx -s quit -c /work/nginx.conf >/dev/null 2>&1 || true' EXIT
+for _ in $(seq 1 30); do
+  if curl -sS --cacert /work/certs/ca.crt https://127.0.0.1:18443/ >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+for denied in \
+  "/idp" \
+  "/idp/" \
+  "/idp/admin" \
+  "/idp/admin/" \
+  "/idp/admin/master/console/" \
+  "/idp/realms/master" \
+  "/idp/realms/master/" \
+  "/idp/realms/poc-lab/account" \
+  "/idp/realms/poc-lab/protocol/openid-connect/userinfo" \
+  "/idp/realms/poc-lab/protocol/openid-connect/certs" \
+  "/idp/realms/poc-lab/.well-known/openid-configuration" \
+  "/idp/resources/../admin" \
+  "/idp/realms/poc-lab/login-actions/../../admin" \
+  "/idp/realms/poc-lab/protocol/openid-connect/auth/extra"
+do
+  code="$(curl -sS --cacert /work/certs/ca.crt -o /dev/null -w '%{http_code}' "https://127.0.0.1:18443${denied}")"
+  if [[ "$code" != "404" ]]; then
+    echo "FAIL_DENIED ${denied} code=${code}"
+    exit 1
+  fi
+done
+for item in \
+  "/idp/realms/poc-lab/protocol/openid-connect/auth?client_id=poc-lab-ui|KC:/realms/poc-lab/protocol/openid-connect/auth?client_id=poc-lab-ui" \
+  "/idp/realms/poc-lab/protocol/openid-connect/token|KC:/realms/poc-lab/protocol/openid-connect/token" \
+  "/idp/realms/poc-lab/protocol/openid-connect/logout|KC:/realms/poc-lab/protocol/openid-connect/logout" \
+  "/idp/realms/poc-lab/protocol/openid-connect/logout/logout-confirm|KC:/realms/poc-lab/protocol/openid-connect/logout/logout-confirm" \
+  "/idp/realms/poc-lab/login-actions/authenticate?session_code=abc|KC:/realms/poc-lab/login-actions/authenticate?session_code=abc" \
+  "/idp/resources/ab12/login/keycloak/css/login.css|KC:/resources/ab12/login/keycloak/css/login.css"
+do
+  p="${item%%|*}"
+  expect="${item#*|}"
+  hdrs="/tmp/hdrs"
+  body="$(curl -sS --cacert /work/certs/ca.crt -D "$hdrs" -w '\nHTTP=%{http_code}' "https://127.0.0.1:18443${p}")"
+  echo "$body" | grep -q "HTTP=200" || { echo "FAIL_ALLOWED_STATUS ${p}: ${body}"; cat /tmp/error.log || true; exit 1; }
+  echo "$body" | grep -qF "$expect" || { echo "FAIL_ALLOWED_BODY ${p}: ${body}"; exit 1; }
+  grep -iq "Content-Security-Policy:.*frame-ancestors 'self'" "$hdrs" || { echo "FAIL_CSP ${p}"; cat "$hdrs"; exit 1; }
+done
+echo "NGINX_ALLOWLIST_AND_CSP_OK"
+'''
+            res = subprocess.run(
+                ["docker", "run", "--rm", "--pull=never", "--network", "none",
+                 "-v", f"{root}:/work:ro", "-i", img, "sh", "-s"],
+                input=probe_sh, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
+            self.assertIn("NGINX_ALLOWLIST_AND_CSP_OK", res.stdout)
 
     def test_smoke_runner_sends_operator_token_to_tenant_requests(self):
         smoke = HERE.parent / "stage1_smoke" / "run_smoke.sh"

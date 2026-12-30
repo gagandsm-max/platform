@@ -256,7 +256,8 @@ const acceptTokens = (
   const idToken = readString(payload.id_token);
   if (!idToken) return null;
   const id = decodeJwtPayload(idToken);
-  if (!id || id.iss !== config.issuer || id.nonce !== nonce) return null;
+  if (!id || id.iss !== config.issuer || !audienceMatches(id, config.clientId) || id.nonce !== nonce) return null;
+  if (Array.isArray(id.aud) && id.aud.length > 1 && id.azp !== config.clientId) return null;
   if (typeof id.exp !== 'number' || id.exp * 1000 <= now) return null;
   return { accessToken, idToken, expiresAt: access.exp * 1000 };
 };
