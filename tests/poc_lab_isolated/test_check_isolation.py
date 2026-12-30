@@ -491,6 +491,7 @@ class OperatorLoginConfigurationTests(unittest.TestCase):
             self.assertIn(user["id"], seed)
         self.assertNotIn("credential.reveal", seed)
         self.assertNotIn("DO UPDATE", seed)
+        self.assertRegex(seed, r"\('018f0e12-0000-7000-8000-000000000211',\s*'alerts\.read',\s*'TENANT'\)")
         ui_client = realm["clients"][1]
         self.assertEqual(ui_client["clientId"], "poc-lab-ui")
         self.assertTrue(ui_client["publicClient"])
@@ -647,6 +648,7 @@ echo "NGINX_ALLOWLIST_AND_CSP_OK"
             self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
             self.assertIn("NGINX_ALLOWLIST_AND_CSP_OK", res.stdout)
 
+
     def test_smoke_runner_sends_operator_token_to_tenant_requests(self):
         smoke = HERE.parent / "stage1_smoke" / "run_smoke.sh"
         if not smoke.exists():
@@ -656,9 +658,11 @@ echo "NGINX_ALLOWLIST_AND_CSP_OK"
         self.assertIn("operator-directory.sql", text)
         tenant_requests = [line for line in text.splitlines() if "https://core:8443/api/v1/tenants/" in line]
         self.assertGreaterEqual(len(tenant_requests), 5)
-        self.assertEqual(text.count("-K /client/auth.conf"), 7)
+        self.assertEqual(text.count("-K /client/auth.conf"), 8)
         polling = text[text.index("# STEP 5a:"):text.index("# STEP 6:")]
         self.assertIn("-K /client/auth.conf", polling)
+        step6ab = text[text.index("# STEP 6a:"):text.index("# STEP 7:")]
+        self.assertIn("stage1_tenant_get", step6ab)
 
 
 class SensorIdentityConfigurationTests(unittest.TestCase):
