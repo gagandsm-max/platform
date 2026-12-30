@@ -56,6 +56,7 @@ public class LabPollAssignmentService {
 
     static final String PLAN_VERSION = "stage1-lab-v1";
     static final String PLAN_PREFIX = "stage1-lab-snmp-interface-1-port-";
+    static final String ICMP_PLAN_ID = "stage1-lab-icmp-echo-v1";
     static final int MAX_ASSIGNMENTS = 8;
     static final int INTERVAL_SECONDS = 30;
     static final Duration GRANT_DURATION = Duration.ofHours(24);
@@ -66,8 +67,8 @@ public class LabPollAssignmentService {
 
     private static final String OWNED =
             " g.profile_plan_version = 'stage1-lab-v1'"
-            + " AND g.protocol = 'SNMP'"
-            + " AND g.profile_plan_id ~ '^stage1-lab-snmp-interface-1-port-[1-9][0-9]{0,4}$' ";
+            + " AND ((g.protocol = 'SNMP' AND g.profile_plan_id ~ '^stage1-lab-snmp-interface-1-port-[1-9][0-9]{0,4}$')"
+            + " OR (g.protocol = 'ICMP' AND g.profile_plan_id = 'stage1-lab-icmp-echo-v1')) ";
 
     private static final String CURRENT = """
             SELECT g.grant_id, g.sensor_id, g.entity_id, g.endpoint_id, g.protocol,
@@ -168,21 +169,28 @@ public class LabPollAssignmentService {
             if (!"ACTIVE".equals(lifecycle.get(0))) {
                 throw invalid("Polling requires an ACTIVE entity");
             }
-            List<String> endpointStates = jdbc.queryForList("""
-                    SELECT state FROM platform.entity_management_endpoint
+            List<Map<String, Object>> endpointRows = jdbc.queryForList("""
+                    SELECT state, address_type FROM platform.entity_management_endpoint
                      WHERE tenant_id = :tenant AND entity_id = :entity AND endpoint_id = :endpoint
                      FOR SHARE
-                    """, p, String.class);
-            if (endpointStates.isEmpty()) {
+                    """, p);
+            if (endpointRows.isEmpty()) {
                 throw new DomainException("MANAGEMENT_ENDPOINT_NOT_FOUND", "Management endpoint not found");
             }
-            if (!"ACTIVE".equals(endpointStates.get(0))) {
+            if (!"ACTIVE".equals(endpointRows.get(0).get("state"))) {
                 throw invalid("Polling requires an ACTIVE management endpoint");
+            }
+            Object addressType = endpointRows.get(0).get("address_type");
+            if (request.protocol() == SensorPollGrant.Protocol.ICMP
+                    && !"IPV4".equals(addressType) && !"IPV6".equals(addressType)) {
+                throw invalid("ICMP polling requires an IPV4 or IPV6 management endpoint");
             }
 
             List<Assignment> current = query(tenant, " AND g.sensor_id = :sensor", request.sensorId());
             for (Assignment a : current) {
-                if (a.entityId().equals(entity) && a.endpointId().equals(request.endpointId())
+                if (a.entityId().equals(entity)
+                        && a.protocol().equals(request.protocol().name())
+                        && a.endpointId().equals(request.endpointId())
                         && a.port() == request.port()) {
                     return a;
                 }
@@ -212,10 +220,14 @@ public class LabPollAssignmentService {
                 throw new DomainException("ERR_CONTROL_GENERATION_EXHAUSTED", "Polling generation exhausted");
             }
             Instant now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+            String planId = request.protocol() == SensorPollGrant.Protocol.ICMP
+                    ? ICMP_PLAN_ID
+                    : PLAN_PREFIX + request.port();
+            List<String> assignmentOids = request.protocol() == SensorPollGrant.Protocol.ICMP ? List.of() : OIDS;
             SensorPollGrant grant = issuer.issue(new SensorPollGrantIssuer.IssueRequest(
                     tenant, request.sensorId(), entity, request.endpointId(),
-                    SensorPollGrant.Protocol.SNMP, generation, generation,
-                    PLAN_PREFIX + request.port(), PLAN_VERSION,
+                    request.protocol(), generation, generation,
+                    planId, PLAN_VERSION,
                     now, now.plus(GRANT_DURATION), actor));
             if (added > 0) {
                 afterCommit(() -> audit.emitControlEvent(
@@ -227,7 +239,7 @@ public class LabPollAssignmentService {
             return new Assignment(
                     grant.grantId(), grant.sensorId(), grant.entityId(), grant.endpointId(),
                     grant.protocol().name(), grant.issuedAddressType().name(), grant.issuedAddress(),
-                    request.port(), grant.assignmentGeneration(), INTERVAL_SECONDS, OIDS,
+                    request.port(), grant.assignmentGeneration(), INTERVAL_SECONDS, assignmentOids,
                     grant.windowStart().toString(), grant.windowEnd().toString());
         });
     }
@@ -279,20 +291,27 @@ public class LabPollAssignmentService {
                 .addValue("sensor", value)
                 .addValue("entity", value);
         return jdbc.query(CURRENT + filter + " ORDER BY g.assignment_generation, g.grant_id", p,
-                (rs, n) -> new Assignment(
-                        rs.getObject("grant_id", UUID.class),
-                        rs.getString("sensor_id"),
-                        rs.getObject("entity_id", UUID.class),
-                        rs.getObject("endpoint_id", UUID.class),
-                        rs.getString("protocol"),
-                        rs.getString("issued_address_type"),
-                        rs.getString("issued_address"),
-                        Integer.parseInt(rs.getString("profile_plan_id").substring(PLAN_PREFIX.length())),
-                        rs.getLong("assignment_generation"),
-                        INTERVAL_SECONDS,
-                        OIDS,
-                        rs.getObject("window_start", OffsetDateTime.class).toInstant().toString(),
-                        rs.getObject("window_end", OffsetDateTime.class).toInstant().toString()));
+                (rs, n) -> {
+                    String protocol = rs.getString("protocol");
+                    String planId = rs.getString("profile_plan_id");
+                    boolean isIcmp = "ICMP".equals(protocol);
+                    int port = isIcmp ? 0 : Integer.parseInt(planId.substring(PLAN_PREFIX.length()));
+                    List<String> oids = isIcmp ? List.of() : OIDS;
+                    return new Assignment(
+                            rs.getObject("grant_id", UUID.class),
+                            rs.getString("sensor_id"),
+                            rs.getObject("entity_id", UUID.class),
+                            rs.getObject("endpoint_id", UUID.class),
+                            protocol,
+                            rs.getString("issued_address_type"),
+                            rs.getString("issued_address"),
+                            port,
+                            rs.getLong("assignment_generation"),
+                            INTERVAL_SECONDS,
+                            oids,
+                            rs.getObject("window_start", OffsetDateTime.class).toInstant().toString(),
+                            rs.getObject("window_end", OffsetDateTime.class).toInstant().toString());
+                });
     }
 
     private void lockTenant(UUID tenant) {
@@ -378,21 +397,37 @@ public class LabPollAssignmentService {
         } catch (IllegalArgumentException ex) {
             throw invalid("endpointId is invalid");
         }
-        if (!"SNMP".equals(text(body, "protocol"))) {
-            throw invalid("Only SNMP polling assignments are supported");
-        }
-        int port = 161;
-        if (body.has("port")) {
-            JsonNode value = body.get("port");
-            if (!value.isIntegralNumber() || !value.canConvertToInt()) {
-                throw invalid("port must be an integer between 1 and 65535");
+        String protocolText = text(body, "protocol");
+        SensorPollGrant.Protocol protocol;
+        int port;
+        switch (protocolText) {
+            case "SNMP" -> {
+                protocol = SensorPollGrant.Protocol.SNMP;
+                port = 161;
+                if (body.has("port")) {
+                    JsonNode value = body.get("port");
+                    if (!value.isIntegralNumber() || !value.canConvertToInt()) {
+                        throw invalid("port must be an integer between 1 and 65535");
+                    }
+                    port = value.intValue();
+                    if (port < 1 || port > 65535) {
+                        throw invalid("port must be an integer between 1 and 65535");
+                    }
+                }
             }
-            port = value.intValue();
-            if (port < 1 || port > 65535) {
-                throw invalid("port must be an integer between 1 and 65535");
+            case "ICMP" -> {
+                protocol = SensorPollGrant.Protocol.ICMP;
+                port = 0;
+                if (body.has("port")) {
+                    JsonNode value = body.get("port");
+                    if (!value.isIntegralNumber() || !value.canConvertToInt() || value.intValue() != 0) {
+                        throw invalid("ICMP polling assignments do not use port");
+                    }
+                }
             }
+            default -> throw invalid("Only SNMP or ICMP polling assignments are supported");
         }
-        return new Request(sensor, endpoint, port);
+        return new Request(sensor, endpoint, protocol, port);
     }
 
     private static String text(JsonNode body, String field) {
@@ -424,7 +459,7 @@ public class LabPollAssignmentService {
         return instant.atOffset(ZoneOffset.UTC);
     }
 
-    record Request(String sensorId, UUID endpointId, int port) {}
+    record Request(String sensorId, UUID endpointId, SensorPollGrant.Protocol protocol, int port) {}
 
     private record Previous(UUID grantId, String sensorId, Instant issuedAt) {}
 

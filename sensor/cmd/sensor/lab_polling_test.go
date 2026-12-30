@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 
 	"platform/sensor/internal/config"
 	"platform/sensor/internal/coreclient"
+	protocolicmp "platform/sensor/internal/protocol/icmp"
 	protocolsnmp "platform/sensor/internal/protocol/snmp"
 	sensorruntime "platform/sensor/internal/runtime"
 	"platform/sensor/internal/scheduler"
@@ -74,6 +76,7 @@ func newLabPollFixture(t *testing.T) *labPollFixture {
 	}
 	f.poller = &labPoller{
 		sensorID: "sensor-net-01", credentialFile: file, maxPayload: 65536,
+		capabilities: []sensorruntime.Capability{sensorruntime.CapabilitySNMP, sensorruntime.CapabilityICMP},
 		fetch: func(context.Context) (*coreclient.PollAssignments, error) {
 			return f.response, f.fetchErr
 		},
@@ -294,5 +297,141 @@ func TestLabPollingRejectsExposedCommunityFile(t *testing.T) {
 		if _, err := readLabSNMPCommunity(file); err == nil {
 			t.Fatalf("mode %o was accepted", mode)
 		}
+	}
+}
+
+func TestLabPollingSchedulesAndRetiresICMPAssignments(t *testing.T) {
+	f := newLabPollFixture(t)
+	f.poller.credentialFile = ""
+	f.poller.capabilities = []sensorruntime.Capability{sensorruntime.CapabilityICMP}
+	f.response = &coreclient.PollAssignments{
+		SchemaVersion: 1,
+		TenantID:      "018f0e0a-0000-7000-8000-000000000001",
+		SensorID:      "sensor-net-01",
+		Assignments: []coreclient.PollAssignment{
+			{
+				GrantID: "018f0e0a-0000-7000-8000-000000000111", SensorID: "sensor-net-01",
+				EntityID:   "018f0e0a-0000-7000-8000-000000000211",
+				EndpointID: "018f0e0a-0000-7000-8000-000000000311",
+				Protocol:   "ICMP", AddressType: "IPV4", Address: "198.51.100.10", Port: 0,
+				AssignmentVersion: 1, IntervalSeconds: 30,
+				WindowStart: f.now.Add(-time.Minute), WindowEnd: f.now.Add(time.Hour),
+			},
+			{
+				GrantID: "018f0e0a-0000-7000-8000-000000000112", SensorID: "sensor-net-01",
+				EntityID:   "018f0e0a-0000-7000-8000-000000000212",
+				EndpointID: "018f0e0a-0000-7000-8000-000000000312",
+				Protocol:   "ICMP", AddressType: "IPV6", Address: "2001:db8::ab", Port: 0,
+				AssignmentVersion: 2, IntervalSeconds: 30,
+				WindowStart: f.now.Add(-time.Minute), WindowEnd: f.now.Add(time.Hour),
+			},
+		},
+	}
+
+	f.tick(0)
+	jobs := []scheduler.Job{f.receive(t), f.receive(t)}
+	seen := map[string]labICMPPayload{}
+	for _, job := range jobs {
+		if job.Kind != protocolicmp.JobKind || job.Class != scheduler.ClassNetworkPoll {
+			t.Fatalf("unexpected ICMP job metadata: kind=%s class=%s", job.Kind, job.Class)
+		}
+		var payload labICMPPayload
+		if err := json.Unmarshal(job.Payload, &payload); err != nil {
+			t.Fatal(err)
+		}
+		seen[string(job.EntityID)] = payload
+	}
+	v4 := seen["018f0e0a-0000-7000-8000-000000000211"]
+	if v4.SchemaVersion != 1 || v4.Target != "198.51.100.10" || v4.IPVersion != 4 || v4.Samples != labICMPSamples || v4.TimeoutMillis <= 0 {
+		t.Fatalf("unexpected IPv4 ICMP payload: %+v", v4)
+	}
+	v6 := seen["018f0e0a-0000-7000-8000-000000000212"]
+	if v6.SchemaVersion != 1 || v6.Target != "2001:db8::ab" || v6.IPVersion != 6 || v6.Samples != labICMPSamples || v6.TimeoutMillis <= 0 {
+		t.Fatalf("unexpected IPv6 ICMP payload: %+v", v6)
+	}
+
+	f.tick(labPollInterval)
+	_ = f.receive(t)
+	_ = f.receive(t)
+
+	f.response = nil
+	f.tick(labPollInterval + labPollRefresh)
+	if len(f.poller.assignments) != 0 || f.sched.Snapshot().TrackedAssignments != 0 {
+		t.Fatalf("ICMP assignments not retired cleanly: assignments=%d tracked=%d",
+			len(f.poller.assignments), f.sched.Snapshot().TrackedAssignments)
+	}
+}
+
+func TestLabPollingICMPRejectsInvalidConfigurations(t *testing.T) {
+	cfg := &config.Config{Environment: "poc-lab"}
+	cfg.Runtime.Role = sensorruntime.RoleNetwork
+	cfg.Runtime.EnabledCapabilities = []sensorruntime.Capability{sensorruntime.CapabilityICMP}
+	env := map[string]string{
+		"PLATFORM_LAB_POLLING_ENABLED": "true",
+		"PLATFORM_ENV":                 "poc-lab",
+	}
+	get := func(k string) string { return env[k] }
+	if file, enabled, err := labPollingFile(cfg, get); err != nil || !enabled || file != "" {
+		t.Fatalf("ICMP-only config failed: file=%q enabled=%v err=%v", file, enabled, err)
+	}
+	cfg.Runtime.EnabledCapabilities = nil
+	if _, _, err := labPollingFile(cfg, get); err == nil {
+		t.Fatal("expected error when neither SNMP nor ICMP capability is enabled")
+	}
+
+	base := func() *coreclient.PollAssignments {
+		return &coreclient.PollAssignments{
+			SchemaVersion: 1,
+			TenantID:      "018f0e0a-0000-7000-8000-000000000001",
+			SensorID:      "sensor-net-01",
+			Assignments: []coreclient.PollAssignment{{
+				GrantID: "018f0e0a-0000-7000-8000-000000000199", SensorID: "sensor-net-01",
+				EntityID:   "018f0e0a-0000-7000-8000-000000000299",
+				EndpointID: "018f0e0a-0000-7000-8000-000000000399",
+				Protocol:   "ICMP", AddressType: "IPV4", Address: "198.51.100.20", Port: 0,
+				AssignmentVersion: 1, IntervalSeconds: 30,
+				WindowStart: time.Now().Add(-time.Minute), WindowEnd: time.Now().Add(time.Hour),
+			}},
+		}
+	}
+
+	// ICMP assignment rejected when ICMP capability is absent on the poller.
+	snmpOnly := newLabPollFixture(t)
+	snmpOnly.poller.capabilities = []sensorruntime.Capability{sensorruntime.CapabilitySNMP}
+	snmpOnly.response = base()
+	snmpOnly.tick(0)
+	snmpOnly.none(t)
+	if len(snmpOnly.poller.assignments) != 0 {
+		t.Fatal("SNMP-only poller accepted ICMP assignment")
+	}
+
+	invalidCases := []struct {
+		name   string
+		mutate func(*coreclient.PollAssignment)
+	}{
+		{"fqdn address", func(a *coreclient.PollAssignment) { a.AddressType = "FQDN"; a.Address = "ping.poc.invalid" }},
+		{"non-zero port", func(a *coreclient.PollAssignment) { a.Port = 161 }},
+		{"non-empty oids", func(a *coreclient.PollAssignment) { a.OIDs = []string{".1.3.6.1.2.1.1.1.0"} }},
+		{"ipv4_ipv6_mismatch", func(a *coreclient.PollAssignment) { a.AddressType = "IPV4"; a.Address = "2001:db8::1" }},
+		{"invalid_ip", func(a *coreclient.PollAssignment) { a.Address = "not-an-ip" }},
+		{"multicast_prohibited", func(a *coreclient.PollAssignment) { a.Address = "224.0.0.1" }},
+		{"link_local_prohibited", func(a *coreclient.PollAssignment) { a.Address = "169.254.1.1" }},
+		{"unspecified_prohibited", func(a *coreclient.PollAssignment) { a.Address = "0.0.0.0" }},
+		{"bad_interval", func(a *coreclient.PollAssignment) { a.IntervalSeconds = 15 }},
+		{"zero_version", func(a *coreclient.PollAssignment) { a.AssignmentVersion = 0 }},
+		{"bad_window", func(a *coreclient.PollAssignment) { a.WindowEnd = a.WindowStart }},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLabPollFixture(t)
+			resp := base()
+			tc.mutate(&resp.Assignments[0])
+			f.response = resp
+			f.tick(0)
+			f.none(t)
+			if len(f.poller.assignments) != 0 {
+				t.Fatalf("%s unexpectedly admitted assignment", tc.name)
+			}
+		})
 	}
 }

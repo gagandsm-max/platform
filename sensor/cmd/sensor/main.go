@@ -313,6 +313,7 @@ func main() {
 		poller := &labPoller{
 			sensorID:       rt.SensorID,
 			credentialFile: labCommunityFile,
+			capabilities:   append([]sensorruntime.Capability(nil), cfg.Runtime.EnabledCapabilities...),
 			maxPayload:     rt.Scheduler.MaxPayloadBytes,
 			fetch:          client.FetchPollAssignments,
 			submit:         bootstrap.Runtime,

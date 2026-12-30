@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,17 +18,22 @@ import (
 
 	"platform/sensor/internal/config"
 	"platform/sensor/internal/coreclient"
+	protocolicmp "platform/sensor/internal/protocol/icmp"
 	protocolsnmp "platform/sensor/internal/protocol/snmp"
 	sensorruntime "platform/sensor/internal/runtime"
 	"platform/sensor/internal/scheduler"
 )
 
 const (
-	labPollRefresh    = 10 * time.Second
-	labPollInterval   = 30 * time.Second
-	labPollLease      = 20 * time.Second
-	labPollMax        = 8
-	labPollMaxVersion = uint64(9007199254740991)
+	labPollRefresh     = 10 * time.Second
+	labPollInterval    = 30 * time.Second
+	labPollLease       = 20 * time.Second
+	labPollMax         = 8
+	labPollMaxVersion  = uint64(9007199254740991)
+	labICMPSamples     = 3
+	labICMPTimeout     = time.Second
+	labICMPInterval    = 100 * time.Millisecond
+	labICMPPayloadSize = 32
 )
 
 var (
@@ -58,6 +64,7 @@ type labPoller struct {
 	sensorID       string
 	tenantID       string
 	credentialFile string
+	capabilities   []sensorruntime.Capability
 	maxPayload     int
 	fetch          func(context.Context) (*coreclient.PollAssignments, error)
 	submit         labPollSubmitter
@@ -79,11 +86,15 @@ func labPollingFile(cfg *config.Config, getenv func(string) string) (string, boo
 	if cfg.Environment != "poc-lab" || getenv("PLATFORM_ENV") != "poc-lab" {
 		return "", false, errors.New("lab polling requires PLATFORM_ENV=poc-lab")
 	}
-	if cfg.Runtime.Role != sensorruntime.RoleNetwork ||
-		!slices.Contains(cfg.Runtime.EnabledCapabilities, sensorruntime.CapabilitySNMP) {
-		return "", false, errors.New("lab polling requires the NETWORK role with SNMP enabled")
+	hasSNMP := slices.Contains(cfg.Runtime.EnabledCapabilities, sensorruntime.CapabilitySNMP)
+	hasICMP := slices.Contains(cfg.Runtime.EnabledCapabilities, sensorruntime.CapabilityICMP)
+	if cfg.Runtime.Role != sensorruntime.RoleNetwork || (!hasSNMP && !hasICMP) {
+		return "", false, errors.New("lab polling requires the NETWORK role with SNMP or ICMP enabled")
 	}
 	file := getenv("PLATFORM_LAB_SNMP_COMMUNITY_FILE")
+	if !hasSNMP && file == "" {
+		return "", true, nil
+	}
 	if !filepath.IsAbs(file) {
 		return "", false, errors.New("lab polling requires an absolute PLATFORM_LAB_SNMP_COMMUNITY_FILE")
 	}
@@ -121,10 +132,28 @@ func readLabSNMPCommunity(path string) (string, error) {
 }
 
 func labPollKey(a coreclient.PollAssignment) scheduler.AssignmentKey {
-	return scheduler.AssignmentKey("lab-poll:snmp:" + a.EntityID)
+	prefix := "lab-poll:snmp:"
+	if a.Protocol == "ICMP" {
+		prefix = "lab-poll:icmp:"
+	}
+	return scheduler.AssignmentKey(prefix + a.EntityID)
 }
 
-func validateLabPollAssignments(sensorID, tenantID string, response *coreclient.PollAssignments) error {
+func (p *labPoller) supportsProtocol(protocol string) bool {
+	if len(p.capabilities) == 0 {
+		return protocol == "SNMP" && p.credentialFile != ""
+	}
+	switch protocol {
+	case "SNMP":
+		return slices.Contains(p.capabilities, sensorruntime.CapabilitySNMP) && p.credentialFile != ""
+	case "ICMP":
+		return slices.Contains(p.capabilities, sensorruntime.CapabilityICMP)
+	default:
+		return false
+	}
+}
+
+func validateLabPollAssignmentsForPoller(sensorID, tenantID string, supports func(string) bool, response *coreclient.PollAssignments) error {
 	if response == nil {
 		return nil
 	}
@@ -148,43 +177,75 @@ func validateLabPollAssignments(sensorID, tenantID string, response *coreclient.
 		}
 		entities[a.EntityID] = true
 		grants[a.GrantID] = true
-		if a.Protocol != "SNMP" || a.Port < 1 || a.Port > 65535 ||
+		if !supports(a.Protocol) ||
 			a.AssignmentVersion == 0 || a.AssignmentVersion > labPollMaxVersion ||
 			a.IntervalSeconds != int(labPollInterval/time.Second) ||
-			!slices.Equal(a.OIDs, labPollOIDs) ||
 			a.WindowStart.IsZero() || !a.WindowEnd.After(a.WindowStart) {
 			return errors.New("polling assignment plan is invalid")
 		}
 		ip := net.ParseIP(a.Address)
-		switch a.AddressType {
-		case "IPV4":
-			if ip == nil || ip.To4() == nil || strings.Contains(a.Address, ":") {
-				return errors.New("polling address is invalid")
+		switch a.Protocol {
+		case "SNMP":
+			if a.Port < 1 || a.Port > 65535 || !slices.Equal(a.OIDs, labPollOIDs) {
+				return errors.New("polling assignment plan is invalid")
 			}
-		case "IPV6":
-			if ip == nil || !strings.Contains(a.Address, ":") {
-				return errors.New("polling address is invalid")
-			}
-		case "FQDN":
-			if ip != nil || len(a.Address) > 253 || !strings.Contains(a.Address, ".") {
-				return errors.New("polling address is invalid")
-			}
-			for _, label := range strings.Split(a.Address, ".") {
-				if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			switch a.AddressType {
+			case "IPV4":
+				if ip == nil || ip.To4() == nil || strings.Contains(a.Address, ":") {
 					return errors.New("polling address is invalid")
 				}
-				for _, ch := range label {
-					if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-						(ch >= '0' && ch <= '9') || ch == '-') {
+			case "IPV6":
+				if ip == nil || !strings.Contains(a.Address, ":") {
+					return errors.New("polling address is invalid")
+				}
+			case "FQDN":
+				if ip != nil || len(a.Address) > 253 || !strings.Contains(a.Address, ".") {
+					return errors.New("polling address is invalid")
+				}
+				for _, label := range strings.Split(a.Address, ".") {
+					if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 						return errors.New("polling address is invalid")
 					}
+					for _, ch := range label {
+						if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+							(ch >= '0' && ch <= '9') || ch == '-') {
+							return errors.New("polling address is invalid")
+						}
+					}
 				}
+			default:
+				return errors.New("polling address type is invalid")
+			}
+		case "ICMP":
+			if a.Port != 0 || len(a.OIDs) != 0 {
+				return errors.New("ICMP polling assignment plan is invalid")
+			}
+			switch a.AddressType {
+			case "IPV4":
+				if ip == nil || ip.To4() == nil || strings.Contains(a.Address, ":") {
+					return errors.New("ICMP polling address is invalid")
+				}
+			case "IPV6":
+				if ip == nil || ip.To4() != nil || !strings.Contains(a.Address, ":") {
+					return errors.New("ICMP polling address is invalid")
+				}
+			default:
+				return errors.New("ICMP polling requires IPV4 or IPV6 address")
+			}
+			if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+				return errors.New("ICMP polling target address is prohibited")
 			}
 		default:
-			return errors.New("polling address type is invalid")
+			return errors.New("polling assignment protocol is unsupported")
 		}
 	}
 	return nil
+}
+
+func validateLabPollAssignments(sensorID, tenantID string, response *coreclient.PollAssignments) error {
+	return validateLabPollAssignmentsForPoller(sensorID, tenantID, func(proto string) bool {
+		return proto == "SNMP" || proto == "ICMP"
+	}, response)
 }
 
 func (p *labPoller) remove(key scheduler.AssignmentKey) error {
@@ -227,7 +288,7 @@ func (p *labPoller) tick(ctx context.Context, now time.Time) {
 			return
 		}
 		if err == nil {
-			err = validateLabPollAssignments(p.sensorID, p.tenantID, response)
+			err = validateLabPollAssignmentsForPoller(p.sensorID, p.tenantID, p.supportsProtocol, response)
 		}
 		if err != nil {
 			// Fail closed: without a current authoritative response, stop polling.
@@ -291,14 +352,19 @@ func (p *labPoller) apply(response *coreclient.PollAssignments) bool {
 	return true
 }
 
+type labICMPPayload struct {
+	SchemaVersion          int    `json:"schemaVersion"`
+	Target                 string `json:"target"`
+	IPVersion              int    `json:"ipVersion"`
+	Samples                int    `json:"samples"`
+	TimeoutMillis          int64  `json:"timeoutMillis"`
+	IntervalMillis         int64  `json:"intervalMillis"`
+	PayloadBytes           int    `json:"payloadBytes"`
+	ExecutionTimeoutMillis int64  `json:"executionTimeoutMillis"`
+}
+
 func (p *labPoller) submitOne(state *labPollState, key scheduler.AssignmentKey, now time.Time) {
 	a := state.assignment
-	community, err := readLabSNMPCommunity(p.credentialFile)
-	if err != nil {
-		p.logger.Warn("Lab polling credential unavailable",
-			"error_code", "SENSOR_LAB_POLL_CREDENTIAL_UNAVAILABLE")
-		return
-	}
 	lease := now.Add(labPollLease)
 	if a.WindowEnd.Before(lease) {
 		lease = a.WindowEnd
@@ -310,28 +376,78 @@ func (p *labPoller) submitOne(state *labPollState, key scheduler.AssignmentKey, 
 	if timeout <= 0 {
 		return
 	}
-	requestTimeout := 2 * time.Second
-	if timeout < requestTimeout {
-		requestTimeout = timeout
-	}
+
+	var (
+		jobKind scheduler.JobKind
+		payload []byte
+		err     error
+	)
 	p.sequence++
 	jobID := fmt.Sprintf("%s-%d-%d", a.GrantID, now.UnixNano(), p.sequence)
-	payload, err := protocolsnmp.EncodeSchedulerPayload(protocolsnmp.Request{
-		Target:           a.Address,
-		Port:             a.Port,
-		Version:          protocolsnmp.Version2c,
-		Credentials:      protocolsnmp.Credentials{Community: &protocolsnmp.CommunityCredentials{Community: protocolsnmp.Secret(community)}},
-		OIDs:             append([]string(nil), labPollOIDs...),
-		Operation:        protocolsnmp.OperationGet,
-		Timeout:          requestTimeout,
-		ExecutionTimeout: timeout,
-		Retry:            protocolsnmp.RetryPolicy{MaxAttempts: 1},
-		Limits: protocolsnmp.Limits{
-			MaxOIDs: 3, MaxWalkEntries: 3, MaxBulkRepetitions: 1,
-			MaxResults: 3, MaxResultBytes: 65536,
-		},
-		CorrelationID: jobID,
-	})
+
+	switch a.Protocol {
+	case "SNMP":
+		community, credErr := readLabSNMPCommunity(p.credentialFile)
+		if credErr != nil {
+			p.logger.Warn("Lab polling credential unavailable",
+				"error_code", "SENSOR_LAB_POLL_CREDENTIAL_UNAVAILABLE")
+			return
+		}
+		requestTimeout := 2 * time.Second
+		if timeout < requestTimeout {
+			requestTimeout = timeout
+		}
+		jobKind = protocolsnmp.SchedulerJobKind
+		payload, err = protocolsnmp.EncodeSchedulerPayload(protocolsnmp.Request{
+			Target:           a.Address,
+			Port:             a.Port,
+			Version:          protocolsnmp.Version2c,
+			Credentials:      protocolsnmp.Credentials{Community: &protocolsnmp.CommunityCredentials{Community: protocolsnmp.Secret(community)}},
+			OIDs:             append([]string(nil), labPollOIDs...),
+			Operation:        protocolsnmp.OperationGet,
+			Timeout:          requestTimeout,
+			ExecutionTimeout: timeout,
+			Retry:            protocolsnmp.RetryPolicy{MaxAttempts: 1},
+			Limits: protocolsnmp.Limits{
+				MaxOIDs: 3, MaxWalkEntries: 3, MaxBulkRepetitions: 1,
+				MaxResults: 3, MaxResultBytes: 65536,
+			},
+			CorrelationID: jobID,
+		})
+	case "ICMP":
+		ipVersion := 4
+		if a.AddressType == "IPV6" {
+			ipVersion = 6
+		}
+		samples := labICMPSamples
+		sampleTimeout := labICMPTimeout
+		interval := labICMPInterval
+		if sampleTimeout*time.Duration(samples) > timeout {
+			sampleTimeout = timeout / time.Duration(samples)
+			if sampleTimeout <= 0 {
+				samples = 1
+				sampleTimeout = timeout
+			}
+			interval = 0
+		} else if time.Duration(samples)*sampleTimeout+time.Duration(samples-1)*interval > timeout {
+			interval = 0
+		}
+		jobKind = protocolicmp.JobKind
+		payload, err = json.Marshal(labICMPPayload{
+			SchemaVersion:          1,
+			Target:                 a.Address,
+			IPVersion:              ipVersion,
+			Samples:                samples,
+			TimeoutMillis:          sampleTimeout.Milliseconds(),
+			IntervalMillis:         interval.Milliseconds(),
+			PayloadBytes:           labICMPPayloadSize,
+			ExecutionTimeoutMillis: timeout.Milliseconds(),
+		})
+	default:
+		p.logger.Warn("Lab polling protocol unsupported",
+			"error_code", "SENSOR_LAB_POLL_PAYLOAD_INVALID", "grant_id", a.GrantID)
+		return
+	}
 	if err != nil || len(payload) > p.maxPayload {
 		p.logger.Warn("Lab polling payload rejected",
 			"error_code", "SENSOR_LAB_POLL_PAYLOAD_INVALID", "grant_id", a.GrantID)
@@ -345,7 +461,7 @@ func (p *labPoller) submitOne(state *labPollState, key scheduler.AssignmentKey, 
 		AssignmentKey:     key,
 		TenantID:          scheduler.TenantID(p.tenantID),
 		EntityID:          scheduler.EntityID(a.EntityID),
-		Kind:              protocolsnmp.SchedulerJobKind,
+		Kind:              jobKind,
 		Class:             scheduler.ClassNetworkPoll,
 		AssignmentVersion: a.AssignmentVersion,
 		LeaseExpiresAt:    lease,
