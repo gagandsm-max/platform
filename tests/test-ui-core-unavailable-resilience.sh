@@ -10,6 +10,7 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT_DIR}"
 
 TEST_NET="platform-ui-f2-test-net-$$"
+UI_IMAGE="platform-ui:resilience-test-$$"
 UI_CONTAINER="platform-ui-f2-test-ui-$$"
 TRUSTED_CORE_CONTAINER="platform-ui-f2-trusted-core-$$"
 UNTRUSTED_CORE_CONTAINER="platform-ui-f2-untrusted-core-$$"
@@ -24,6 +25,7 @@ TMP_DIR="$(mktemp -d)"
 cleanup() {
     echo "==> Cleaning up test containers and networks..."
     docker rm -f "${UI_CONTAINER}" "${TRUSTED_CORE_CONTAINER}" "${UNTRUSTED_CORE_CONTAINER}" >/dev/null 2>&1 || true
+    docker rmi "${UI_IMAGE}" >/dev/null 2>&1 || true
     docker network rm "${TEST_NET}" >/dev/null 2>&1 || true
     rm -rf "${TMP_DIR}"
 }
@@ -35,7 +37,7 @@ echo "Timestamp: $(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 echo "========================================================================"
 
 # Step 0: Prepare network, certs, and fresh UI image
-echo "--> [0/5] Creating isolated Docker network ${TEST_NET} and building platform-ui:dev..."
+echo "--> [0/5] Creating isolated Docker network ${TEST_NET} and building ${UI_IMAGE}..."
 docker network create "${TEST_NET}" >/dev/null
 
 if [ ! -f "deploy/docker/certs/platform-dev.crt" ]; then
@@ -43,7 +45,7 @@ if [ ! -f "deploy/docker/certs/platform-dev.crt" ]; then
     make certs
 fi
 
-docker build -q -t platform-ui:dev "${ROOT_DIR}/ui" >/dev/null
+docker build -q -t "${UI_IMAGE}" "${ROOT_DIR}/ui" >/dev/null
 
 # Step A: Core absent at UI startup
 echo "--> [A/5] Testing Matrix A: Core absent at UI startup..."
@@ -52,7 +54,7 @@ docker run -d \
     --network "${TEST_NET}" \
     -v "${ROOT_DIR}/deploy/docker/certs:/etc/nginx/certs:ro" \
     -p "127.0.0.1:${TEST_PORT}:443" \
-    platform-ui:dev >/dev/null
+    "${UI_IMAGE}" >/dev/null
 
 # Verify UI stays running
 if ! docker ps --format '{{.Names}}' | grep -q "^${UI_CONTAINER}$"; then
