@@ -238,6 +238,26 @@ fi
 find core/src -type f -print0 | sort -z | xargs -0 sha256sum
 
 echo "Building all images..."
+# shellcheck source=tests/docker-pull-retry.sh
+source "${ROOT_DIR}/tests/docker-pull-retry.sh"
+for image in \
+    maven:3.9.9-eclipse-temurin-21-alpine \
+    eclipse-temurin:21-jre-alpine \
+    golang:1.27.1-alpine3.24 \
+    alpine:3.20 \
+    alpine:3.24 \
+    node:20-alpine \
+    python:3.12-slim \
+    postgres:16-alpine \
+    clickhouse/clickhouse-server:24.8-alpine \
+    apache/kafka:3.8.0 \
+    valkey/valkey:7.2-alpine
+do
+    if ! platform_docker_pull_retry "$image"; then
+        fail ${TEST_NUM} "${TEST_DESC}" "Docker pull failed after 3 attempts: ${image}"
+        exit 1
+    fi
+done
 if docker compose --progress plain build; then
     echo "Compose build exit code: 0"
 else
@@ -494,7 +514,11 @@ fi
 TEST_NUM=15
 TEST_DESC="Sensor 80% Storage Watermark Protection Logic"
 GUARD_STATUS=0
-GUARD_TEST=$(docker run --rm -v "${ROOT_DIR}/sensor:/app:ro" -w /app golang:1.27.1-alpine3.24 go test -v -count=1 -run "^(TestProtectionAndRecoveryAfterFreeSpace|TestFixedWatermarkCannotBeChanged)$" ./internal/... 2>&1) || GUARD_STATUS=$?
+if ! platform_docker_pull_retry golang:1.27.1-alpine3.24; then
+    fail ${TEST_NUM} "${TEST_DESC}" "Docker pull failed after 3 attempts: golang:1.27.1-alpine3.24"
+    exit 1
+fi
+GUARD_TEST=$(docker run --rm --pull=never -v "${ROOT_DIR}/sensor:/app:ro" -w /app golang:1.27.1-alpine3.24 go test -v -count=1 -run "^(TestProtectionAndRecoveryAfterFreeSpace|TestFixedWatermarkCannotBeChanged)$" ./internal/... 2>&1) || GUARD_STATUS=$?
 if [ "${GUARD_STATUS}" -eq 0 ] && \
    grep -Eq '^--- PASS: TestProtectionAndRecoveryAfterFreeSpace [(]' <<< "${GUARD_TEST}" && \
    grep -Eq '^--- PASS: TestFixedWatermarkCannotBeChanged [(]' <<< "${GUARD_TEST}"; then

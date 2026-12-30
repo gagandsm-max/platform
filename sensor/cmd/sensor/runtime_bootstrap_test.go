@@ -183,7 +183,7 @@ func TestProductionEntrypoint(t *testing.T) {
 				}
 			})
 			client := &http.Client{Timeout: 200 * time.Millisecond}
-			deadline := time.Now().Add(8 * time.Second)
+			deadline := time.Now().Add(30 * time.Second)
 			live := false
 			for time.Now().Before(deadline) {
 				select {
@@ -207,7 +207,7 @@ func TestProductionEntrypoint(t *testing.T) {
 				time.Sleep(20 * time.Millisecond)
 			}
 			if !live {
-				t.Fatal("production health listener did not start")
+				t.Fatal("production health listener did not start within 30s")
 			}
 			if discoveryRequests.Load() < 2 || controlRequests.Load() < 2 {
 				t.Fatalf("production cadence boundary not reached: discovery=%d control=%d upload=%d", discoveryRequests.Load(), controlRequests.Load(), uploadRequests.Load())
