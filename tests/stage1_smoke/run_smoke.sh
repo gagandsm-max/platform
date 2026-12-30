@@ -1464,15 +1464,82 @@ poll_published=0
 icmp_poll_published=0
 if (( entity_registered == 1 )); then
   poll_operator_request() {
-    local entity_id="$1" method="$2" path="$3" body="$4"
+    local subpath="$1" method="$2" body="${3:-}"
+    local body_args=()
+    if [[ -n "$body" ]]; then
+      body_args=(-H 'Content-Type: application/json' -d "$body")
+    fi
     docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
       -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
       -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
       --user "$(id -u):$(id -g)" \
       "$CURL_IMAGE" -K /client/auth.conf \
       -sS -w '\nHTTP_CODE=%{http_code}\n' --max-time 15 --cacert /certs/ca.crt \
-      -X "$method" -H 'Content-Type: application/json' -d "$body" \
-      "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${entity_id}/${path}" 2>/dev/null || true
+      -X "$method" "${body_args[@]}" \
+      "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/${subpath}" 2>/dev/null || true
+  }
+  revoke_earlier_lab_poll_assignments() {
+    local revoked_file="" revoked_seen=""
+    if [[ "$MODE" == "run" && -n "${STATE_DIR:-}" ]]; then
+      mkdir -p "$STATE_DIR"
+      chmod 0700 "$STATE_DIR"
+      revoked_file="${STATE_DIR}/lab-revoked-${STATE_SET:-g3}.ids"
+      if [[ -f "$revoked_file" ]]; then
+        revoked_seen="$(tr '\r' '\n' < "$revoked_file")"
+      fi
+    fi
+    local ent_page=1 has_more=1 ent_resp ent_code ent_parsed old_id del_resp del_code
+    while (( has_more == 1 && ent_page <= 50 )); do
+      ent_resp="$(poll_operator_request "entities?page=${ent_page}&limit=200" GET)"
+      ent_code="$(printf '%s\n' "$ent_resp" | awk -F= '/^HTTP_CODE=/{print $2}' | tail -n 1)"
+      [[ "$ent_code" == "200" ]] || break
+      ent_parsed="$(docker run -i --rm --pull=never --network none --read-only \
+        -e "CURR_SNMP=${created_entity_id:-}" \
+        -e "CURR_ICMP=${created_icmp_entity_id:-}" \
+        -e "REVOKED_SEEN=${revoked_seen}" \
+        "$PY_IMAGE" python3 -B -c '
+import json, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+body = raw[:idx] if idx >= 0 else raw
+try:
+    doc = json.loads(body)
+except Exception:
+    sys.exit(1)
+if not isinstance(doc, dict) or not isinstance(doc.get("items"), list):
+    sys.exit(1)
+skip = {os.environ.get("CURR_SNMP", ""), os.environ.get("CURR_ICMP", "")}
+skip.update(x.strip() for x in os.environ.get("REVOKED_SEEN", "").splitlines() if x.strip())
+print("MORE=" + ("1" if doc.get("hasMore") is True else "0"))
+for item in doc["items"]:
+    if not isinstance(item, dict):
+        continue
+    name = item.get("displayName")
+    eid = str(item.get("entityId") or "")
+    if name in ("poc-sim-d01", "poc-icmp-d10") and eid and eid not in skip:
+        print(eid)
+' <<<"$ent_resp" 2>/dev/null || true)"
+      [[ -n "$ent_parsed" ]] || break
+      has_more=0
+      while IFS= read -r line; do
+        if [[ "$line" == MORE=1 ]]; then
+          has_more=1
+        elif [[ "$line" == MORE=0 ]]; then
+          has_more=0
+        elif [[ "$line" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+          old_id="$line"
+          del_resp="$(poll_operator_request "entities/${old_id}/poll-assignments" DELETE)"
+          del_code="$(printf '%s\n' "$del_resp" | awk -F= '/^HTTP_CODE=/{print $2}' | tail -n 1)"
+          if [[ -n "$revoked_file" && ( "$del_code" == "204" || "$del_code" == "200" || "$del_code" == "404" ) ]]; then
+            umask 077
+            printf '%s\n' "$old_id" >> "$revoked_file"
+            chmod 0600 "$revoked_file"
+          fi
+        fi
+      done <<< "$ent_parsed"
+      ent_page=$((ent_page + 1))
+    done
   }
   sim_cid="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -q simulator 2>/dev/null || true)"
   sim_ip=""
@@ -1480,22 +1547,23 @@ if (( entity_registered == 1 )); then
     sim_ip="$(docker inspect -f '{{(index .NetworkSettings.Networks "poc-lab-net").IPAddress}}' "$sim_cid" 2>/dev/null || true)"
   fi
   if [[ "$sim_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    endpoint_resp="$(poll_operator_request "$created_entity_id" POST management-endpoints "{\"addressType\":\"IPV4\",\"address\":\"${sim_ip}\",\"primary\":true}")"
+    revoke_earlier_lab_poll_assignments
+    endpoint_resp="$(poll_operator_request "entities/${created_entity_id}/management-endpoints" POST "{\"addressType\":\"IPV4\",\"address\":\"${sim_ip}\",\"primary\":true}")"
     endpoint_code="$(printf '%s\n' "$endpoint_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
     poll_endpoint_id="$(printf '%s\n' "$endpoint_resp" | sed -n 's/.*"endpointId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
     if [[ "$endpoint_code" == "201" && "$poll_endpoint_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
-      poll_resp="$(poll_operator_request "$created_entity_id" PUT poll-assignments "{\"sensorId\":\"sensor-net-01\",\"endpointId\":\"${poll_endpoint_id}\",\"protocol\":\"SNMP\",\"port\":1161}")"
+      poll_resp="$(poll_operator_request "entities/${created_entity_id}/poll-assignments" PUT "{\"sensorId\":\"sensor-net-01\",\"endpointId\":\"${poll_endpoint_id}\",\"protocol\":\"SNMP\",\"port\":1161}")"
       poll_code="$(printf '%s\n' "$poll_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
       if [[ "$poll_code" == "200" ]]; then
         poll_published=1
       fi
     fi
 
-    icmp_endpoint_resp="$(poll_operator_request "$created_icmp_entity_id" POST management-endpoints "{\"addressType\":\"IPV4\",\"address\":\"${sim_ip}\",\"primary\":true}")"
+    icmp_endpoint_resp="$(poll_operator_request "entities/${created_icmp_entity_id}/management-endpoints" POST "{\"addressType\":\"IPV4\",\"address\":\"${sim_ip}\",\"primary\":true}")"
     icmp_endpoint_code="$(printf '%s\n' "$icmp_endpoint_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
     icmp_poll_endpoint_id="$(printf '%s\n' "$icmp_endpoint_resp" | sed -n 's/.*"endpointId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
     if [[ "$icmp_endpoint_code" == "201" && "$icmp_poll_endpoint_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
-      icmp_poll_resp="$(poll_operator_request "$created_icmp_entity_id" PUT poll-assignments "{\"sensorId\":\"sensor-net-01\",\"endpointId\":\"${icmp_poll_endpoint_id}\",\"protocol\":\"ICMP\",\"port\":0}")"
+      icmp_poll_resp="$(poll_operator_request "entities/${created_icmp_entity_id}/poll-assignments" PUT "{\"sensorId\":\"sensor-net-01\",\"endpointId\":\"${icmp_poll_endpoint_id}\",\"protocol\":\"ICMP\",\"port\":0}")"
       icmp_poll_code="$(printf '%s\n' "$icmp_poll_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
       if [[ "$icmp_poll_code" == "200" ]]; then
         icmp_poll_published=1
