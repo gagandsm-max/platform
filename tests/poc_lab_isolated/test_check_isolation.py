@@ -519,6 +519,10 @@ class OperatorLoginConfigurationTests(unittest.TestCase):
         self.assertNotIn("proxy_hide_header Content-Security-Policy", nginx)
         self.assertIn('"$request_method $uri $server_protocol"', nginx)
         self.assertNotIn('"$request"', nginx)
+        self.assertIn('"$safe_http_referer"', nginx)
+        self.assertNotIn('"$http_referer"', nginx)
+        self.assertNotIn("login-actions/.+", nginx)
+        self.assertNotIn("resources/.+", nginx)
         self.assertNotIn("client_secret", config)
 
     def test_nginx_idp_allowlist_and_csp_preservation(self):
@@ -614,6 +618,11 @@ for denied in \
   "/idp/realms/poc-lab/.well-known/openid-configuration" \
   "/idp/resources/../admin" \
   "/idp/realms/poc-lab/login-actions/../../admin" \
+  "/idp/resources/..;/admin" \
+  "/idp/resources/..%3B/admin" \
+  "/idp/resources/foo;jsessionid=1/login.css" \
+  "/idp/realms/poc-lab/login-actions/..;/admin" \
+  "/idp/realms/poc-lab/protocol/openid-connect/auth;jsessionid=1" \
   "/idp/realms/poc-lab/protocol/openid-connect/auth/extra"
 do
   code="$(curl -sS --cacert /work/certs/ca.crt -o /dev/null -w '%{http_code}' "https://127.0.0.1:18443${denied}")"
@@ -638,6 +647,23 @@ do
   echo "$body" | grep -qF "$expect" || { echo "FAIL_ALLOWED_BODY ${p}: ${body}"; exit 1; }
   grep -iq "Content-Security-Policy:.*frame-ancestors 'self'" "$hdrs" || { echo "FAIL_CSP ${p}"; cat "$hdrs"; exit 1; }
 done
+curl -sS --cacert /work/certs/ca.crt -o /dev/null "https://127.0.0.1:18443/oidc/callback?state=MARK_STATE_123&code=MARK_QUERY_SECRET_777"
+curl -sS --cacert /work/certs/ca.crt -o /dev/null \
+  -H "Referer: https://127.0.0.1:18443/oidc/callback?state=MARK_STATE_123&code=MARK_REFERER_SECRET_888#fragment=MARK_FRAG_999" \
+  "https://127.0.0.1:18443/"
+nginx -s quit -c /work/nginx.conf
+for _ in $(seq 1 20); do
+  [[ -s /tmp/access.log ]] && grep -q "https://127.0.0.1:18443/oidc/callback" /tmp/access.log && break
+  sleep 0.1
+done
+grep -q '"http_referrer":"https://127.0.0.1:18443/oidc/callback"' /tmp/access.log || { echo "FAIL_SAFE_REFERER"; cat /tmp/access.log; exit 1; }
+for leaked in "MARK_STATE_123" "MARK_QUERY_SECRET_777" "MARK_REFERER_SECRET_888" "MARK_FRAG_999"; do
+  if grep -qF "$leaked" /tmp/access.log; then
+    echo "FAIL_LOG_LEAK ${leaked}"
+    cat /tmp/access.log
+    exit 1
+  fi
+done
 echo "NGINX_ALLOWLIST_AND_CSP_OK"
 '''
             res = subprocess.run(
@@ -647,7 +673,6 @@ echo "NGINX_ALLOWLIST_AND_CSP_OK"
             )
             self.assertEqual(res.returncode, 0, res.stderr + "\n" + res.stdout)
             self.assertIn("NGINX_ALLOWLIST_AND_CSP_OK", res.stdout)
-
 
     def test_smoke_runner_sends_operator_token_to_tenant_requests(self):
         smoke = HERE.parent / "stage1_smoke" / "run_smoke.sh"
