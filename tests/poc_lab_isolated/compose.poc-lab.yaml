@@ -307,8 +307,8 @@ services:
           memory: 512M
 
   ui:
-    # Local host image id/RepoDigest rebuilt from main 700743c4ea718eb8a11f5c83f0ffdad2a76fc0db.
-    image: platform-ui:dev@sha256:88de166bd3539a710497708de4872ab939275b511493b66a50b24955b089e0f8
+    # Local host image id/RepoDigest rebuilt from main 8485480d5a348586325015605f319b7c6b118839.
+    image: platform-ui:dev@sha256:38ee3a98c914fdc278d9daa1d1582da76dc640e32c6e2fdac262896ae3184fbf
     restart: "no"
     privileged: false
     read_only: true

@@ -550,6 +550,21 @@ record_defect() { :; }
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), expected, result.stderr)
 
+    def test_unit_test_scripts_never_retag_lab_pinned_images(self) -> None:
+        parsed = ci.parse_compose_yaml((HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8"))
+        pinned_tags = sorted({str(s["image"]).split("@", 1)[0] for s in parsed["services"].values()})
+        for script in sorted((HERE.parent).glob("*.sh")):
+            if script.name == "run-all-tests.sh":
+                continue
+            body = script.read_text(encoding="utf-8")
+            for tag in pinned_tags:
+                self.assertNotIn(f"-t {tag}", body, f"{script.name} overwrites lab tag {tag}")
+                self.assertNotIn(f"-t \"{tag}\"", body, f"{script.name} overwrites lab tag {tag}")
+                self.assertNotIn(f"docker tag {tag}", body, f"{script.name} retags {tag}")
+        ui_test = (HERE.parent / "test-ui-core-unavailable-resilience.sh").read_text(encoding="utf-8")
+        self.assertIn("UI_IMAGE=\"platform-ui:resilience-test-$$\"", ui_test)
+        self.assertIn('docker rmi "${UI_IMAGE}"', ui_test)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
