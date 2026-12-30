@@ -71,14 +71,54 @@ public class ThresholdAlertRepository {
                  WHERE tenant_id = :tenantId AND entity_id = :entityId AND rule_id = :ruleId
                 """,
                 key(tenantId, entityId, ruleId),
-                (rs, rowNum) -> new EvalState(
-                        rs.getInt("consecutive_count"),
-                        rs.getTimestamp("last_sample_at") == null ? null : rs.getTimestamp("last_sample_at").toInstant(),
-                        rs.getString("last_sequence_id"),
-                        rs.getObject("open_alert_id", UUID.class)
-                )
+                (rs, rowNum) -> readState(rs)
         );
         return rows.stream().findFirst();
+    }
+
+    /**
+     * Creates the evaluation row if needed and locks it for this transaction.
+     * Concurrent batches for the same tenant, device, and rule then apply one at a time.
+     */
+    public EvalState lockState(UUID tenantId, UUID entityId, UUID ruleId) {
+        jdbc.update(
+                """
+                INSERT INTO platform.threshold_eval_state (
+                    tenant_id, entity_id, rule_id, consecutive_count, last_sample_at, last_sequence_id, open_alert_id
+                ) VALUES (
+                    :tenantId, :entityId, :ruleId, 0, NULL, NULL, NULL
+                )
+                ON CONFLICT (tenant_id, entity_id, rule_id) DO NOTHING
+                """,
+                key(tenantId, entityId, ruleId)
+        );
+        List<EvalState> rows = jdbc.query(
+                """
+                SELECT consecutive_count, last_sample_at, last_sequence_id, open_alert_id
+                  FROM platform.threshold_eval_state
+                 WHERE tenant_id = :tenantId AND entity_id = :entityId AND rule_id = :ruleId
+                 FOR UPDATE
+                """,
+                key(tenantId, entityId, ruleId),
+                (rs, rowNum) -> readState(rs)
+        );
+        if (rows.isEmpty()) {
+            throw new IllegalStateException("threshold evaluation state was not locked");
+        }
+        return rows.get(0);
+    }
+
+    /** JDBC row locks end with the transaction. Test stores may override this. */
+    public void unlockState(UUID tenantId, UUID entityId, UUID ruleId) {
+    }
+
+    private static EvalState readState(java.sql.ResultSet rs) throws java.sql.SQLException {
+        return new EvalState(
+                rs.getInt("consecutive_count"),
+                rs.getTimestamp("last_sample_at") == null ? null : rs.getTimestamp("last_sample_at").toInstant(),
+                rs.getString("last_sequence_id"),
+                rs.getObject("open_alert_id", UUID.class)
+        );
     }
 
     public void saveState(UUID tenantId, UUID entityId, UUID ruleId, EvalState state) {

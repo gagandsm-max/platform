@@ -55,8 +55,30 @@ public class AgentIngestionService {
     }
 
     private void evaluateThresholdAlerts(java.util.List<com.platform.core.ingestion.dto.CanonicalObservation> observations) {
-        if (thresholdAlerts != null) {
+        if (thresholdAlerts == null) {
+            return;
+        }
+        try {
             thresholdAlerts.evaluate(observations);
+        } catch (RuntimeException failure) {
+            // Measurement acceptance is already decided. Alert evaluation must not withhold the ACK.
+            log.warn("Threshold alert check failed; measurements remain accepted failureClass={}",
+                    failure.getClass().getSimpleName());
+        }
+    }
+
+    private void evaluateReplayThresholdAlerts(AgentTelemetryBatchRequest request, SensorScope scope) {
+        if (thresholdAlerts == null) {
+            return;
+        }
+        try {
+            // Replay ACK must not depend on a second extraction. Counter-only batches have no
+            // numeric observations, and an older accepted batch may no longer pass current binding checks.
+            AgentIngestionValidator.ValidatedBatch validated = validator.validateAndSnapshot(request, scope);
+            thresholdAlerts.evaluate(validated.observations());
+        } catch (RuntimeException failure) {
+            log.warn("Threshold alert check skipped on agent replay failureClass={}",
+                    failure.getClass().getSimpleName());
         }
     }
 
@@ -132,9 +154,7 @@ public class AgentIngestionService {
                     scope.tenantId(), scope.sensorId(),
                     request.firstIngressSequence(), request.lastIngressSequence(),
                     reservation.ackedThroughSequence());
-            if (thresholdAlerts != null) {
-                evaluateThresholdAlerts(validator.validateAndExtract(rawBody, request, scope));
-            }
+            evaluateReplayThresholdAlerts(request, scope);
             return acceptedResponse(scope, request, reservation.ackedThroughSequence());
         }
 

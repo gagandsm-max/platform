@@ -18,6 +18,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -125,6 +131,34 @@ class ThresholdAlertServiceTest {
     }
 
     @Test
+    void concurrentBatchesForOneDeviceAndRuleDoNotDuplicateTheOpenAlert() throws Exception {
+        store.serializeEvaluation = true;
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CyclicBarrier start = new CyclicBarrier(2);
+        try {
+            Future<?> first = pool.submit(() -> evaluateAfter(start, "ping-a", NOW.minusSeconds(40)));
+            Future<?> second = pool.submit(() -> evaluateAfter(start, "ping-b", NOW.minusSeconds(10)));
+            first.get(5, TimeUnit.SECONDS);
+            second.get(5, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertEquals(1, store.openAlerts(TENANT_A).size());
+        assertEquals("Not responding to ping", store.openAlerts(TENANT_A).get(0).evidenceRef);
+    }
+
+    private void evaluateAfter(CyclicBarrier start, String sequence, Instant timestamp) {
+        try {
+            start.await(5, TimeUnit.SECONDS);
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex);
+        }
+        service.evaluate(List.of(sample(
+                TENANT_A, ENTITY_A, "icmp.packet_loss_pct", 100, 2, sequence, timestamp)));
+    }
+
+    @Test
     void productionConstructorIsTheSpringInjectionPoint() throws Exception {
         Constructor<ThresholdAlertService> production =
                 ThresholdAlertService.class.getConstructor(ThresholdAlertRepository.class);
@@ -163,9 +197,26 @@ class ThresholdAlertServiceTest {
         private final List<String> entities = new ArrayList<>();
         private final Map<String, EvalState> states = new HashMap<>();
         private final List<Alert> alerts = new ArrayList<>();
+        private final ReentrantLock evaluationLock = new ReentrantLock();
+        private boolean serializeEvaluation;
 
         private MemoryStore() {
             super(null);
+        }
+
+        @Override
+        public EvalState lockState(UUID tenantId, UUID entityId, UUID ruleId) {
+            if (serializeEvaluation) {
+                evaluationLock.lock();
+            }
+            return findState(tenantId, entityId, ruleId).orElse(new EvalState(0, null, null, null));
+        }
+
+        @Override
+        public void unlockState(UUID tenantId, UUID entityId, UUID ruleId) {
+            if (serializeEvaluation && evaluationLock.isHeldByCurrentThread()) {
+                evaluationLock.unlock();
+            }
         }
 
         @Override
@@ -198,7 +249,7 @@ class ThresholdAlertServiceTest {
         }
 
         @Override
-        public void insertAlert(
+        public synchronized void insertAlert(
                 UUID alertId,
                 UUID tenantId,
                 String alertKey,
@@ -208,6 +259,13 @@ class ThresholdAlertServiceTest {
                 Instant firedAt,
                 String evidenceRef
         ) {
+            boolean duplicate = alerts.stream().anyMatch(alert ->
+                    alert.tenantId.equals(tenantId)
+                            && alert.alertKey.equals(alertKey)
+                            && !"CLOSED".equals(alert.lifecycle));
+            if (duplicate) {
+                throw new IllegalStateException("duplicate open alert");
+            }
             alerts.add(new Alert(alertId, tenantId, alertKey, severity, "DEGRADED", "NEW", evidenceRef));
         }
 

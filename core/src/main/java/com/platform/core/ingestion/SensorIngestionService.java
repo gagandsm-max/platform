@@ -51,8 +51,15 @@ public class SensorIngestionService {
     }
 
     private void evaluateThresholdAlerts(TelemetryObservationBatch observations) {
-        if (thresholdAlerts != null && observations != null) {
+        if (thresholdAlerts == null || observations == null) {
+            return;
+        }
+        try {
             thresholdAlerts.evaluate(observations.numericObservations());
+        } catch (RuntimeException failure) {
+            // Measurement acceptance is already decided. Alert evaluation must not withhold the ACK.
+            log.warn("Threshold alert check failed; measurements remain accepted failureClass={}",
+                    failure.getClass().getSimpleName());
         }
     }
 

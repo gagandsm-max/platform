@@ -89,8 +89,21 @@ public class ThresholdAlertService {
     }
 
     private void apply(UUID tenantId, UUID entityId, ThresholdRule rule, CanonicalObservation observation) {
-        EvalState previous = store.findState(tenantId, entityId, rule.ruleId())
-                .orElse(new EvalState(0, null, null, null));
+        EvalState previous = store.lockState(tenantId, entityId, rule.ruleId());
+        try {
+            applyLocked(tenantId, entityId, rule, observation, previous);
+        } finally {
+            store.unlockState(tenantId, entityId, rule.ruleId());
+        }
+    }
+
+    private void applyLocked(
+            UUID tenantId,
+            UUID entityId,
+            ThresholdRule rule,
+            CanonicalObservation observation,
+            EvalState previous
+    ) {
         if (alreadyApplied(previous, observation)) {
             return;
         }
