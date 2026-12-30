@@ -494,9 +494,11 @@ class OperatorLoginConfigurationTests(unittest.TestCase):
         self.assertIn("operator-directory.sql", text)
         tenant_requests = [line for line in text.splitlines() if "https://core:8443/api/v1/tenants/" in line]
         self.assertGreaterEqual(len(tenant_requests), 5)
-        self.assertEqual(text.count("-K /client/auth.conf"), 7)
+        self.assertGreaterEqual(text.count("-K /client/auth.conf"), 7)
         polling = text[text.index("# STEP 5a:"):text.index("# STEP 6:")]
         self.assertIn("-K /client/auth.conf", polling)
+        step6ab = text[text.index("# STEP 6a:"):text.index("# STEP 7:")]
+        self.assertIn("stage1_tenant_get", step6ab)
 
 
 class SensorIdentityConfigurationTests(unittest.TestCase):

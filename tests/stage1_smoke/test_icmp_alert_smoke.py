@@ -1,0 +1,160 @@
+"""Offline unit tests for Stage 1 smoke step 6a (ICMP metric read) and step 6b (alert list)."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = (ROOT / "tests/stage1_smoke/run_smoke.sh").read_text(encoding="utf-8")
+
+
+def section(start, end):
+    first = SCRIPT.index(start)
+    return SCRIPT[first:SCRIPT.index(end, first)]
+
+
+VALIDATORS = section("response_has_observations() {", "check_response_validators_offline() {")
+STEP6A_AND_6B = section("stage1_tenant_get() {", "\n# STEP 7:")
+
+MOCK = r'''
+set -euo pipefail
+PROJECT_NAME=poc-lab
+DEFAULT_TENANT_ID=018f0e0a-0000-7000-8000-000000000001
+PY_IMAGE=python
+CURL_IMAGE=curl
+COMPOSE_BASE=base
+OVERRIDE_FILE=override
+ENV_FILE=env
+RUN_DIR=/run
+obs_from=2026-12-30T00:00:00Z
+obs_to=2026-12-30T02:00:00Z
+created_icmp_entity_id="${TEST_ICMP_ENTITY_ID:-018f0e0a-0000-7000-8000-0000000000d2}"
+entity_registered="${TEST_ENTITY_REGISTERED:-1}"
+WAIT_ICMP_SECONDS=1
+RESULTS=()
+DEFECTS=()
+record_pass() { echo "PASS $1 $2"; }
+record_fail() { echo "FAIL $1 $2"; if [[ -n "${3:-}" ]]; then printf '%s\n' "$3"; fi; }
+record_defect() { echo "DEFECT $1 $2"; }
+docker() {
+  if [[ "$1" == run && "$*" == *" python3 "* ]]; then
+    local prev="" py_code="" is_py=0 envs=()
+    for arg in "$@"; do
+      if [[ "$prev" == -e && "$arg" == *=* ]]; then
+        envs+=("$arg")
+      elif [[ "$arg" == python3 ]]; then
+        is_py=1
+      elif [[ "$is_py" == 1 && "$prev" == -c ]]; then
+        py_code="$arg"
+        break
+      fi
+      prev="$arg"
+    done
+    if [[ "$is_py" == 1 ]]; then
+      env "${envs[@]}" python3 -B -c "$py_code"
+      return $?
+    fi
+  fi
+  if [[ "$1" == compose ]]; then
+    shift 9
+    if [[ "$1" == ps && "$2" == -q ]]; then
+      [[ "${SIM_PING_CONTAINER:-}" == "$3" ]] && echo sim-icmp-cid
+      return 0
+    elif [[ "$1" == exec && "$3" == clickhouse ]]; then
+      echo "${SIM_CH_ICMP_ROWS:-1}"
+      return 0
+    fi
+    return 0
+  fi
+
+  local url=""
+  for arg in "$@"; do
+    case "$arg" in
+      https://*) url=$arg ;;
+    esac
+  done
+  printf '%s\n' "$url" >> "$REQ_LOG"
+  case "$url" in
+    *metric-observations*)
+      case "${ICMP_SCENARIO:-ok}" in
+        ok)
+          printf '{"tenantId":"%s","entityId":"%s","metricId":"icmp.evidence","valueKind":"NUMERIC","observationState":"OK","observations":[{"timestamp":"2026-12-30T01:00:00Z","value":1,"quality":1}],"truncated":false}\nHTTP_CODE=200\n' "$DEFAULT_TENANT_ID" "$created_icmp_entity_id" ;;
+        empty)
+          printf '{"tenantId":"%s","entityId":"%s","metricId":"icmp.evidence","valueKind":"NUMERIC","observationState":"NO_DATA","observations":[],"truncated":false}\nHTTP_CODE=200\n' "$DEFAULT_TENANT_ID" "$created_icmp_entity_id" ;;
+        wrong_entity)
+          printf '{"tenantId":"%s","entityId":"018f0e0a-0000-7000-8000-000000000099","metricId":"icmp.evidence","valueKind":"NUMERIC","observationState":"OK","observations":[{"timestamp":"2026-12-30T01:00:00Z","value":1}],"truncated":false}\nHTTP_CODE=200\n' "$DEFAULT_TENANT_ID" ;;
+        unauth)
+          printf '{"code":"AUTH_REQUIRED","secret":"leak-icmp-secret-99"}\nHTTP_CODE=401\n' ;;
+        err500)
+          printf '{"code":"INTERNAL_ERROR","password":"leak-icmp-password-99"}\nHTTP_CODE=500\n' ;;
+      esac ;;
+    */alerts*)
+      case "${ALERT_SCENARIO:-empty}" in
+        empty)
+          printf '{"items":[],"page":1,"limit":50,"total":0,"hasMore":false}\nHTTP_CODE=200\n' ;;
+        non_empty)
+          printf '{"items":[{"alertId":"018f0e0a-0000-7000-8000-000000000a01","severity":"MAJOR"}],"page":1,"limit":50,"total":1,"hasMore":false}\nHTTP_CODE=200\n' ;;
+        unauth)
+          printf '{"code":"AUTH_REQUIRED","token":"leak-alert-token-99"}\nHTTP_CODE=401\n' ;;
+        err500)
+          printf '{"code":"INTERNAL_ERROR","secret":"leak-alert-secret-99"}\nHTTP_CODE=500\n' ;;
+        invalid_json)
+          printf '{"not_items":true}\nHTTP_CODE=200\n' ;;
+      esac ;;
+    *) return 1 ;;
+  esac
+}
+'''
+
+
+class IcmpAlertSmokeTest(unittest.TestCase):
+    def run_steps(self, extra_env=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            req_log = Path(tmp) / "requests"
+            env = dict(os.environ, REQ_LOG=str(req_log))
+            if extra_env:
+                env.update(extra_env)
+            script = "\n".join([MOCK, VALIDATORS, STEP6A_AND_6B])
+            res = subprocess.run(["bash", "-c", script], env=env, text=True, capture_output=True, timeout=20)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            reqs = req_log.read_text(encoding="utf-8").splitlines() if req_log.exists() else []
+            return res.stdout, res.stderr, reqs
+
+    def test_icmp_observation_and_empty_or_nonempty_alert_pages_pass(self):
+        for alert_mode in ("empty", "non_empty"):
+            with self.subTest(alert_mode=alert_mode):
+                out, err, reqs = self.run_steps(
+                    {"ICMP_SCENARIO": "ok", "ALERT_SCENARIO": alert_mode, "SIM_PING_CONTAINER": "sim-icmp-01"}
+                )
+                self.assertIn("PASS step6a_icmp_metrics target=sim-icmp-01", out)
+                self.assertIn("metric=icmp.evidence (NUMERIC) HTTP=200 observations=1", out)
+                self.assertIn("PASS step6b_alert_list HTTP=200 page=1", out)
+                self.assertNotIn("FAIL", out + err)
+                self.assertTrue(any("metricId=icmp.evidence&valueKind=NUMERIC" in r for r in reqs))
+                self.assertTrue(any("/alerts?page=1&limit=50" in r for r in reqs))
+
+    def test_icmp_empty_wrong_entity_401_and_500_fail_without_secrets(self):
+        for scen in ("empty", "wrong_entity", "unauth", "err500"):
+            with self.subTest(icmp_scenario=scen):
+                out, err, _ = self.run_steps({"ICMP_SCENARIO": scen, "ALERT_SCENARIO": "empty"})
+                self.assertIn("FAIL step6a_icmp_metrics", out)
+                self.assertNotIn("PASS step6a_icmp_metrics", out)
+                self.assertNotIn("leak-icmp-secret-99", out + err)
+                self.assertNotIn("leak-icmp-password-99", out + err)
+                if scen == "empty":
+                    self.assertIn("DEFECT 4a", out)
+
+    def test_alert_401_500_and_invalid_payload_fail_without_secrets(self):
+        for scen in ("unauth", "err500", "invalid_json"):
+            with self.subTest(alert_scenario=scen):
+                out, err, _ = self.run_steps({"ICMP_SCENARIO": "ok", "ALERT_SCENARIO": scen})
+                self.assertIn("FAIL step6b_alert_list", out)
+                self.assertNotIn("PASS step6b_alert_list", out)
+                self.assertNotIn("leak-alert-token-99", out + err)
+                self.assertNotIn("leak-alert-secret-99", out + err)
+
+
+if __name__ == "__main__":
+    unittest.main()
