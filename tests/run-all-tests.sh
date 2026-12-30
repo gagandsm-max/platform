@@ -238,6 +238,47 @@ fi
 find core/src -type f -print0 | sort -z | xargs -0 sha256sum
 
 echo "Building all images..."
+# Keep this helper inside the script. The Test19 byte-copy fixture executes
+# this file alone, so a sibling source would stop the suite before Test 19.
+platform_docker_pull_retry() {
+    local image="$1"
+    local attempt=1
+    local delay=5
+    if docker image inspect "$image" >/dev/null 2>&1; then
+        return 0
+    fi
+    while :; do
+        if docker pull "$image"; then
+            return 0
+        fi
+        if (( attempt >= 3 )); then
+            echo "docker pull ${image} failed after 3 attempts" >&2
+            return 1
+        fi
+        echo "docker pull ${image} attempt ${attempt} failed; retrying in ${delay}s" >&2
+        sleep "$delay"
+        delay=$((delay * 2))
+        attempt=$((attempt + 1))
+    done
+}
+for image in \
+    maven:3.9.9-eclipse-temurin-21-alpine \
+    eclipse-temurin:21-jre-alpine \
+    golang:1.27.1-alpine3.24 \
+    alpine:3.20 \
+    alpine:3.24 \
+    node:20-alpine \
+    python:3.12-slim \
+    postgres:16-alpine \
+    clickhouse/clickhouse-server:24.8-alpine \
+    apache/kafka:3.8.0 \
+    valkey/valkey:7.2-alpine
+do
+    if ! platform_docker_pull_retry "$image"; then
+        fail ${TEST_NUM} "${TEST_DESC}" "Docker pull failed after 3 attempts: ${image}"
+        exit 1
+    fi
+done
 if docker compose --progress plain build; then
     echo "Compose build exit code: 0"
 else
