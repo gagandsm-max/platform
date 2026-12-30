@@ -227,6 +227,34 @@ class LabPollAssignmentIntegrationTest {
         assertTrue(service.forSensor(tenant, sensor).isEmpty());
     }
 
+    @Test
+    void rejectsUnusableIcmpTargetAddresses() {
+        login(true);
+        List<Map.Entry<String, String>> unusable = List.of(
+                Map.entry("IPV4", "224.0.0.1"),
+                Map.entry("IPV4", "169.254.1.1"),
+                Map.entry("IPV4", "0.0.0.0"),
+                Map.entry("IPV4", "127.0.0.1"),
+                Map.entry("IPV6", "ff02::1"),
+                Map.entry("IPV6", "fe80::1"),
+                Map.entry("IPV6", "::"),
+                Map.entry("IPV6", "::1"));
+        for (Map.Entry<String, String> target : unusable) {
+            UUID badEndpoint = UUID.randomUUID();
+            pg.jdbc().update("""
+                    INSERT INTO platform.entity_management_endpoint (
+                        endpoint_id, tenant_id, entity_id,
+                        address_type, address, state, source, is_primary, created_by, created_at, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 'ACTIVE', 'MANUAL', FALSE, 'fixture', NOW(), 'fixture', NOW())
+                    """, badEndpoint, tenant, entity, target.getKey(), target.getValue());
+            var req = mapper.createObjectNode().put("sensorId", sensor)
+                    .put("endpointId", badEndpoint.toString()).put("protocol", "ICMP");
+            var err = assertThrows(DomainException.class, () -> service.publish(tenant, entity, req),
+                    "expected rejection for " + target.getKey() + " " + target.getValue());
+            assertEquals("VALIDATION_FAILED", err.getCode());
+        }
+    }
+
     private void drain(String sensorId, UUID tenantId, Instant now, String minutes) {
         var fence = new LabPollDrainFence(pg.namedJdbc(), minutes,
                 java.time.Clock.fixed(now, java.time.ZoneOffset.UTC));

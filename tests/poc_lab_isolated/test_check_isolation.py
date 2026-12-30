@@ -498,8 +498,12 @@ class OperatorLoginConfigurationTests(unittest.TestCase):
         self.assertEqual(text.count("-K /client/auth.conf"), 8)
         polling = text[text.index("# STEP 5a:"):text.index("# STEP 6:")]
         self.assertIn("-K /client/auth.conf", polling)
+        self.assertIn('\\"protocol\\":\\"ICMP\\"', polling)
+        self.assertIn("created_icmp_entity_id", polling)
         step6ab = text[text.index("# STEP 6a:"):text.index("# STEP 7:")]
         self.assertIn("stage1_tenant_get", step6ab)
+        self.assertIn("icmp.packet_loss_pct", step6ab)
+        self.assertNotIn("SKIP | step6a_icmp_metrics", step6ab)
 
 
 class SensorIdentityConfigurationTests(unittest.TestCase):

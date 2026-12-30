@@ -2,6 +2,8 @@ package com.platform.core.sensorcontrol.pollgrant;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.platform.core.domain.DomainException;
+import com.platform.core.domain.inventory.ManagementEndpointAddressType;
+import com.platform.core.domain.inventory.ManagementEndpointAddressValidator;
 import com.platform.core.persistence.EntityManagementEndpointRepository;
 import com.platform.core.security.audit.AuditActions;
 import com.platform.core.security.audit.AuditCategory;
@@ -31,6 +33,9 @@ import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -170,7 +175,7 @@ public class LabPollAssignmentService {
                 throw invalid("Polling requires an ACTIVE entity");
             }
             List<Map<String, Object>> endpointRows = jdbc.queryForList("""
-                    SELECT state, address_type FROM platform.entity_management_endpoint
+                    SELECT state, address_type, address FROM platform.entity_management_endpoint
                      WHERE tenant_id = :tenant AND entity_id = :entity AND endpoint_id = :endpoint
                      FOR SHARE
                     """, p);
@@ -181,9 +186,11 @@ public class LabPollAssignmentService {
                 throw invalid("Polling requires an ACTIVE management endpoint");
             }
             Object addressType = endpointRows.get(0).get("address_type");
-            if (request.protocol() == SensorPollGrant.Protocol.ICMP
-                    && !"IPV4".equals(addressType) && !"IPV6".equals(addressType)) {
-                throw invalid("ICMP polling requires an IPV4 or IPV6 management endpoint");
+            Object addressValue = endpointRows.get(0).get("address");
+            if (request.protocol() == SensorPollGrant.Protocol.ICMP) {
+                validateIcmpEndpointAddress(
+                        addressType == null ? null : addressType.toString(),
+                        addressValue == null ? null : addressValue.toString());
             }
 
             List<Assignment> current = query(tenant, " AND g.sensor_id = :sensor", request.sensorId());
@@ -449,6 +456,35 @@ public class LabPollAssignmentService {
 
     private static DomainException invalid(String message) {
         return new DomainException("VALIDATION_FAILED", message);
+    }
+
+    private static void validateIcmpEndpointAddress(String addressType, String rawAddress) {
+        ManagementEndpointAddressType parsedType;
+        if ("IPV4".equals(addressType)) {
+            parsedType = ManagementEndpointAddressType.IPV4;
+        } else if ("IPV6".equals(addressType)) {
+            parsedType = ManagementEndpointAddressType.IPV6;
+        } else {
+            throw invalid("ICMP polling requires an IPV4 or IPV6 management endpoint");
+        }
+        String normalized = ManagementEndpointAddressValidator.normalizeAndValidate(parsedType, rawAddress).address();
+        InetAddress ip;
+        try {
+            ip = InetAddress.getByName(normalized);
+        } catch (Exception ex) {
+            throw invalid("ICMP polling target address is invalid");
+        }
+        boolean familyMatch = (parsedType == ManagementEndpointAddressType.IPV4 && ip instanceof Inet4Address)
+                || (parsedType == ManagementEndpointAddressType.IPV6 && ip instanceof Inet6Address);
+        if (!familyMatch) {
+            throw invalid("ICMP polling target address family mismatch");
+        }
+        if (ip.isAnyLocalAddress()
+                || ip.isLoopbackAddress()
+                || ip.isLinkLocalAddress()
+                || ip.isMulticastAddress()) {
+            throw invalid("ICMP polling target address is prohibited");
+        }
     }
 
     private static MapSqlParameterSource params(UUID tenant) {

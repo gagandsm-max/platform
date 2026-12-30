@@ -86,9 +86,22 @@ docker() {
   done
   printf '%s\n' "$url" >> "$REQ_LOG"
   case "$url" in
+    https://core:8443/api/v1/tenants/*/entities/*/metric-observations*metricId=icmp.packet_loss_pct*)
+      case "${ICMP_SCENARIO:-ok}" in
+        ok|wrong_entity|invalid_json_200|not_found_404)
+          printf '{"tenantId":"%s","entityId":"%s","metricId":"icmp.packet_loss_pct","valueKind":"NUMERIC","observationState":"OK","observations":[{"timestamp":"2026-12-30T01:00:00Z","value":0.0}],"truncated":false}\nHTTP_CODE=200\n' "$DEFAULT_TENANT_ID" "$created_icmp_entity_id" ;;
+        full_loss)
+          printf '{"tenantId":"%s","entityId":"%s","metricId":"icmp.packet_loss_pct","valueKind":"NUMERIC","observationState":"OK","observations":[{"timestamp":"2026-12-30T01:00:00Z","value":100.0}],"truncated":false}\nHTTP_CODE=200\n' "$DEFAULT_TENANT_ID" "$created_icmp_entity_id" ;;
+        missing_loss|empty)
+          printf '{"tenantId":"%s","entityId":"%s","metricId":"icmp.packet_loss_pct","valueKind":"NUMERIC","observationState":"NO_DATA","observations":[],"truncated":false}\nHTTP_CODE=200\n' "$DEFAULT_TENANT_ID" "$created_icmp_entity_id" ;;
+        unauth)
+          printf '{"code":"AUTH_REQUIRED","error":"leak-error-secret-77"}\nHTTP_CODE=401\n' ;;
+        err500)
+          printf '{"code":"INTERNAL_ERROR","password":"leak-icmp-password-99"}\nHTTP_CODE=500\n' ;;
+      esac ;;
     https://core:8443/api/v1/tenants/*/entities/*/metric-observations*)
       case "${ICMP_SCENARIO:-ok}" in
-        ok)
+        ok|full_loss|missing_loss)
           printf '{"tenantId":"%s","entityId":"%s","metricId":"icmp.evidence","valueKind":"NUMERIC","observationState":"OK","observations":[{"timestamp":"2026-12-30T01:00:00Z","value":1,"quality":1}],"truncated":false}\nHTTP_CODE=200\n' "$DEFAULT_TENANT_ID" "$created_icmp_entity_id" ;;
         empty)
           printf '{"tenantId":"%s","entityId":"%s","metricId":"icmp.evidence","valueKind":"NUMERIC","observationState":"NO_DATA","observations":[],"truncated":false}\nHTTP_CODE=200\n' "$DEFAULT_TENANT_ID" "$created_icmp_entity_id" ;;
@@ -164,23 +177,25 @@ class IcmpAlertSmokeTest(unittest.TestCase):
                     {"ICMP_SCENARIO": "ok", "ALERT_SCENARIO": alert_mode, "SIM_PING_CONTAINER": "sim-icmp-01", "SIM_CH_ICMP_ROWS": "1"}
                 )
                 self.assertIn("PASS step6a_icmp_metrics target=sim-icmp-01", out)
-                self.assertIn("metric=icmp.evidence (NUMERIC) HTTP=200 observations=1", out)
+                self.assertIn("metric=icmp.evidence (NUMERIC) HTTP=200 observations=1 packet_loss_pct<100 (1)", out)
                 self.assertIn("PASS step6b_alert_list HTTP=200 page=1", out)
                 self.assertNotIn("FAIL", out + err)
                 self.assertTrue(any(expected_entity_url in r for r in reqs), f"expected entity route in {reqs}")
+                self.assertTrue(any("metricId=icmp.packet_loss_pct&valueKind=NUMERIC" in r for r in reqs), f"expected loss route in {reqs}")
                 self.assertTrue(any("platform.metric_numeric_raw" in q for q in ch_sql), ch_sql)
                 self.assertFalse(any("platform.metric_observation" in q for q in ch_sql), ch_sql)
                 self.assertTrue(any("/alerts?page=1&limit=50" in r for r in reqs))
 
-    def test_icmp_zero_observations_200_skips_with_reason_and_never_passes(self):
-        out, err, reqs, _ = self.run_steps({"ICMP_SCENARIO": "empty", "ALERT_SCENARIO": "empty"})
-        self.assertIn("[SKIP] step6a_icmp_metrics", out)
-        self.assertIn("RESULT SKIP | step6a_icmp_metrics |", out)
-        self.assertIn("ICMP polling is not built", out)
-        self.assertNotIn("PASS step6a_icmp_metrics", out)
-        self.assertNotIn("FAIL step6a_icmp_metrics", out)
-        self.assertIn("PASS step6b_alert_list HTTP=200 page=1", out)
-        self.assertTrue(any("/entities/018f0e0a-0000-7000-8000-0000000000d2/metric-observations" in r for r in reqs))
+    def test_icmp_empty_full_loss_and_missing_loss_fail_without_skip(self):
+        for scen in ("empty", "full_loss", "missing_loss"):
+            with self.subTest(icmp_scenario=scen):
+                out, err, reqs, _ = self.run_steps({"ICMP_SCENARIO": scen, "ALERT_SCENARIO": "empty", "SIM_CH_ICMP_ROWS": "1"})
+                self.assertIn("FAIL step6a_icmp_metrics", out)
+                self.assertNotIn("[SKIP] step6a_icmp_metrics", out)
+                self.assertNotIn("SKIP | step6a_icmp_metrics", out)
+                self.assertNotIn("PASS step6a_icmp_metrics", out)
+                self.assertIn("PASS step6b_alert_list HTTP=200 page=1", out)
+                self.assertTrue(any("/entities/018f0e0a-0000-7000-8000-0000000000d2/metric-observations" in r for r in reqs))
 
     def test_icmp_errors_and_invalid_responses_fail_without_secrets(self):
         for scen in ("invalid_json_200", "wrong_entity", "not_found_404", "unauth", "err500"):

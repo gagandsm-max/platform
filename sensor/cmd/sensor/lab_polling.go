@@ -153,91 +153,122 @@ func (p *labPoller) supportsProtocol(protocol string) bool {
 	}
 }
 
-func validateLabPollAssignmentsForPoller(sensorID, tenantID string, supports func(string) bool, response *coreclient.PollAssignments) error {
+func validateLabPollAssignmentEntry(supports func(string) bool, a coreclient.PollAssignment) error {
+	if !supports(a.Protocol) ||
+		a.AssignmentVersion == 0 || a.AssignmentVersion > labPollMaxVersion ||
+		a.IntervalSeconds != int(labPollInterval/time.Second) ||
+		a.WindowStart.IsZero() || !a.WindowEnd.After(a.WindowStart) {
+		return errors.New("polling assignment plan is invalid")
+	}
+	ip := net.ParseIP(a.Address)
+	switch a.Protocol {
+	case "SNMP":
+		if a.Port < 1 || a.Port > 65535 || !slices.Equal(a.OIDs, labPollOIDs) {
+			return errors.New("polling assignment plan is invalid")
+		}
+		switch a.AddressType {
+		case "IPV4":
+			if ip == nil || ip.To4() == nil || strings.Contains(a.Address, ":") {
+				return errors.New("polling address is invalid")
+			}
+		case "IPV6":
+			if ip == nil || !strings.Contains(a.Address, ":") {
+				return errors.New("polling address is invalid")
+			}
+		case "FQDN":
+			if ip != nil || len(a.Address) > 253 || !strings.Contains(a.Address, ".") {
+				return errors.New("polling address is invalid")
+			}
+			for _, label := range strings.Split(a.Address, ".") {
+				if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+					return errors.New("polling address is invalid")
+				}
+				for _, ch := range label {
+					if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+						(ch >= '0' && ch <= '9') || ch == '-') {
+						return errors.New("polling address is invalid")
+					}
+				}
+			}
+		default:
+			return errors.New("polling address type is invalid")
+		}
+	case "ICMP":
+		if a.Port != 0 || len(a.OIDs) != 0 {
+			return errors.New("ICMP polling assignment plan is invalid")
+		}
+		switch a.AddressType {
+		case "IPV4":
+			if ip == nil || ip.To4() == nil || strings.Contains(a.Address, ":") {
+				return errors.New("ICMP polling address is invalid")
+			}
+		case "IPV6":
+			if ip == nil || ip.To4() != nil || !strings.Contains(a.Address, ":") {
+				return errors.New("ICMP polling address is invalid")
+			}
+		default:
+			return errors.New("ICMP polling requires IPV4 or IPV6 address")
+		}
+		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() || ip.IsLoopback() {
+			return errors.New("ICMP polling target address is prohibited")
+		}
+	default:
+		return errors.New("polling assignment protocol is unsupported")
+	}
+	return nil
+}
+
+func filterLabPollAssignmentsForPoller(sensorID, tenantID string, supports func(string) bool, response *coreclient.PollAssignments, logger *slog.Logger) (*coreclient.PollAssignments, error) {
 	if response == nil {
-		return nil
+		return nil, nil
 	}
 	if response.SchemaVersion != 1 || response.SensorID != sensorID ||
 		!labPollUUID.MatchString(response.TenantID) ||
 		(tenantID != "" && response.TenantID != tenantID) {
-		return errors.New("polling response identity or schema mismatch")
+		return nil, errors.New("polling response identity or schema mismatch")
 	}
 	if len(response.Assignments) > labPollMax {
-		return errors.New("too many polling assignments")
+		return nil, errors.New("too many polling assignments")
 	}
 	entities := make(map[string]bool)
 	grants := make(map[string]bool)
+	filtered := make([]coreclient.PollAssignment, 0, len(response.Assignments))
 	for _, a := range response.Assignments {
 		if a.SensorID != sensorID || !labPollUUID.MatchString(a.GrantID) ||
 			!labPollUUID.MatchString(a.EntityID) || !labPollUUID.MatchString(a.EndpointID) {
-			return errors.New("polling assignment identity is invalid")
+			return nil, errors.New("polling assignment identity is invalid")
 		}
 		if entities[a.EntityID] || grants[a.GrantID] {
-			return errors.New("duplicate polling assignment")
+			return nil, errors.New("duplicate polling assignment")
 		}
 		entities[a.EntityID] = true
 		grants[a.GrantID] = true
-		if !supports(a.Protocol) ||
-			a.AssignmentVersion == 0 || a.AssignmentVersion > labPollMaxVersion ||
-			a.IntervalSeconds != int(labPollInterval/time.Second) ||
-			a.WindowStart.IsZero() || !a.WindowEnd.After(a.WindowStart) {
-			return errors.New("polling assignment plan is invalid")
+		if err := validateLabPollAssignmentEntry(supports, a); err != nil {
+			if logger != nil {
+				logger.Warn("Lab polling assignment skipped",
+					"error_code", "SENSOR_LAB_POLL_ASSIGNMENT_SKIPPED",
+					"grant_id", a.GrantID, "entity_id", a.EntityID,
+					"protocol", a.Protocol, "reason", err.Error())
+			}
+			continue
 		}
-		ip := net.ParseIP(a.Address)
-		switch a.Protocol {
-		case "SNMP":
-			if a.Port < 1 || a.Port > 65535 || !slices.Equal(a.OIDs, labPollOIDs) {
-				return errors.New("polling assignment plan is invalid")
-			}
-			switch a.AddressType {
-			case "IPV4":
-				if ip == nil || ip.To4() == nil || strings.Contains(a.Address, ":") {
-					return errors.New("polling address is invalid")
-				}
-			case "IPV6":
-				if ip == nil || !strings.Contains(a.Address, ":") {
-					return errors.New("polling address is invalid")
-				}
-			case "FQDN":
-				if ip != nil || len(a.Address) > 253 || !strings.Contains(a.Address, ".") {
-					return errors.New("polling address is invalid")
-				}
-				for _, label := range strings.Split(a.Address, ".") {
-					if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-						return errors.New("polling address is invalid")
-					}
-					for _, ch := range label {
-						if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-							(ch >= '0' && ch <= '9') || ch == '-') {
-							return errors.New("polling address is invalid")
-						}
-					}
-				}
-			default:
-				return errors.New("polling address type is invalid")
-			}
-		case "ICMP":
-			if a.Port != 0 || len(a.OIDs) != 0 {
-				return errors.New("ICMP polling assignment plan is invalid")
-			}
-			switch a.AddressType {
-			case "IPV4":
-				if ip == nil || ip.To4() == nil || strings.Contains(a.Address, ":") {
-					return errors.New("ICMP polling address is invalid")
-				}
-			case "IPV6":
-				if ip == nil || ip.To4() != nil || !strings.Contains(a.Address, ":") {
-					return errors.New("ICMP polling address is invalid")
-				}
-			default:
-				return errors.New("ICMP polling requires IPV4 or IPV6 address")
-			}
-			if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-				return errors.New("ICMP polling target address is prohibited")
-			}
-		default:
-			return errors.New("polling assignment protocol is unsupported")
-		}
+		filtered = append(filtered, a)
+	}
+	return &coreclient.PollAssignments{
+		SchemaVersion: response.SchemaVersion,
+		TenantID:      response.TenantID,
+		SensorID:      response.SensorID,
+		Assignments:   filtered,
+	}, nil
+}
+
+func validateLabPollAssignmentsForPoller(sensorID, tenantID string, supports func(string) bool, response *coreclient.PollAssignments) error {
+	filtered, err := filterLabPollAssignmentsForPoller(sensorID, tenantID, supports, response, nil)
+	if err != nil {
+		return err
+	}
+	if filtered != nil && len(filtered.Assignments) != len(response.Assignments) {
+		return errors.New("polling assignment plan is invalid")
 	}
 	return nil
 }
@@ -287,8 +318,9 @@ func (p *labPoller) tick(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
+		var filtered *coreclient.PollAssignments
 		if err == nil {
-			err = validateLabPollAssignmentsForPoller(p.sensorID, p.tenantID, p.supportsProtocol, response)
+			filtered, err = filterLabPollAssignmentsForPoller(p.sensorID, p.tenantID, p.supportsProtocol, response, p.logger)
 		}
 		if err != nil {
 			// Fail closed: without a current authoritative response, stop polling.
@@ -297,7 +329,7 @@ func (p *labPoller) tick(ctx context.Context, now time.Time) {
 				"error_code", "SENSOR_LAB_POLL_REFRESH_FAILED")
 			return
 		}
-		if !p.apply(response) {
+		if !p.apply(filtered) {
 			p.clear()
 			return
 		}

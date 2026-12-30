@@ -25,7 +25,7 @@ FLOW_PORT=41205
 DEFAULT_TENANT_ID="018f0e0a-0000-7000-8000-000000000001"
 WAIT_HEALTH_SECONDS="${STAGE1_WAIT_HEALTH_SECONDS:-240}"
 WAIT_METRICS_SECONDS="${STAGE1_WAIT_METRICS_SECONDS:-90}"
-WAIT_ICMP_SECONDS="${STAGE1_WAIT_ICMP_SECONDS:-15}"
+WAIT_ICMP_SECONDS="${STAGE1_WAIT_ICMP_SECONDS:-60}"
 WAIT_FLOW_SECONDS="${STAGE1_WAIT_FLOW_SECONDS:-15}"
 WAIT_NCM_SECONDS="${STAGE1_WAIT_NCM_SECONDS:-75}"
 KEEP_UP="${STAGE1_KEEP_UP:-0}"
@@ -799,6 +799,60 @@ print(f"OK {len(obs)}")
 ' <<<"$raw_resp" 2>/dev/null
 }
 
+response_classify_icmp_packet_loss() {
+  local raw_resp="$1" expected_entity="$2"
+  docker run -i --rm --pull=never --network none --read-only \
+    -e "EXPECTED_ENTITY=${expected_entity}" \
+    "$PY_IMAGE" python3 -B -c '
+import json, math, os, sys
+raw = sys.stdin.read()
+marker = "\nHTTP_CODE="
+idx = raw.rfind(marker)
+if idx >= 0:
+    status = raw[idx + len(marker):].strip().splitlines()[0]
+    if status != "200":
+        sys.exit(1)
+    body = raw[:idx]
+else:
+    body = raw
+try:
+    doc = json.loads(body)
+except Exception:
+    sys.exit(1)
+if not isinstance(doc, dict):
+    sys.exit(1)
+if str(doc.get("entityId") or "") != os.environ["EXPECTED_ENTITY"]:
+    sys.exit(1)
+if str(doc.get("metricId") or "") != "icmp.packet_loss_pct":
+    sys.exit(1)
+obs = doc.get("observations")
+if not isinstance(obs, list):
+    sys.exit(1)
+state = str(doc.get("observationState") or "").upper()
+if len(obs) == 0:
+    print("EMPTY 0")
+    sys.exit(0)
+if state == "NO_DATA":
+    sys.exit(1)
+has_below_100 = False
+for item in obs:
+    if not isinstance(item, dict):
+        sys.exit(1)
+    val = item.get("value")
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        sys.exit(1)
+    fval = float(val)
+    if not math.isfinite(fval):
+        sys.exit(1)
+    if 0.0 <= fval < 100.0:
+        has_below_100 = True
+if not has_below_100:
+    print(f"HIGH_LOSS {len(obs)}")
+    sys.exit(0)
+print(f"OK {len(obs)}")
+' <<<"$raw_resp" 2>/dev/null
+}
+
 response_is_valid_alert_page() {
   local raw_resp="$1" expected_page="${2:-1}"
   docker run -i --rm --pull=never --network none --read-only \
@@ -1405,11 +1459,12 @@ else
   fi
 fi
 
-# STEP 5a: Register the simulated SNMP endpoint and publish a bounded polling assignment.
+# STEP 5a: Register the simulated SNMP and ICMP endpoints and publish bounded polling assignments.
 poll_published=0
+icmp_poll_published=0
 if (( entity_registered == 1 )); then
   poll_operator_request() {
-    local method="$1" path="$2" body="$3"
+    local entity_id="$1" method="$2" path="$3" body="$4"
     docker run --rm --pull=never --network "${PROJECT_NAME}-net" \
       -v "${RUN_DIR}/certs/readers/core/ca.crt:/certs/ca.crt:ro" \
       -v "${RUN_DIR}/keycloak/client/operator-auth.conf:/client/auth.conf:ro" \
@@ -1417,7 +1472,7 @@ if (( entity_registered == 1 )); then
       "$CURL_IMAGE" -K /client/auth.conf \
       -sS -w '\nHTTP_CODE=%{http_code}\n' --max-time 15 --cacert /certs/ca.crt \
       -X "$method" -H 'Content-Type: application/json' -d "$body" \
-      "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${created_entity_id}/${path}" 2>/dev/null || true
+      "https://core:8443/api/v1/tenants/${DEFAULT_TENANT_ID}/entities/${entity_id}/${path}" 2>/dev/null || true
   }
   sim_cid="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" ps -q simulator 2>/dev/null || true)"
   sim_ip=""
@@ -1425,26 +1480,38 @@ if (( entity_registered == 1 )); then
     sim_ip="$(docker inspect -f '{{(index .NetworkSettings.Networks "poc-lab-net").IPAddress}}' "$sim_cid" 2>/dev/null || true)"
   fi
   if [[ "$sim_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    endpoint_resp="$(poll_operator_request POST management-endpoints "{\"addressType\":\"IPV4\",\"address\":\"${sim_ip}\",\"primary\":true}")"
+    endpoint_resp="$(poll_operator_request "$created_entity_id" POST management-endpoints "{\"addressType\":\"IPV4\",\"address\":\"${sim_ip}\",\"primary\":true}")"
     endpoint_code="$(printf '%s\n' "$endpoint_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
     poll_endpoint_id="$(printf '%s\n' "$endpoint_resp" | sed -n 's/.*"endpointId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
     if [[ "$endpoint_code" == "201" && "$poll_endpoint_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
-      poll_resp="$(poll_operator_request PUT poll-assignments "{\"sensorId\":\"sensor-net-01\",\"endpointId\":\"${poll_endpoint_id}\",\"protocol\":\"SNMP\",\"port\":1161}")"
+      poll_resp="$(poll_operator_request "$created_entity_id" PUT poll-assignments "{\"sensorId\":\"sensor-net-01\",\"endpointId\":\"${poll_endpoint_id}\",\"protocol\":\"SNMP\",\"port\":1161}")"
       poll_code="$(printf '%s\n' "$poll_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
       if [[ "$poll_code" == "200" ]]; then
         poll_published=1
-        record_pass "step5a_poll_assignment" "SNMP endpoint registered and polling assignment published to sensor-net-01"
-      else
-        record_fail "step5a_poll_assignment" "polling assignment HTTP=${poll_code:-err}"
       fi
+    fi
+
+    icmp_endpoint_resp="$(poll_operator_request "$created_icmp_entity_id" POST management-endpoints "{\"addressType\":\"IPV4\",\"address\":\"${sim_ip}\",\"primary\":true}")"
+    icmp_endpoint_code="$(printf '%s\n' "$icmp_endpoint_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+    icmp_poll_endpoint_id="$(printf '%s\n' "$icmp_endpoint_resp" | sed -n 's/.*"endpointId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    if [[ "$icmp_endpoint_code" == "201" && "$icmp_poll_endpoint_id" =~ ^[0-9a-fA-F-]{36}$ ]]; then
+      icmp_poll_resp="$(poll_operator_request "$created_icmp_entity_id" PUT poll-assignments "{\"sensorId\":\"sensor-net-01\",\"endpointId\":\"${icmp_poll_endpoint_id}\",\"protocol\":\"ICMP\",\"port\":0}")"
+      icmp_poll_code="$(printf '%s\n' "$icmp_poll_resp" | awk -F= '/^HTTP_CODE=/{print $2}')"
+      if [[ "$icmp_poll_code" == "200" ]]; then
+        icmp_poll_published=1
+      fi
+    fi
+
+    if (( poll_published == 1 && icmp_poll_published == 1 )); then
+      record_pass "step5a_poll_assignment" "SNMP & ICMP endpoints registered and polling assignments published to sensor-net-01"
     else
-      record_fail "step5a_poll_assignment" "management endpoint HTTP=${endpoint_code:-err}"
+      record_fail "step5a_poll_assignment" "SNMP endpoint=${endpoint_code:-err} poll=${poll_code:-err}; ICMP endpoint=${icmp_endpoint_code:-err} poll=${icmp_poll_code:-err}"
     fi
   else
     record_fail "step5a_poll_assignment" "simulator address on the isolated lab network is unavailable"
   fi
 else
-  record_fail "step5a_poll_assignment" "SNMP entity was not registered"
+  record_fail "step5a_poll_assignment" "SNMP/ICMP entities were not registered"
 fi
 
 # STEP 6: Wait for entity-specific SNMP/ICMP polled metrics in Core / ClickHouse (rolling time window)
@@ -1534,26 +1601,40 @@ icmp_obs_resp=""
 icmp_obs_code="000"
 icmp_obs_state="INVALID"
 icmp_obs_count="0"
+icmp_loss_resp=""
+icmp_loss_code="000"
+icmp_loss_state="INVALID"
+icmp_loss_count="0"
 ch_icmp="0"
 icmp_has_data=0
 query_icmp_obs_once() {
   icmp_obs_resp="$(stage1_tenant_get "/entities/${icmp_query_entity}/metric-observations?metricId=icmp.evidence&valueKind=NUMERIC&from=${obs_from}&to=${obs_to}&limit=10")"
   icmp_obs_code="$(printf '%s\n' "$icmp_obs_resp" | awk -F= '/^HTTP_CODE=/{print $2}' | tail -n 1)"
+  icmp_loss_resp="$(stage1_tenant_get "/entities/${icmp_query_entity}/metric-observations?metricId=icmp.packet_loss_pct&valueKind=NUMERIC&from=${obs_from}&to=${obs_to}&limit=10")"
+  icmp_loss_code="$(printf '%s\n' "$icmp_loss_resp" | awk -F= '/^HTTP_CODE=/{print $2}' | tail -n 1)"
   if [[ "$icmp_query_entity" =~ ^[0-9a-fA-F-]{36}$ ]]; then
     ch_icmp="$(docker compose -p "$PROJECT_NAME" --env-file "$ENV_FILE" -f "$COMPOSE_BASE" -f "$OVERRIDE_FILE" exec -T clickhouse \
       clickhouse-client --query "SELECT count() FROM platform.metric_numeric_raw WHERE entity_id = '${icmp_query_entity}' AND metric_id = 'icmp.evidence'" 2>&1 | tr '\r\n' ' ' | sed 's/[[:space:]]*$//' || echo 'err')"
   fi
-  local cls
+  local cls loss_cls
   cls="$(response_classify_icmp_observations "$icmp_obs_resp" "$icmp_query_entity" "icmp.evidence" || true)"
   if [[ "$icmp_obs_code" == "200" && "$cls" =~ ^(OK|EMPTY)[[:space:]]+([0-9]+)$ ]]; then
     icmp_obs_state="${BASH_REMATCH[1]}"
     icmp_obs_count="${BASH_REMATCH[2]}"
-    if [[ "$icmp_obs_state" == "OK" && "$icmp_obs_count" -gt 0 ]]; then
-      icmp_has_data=1
-    fi
   else
     icmp_obs_state="INVALID"
     icmp_obs_count="0"
+  fi
+  loss_cls="$(response_classify_icmp_packet_loss "$icmp_loss_resp" "$icmp_query_entity" || true)"
+  if [[ "$icmp_loss_code" == "200" && "$loss_cls" =~ ^(OK|EMPTY|HIGH_LOSS)[[:space:]]+([0-9]+)$ ]]; then
+    icmp_loss_state="${BASH_REMATCH[1]}"
+    icmp_loss_count="${BASH_REMATCH[2]}"
+  else
+    icmp_loss_state="INVALID"
+    icmp_loss_count="0"
+  fi
+  if [[ "$icmp_obs_state" == "OK" && "$icmp_obs_count" -gt 0 && "$icmp_loss_state" == "OK" && "$icmp_loss_count" -gt 0 && "$ch_icmp" =~ ^[1-9][0-9]*$ ]]; then
+    icmp_has_data=1
   fi
 }
 if (( entity_registered == 1 )) && [[ "$icmp_query_entity" =~ ^[0-9a-fA-F-]{36}$ ]]; then
@@ -1569,14 +1650,10 @@ else
   query_icmp_obs_once
 fi
 if (( entity_registered == 1 && icmp_has_data == 1 )); then
-  record_pass "step6a_icmp_metrics" "target=${icmp_target_name} entity=${icmp_query_entity} metric=icmp.evidence (NUMERIC) HTTP=200 observations=${icmp_obs_count} ClickHouse=[${ch_icmp}]"
-elif (( entity_registered == 1 )) && [[ "$icmp_obs_code" == "200" && "$icmp_obs_state" == "EMPTY" ]]; then
-  icmp_skip_detail="target=${icmp_target_name} entity=${icmp_query_entity} metric=icmp.evidence (NUMERIC) HTTP=200 observations=0 ClickHouse=[${ch_icmp}] — ICMP polling is not built"
-  RESULTS+=("SKIP | step6a_icmp_metrics | ${icmp_skip_detail}")
-  printf '[SKIP] step6a_icmp_metrics: %s\n' "$icmp_skip_detail"
+  record_pass "step6a_icmp_metrics" "target=${icmp_target_name} entity=${icmp_query_entity} metric=icmp.evidence (NUMERIC) HTTP=200 observations=${icmp_obs_count} packet_loss_pct<100 (${icmp_loss_count}) ClickHouse=[${ch_icmp}]"
 else
-  icmp_err_summary="$(sanitize_api_error_summary "$icmp_obs_resp")"
-  record_fail "step6a_icmp_metrics" "target=${icmp_target_name} entity=${icmp_query_entity} metric=icmp.evidence (NUMERIC) HTTP=${icmp_obs_code:-err} ClickHouse=[${ch_icmp}]" "$icmp_err_summary"
+  icmp_err_summary="$(sanitize_api_error_summary "$icmp_obs_resp") loss=$(sanitize_api_error_summary "$icmp_loss_resp")"
+  record_fail "step6a_icmp_metrics" "target=${icmp_target_name} entity=${icmp_query_entity} metric=icmp.evidence (NUMERIC) HTTP=${icmp_obs_code:-err} state=${icmp_obs_state} obs=${icmp_obs_count} loss_http=${icmp_loss_code:-err} loss_state=${icmp_loss_state} ClickHouse=[${ch_icmp}]" "$icmp_err_summary"
 fi
 
 # STEP 6b: Read tenant alert list endpoint (GET /api/v1/tenants/{id}/alerts; 200 empty or non-empty = PASS, 401/5xx = FAIL)

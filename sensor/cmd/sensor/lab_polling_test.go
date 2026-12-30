@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -417,6 +419,7 @@ func TestLabPollingICMPRejectsInvalidConfigurations(t *testing.T) {
 		{"multicast_prohibited", func(a *coreclient.PollAssignment) { a.Address = "224.0.0.1" }},
 		{"link_local_prohibited", func(a *coreclient.PollAssignment) { a.Address = "169.254.1.1" }},
 		{"unspecified_prohibited", func(a *coreclient.PollAssignment) { a.Address = "0.0.0.0" }},
+		{"loopback_prohibited", func(a *coreclient.PollAssignment) { a.Address = "127.0.0.1" }},
 		{"bad_interval", func(a *coreclient.PollAssignment) { a.IntervalSeconds = 15 }},
 		{"zero_version", func(a *coreclient.PollAssignment) { a.AssignmentVersion = 0 }},
 		{"bad_window", func(a *coreclient.PollAssignment) { a.WindowEnd = a.WindowStart }},
@@ -433,5 +436,70 @@ func TestLabPollingICMPRejectsInvalidConfigurations(t *testing.T) {
 				t.Fatalf("%s unexpectedly admitted assignment", tc.name)
 			}
 		})
+	}
+}
+
+func TestLabPollingSkipsBadEntryWithoutStoppingValidPolling(t *testing.T) {
+	f := newLabPollFixture(t)
+	var logBuf bytes.Buffer
+	f.poller.logger = slog.New(slog.NewTextHandler(&logBuf, nil))
+	f.poller.capabilities = []sensorruntime.Capability{sensorruntime.CapabilitySNMP}
+
+	// Batch containing one valid SNMP entry and one ICMP entry unsupported by an SNMP-only poller.
+	badUnsupported := coreclient.PollAssignment{
+		GrantID: "018f0e0a-0000-7000-8000-000000000188", SensorID: "sensor-net-01",
+		EntityID:   "018f0e0a-0000-7000-8000-000000000288",
+		EndpointID: "018f0e0a-0000-7000-8000-000000000388",
+		Protocol:   "ICMP", AddressType: "IPV4", Address: "198.51.100.30", Port: 0,
+		AssignmentVersion: 1, IntervalSeconds: 30,
+		WindowStart: f.now.Add(-time.Minute), WindowEnd: f.now.Add(time.Hour),
+	}
+	f.response.Assignments = append(f.response.Assignments, badUnsupported)
+	f.tick(0)
+
+	job := f.receive(t)
+	if job.Kind != protocolsnmp.SchedulerJobKind || len(f.poller.assignments) != 1 {
+		t.Fatalf("expected valid SNMP polling to continue; got kind=%s assignments=%d", job.Kind, len(f.poller.assignments))
+	}
+	f.none(t)
+	if !strings.Contains(logBuf.String(), "SENSOR_LAB_POLL_ASSIGNMENT_SKIPPED") {
+		t.Fatalf("expected skip warning in log, got %s", logBuf.String())
+	}
+
+	// Enable ICMP, admit both SNMP + ICMP, then replace ICMP with multicast (224.0.0.1): SNMP must keep running.
+	logBuf.Reset()
+	f.poller.capabilities = []sensorruntime.Capability{sensorruntime.CapabilitySNMP, sensorruntime.CapabilityICMP}
+	goodICMP := badUnsupported
+	f.response.Assignments[1] = goodICMP
+	f.tick(labPollRefresh)
+	icmpFirst := f.receive(t)
+	if icmpFirst.Kind != protocolicmp.JobKind || len(f.poller.assignments) != 2 {
+		t.Fatalf("expected 2 active assignments and ICMP job; got kind=%s assignments=%d",
+			icmpFirst.Kind, len(f.poller.assignments))
+	}
+	f.none(t)
+
+	badICMP := goodICMP
+	badICMP.Address = "224.0.0.1"
+	f.response.Assignments[1] = badICMP
+	f.tick(labPollInterval)
+	snmpAfter := f.receive(t)
+	if snmpAfter.Kind != protocolsnmp.SchedulerJobKind || len(f.poller.assignments) != 1 {
+		t.Fatalf("expected SNMP polling to survive invalid ICMP entry; got assignments=%d", len(f.poller.assignments))
+	}
+	f.none(t)
+	if !strings.Contains(logBuf.String(), "SENSOR_LAB_POLL_ASSIGNMENT_SKIPPED") {
+		t.Fatalf("expected skip warning for 224.0.0.1, got %s", logBuf.String())
+	}
+
+	// Foreign identity in one assignment entry must still fail closed and clear all polling.
+	foreign := goodICMP
+	foreign.SensorID = "foreign-sensor"
+	f.response.Assignments[1] = foreign
+	f.tick(labPollInterval + labPollRefresh)
+	f.none(t)
+	if len(f.poller.assignments) != 0 || f.sched.Snapshot().TrackedAssignments != 0 {
+		t.Fatalf("foreign identity entry did not fail closed: assignments=%d tracked=%d",
+			len(f.poller.assignments), f.sched.Snapshot().TrackedAssignments)
 	}
 }
