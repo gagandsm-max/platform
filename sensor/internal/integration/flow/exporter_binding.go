@@ -78,6 +78,12 @@ func (r *BindingRegistry) Add(b ExporterBinding) error {
 	b.ExporterAddr = b.ExporterAddr.Unmap()
 	if b.CollectorAddr.IsValid() {
 		b.CollectorAddr = b.CollectorAddr.Unmap()
+		// The flow listener binds 0.0.0.0, and a dual-stack socket reports its
+		// local address as ::. An unspecified collector address means any local
+		// address, matching the zero-value "any collector" rule.
+		if b.CollectorAddr.IsUnspecified() {
+			b.CollectorAddr = netip.Addr{}
+		}
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

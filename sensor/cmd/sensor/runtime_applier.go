@@ -81,6 +81,7 @@ func cloneRuntimeConfig(in config.RuntimeConfig) config.RuntimeConfig {
 	if in.EnabledCapabilities != nil {
 		out.EnabledCapabilities = append([]sensorruntime.Capability(nil), in.EnabledCapabilities...)
 	}
+	out.FlowBindings = config.CloneFlowBindings(in.FlowBindings)
 	out.Scheduler = cloneSchedulerConfig(in.Scheduler)
 	return out
 }

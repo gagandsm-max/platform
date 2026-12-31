@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/gosnmp/gosnmp"
+	"platform/sensor/internal/config"
 	"platform/sensor/internal/coreclient"
 	flowintegration "platform/sensor/internal/integration/flow"
 	snmptrapintegration "platform/sensor/internal/integration/snmptrap"
@@ -1108,5 +1109,212 @@ func TestSNMPBootstrapActivePollShutdown(t *testing.T) {
 	}
 	if len(batch.Records) != 0 || b.SNMP.Snapshot().Successful != 0 {
 		t.Fatal("cancelled poll fabricated success or device-down evidence")
+	}
+}
+
+func TestSNMPBootstrapFlowBindingsAttributeAndQuarantineFailClosed(t *testing.T) {
+	probeConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probeConn.LocalAddr().(*net.UDPAddr).Port
+	_ = probeConn.Close()
+
+	cfg := testRuntime()
+	cfg.EnabledCapabilities = []sensorruntime.Capability{sensorruntime.CapabilitySNMP, sensorruntime.CapabilityFlow}
+	cfg.FlowUDPPort = port
+	cfg.FlowBindings = []config.FlowBindingConfig{{
+		ExporterAddr:     "127.0.0.1",
+		IngressContext:   "flow-udp",
+		TenantID:         "018f0e0a-0000-7000-8000-000000000001",
+		ExporterEntityID: "018f0e0a-0000-7000-8000-0000000000e1",
+	}}
+	dir := t.TempDir()
+	disk, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	sink, err := observation.NewDiskSink(disk, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := newSNMPBootstrap(cfg, sink, disk, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := b.Runtime.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := b.Runtime.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Send one NetFlow v5 packet matching the bound 127.0.0.1 exporter.
+	v5 := make([]byte, protocolflow.NetFlowV5HeaderBytes+protocolflow.NetFlowV5RecordBytes)
+	binary.BigEndian.PutUint16(v5[0:2], 5)
+	binary.BigEndian.PutUint16(v5[2:4], 1)
+	binary.BigEndian.PutUint32(v5[4:8], 1000)
+	binary.BigEndian.PutUint32(v5[8:12], 1766832000)
+	copy(v5[24:28], net.ParseIP("198.51.100.10").To4())
+	copy(v5[28:32], net.ParseIP("203.0.113.20").To4())
+	binary.BigEndian.PutUint32(v5[40:44], 10)
+	binary.BigEndian.PutUint32(v5[44:48], 15000)
+	binary.BigEndian.PutUint16(v5[56:58], 12345)
+	binary.BigEndian.PutUint16(v5[58:60], 443)
+	v5[62] = 6
+
+	conn, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(v5); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b.Flow.Snapshot().Receiver.SinkSuccess == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if snap := b.Flow.Snapshot().Receiver; snap.ParsedV5 != 1 || snap.SinkSuccess != 1 {
+		t.Fatalf("flow receiver=%+v", snap)
+	}
+	batch, err := disk.ReadBatch(10, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Records) != 1 || batch.Records[0].Class != spool.ClassFlow || batch.Records[0].Type != flowintegration.RecordTypeNetFlowV5Packet {
+		t.Fatalf("expected bound ClassFlow record, got %+v", batch.Records)
+	}
+	var env map[string]any
+	if err := json.Unmarshal(batch.Records[0].Payload, &env); err != nil {
+		t.Fatal(err)
+	}
+	if env["tenantId"] != "018f0e0a-0000-7000-8000-000000000001" || env["exporterEntityId"] != "018f0e0a-0000-7000-8000-0000000000e1" {
+		t.Fatalf("unexpected bound scope=%+v", env)
+	}
+
+	// buildFlowBindingRegistry must reject IPv6 and concrete collectorAddr even when invoked directly.
+	badV6 := testRuntime()
+	badV6.FlowBindings = []config.FlowBindingConfig{{
+		ExporterAddr:     "2001:db8::1",
+		TenantID:         "t1",
+		ExporterEntityID: "e1",
+	}}
+	if _, err := buildFlowBindingRegistry(badV6); err == nil {
+		t.Fatal("expected buildFlowBindingRegistry to reject IPv6 exporterAddr")
+	}
+	badCollector := testRuntime()
+	badCollector.FlowBindings = []config.FlowBindingConfig{{
+		ExporterAddr:     "127.0.0.1",
+		CollectorAddr:    "127.0.0.1",
+		TenantID:         "t1",
+		ExporterEntityID: "e1",
+	}}
+	if _, err := buildFlowBindingRegistry(badCollector); err == nil {
+		t.Fatal("expected buildFlowBindingRegistry to reject concrete collectorAddr while bound 0.0.0.0")
+	}
+}
+
+func TestSNMPBootstrapFlowBindingUnspecifiedCollectorAddrAcceptsPacket(t *testing.T) {
+	probeConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probeConn.LocalAddr().(*net.UDPAddr).Port
+	_ = probeConn.Close()
+
+	cfg := testRuntime()
+	cfg.EnabledCapabilities = []sensorruntime.Capability{sensorruntime.CapabilitySNMP, sensorruntime.CapabilityFlow}
+	cfg.FlowUDPPort = port
+	cfg.FlowBindings = []config.FlowBindingConfig{{
+		ExporterAddr:     "127.0.0.1",
+		CollectorAddr:    "0.0.0.0",
+		IngressContext:   "flow-udp",
+		TenantID:         "018f0e0a-0000-7000-8000-000000000001",
+		ExporterEntityID: "018f0e0a-0000-7000-8000-0000000000e1",
+	}}
+	dir := t.TempDir()
+	disk, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	sink, err := observation.NewDiskSink(disk, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := newSNMPBootstrap(cfg, sink, disk, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := b.Runtime.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := b.Runtime.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	registry, err := buildFlowBindingRegistry(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Resolve(flowintegration.BindingLookup{
+		ExporterAddr:  netip.MustParseAddr("127.0.0.1"),
+		ExporterPort:  40000,
+		CollectorAddr: netip.MustParseAddr("::"),
+		CollectorPort: uint16(port),
+		SensorID:       cfg.SensorID,
+		IngressContext: "flow-udp",
+	}); err != nil {
+		t.Fatalf("collectorAddr 0.0.0.0 did not match the dual-stack local address: %v", err)
+	}
+
+	v5 := make([]byte, protocolflow.NetFlowV5HeaderBytes+protocolflow.NetFlowV5RecordBytes)
+	binary.BigEndian.PutUint16(v5[0:2], 5)
+	binary.BigEndian.PutUint16(v5[2:4], 1)
+	binary.BigEndian.PutUint32(v5[4:8], 1000)
+	binary.BigEndian.PutUint32(v5[8:12], 1766832000)
+	copy(v5[24:28], net.ParseIP("198.51.100.10").To4())
+	copy(v5[28:32], net.ParseIP("203.0.113.20").To4())
+	binary.BigEndian.PutUint32(v5[40:44], 10)
+	binary.BigEndian.PutUint32(v5[44:48], 15000)
+	binary.BigEndian.PutUint16(v5[56:58], 12345)
+	binary.BigEndian.PutUint16(v5[58:60], 443)
+	v5[62] = 6
+
+	conn, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0}, &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write(v5); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if b.Flow.Snapshot().Receiver.SinkSuccess == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if snap := b.Flow.Snapshot().Receiver; snap.ParsedV5 != 1 || snap.SinkSuccess != 1 {
+		t.Fatalf("flow receiver=%+v", snap)
+	}
+	batch, err := disk.ReadBatch(10, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Records) != 1 || batch.Records[0].Class != spool.ClassFlow || batch.Records[0].Type != flowintegration.RecordTypeNetFlowV5Packet {
+		t.Fatalf("expected bound ClassFlow record for collectorAddr 0.0.0.0, got %+v", batch.Records)
 	}
 }
