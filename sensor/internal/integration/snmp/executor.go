@@ -294,7 +294,14 @@ func (e *Executor) Execute(ctx context.Context, job scheduler.Job) (scheduler.Ex
 		e.counterTracker.ProcessObservations(tenantID, entityID, decoded.Observations)
 	}
 
-	decoded, protocolPayload, err := applyHostResourcePercentages(decoded)
+	var hostObs []observationWire
+	if len(job.Payload) > 0 {
+		if req, decErr := protocolsnmp.DecodeSchedulerPayload(job.Payload, len(job.Payload)); decErr == nil && len(req.HostResourceOIDs) > 0 {
+			hostObs = e.collectHostResourceObservations(ctx, job, req)
+		}
+	}
+
+	decoded, protocolPayload, err := applyHostResourcePercentages(decoded, hostObs...)
 	if err != nil {
 		mapped := &Error{Code: CodeInvalidResult, Message: "HOST-RESOURCES percentages could not be stored", Cause: err}
 		e.component.recordFailure(string(mapped.Code), false)

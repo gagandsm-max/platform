@@ -133,12 +133,21 @@ func TestLabPollingRepeatsAndRetiresAssignments(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if req.Port != 1161 || req.Target != "2001:db8::aa" || len(req.OIDs) != len(labPollOIDs) ||
+		if req.Port != 1161 || req.Target != "2001:db8::aa" || req.Operation != protocolsnmp.OperationGet ||
+			len(req.OIDs) != len(labInterfaceOIDs) ||
 			string(job.TenantID) != f.response.TenantID || job.Class != scheduler.ClassNetworkPoll {
-			t.Fatalf("unexpected polling job: port=%d oids=%v", req.Port, req.OIDs)
+			t.Fatalf("unexpected polling job: port=%d op=%s oids=%v", req.Port, req.Operation, req.OIDs)
 		}
-		if req.OIDs[3] != ".1.3.6.1.2.1.25.3.3.1.2.1" || req.OIDs[6] != ".1.3.6.1.2.1.25.2.3.1.6.1" {
-			t.Fatalf("HOST-RESOURCES OIDs missing from lab poll: %v", req.OIDs)
+		if strings.Join(req.OIDs, ",") != strings.Join(labInterfaceOIDs, ",") {
+			t.Fatalf("interface GET OIDs mismatch: %v", req.OIDs)
+		}
+		if strings.Join(req.HostResourceOIDs, ",") != strings.Join(labHostResourceOIDs, ",") {
+			t.Fatalf("HOST-RESOURCES walk roots missing from lab poll: %v", req.HostResourceOIDs)
+		}
+		for _, oid := range labHostResourceOIDs {
+			if strings.HasSuffix(oid, ".1") {
+				t.Fatalf("HOST-RESOURCES root must not be fixed to .1: %s", oid)
+			}
 		}
 		if !job.LeaseExpiresAt.Before(f.now.Add(offset + labPollInterval)) {
 			t.Fatal("job lease extends into the next poll")

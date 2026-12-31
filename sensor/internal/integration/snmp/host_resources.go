@@ -1,23 +1,33 @@
 package snmpintegration
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"strings"
 	"time"
 
 	protocolsnmp "platform/sensor/internal/protocol/snmp"
+	"platform/sensor/internal/scheduler"
 )
 
 const (
 	cpuMetricID    = "system.cpu.utilization"
 	memoryMetricID = "system.memory.utilization"
 
-	hrProcessorLoadPrefix = "1.3.6.1.2.1.25.3.3.1.2."
-	hrStorageTypePrefix   = "1.3.6.1.2.1.25.2.3.1.2."
-	hrStorageSizePrefix   = "1.3.6.1.2.1.25.2.3.1.5."
-	hrStorageUsedPrefix   = "1.3.6.1.2.1.25.2.3.1.6."
+	hrProcessorLoadColumn = "1.3.6.1.2.1.25.3.3.1.2"
+	hrStorageTypeColumn   = "1.3.6.1.2.1.25.2.3.1.2"
+	hrStorageSizeColumn   = "1.3.6.1.2.1.25.2.3.1.5"
+	hrStorageUsedColumn   = "1.3.6.1.2.1.25.2.3.1.6"
+
+	hrProcessorLoadPrefix = hrProcessorLoadColumn + "."
+	hrStorageTypePrefix   = hrStorageTypeColumn + "."
+	hrStorageSizePrefix   = hrStorageSizeColumn + "."
+	hrStorageUsedPrefix   = hrStorageUsedColumn + "."
 	hrStorageRam          = "1.3.6.1.2.1.25.2.1.2"
+
+	defaultHostResourceMaxWalkEntries = 128
+	hostResourceSpoolReserve          = 250 * time.Millisecond
 )
 
 type storageRow struct {
@@ -26,11 +36,124 @@ type storageRow struct {
 	used *float64
 }
 
+func (e *Executor) collectHostResourceObservations(ctx context.Context, job scheduler.Job, baseReq protocolsnmp.Request) []observationWire {
+	var processorRoot, storageTypeRoot, storageSizeRoot, storageUsedRoot string
+	for _, raw := range baseReq.HostResourceOIDs {
+		switch canonicalOID(raw) {
+		case hrProcessorLoadColumn:
+			processorRoot = raw
+		case hrStorageTypeColumn:
+			storageTypeRoot = raw
+		case hrStorageSizeColumn:
+			storageSizeRoot = raw
+		case hrStorageUsedColumn:
+			storageUsedRoot = raw
+		}
+	}
+
+	maxWalkEntries := baseReq.Limits.MaxWalkEntries
+	if maxWalkEntries <= 0 {
+		maxWalkEntries = defaultHostResourceMaxWalkEntries
+	}
+
+	var collected []observationWire
+	if processorRoot != "" {
+		if obs, ok := e.walkHostResourceColumn(ctx, job, baseReq, processorRoot, maxWalkEntries); ok {
+			collected = append(collected, obs...)
+		}
+	}
+
+	if storageTypeRoot != "" && storageSizeRoot != "" && storageUsedRoot != "" {
+		if typeObs, ok := e.walkHostResourceColumn(ctx, job, baseReq, storageTypeRoot, maxWalkEntries); ok {
+			if sizeObs, ok := e.walkHostResourceColumn(ctx, job, baseReq, storageSizeRoot, maxWalkEntries); ok {
+				if usedObs, ok := e.walkHostResourceColumn(ctx, job, baseReq, storageUsedRoot, maxWalkEntries); ok {
+					collected = append(collected, typeObs...)
+					collected = append(collected, sizeObs...)
+					collected = append(collected, usedObs...)
+				}
+			}
+		}
+	}
+
+	return collected
+}
+
+func (e *Executor) walkHostResourceColumn(
+	ctx context.Context,
+	job scheduler.Job,
+	baseReq protocolsnmp.Request,
+	rootOID string,
+	maxWalkEntries int,
+) ([]observationWire, bool) {
+	budget := baseReq.Timeout
+	if budget <= 0 {
+		budget = 2 * time.Second
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= hostResourceSpoolReserve {
+			return nil, false
+		}
+		if maxBudget := remaining - hostResourceSpoolReserve; maxBudget < budget {
+			budget = maxBudget
+		}
+	}
+	budget = budget.Truncate(time.Millisecond)
+	if budget <= 0 {
+		return nil, false
+	}
+
+	maxResultBytes := 65536
+	if e.cfg.MaxSNMPResultBytes < maxResultBytes {
+		maxResultBytes = e.cfg.MaxSNMPResultBytes
+	}
+	if baseReq.Limits.MaxResultBytes > 0 && baseReq.Limits.MaxResultBytes < maxResultBytes {
+		maxResultBytes = baseReq.Limits.MaxResultBytes
+	}
+
+	walkReq := baseReq
+	walkReq.OIDs = []string{rootOID}
+	walkReq.HostResourceOIDs = nil
+	walkReq.Operation = protocolsnmp.OperationWalk
+	walkReq.Timeout = budget
+	walkReq.ExecutionTimeout = budget
+	walkReq.Retry = protocolsnmp.RetryPolicy{MaxAttempts: 1}
+	walkReq.Limits = protocolsnmp.Limits{
+		MaxOIDs:            1,
+		MaxWalkEntries:     maxWalkEntries,
+		MaxBulkRepetitions: 1,
+		MaxResults:         maxWalkEntries,
+		MaxResultBytes:     maxResultBytes,
+	}
+
+	payload, err := protocolsnmp.EncodeSchedulerPayload(walkReq)
+	if err != nil {
+		return nil, false
+	}
+
+	walkJob := job
+	walkJob.Payload = payload
+	walkJob.Timeout = budget
+
+	walkCtx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+
+	res, err := e.base.Execute(walkCtx, walkJob)
+	if err != nil || len(res.Payload) == 0 || len(res.Payload) > e.cfg.MaxSNMPResultBytes {
+		return nil, false
+	}
+	decoded, err := decodeResult(res.Payload, e.cfg.MaxSNMPResultBytes)
+	if err != nil || len(decoded.Observations) > maxWalkEntries {
+		return nil, false
+	}
+	return decoded.Observations, true
+}
+
 // applyHostResourcePercentages stores HOST-RESOURCES-MIB processor and memory
 // use as percentages. Missing, non-numeric, or out-of-range readings produce
-// no sample. Optional HOST-RESOURCES exceptions and non-numeric rows are
-// omitted so a device without those objects still delivers its other readings.
-func applyHostResourcePercentages(result resultWire) (resultWire, []byte, error) {
+// no sample. Raw HOST-RESOURCES rows are dropped after computing the named
+// utilization percentages so unused OIDs are not stored.
+func applyHostResourcePercentages(result resultWire, extra ...observationWire) (resultWire, []byte, error) {
 	kept := make([]observationWire, 0, len(result.Observations)+2)
 	var loads []float64
 	rows := map[string]*storageRow{}
@@ -41,15 +164,12 @@ func applyHostResourcePercentages(result resultWire) (resultWire, []byte, error)
 		return rows[index]
 	}
 
-	for _, obs := range result.Observations {
+	consume := func(obs observationWire, keepOther bool) {
 		oid := canonicalOID(obs.OID)
 		switch {
 		case strings.HasPrefix(oid, hrProcessorLoadPrefix):
 			if load, ok := percentReading(obs); ok {
 				loads = append(loads, load)
-			}
-			if obs.Status == protocolsnmp.ObservationValue && numericObservation(obs) {
-				kept = append(kept, obs)
 			}
 		case strings.HasPrefix(oid, hrStorageTypePrefix):
 			if obs.Status == protocolsnmp.ObservationValue && obs.Value.Text != nil {
@@ -59,23 +179,24 @@ func applyHostResourcePercentages(result resultWire) (resultWire, []byte, error)
 			if size, ok := nonNegativeReading(obs); ok {
 				row(strings.TrimPrefix(oid, hrStorageSizePrefix)).size = &size
 			}
-			if obs.Status == protocolsnmp.ObservationValue && numericObservation(obs) {
-				kept = append(kept, obs)
-			}
 		case strings.HasPrefix(oid, hrStorageUsedPrefix):
 			if used, ok := nonNegativeReading(obs); ok {
 				row(strings.TrimPrefix(oid, hrStorageUsedPrefix)).used = &used
 			}
-			if obs.Status == protocolsnmp.ObservationValue && numericObservation(obs) {
-				kept = append(kept, obs)
-			}
 		case optionalHostResourceOID(oid):
-			if obs.Status == protocolsnmp.ObservationValue && numericObservation(obs) {
+			// Dropped after computing percentages; no raw host-resource OIDs are stored.
+		default:
+			if keepOther {
 				kept = append(kept, obs)
 			}
-		default:
-			kept = append(kept, obs)
 		}
+	}
+
+	for _, obs := range result.Observations {
+		consume(obs, true)
+	}
+	for _, obs := range extra {
+		consume(obs, false)
 	}
 
 	if cpu, ok := averagePercent(loads); ok {
@@ -100,10 +221,6 @@ func optionalHostResourceOID(oid string) bool {
 
 func canonicalOID(oid string) string {
 	return strings.TrimPrefix(strings.TrimSpace(oid), ".")
-}
-
-func numericObservation(obs observationWire) bool {
-	return obs.Value.Integer != nil || obs.Value.Unsigned != nil
 }
 
 func percentReading(obs observationWire) (float64, bool) {

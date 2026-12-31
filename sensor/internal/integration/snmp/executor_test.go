@@ -223,6 +223,11 @@ func TestHostResourcesPercentagesAreSpooled(t *testing.T) {
 		t.Fatalf("memory percentage missing: %s", payload)
 	}
 	if strings.Contains(payload, ram) { t.Fatal("non-numeric storage type was kept") }
+	for _, rawOID := range []string{"25.3.3.1.2.1", "25.2.3.1.5.1", "25.2.3.1.6.1"} {
+		if strings.Contains(payload, rawOID) {
+			t.Fatalf("raw host-resource OID %s was kept after computing percentage: %s", rawOID, payload)
+		}
+	}
 }
 
 func TestMissingHostResourcesDoNotInventPercentages(t *testing.T) {
