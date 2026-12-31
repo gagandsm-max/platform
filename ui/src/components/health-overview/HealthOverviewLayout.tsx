@@ -6,6 +6,7 @@ import {
   type HealthOverviewRowPlaceholder,
   type HealthOverviewVm,
 } from '../../platform/health-overview';
+import { demoHidesUnboundOverviewChrome, demoModeEnabled } from '../../platform/demo-mode';
 import { PageState } from '../PageState';
 import type { PageStateKind } from '../../platform/screen-state';
 
@@ -59,6 +60,7 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
   const stateLabel = HEALTH_OVERVIEW_STATE_LABELS[model.presentationState];
   const showTable = model.rows.length > 0;
   const pageKind = toPageStateKind(model.presentationState);
+  const hideUnboundChrome = demoHidesUnboundOverviewChrome(demoModeEnabled(), model.dataBound);
 
   return (
     <div
@@ -68,52 +70,56 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
       data-presentation-state={model.presentationState}
       data-data-bound={model.dataBound ? 'true' : 'false'}
     >
-      <section
-        className="health-overview__state-banner"
-        aria-label={`${model.label} presentation state`}
-        data-presentation-state={model.presentationState}
-      >
-        <span className="health-overview__state-label">{stateLabel}</span>
-        <p className="health-overview__state-summary">
-          Active view: <strong>{model.activeTab}</strong>
-          <span aria-hidden="true"> · </span>
-          Capability: {model.capabilityStatus === 'PENDING_BACKEND' ? 'pending' : 'integrated'}
-          <span aria-hidden="true"> · </span>
-          Live data binding: {model.dataBound ? 'bound' : 'not bound'}
-        </p>
-      </section>
-
-      <PageState
-        kind={pageKind}
-        title={model.stateCopy.title}
-        message={model.stateCopy.explanation}
-        context={model.stateCopy.nextAction}
-        evidence={model.stateCopy.evidence}
-        // Do not invent handlers; only expose controls when callers supply them.
-        actionLabel={onRetry && model.stateCopy.retryAvailable ? 'Retry' : undefined}
-        onAction={onRetry && model.stateCopy.retryAvailable ? onRetry : undefined}
-        diagnosticLabel={
-          onDiagnostic && model.stateCopy.diagnosticAvailable
-            ? 'Open platform diagnostics'
-            : undefined
-        }
-        onDiagnostic={
-          onDiagnostic && model.stateCopy.diagnosticAvailable ? onDiagnostic : undefined
-        }
-      />
-
-      <section className="health-overview__panels" aria-label={`${model.domain} health summary panels`}>
-        {model.panels.map((panel) => (
-          <article key={panel.id} className="health-overview__panel surface-card">
-            <h3>{panel.title}</h3>
-            <p className="health-overview__panel-value" data-placeholder="true">
-              {panel.valueLabel}
+      {hideUnboundChrome ? null : (
+        <>
+          <section
+            className="health-overview__state-banner"
+            aria-label={`${model.label} presentation state`}
+            data-presentation-state={model.presentationState}
+          >
+            <span className="health-overview__state-label">{stateLabel}</span>
+            <p className="health-overview__state-summary">
+              Active view: <strong>{model.activeTab}</strong>
+              <span aria-hidden="true"> · </span>
+              Capability: {model.capabilityStatus === 'PENDING_BACKEND' ? 'pending' : 'integrated'}
+              <span aria-hidden="true"> · </span>
+              Live data binding: {model.dataBound ? 'bound' : 'not bound'}
             </p>
-            <p className="health-overview__panel-purpose">{panel.purpose}</p>
-            <p className="health-overview__panel-note">{panel.evidenceNote}</p>
-          </article>
-        ))}
-      </section>
+          </section>
+
+          <PageState
+            kind={pageKind}
+            title={model.stateCopy.title}
+            message={model.stateCopy.explanation}
+            context={model.stateCopy.nextAction}
+            evidence={model.stateCopy.evidence}
+            // Do not invent handlers; only expose controls when callers supply them.
+            actionLabel={onRetry && model.stateCopy.retryAvailable ? 'Retry' : undefined}
+            onAction={onRetry && model.stateCopy.retryAvailable ? onRetry : undefined}
+            diagnosticLabel={
+              onDiagnostic && model.stateCopy.diagnosticAvailable
+                ? 'Open platform diagnostics'
+                : undefined
+            }
+            onDiagnostic={
+              onDiagnostic && model.stateCopy.diagnosticAvailable ? onDiagnostic : undefined
+            }
+          />
+
+          <section className="health-overview__panels" aria-label={`${model.domain} health summary panels`}>
+            {model.panels.map((panel) => (
+              <article key={panel.id} className="health-overview__panel surface-card">
+                <h3>{panel.title}</h3>
+                <p className="health-overview__panel-value" data-placeholder="true">
+                  {panel.valueLabel}
+                </p>
+                <p className="health-overview__panel-purpose">{panel.purpose}</p>
+                <p className="health-overview__panel-note">{panel.evidenceNote}</p>
+              </article>
+            ))}
+          </section>
+        </>
+      )}
 
       {tableOverride ? (
         <section className="health-overview__table-region" aria-label="Device list">
@@ -174,17 +180,19 @@ export const HealthOverviewLayout: React.FC<HealthOverviewLayoutProps> = ({
       </section>
       )}
 
-      <section
-        className="health-overview__safeguards notice notice--info"
-        aria-label="Monitoring evidence safeguards"
-      >
-        <strong>Evidence safeguards</strong>
-        <ul>
-          {model.safeguardingNotes.map((note) => (
-            <li key={note}>{note}</li>
-          ))}
-        </ul>
-      </section>
+      {hideUnboundChrome ? null : (
+        <section
+          className="health-overview__safeguards notice notice--info"
+          aria-label="Monitoring evidence safeguards"
+        >
+          <strong>Evidence safeguards</strong>
+          <ul>
+            {model.safeguardingNotes.map((note) => (
+              <li key={note}>{note}</li>
+            ))}
+          </ul>
+        </section>
+      )}
     </div>
   );
 };

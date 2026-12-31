@@ -9,6 +9,12 @@ import {
   searchableWorkspaces,
   visiblePrimaryNav,
 } from '../platform/navigation';
+import {
+  demoModeEnabled,
+  demoMenuWorkspaces,
+  demoSearchableWorkspaces,
+  demoShellHidesPlaceholderActions,
+} from '../platform/demo-mode';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type DensityMode = 'compact' | 'comfortable' | 'large';
@@ -63,7 +69,13 @@ export const AppShell: React.FC<AppShellProps> = ({
   const [query, setQuery] = useState('');
   const paletteDialogRef = useRef<HTMLElement | null>(null);
   const restoreFocusRef = useRef<HTMLElement | null>(null);
+  const demoMode = demoModeEnabled();
+  const hidePlaceholders = demoShellHidesPlaceholderActions(demoMode);
   const sidebarItems = useMemo(() => primarySidebarDestinations(access), [access]);
+  const demoMenuItems = useMemo(
+    () => (demoMode ? demoMenuWorkspaces(access.workspacePermissions) : []),
+    [access, demoMode],
+  );
 
   const openPalette = useCallback(() => {
     restoreFocusRef.current = document.activeElement instanceof HTMLElement
@@ -103,12 +115,14 @@ export const AppShell: React.FC<AppShellProps> = ({
   }, [closePalette, openPalette, paletteOpen]);
 
   const filteredWorkspaces = useMemo(
-    () => searchableWorkspaces(access, query),
-    [access, query],
+    () => (demoMode
+      ? demoSearchableWorkspaces(access.workspacePermissions, query)
+      : searchableWorkspaces(access, query)),
+    [access, demoMode, query],
   );
   const filteredPrimary = useMemo(
-    () => searchablePrimaryNav(access, query),
-    [access, query],
+    () => (demoMode ? [] : searchablePrimaryNav(access, query)),
+    [access, demoMode, query],
   );
 
   const trapPaletteFocus = (event: React.KeyboardEvent<HTMLElement>) => {
@@ -192,24 +206,28 @@ export const AppShell: React.FC<AppShellProps> = ({
               <option value="large">Large</option>
             </select>
           </label>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="Notifications not yet connected"
-            disabled
-            title="Notifications contract is not wired yet"
-          >
-            Notifications
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            aria-label="Contextual help not yet connected"
-            disabled
-            title="Governed contextual help content is not wired yet"
-          >
-            Help
-          </button>
+          {hidePlaceholders ? null : (
+            <>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Notifications not yet connected"
+                disabled
+                title="Notifications contract is not wired yet"
+              >
+                Notifications
+              </button>
+              <button
+                type="button"
+                className="icon-button"
+                aria-label="Contextual help not yet connected"
+                disabled
+                title="Governed contextual help content is not wired yet"
+              >
+                Help
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="user-menu"
@@ -225,7 +243,38 @@ export const AppShell: React.FC<AppShellProps> = ({
 
       <aside className="sidebar" aria-label="Primary navigation">
         <nav>
-          {(Object.keys(GROUP_LABELS) as PrimaryNavGroup[]).map((group) => {
+          {demoMode ? (
+            (Object.keys(GROUP_LABELS) as PrimaryNavGroup[]).map((group) => {
+              const groupItems = demoMenuItems.filter((workspace) => workspace.group === group);
+              if (groupItems.length === 0) {
+                return null;
+              }
+              return (
+                <section className="nav-group" key={group} aria-labelledby={`nav-demo-${group}`}>
+                  <h2 id={`nav-demo-${group}`} className="nav-group__title">
+                    {GROUP_LABELS[group]}
+                  </h2>
+                  <div className="nav-group__items">
+                    {groupItems.map((workspace) => {
+                      const isActive = activeWorkspace?.id === workspace.id;
+                      return (
+                        <button
+                          type="button"
+                          key={workspace.id}
+                          className={`nav-link ${isActive ? 'nav-link--active' : ''}`}
+                          aria-current={isActive ? 'page' : undefined}
+                          onClick={() => onNavigateWorkspace(workspace)}
+                        >
+                          <span className="nav-link__icon" aria-hidden="true">{workspace.shortLabel}</span>
+                          <span>{workspace.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })
+          ) : (Object.keys(GROUP_LABELS) as PrimaryNavGroup[]).map((group) => {
             const groupItems = sidebarItems.filter((destination) => destination.group === group);
             if (groupItems.length === 0) {
               return null;
@@ -284,31 +333,37 @@ export const AppShell: React.FC<AppShellProps> = ({
               <strong>{activePrimary?.label ?? title}</strong>
             )}
           </nav>
-          <div className="context-controls" role="toolbar" aria-label="Global page context controls">
-            {access.multiTenant ? (
-              <button type="button" className="context-button" disabled title="Authorized tenant context is not wired yet">
-                Tenant
-              </button>
-            ) : null}
-            <button type="button" className="context-button" disabled title="Time context requires real query integration">
-              Time range
-            </button>
-            <button type="button" className="context-button" disabled title="Timezone requires real session/query integration">
-              Timezone
-            </button>
-            <button type="button" className="context-button" disabled title="Comparison requires a bounded query contract">
-              Compare
-            </button>
-            <button type="button" className="context-button" disabled title="Refresh requires real query lifecycle integration">
-              Auto-refresh
-            </button>
-            <button type="button" className="context-button" disabled title="Favorites and recents require persisted user state">
-              Favorites / Recent
-            </button>
-            <button type="button" className="context-button" disabled title="Quick actions require authoritative server authorization">
-              Quick actions
-            </button>
-          </div>
+          {(!hidePlaceholders || access.multiTenant) ? (
+            <div className="context-controls" role="toolbar" aria-label="Global page context controls">
+              {access.multiTenant ? (
+                <button type="button" className="context-button" disabled title="Authorized tenant context is not wired yet">
+                  Tenant
+                </button>
+              ) : null}
+              {hidePlaceholders ? null : (
+                <>
+                  <button type="button" className="context-button" disabled title="Time context requires real query integration">
+                    Time range
+                  </button>
+                  <button type="button" className="context-button" disabled title="Timezone requires real session/query integration">
+                    Timezone
+                  </button>
+                  <button type="button" className="context-button" disabled title="Comparison requires a bounded query contract">
+                    Compare
+                  </button>
+                  <button type="button" className="context-button" disabled title="Refresh requires real query lifecycle integration">
+                    Auto-refresh
+                  </button>
+                  <button type="button" className="context-button" disabled title="Favorites and recents require persisted user state">
+                    Favorites / Recent
+                  </button>
+                  <button type="button" className="context-button" disabled title="Quick actions require authoritative server authorization">
+                    Quick actions
+                  </button>
+                </>
+              )}
+            </div>
+          ) : null}
         </div>
         {children}
       </main>
@@ -330,7 +385,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 autoFocus
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Search primary navigation and workspaces"
+                placeholder={demoMode ? 'Search screens' : 'Search primary navigation and workspaces'}
                 aria-label="Search accessible workspaces"
               />
               <button type="button" className="palette-close" onClick={closePalette}>
@@ -339,7 +394,9 @@ export const AppShell: React.FC<AppShellProps> = ({
             </div>
             <div className="command-palette__results">
               {filteredPrimary.length === 0 && filteredWorkspaces.length === 0 ? (
-                <p className="command-empty">No accessible destination matches this search.</p>
+                <p className="command-empty">
+                  {demoMode ? 'No matching screen found.' : 'No accessible destination matches this search.'}
+                </p>
               ) : (
                 <>
                   {filteredPrimary.map((destination) => (
@@ -373,7 +430,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                       <span>
                         <strong>{workspace.label}</strong>
                         <small>
-                          {workspace.uiCode} · {workspace.domain}
+                          {demoMode ? workspace.domain : `${workspace.uiCode} · ${workspace.domain}`}
                         </small>
                       </span>
                     </button>
