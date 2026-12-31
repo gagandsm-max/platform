@@ -18,6 +18,7 @@ import (
 	"platform/sensor/internal/coreclient"
 	"platform/sensor/internal/discovery"
 	"platform/sensor/internal/health"
+	"platform/sensor/internal/ncm"
 	"platform/sensor/internal/observation"
 	"platform/sensor/internal/packsync"
 	sensorruntime "platform/sensor/internal/runtime"
@@ -82,6 +83,13 @@ func main() {
 		logger.Error("Invalid Sensor configuration",
 			"error_code", "SENSOR_CONFIG_INVALID",
 			"safe_context", map[string]any{"reason_class": "config_load_failed"})
+		os.Exit(1)
+	}
+	labCommunityFile, labPollingEnabled, labErr := labPollingFile(cfg, os.Getenv)
+	if labErr != nil {
+		logger.Error("Invalid Sensor lab polling configuration",
+			"error_code", "SENSOR_LAB_POLL_CONFIG_INVALID",
+			"safe_context", map[string]any{"reason": labErr.Error()})
 		os.Exit(1)
 	}
 	if err := config.ApplyLogLevel(levelVar, cfg.Runtime.LogLevel); err != nil {
@@ -209,6 +217,8 @@ func main() {
 	discoveryExecutor := discovery.NewExecutor(rt.SensorID, discovery.DefaultMaxConcurrent, logger)
 	discoveryService := discovery.NewService(rt.SensorID, client, discoveryExecutor, cfg.PollInterval, logger)
 	discoveryService.Start(ctx)
+	ncmService := ncm.NewService(client, cfg.PollInterval, logger)
+	ncmService.Start(ctx)
 
 	var packSyncer *packsync.Syncer
 	packDir, packDirErr := packsync.ResolveCapabilityPackDir(cfg.CapabilityPackDir, rt.SpoolPath)
@@ -293,6 +303,32 @@ func main() {
 		}()
 	}
 
+	labPollingDone := make(chan struct{})
+	if labPollingEnabled {
+		if bootstrap.Runtime == nil || bootstrap.Scheduler == nil {
+			logger.Error("Lab polling requires an active Sensor runtime",
+				"error_code", "SENSOR_LAB_POLL_RUNTIME_UNAVAILABLE")
+			os.Exit(1)
+		}
+		poller := &labPoller{
+			sensorID:       rt.SensorID,
+			credentialFile: labCommunityFile,
+			capabilities:   append([]sensorruntime.Capability(nil), cfg.Runtime.EnabledCapabilities...),
+			maxPayload:     rt.Scheduler.MaxPayloadBytes,
+			fetch:          client.FetchPollAssignments,
+			submit:         bootstrap.Runtime,
+			retire:         bootstrap.Scheduler,
+			logger:         logger,
+			assignments:    make(map[scheduler.AssignmentKey]*labPollState),
+		}
+		go func() {
+			defer close(labPollingDone)
+			poller.run(ctx)
+		}()
+	} else {
+		close(labPollingDone)
+	}
+
 	controlLoopDone := make(chan struct{})
 	go runControlReconcileLoop(ctx, controlReconciler, controlStatus, cfg.ControlReconcileInterval, logger, controlLoopDone)
 
@@ -304,6 +340,12 @@ func main() {
 		"safe_context", map[string]any{"signal": sig.String()})
 
 	cancel()
+	select {
+	case <-labPollingDone:
+	case <-time.After(6 * time.Second):
+		logger.Warn("Lab polling shutdown timed out",
+			"error_code", "SENSOR_LAB_POLL_SHUTDOWN_TIMEOUT")
+	}
 	select {
 	case <-controlLoopDone:
 	case <-time.After(controlShutdownWait(rt.Transport.RequestTimeout)):
@@ -337,6 +379,7 @@ func main() {
 		}
 	}
 	discoveryService.Stop()
+	ncmService.Stop()
 	if packSyncer != nil {
 		packCtx, packCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer packCancel()

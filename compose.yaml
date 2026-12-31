@@ -349,6 +349,8 @@ services:
     build:
       context: ./ui
       dockerfile: Dockerfile
+      args:
+        VITE_DEMO_MODE: ${VITE_DEMO_MODE:-}
     image: platform-ui:dev
     container_name: platform-ui
     restart: unless-stopped

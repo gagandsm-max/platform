@@ -4,6 +4,8 @@
  * Core remains the authorization authority. A 401/404 is not an empty estate.
  */
 
+import { currentAccessToken } from './oidc-session.js';
+
 export type ReadFailureKind = 'unauthorized' | 'not-found' | 'unavailable' | 'invalid';
 
 export interface TenantChoice {
@@ -150,11 +152,14 @@ export const getJson = async (
   fetcher: typeof fetch = fetch,
 ): Promise<ReadResult<unknown>> => {
   let response: Response;
+  const token = currentAccessToken();
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
   try {
     response = await fetcher(path, {
       method: 'GET',
       credentials: 'same-origin',
-      headers: { Accept: 'application/json' },
+      headers,
       signal,
     });
   } catch {
@@ -205,21 +210,25 @@ export const loadTenants = async (
   return { ok: true, value: page };
 };
 
+export const deviceListPath = (tenantId: string, page: number): string =>
+  `/api/v1/tenants/${tenantId}/entities?page=${page}&limit=${PAGE_LIMIT}`;
+
 export const loadDevices = async (
   tenantId: string,
   signal: AbortSignal,
   fetcher: typeof fetch = fetch,
+  page = 1,
 ): Promise<ReadResult<PageSlice<DeviceRow>>> => {
-  if (!UUID_RE.test(tenantId)) {
+  if (!UUID_RE.test(tenantId) || !Number.isInteger(page) || page < 1) {
     return { ok: false, kind: 'invalid', message: failureMessage('invalid') };
   }
   const result = await getJson(
-    `/api/v1/tenants/${tenantId}/entities?page=1&limit=${PAGE_LIMIT}`,
+    deviceListPath(tenantId, page),
     signal,
     fetcher,
   );
   if (result.ok !== true) return failureResult(result);
-  const page = parseEntityPage(successValue(result));
-  if (!page) return { ok: false, kind: 'invalid', message: failureMessage('invalid') };
-  return { ok: true, value: page };
+  const parsed = parseEntityPage(successValue(result));
+  if (!parsed) return { ok: false, kind: 'invalid', message: failureMessage('invalid') };
+  return { ok: true, value: parsed };
 };

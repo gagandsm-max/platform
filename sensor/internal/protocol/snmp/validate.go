@@ -77,6 +77,14 @@ func ValidateRequest(req Request) error {
 			return err
 		}
 	}
+	if len(req.HostResourceOIDs) > 16 {
+		return newError(CodeResourceLimit, "host-resource OID count exceeds configured maximum", nil, false)
+	}
+	for _, oid := range req.HostResourceOIDs {
+		if _, err := CanonicalOID(oid); err != nil {
+			return err
+		}
+	}
 	if err := validateCredentials(req.Version, req.Credentials); err != nil {
 		return err
 	}

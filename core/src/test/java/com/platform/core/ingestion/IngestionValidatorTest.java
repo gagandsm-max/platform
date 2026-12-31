@@ -935,25 +935,8 @@ class IngestionValidatorTest {
         assertEquals("ERR_COUNTER64_JSON_NUMBER", ex.getCode());
     }
 
-    // =========================================================================
-    // ISSUE #218 — BUILD-020 icmp_observation_v1 CHARACTERIZATION (numeric-only Core)
-    //
-    // CURRENT IMPLEMENTATION CHARACTERIZATION ONLY — not intended permanent
-    // product behavior. These tests document CURRENT rejection of source-faithful
-    // ICMP structured evidence produced by icmpintegration.Executor
-    // (RecordType=icmp_observation_v1; Evidence has target/ipVersion/received/
-    // packetLossPct/RTT/samples/errorCode — NO observations[] and NO metric_id+value).
-    //
-    // Wire fixtures mirror Go spool.Record ([]byte payload → base64) + uploader
-    // makeBatch checksum over exact json.Marshal(record) bytes so Core's textual/
-    // base64 decoding path is exercised. Keep helpers reusable for the future
-    // typed-acceptance implementation.
-    //
-    // When approved typed Core ICMP ingestion lands, replace expected-rejection
-    // assertions with typed-acceptance + complete-accounting tests. Do not
-    // permanently freeze numeric-only behavior.
-    // =========================================================================
-
+    // ISSUE #218 — BUILD-020 icmp_observation_v1 acceptance.
+    // Wire fixtures mirror Go spool.Record (base64 payload) and uploader checksums.
     private static final String GO_SPOOL_CREATED_AT = "2026-10-11T14:00:00Z";
 
     /**
@@ -996,6 +979,52 @@ class IngestionValidatorTest {
                 + "]"
                 + "}"
                 + "}";
+    }
+
+    @Test
+    void testSnmpHostResourcesPercentagesStoredUnderNamedMetrics() throws Exception {
+        String recordJson = "{\"sequence\":1,\"type\":\"SNMP_OBSERVATION_BATCH\",\"payload\":{"
+                + "\"tenantId\":\"" + tenantId + "\",\"entityId\":\"" + entityId + "\",\"collectedAt\":\"2026-09-09T10:00:00Z\","
+                + "\"protocol\":\"SNMP\",\"quality\":\"GOOD\","
+                + "\"protocolPayload\":{\"observations\":["
+                + "{\"oid\":\".1.3.6.1.2.1.2.2.1.8.1\",\"status\":\"VALUE\",\"value\":{\"kind\":\"INTEGER\",\"integer\":1}},"
+                + "{\"oid\":\"system.cpu.utilization\",\"status\":\"VALUE\",\"value\":{\"kind\":\"INTEGER\",\"integer\":20}},"
+                + "{\"oid\":\"system.memory.utilization\",\"status\":\"VALUE\",\"value\":{\"kind\":\"NUMBER\",\"number\":33.333333333333336}}"
+                + "]}}}";
+        TelemetryObservationBatch obs = validateSnmpRecord(recordJson);
+        assertEquals(3, obs.numericObservations().size());
+        assertEquals("system.cpu.utilization", obs.numericObservations().get(1).metricId());
+        assertEquals(20.0, obs.numericObservations().get(1).value());
+        assertEquals("system.memory.utilization", obs.numericObservations().get(2).metricId());
+        assertEquals(33.333333333333336, obs.numericObservations().get(2).value());
+    }
+
+    @Test
+    void testSnmpMissingHostResourcesKeepsInterfaceReadingAndInventsNoPercent() throws Exception {
+        String recordJson = "{\"sequence\":1,\"type\":\"SNMP_OBSERVATION_BATCH\",\"payload\":{"
+                + "\"tenantId\":\"" + tenantId + "\",\"entityId\":\"" + entityId + "\",\"collectedAt\":\"2026-09-09T10:00:00Z\","
+                + "\"protocol\":\"SNMP\",\"quality\":\"GOOD\","
+                + "\"protocolPayload\":{\"observations\":["
+                + "{\"oid\":\".1.3.6.1.2.1.2.2.1.8.1\",\"status\":\"VALUE\",\"value\":{\"kind\":\"INTEGER\",\"integer\":1}},"
+                + "{\"oid\":\".1.3.6.1.2.1.25.3.3.1.2.1\",\"status\":\"EXCEPTION\",\"value\":{\"kind\":\"EXCEPTION\"}},"
+                + "{\"oid\":\".1.3.6.1.2.1.25.2.3.1.2.1\",\"status\":\"VALUE\",\"value\":{\"kind\":\"OBJECT_IDENTIFIER\",\"text\":\"1.3.6.1.2.1.25.2.1.2\"}},"
+                + "{\"oid\":\"system.cpu.utilization\",\"status\":\"VALUE\",\"value\":{\"kind\":\"INTEGER\",\"integer\":140}}"
+                + "]}}}";
+        TelemetryObservationBatch obs = validateSnmpRecord(recordJson);
+        assertEquals(1, obs.numericObservations().size());
+        assertEquals(".1.3.6.1.2.1.2.2.1.8.1", obs.numericObservations().get(0).metricId());
+        assertEquals(1.0, obs.numericObservations().get(0).value());
+    }
+
+    private TelemetryObservationBatch validateSnmpRecord(String recordJson) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(recordJson.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : hash) sb.append(String.format("%02x", b));
+        String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\",\"batchId\":\"b-1\",\"firstSequence\":1,\"lastSequence\":1,\"checksum\":\""
+                + sb + "\",\"records\":[" + recordJson + "]}";
+        TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
+        return validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope);
     }
 
     /**
@@ -1124,19 +1153,23 @@ class IngestionValidatorTest {
         return sb.toString();
     }
 
-    private void assertUnsupportedIcmpCharacterization(IngestionException ex) {
-        assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
-        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", ex.getCode(),
-                "CHARACTERIZATION: authentic Go-wire ICMP must reach typed-shape rejection, not earlier decode/identity failures.");
-        assertTrue(ex.getMessage().contains("unsupported telemetry payload shape"));
-        assertNotEquals("ERR_MALFORMED_RECORD_PAYLOAD", ex.getCode());
-        assertNotEquals("ERR_CHECKSUM_MISMATCH", ex.getCode());
-        assertNotEquals("ERR_CHECKSUM_REQUIRED", ex.getCode());
-        assertNotEquals("ERR_ENTITY_ID_REQUIRED", ex.getCode());
-        assertNotEquals("ERR_ENTITY_SCOPE_UNAUTHORIZED", ex.getCode());
-        assertNotEquals("ERR_TENANT_SCOPE_MISMATCH", ex.getCode());
-        assertNotEquals("ERR_INVALID_TIMESTAMP", ex.getCode());
-        assertNotEquals("ERR_MISSING_PROTOCOL", ex.getCode());
+    private TelemetryObservationBatch extractIcmpTestBatch(String... records) throws Exception {
+        String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\","
+                + "\"batchId\":\"b-icmp-test\",\"firstSequence\":1,\"lastSequence\":" + records.length
+                + ",\"checksum\":\"" + checksumOfRecords(records) + "\",\"records\":["
+                + String.join(",", records) + "]}";
+        TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
+        return validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope);
+    }
+
+    private com.fasterxml.jackson.databind.node.ObjectNode icmpEnvelope() throws Exception {
+        return (com.fasterxml.jackson.databind.node.ObjectNode)
+                objectMapper.readTree(build020IcmpObservationEnvelopePayload());
+    }
+
+    private String icmpRecord(long sequence, com.fasterxml.jackson.databind.node.ObjectNode envelope)
+            throws Exception {
+        return goStyleSpoolRecordJson(sequence, "icmp_observation_v1", objectMapper.writeValueAsString(envelope));
     }
 
     @Test
@@ -1174,51 +1207,120 @@ class IngestionValidatorTest {
     }
 
     @Test
-    void issue218_sourceFaithfulIcmpObservationRejectedByNumericOnlyCore() throws Exception {
-        // CURRENT CHARACTERIZATION: valid Go-wire BUILD-020 icmp_observation_v1 is rejected today.
+    void issue218_sourceFaithfulIcmpObservationAccepted() throws Exception {
         String icmp = build020IcmpSpoolRecordJson(1);
         assertTrue(icmp.contains("\"payload\":\""), "payload must be textual/base64 on the wire");
-        assertFalse(icmp.contains("\"payload\":{"), "must not embed JSON object under payload");
-        String checksum = checksumOfRecords(icmp);
-        String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\","
-                + "\"batchId\":\"b-icmp-alone\",\"firstSequence\":1,\"lastSequence\":1,\"checksum\":\""
-                + checksum + "\",\"records\":[" + icmp + "]}";
-        TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
-
-        IngestionException ex = assertThrows(IngestionException.class, () ->
-                validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
-        assertUnsupportedIcmpCharacterization(ex);
+        TelemetryObservationBatch batch = extractIcmpTestBatch(icmp);
+        List<CanonicalObservation> obs = batch.numericObservations();
+        assertEquals(List.of("icmp.evidence", "icmp.packet_loss_pct", "icmp.rtt_avg_micros"),
+                obs.stream().map(CanonicalObservation::metricId).toList());
+        assertEquals(List.of(1.0, 0.0, 150.0), obs.stream().map(CanonicalObservation::value).toList());
+        for (CanonicalObservation o : obs) {
+            assertEquals(tenantId.toString(), o.tenantId());
+            assertEquals(entityId.toString(), o.entityId());
+            assertEquals("sensor-net-01", o.sensorId());
+            assertEquals("icmp", o.sourceProtocol());
+            assertEquals(1, o.quality());
+            assertTrue(com.platform.core.telemetry.read.AllowedMetricSelector.find(
+                    o.metricId(), com.platform.core.telemetry.read.MetricValueKind.NUMERIC).isPresent());
+        }
+        assertEquals(icmpEnvelope(), objectMapper.readTree(obs.get(0).labels().get("icmp.envelope")));
+        assertEquals(tenantId + ":sensor-net-01:epoch-1:1:0:icmp.evidence", obs.get(0).sequenceId());
     }
 
     @Test
-    void issue218_mixedNumericSnmpThenIcmpBatchRejectedWithoutPartialSiblingPublish() throws Exception {
-        // CURRENT CHARACTERIZATION: mixed SNMP + ICMP rejects the whole batch (no sibling leak).
-        String snmp = validSnmpNumericGoStyleSpoolRecordJson(1, 12345);
-        String icmp = build020IcmpSpoolRecordJson(2);
-        String checksum = checksumOfRecords(snmp, icmp);
-        String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\","
-                + "\"batchId\":\"b-mixed-snmp-icmp\",\"firstSequence\":1,\"lastSequence\":2,\"checksum\":\""
-                + checksum + "\",\"records\":[" + snmp + "," + icmp + "]}";
-        TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
+    void issue218_mixedNumericSnmpAndIcmpBatchesAcceptedInEitherOrder() throws Exception {
+        TelemetryObservationBatch first = extractIcmpTestBatch(
+                validSnmpNumericGoStyleSpoolRecordJson(1, 12345), build020IcmpSpoolRecordJson(2));
+        assertEquals(List.of(".1.3.6.1.2.1.1.3.0", "icmp.evidence", "icmp.packet_loss_pct", "icmp.rtt_avg_micros"),
+                first.numericObservations().stream().map(CanonicalObservation::metricId).toList());
 
-        IngestionException ex = assertThrows(IngestionException.class, () ->
-                validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
-        assertUnsupportedIcmpCharacterization(ex);
+        TelemetryObservationBatch second = extractIcmpTestBatch(
+                build020IcmpSpoolRecordJson(1), validSnmpNumericGoStyleSpoolRecordJson(2, 67890));
+        assertEquals(List.of("icmp.evidence", "icmp.packet_loss_pct", "icmp.rtt_avg_micros", ".1.3.6.1.2.1.1.3.0"),
+                second.numericObservations().stream().map(CanonicalObservation::metricId).toList());
     }
 
     @Test
-    void issue218_reverseOrderIcmpThenNumericBatchRejectedEquivalently() throws Exception {
-        // CURRENT CHARACTERIZATION: reverse-order ICMP + SNMP exhibits equivalent atomic rejection.
-        String icmp = build020IcmpSpoolRecordJson(1);
-        String snmp = validSnmpNumericGoStyleSpoolRecordJson(2, 67890);
-        String checksum = checksumOfRecords(icmp, snmp);
-        String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\","
-                + "\"batchId\":\"b-mixed-icmp-snmp-rev\",\"firstSequence\":1,\"lastSequence\":2,\"checksum\":\""
-                + checksum + "\",\"records\":[" + icmp + "," + snmp + "]}";
-        TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
+    void issue218_icmpCollectionFailureRemainsUnknownWithoutLossOrRtt() throws Exception {
+        var envelope = icmpEnvelope();
+        envelope.put("status", "COLLECTION_FAILED");
+        envelope.put("quality", "UNKNOWN");
+        var evidence = (com.fasterxml.jackson.databind.node.ObjectNode) envelope.get("protocolPayload");
+        evidence.remove(List.of("requestedSamples", "packetLossPct", "minRttMicros", "avgRttMicros",
+                "maxRttMicros", "samples"));
+        evidence.put("received", 0);
+        evidence.put("errorCode", "ICMP_PERMISSION_DENIED");
 
-        IngestionException ex = assertThrows(IngestionException.class, () ->
-                validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope));
-        assertUnsupportedIcmpCharacterization(ex);
+        List<CanonicalObservation> obs = extractIcmpTestBatch(icmpRecord(1, envelope)).numericObservations();
+        assertEquals(1, obs.size());
+        assertEquals("icmp.evidence", obs.get(0).metricId());
+        assertEquals(0, obs.get(0).quality());
+        assertEquals("COLLECTION_FAILED", obs.get(0).labels().get("icmp.status"));
+        assertEquals("UNKNOWN", obs.get(0).labels().get("icmp.quality"));
+        assertEquals("ICMP_PERMISSION_DENIED", obs.get(0).labels().get("icmp.error_code"));
     }
+
+    @Test
+    void issue218_icmpTimeoutStoresPacketLossWithoutRtt() throws Exception {
+        var envelope = icmpEnvelope();
+        envelope.put("status", "COLLECTED_WITH_LOSS");
+        envelope.put("quality", "PARTIAL");
+        var evidence = (com.fasterxml.jackson.databind.node.ObjectNode) envelope.get("protocolPayload");
+        evidence.remove(List.of("minRttMicros", "avgRttMicros", "maxRttMicros"));
+        evidence.put("received", 0);
+        evidence.put("packetLossPct", 100.0);
+        evidence.set("samples", objectMapper.readTree(
+                "[{\"sequence\":1,\"success\":false,\"errorCode\":\"ICMP_TIMEOUT\"},"
+                + "{\"sequence\":2,\"success\":false,\"errorCode\":\"ICMP_TIMEOUT\"}]"));
+
+        List<CanonicalObservation> obs = extractIcmpTestBatch(icmpRecord(1, envelope)).numericObservations();
+        assertEquals(List.of("icmp.evidence", "icmp.packet_loss_pct"),
+                obs.stream().map(CanonicalObservation::metricId).toList());
+        assertEquals(100.0, obs.get(1).value());
+        assertEquals(2, obs.get(1).quality());
+    }
+
+    @Test
+    void issue218_invalidOrUnauthorizedIcmpRejected() throws Exception {
+        var tenant = icmpEnvelope();
+        tenant.put("tenantId", "018f0e0a-0000-7000-8000-0000000000ff");
+        assertEquals("ERR_TENANT_SCOPE_MISMATCH", assertThrows(IngestionException.class,
+                () -> extractIcmpTestBatch(icmpRecord(1, tenant))).getCode());
+
+        var entity = icmpEnvelope();
+        entity.put("entityId", "018f0e0a-0000-7000-8000-0000000000ff");
+        assertEquals("ERR_ENTITY_SCOPE_UNAUTHORIZED", assertThrows(IngestionException.class,
+                () -> extractIcmpTestBatch(icmpRecord(1, entity))).getCode());
+
+        var sensor = icmpEnvelope();
+        sensor.put("sensorId", "sensor-other");
+        assertEquals("ERR_AUTH_IDENTITY_MISMATCH", assertThrows(IngestionException.class,
+                () -> extractIcmpTestBatch(icmpRecord(1, sensor))).getCode());
+
+        var invalid = icmpEnvelope();
+        ((com.fasterxml.jackson.databind.node.ObjectNode) invalid.get("protocolPayload")).put("packetLossPct", 50.0);
+        assertEquals("ERR_ICMP_INCONSISTENT_SAMPLES", assertThrows(IngestionException.class,
+                () -> extractIcmpTestBatch(icmpRecord(1, invalid))).getCode());
+
+        String mismatched = goStyleSpoolRecordJson(1, "SNMP_OBSERVATION_BATCH",
+                build020IcmpObservationEnvelopePayload());
+        assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", assertThrows(IngestionException.class,
+                () -> extractIcmpTestBatch(mismatched)).getCode());
+    }
+    @Test
+    void issue218_genericRecordsCannotWriteReservedIcmpMetrics() throws Exception {
+        for (String metric : List.of("icmp.evidence", "icmp.packet_loss_pct", "icmp.rtt_avg_micros")) {
+            var envelope = icmpEnvelope();
+            envelope.put("recordType", "GENERIC");
+            var payload = objectMapper.createObjectNode();
+            payload.put("metric_id", metric);
+            payload.put("value", 0);
+            envelope.set("protocolPayload", payload);
+            String record = goStyleSpoolRecordJson(1, "GENERIC", objectMapper.writeValueAsString(envelope));
+            assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", assertThrows(IngestionException.class,
+                    () -> extractIcmpTestBatch(record)).getCode());
+        }
+    }
+
 }

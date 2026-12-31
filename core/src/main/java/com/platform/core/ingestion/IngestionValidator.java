@@ -10,6 +10,10 @@ import com.platform.core.ingestion.dto.CanonicalObservation;
 import com.platform.core.ingestion.dto.TelemetryObservationBatch;
 import com.platform.core.ingestion.dto.TelemetryBatchRequest;
 import com.platform.core.ingestion.dto.ValidatedTelemetryBatch;
+import com.platform.core.ingestion.icmp.IcmpDecodeException;
+import com.platform.core.ingestion.icmp.IcmpEvidence;
+import com.platform.core.ingestion.icmp.IcmpObservationDecoder;
+import com.platform.core.ingestion.icmp.IcmpObservationV1;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
@@ -33,7 +37,12 @@ public class IngestionValidator {
     public static final int MAX_RECORDS = 1000;
     public static final int MAX_RECORD_BYTES = 512 * 1024;
 
+    private static final IcmpObservationDecoder ICMP_DECODER = new IcmpObservationDecoder();
+
     // Maximum safe integer representable without precision loss in IEEE 754 64-bit float (2^53 - 1)
+    private static final String CPU_UTILIZATION = "system.cpu.utilization";
+    private static final String MEMORY_UTILIZATION = "system.memory.utilization";
+
     private final ObjectMapper objectMapper;
     private final SensorAuthorityResolver authorityResolver;
     private final IngestionMetrics metrics;
@@ -436,8 +445,7 @@ public class IngestionValidator {
                     || "SYSLOG_QUARANTINE_UNBOUND".equals(recordType)
                     || "SYSLOG_QUARANTINE_AMBIGUOUS".equals(recordType)
                     // RoleSynthetic durable observations remain fail-closed on the numeric path
-                    // until Issue #208 typed contracts. ICMP keeps Issue #218 characterization
-                    // deeper in the envelope path (do not short-circuit that oracle here).
+                    // until Issue #208 typed contracts. Typed ICMP is decoded below.
                     || "SYNTHETIC_OBSERVATION_V1".equals(recordType)) {
                 String rejected = !recordClass.isEmpty() ? recordClass + "/" + recordType : recordType;
                 throw new IngestionException(
@@ -447,7 +455,8 @@ public class IngestionValidator {
                 );
             }
 
-            JsonNode envelopeNode = parsePayloadEnvelope(recordNode.path("payload"), sequence);
+            JsonNode payloadNode = recordNode.path("payload");
+            JsonNode envelopeNode = parsePayloadEnvelope(payloadNode, sequence);
 
             // Tenant verification: payload claim cannot override authoritative tenant
             if (envelopeNode.hasNonNull("tenantId")) {
@@ -517,8 +526,91 @@ public class IngestionValidator {
 
             JsonNode protocolPayload = envelopeNode.path("protocolPayload");
 
+            boolean typedIcmp = "ICMP_OBSERVATION_V1".equals(recordType)
+                    || IcmpObservationV1.RECORD_TYPE.equals(envelopeNode.path("recordType").asText(""));
+            if (typedIcmp) {
+                if ((recordNode.has("type") && !"icmp_observation_v1".equals(recordNode.path("type").asText()))
+                        || (recordNode.has("class") && !"METRIC".equals(recordNode.path("class").asText()))) {
+                    throw new IngestionException(
+                            HttpStatus.BAD_REQUEST,
+                            "ERR_UNSUPPORTED_RECORD_TYPE",
+                            "Record sequence " + sequence + " has inconsistent ICMP spool type or class"
+                    );
+                }
+                IcmpObservationV1 icmp;
+                try {
+                    if (payloadNode.isTextual()) {
+                        byte[] raw;
+                        try {
+                            raw = Base64.getDecoder().decode(payloadNode.asText());
+                        } catch (IllegalArgumentException ex) {
+                            raw = payloadNode.asText().getBytes(StandardCharsets.UTF_8);
+                        }
+                        icmp = ICMP_DECODER.decode(raw);
+                    } else {
+                        icmp = ICMP_DECODER.decode(envelopeNode);
+                    }
+                } catch (IcmpDecodeException ex) {
+                    throw new IngestionException(
+                            HttpStatus.BAD_REQUEST,
+                            ex.getCodeName(),
+                            "Record sequence " + sequence + " contains invalid ICMP evidence",
+                            ex
+                    );
+                }
+                if (!icmp.sensorId().equals(authoritativeSensorId)) {
+                    throw new IngestionException(
+                            HttpStatus.FORBIDDEN,
+                            "ERR_AUTH_IDENTITY_MISMATCH",
+                            "Record sequence " + sequence + " ICMP Sensor does not match authoritative scope"
+                    );
+                }
+
+                int icmpQuality = switch (icmp.quality()) {
+                    case GOOD -> 1;
+                    case PARTIAL -> 2;
+                    case UNKNOWN -> 0;
+                };
+                IcmpEvidence evidence = icmp.evidence();
+                java.util.Map<String, String> labels = new java.util.LinkedHashMap<>();
+                labels.put("icmp.status", icmp.status());
+                labels.put("icmp.quality", icmp.quality().name());
+                if (evidence.errorCode() != null) {
+                    labels.put("icmp.error_code", evidence.errorCode());
+                }
+                java.util.Map<String, String> evidenceLabels = new java.util.LinkedHashMap<>(labels);
+                // Preserve the complete validated evidence, including collection failures.
+                evidenceLabels.put("icmp.envelope", envelopeNode.toString());
+
+                String prefix = authoritativeTenantId + ":" + authoritativeSensorId + ":"
+                        + batch.bootEpoch() + ":" + sequence + ":";
+                int icmpStart = numericResults.size();
+                java.util.function.BiConsumer<String, Double> add = (metric, value) -> {
+                    int ordinal = numericResults.size() - icmpStart;
+                    numericResults.add(new CanonicalObservation(
+                            authoritativeTenantId,
+                            claimedEntityId,
+                            metric,
+                            authoritativeSensorId,
+                            ts,
+                            value,
+                            icmpQuality,
+                            0,
+                            prefix + ordinal + ":" + metric,
+                            "icmp",
+                            "icmp.evidence".equals(metric) ? evidenceLabels : labels
+                    ));
+                };
+                // One evidence record per source record. This value is not a device-state verdict.
+                add.accept("icmp.evidence", 1.0);
+                if (evidence.packetLossPct() != null) {
+                    add.accept("icmp.packet_loss_pct", evidence.packetLossPct());
+                }
+                if (evidence.avgRttMicros() != null) {
+                    add.accept("icmp.rtt_avg_micros", evidence.avgRttMicros().doubleValue());
+                }
             // Check SNMP style observations array
-            if (protocolPayload.has("observations")) {
+            } else if (protocolPayload.has("observations")) {
                 if (!protocolPayload.get("observations").isArray()) {
                     throw new IngestionException(
                             HttpStatus.BAD_REQUEST,
@@ -553,6 +645,11 @@ public class IngestionValidator {
                         );
                     }
 
+                    String metricHint = obs.path("oid").asText(obs.path("sourceOid").asText("")).trim();
+                    if (skipOptionalHostResource(obs, metricHint) || skipInvalidNamedPercent(obs, metricHint)) {
+                        continue;
+                    }
+
                     String obsStatus = obs.path("status").asText("").trim();
                     if (!"VALUE".equalsIgnoreCase(obsStatus)) {
                         throw new IngestionException(
@@ -585,7 +682,8 @@ public class IngestionValidator {
                     String declaredKind = null;
                     if (valNode.hasNonNull("kind")) {
                         declaredKind = valNode.path("kind").asText("").trim().toUpperCase();
-                        if (!"INTEGER".equals(declaredKind) && !"UNSIGNED".equals(declaredKind) && !"COUNTER64".equals(declaredKind)) {
+                        boolean namedNumber = "NUMBER".equals(declaredKind) && namedUtilization(metricId);
+                        if (!"INTEGER".equals(declaredKind) && !"UNSIGNED".equals(declaredKind) && !"COUNTER64".equals(declaredKind) && !namedNumber) {
                             throw new IngestionException(
                                     HttpStatus.BAD_REQUEST,
                                     "ERR_UNSUPPORTED_RECORD_TYPE",
@@ -596,7 +694,8 @@ public class IngestionValidator {
 
                     int concreteNumericFields = (valNode.has("integer") ? 1 : 0)
                             + (valNode.has("unsigned") ? 1 : 0)
-                            + (valNode.has("counter64") ? 1 : 0);
+                            + (valNode.has("counter64") ? 1 : 0)
+                            + (valNode.has("number") ? 1 : 0);
                     if (concreteNumericFields > 1) {
                         throw new IngestionException(
                                 HttpStatus.BAD_REQUEST,
@@ -618,7 +717,25 @@ public class IngestionValidator {
                     }
 
                     Double numericVal = null;
-                    if (valNode.hasNonNull("integer")) {
+                    if (namedUtilization(metricId) && valNode.hasNonNull("number")) {
+                        if (declaredKind != null && !"NUMBER".equals(declaredKind)) {
+                            throw new IngestionException(
+                                    HttpStatus.BAD_REQUEST,
+                                    "ERR_VALUE_KIND_MISMATCH",
+                                    "Observation at sequence " + sequence + " ordinal " + ordinal
+                                            + " declares kind " + declaredKind + " but carries number"
+                            );
+                        }
+                        if (valNode.path("number").isNumber()) {
+                            numericVal = valNode.path("number").asDouble();
+                        } else {
+                            throw new IngestionException(
+                                    HttpStatus.BAD_REQUEST,
+                                    "ERR_MALFORMED_NUMERIC_VALUE",
+                                    "Observation at sequence " + sequence + " ordinal " + ordinal + " has malformed percentage value"
+                            );
+                        }
+                    } else if (valNode.hasNonNull("integer")) {
                         if (declaredKind != null && !"INTEGER".equals(declaredKind)) {
                             throw new IngestionException(
                                     HttpStatus.BAD_REQUEST,
@@ -735,6 +852,9 @@ public class IngestionValidator {
                                 "Observation at sequence " + sequence + " ordinal " + ordinal + " is not a finite numeric value"
                         );
                     }
+                    if (namedUtilization(metricId) && (numericVal < 0.0d || numericVal > 100.0d)) {
+                        continue;
+                    }
 
                     // P0 replay identity uses the durable Sensor spool stream generation.
                     // The v1 wire field remains named bootEpoch for compatibility, but the Sensor now
@@ -765,6 +885,13 @@ public class IngestionValidator {
             } else if (protocolPayload.has("metric_id") && protocolPayload.has("value")) {
                 // Generic numeric metric with explicit metric_id and numeric value
                 String metricId = protocolPayload.path("metric_id").asText("").trim();
+                if (Set.of("icmp.evidence", "icmp.packet_loss_pct", "icmp.rtt_avg_micros").contains(metricId)) {
+                    throw new IngestionException(
+                            HttpStatus.BAD_REQUEST,
+                            "ERR_UNSUPPORTED_RECORD_TYPE",
+                            "Record sequence " + sequence + " uses a metric reserved for typed ICMP observations"
+                    );
+                }
                 if (metricId.isBlank()) {
                     throw new IngestionException(
                             HttpStatus.BAD_REQUEST,
@@ -850,5 +977,52 @@ public class IngestionValidator {
                 );
             }
         }
+    }
+
+    private static boolean namedUtilization(String metricId) {
+        return CPU_UTILIZATION.equals(metricId) || MEMORY_UTILIZATION.equals(metricId);
+    }
+
+    private static boolean skipOptionalHostResource(JsonNode obs, String metricId) {
+        String oid = canonicalSnmpOid(metricId);
+        if (!(oid.startsWith("1.3.6.1.2.1.25.3.3.1.")
+                || oid.startsWith("1.3.6.1.2.1.25.2.3.1.")
+                || "1.3.6.1.2.1.25.2.2.0".equals(oid))) {
+            return false;
+        }
+        if (!"VALUE".equalsIgnoreCase(obs.path("status").asText("").trim())) {
+            return true;
+        }
+        JsonNode valNode = obs.path("value");
+        return valNode.isMissingNode() || valNode.isNull() || !valNode.isObject()
+                || !(valNode.hasNonNull("integer") || valNode.hasNonNull("unsigned"));
+    }
+
+    private static boolean skipInvalidNamedPercent(JsonNode obs, String metricId) {
+        if (!namedUtilization(metricId)) {
+            return false;
+        }
+        if (!"VALUE".equalsIgnoreCase(obs.path("status").asText("").trim())) {
+            return true;
+        }
+        JsonNode valNode = obs.path("value");
+        if (valNode.isMissingNode() || valNode.isNull() || !valNode.isObject()) {
+            return true;
+        }
+        Double value = null;
+        if (valNode.hasNonNull("integer") && valNode.path("integer").isIntegralNumber()) {
+            value = valNode.path("integer").asDouble();
+        } else if (valNode.hasNonNull("number") && valNode.path("number").isNumber()) {
+            value = valNode.path("number").asDouble();
+        }
+        return value == null || !Double.isFinite(value) || value < 0.0d || value > 100.0d;
+    }
+
+    private static String canonicalSnmpOid(String oid) {
+        if (oid == null) {
+            return "";
+        }
+        String trimmed = oid.trim();
+        return trimmed.startsWith(".") ? trimmed.substring(1) : trimmed;
     }
 }

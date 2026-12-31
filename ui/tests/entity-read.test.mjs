@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyStatus,
+  deviceListPath,
   loadDevices,
   loadTenants,
   parseEntityPage,
@@ -71,8 +72,26 @@ test('device read calls the tenant entity list and keeps returned rows', async (
     }), { status: 200, headers: { 'Content-Type': 'application/json' } });
   });
   assert.equal(seen[0], `/api/v1/tenants/${tenantId}/entities?page=1&limit=50`);
+  assert.equal(deviceListPath(tenantId, 2), `/api/v1/tenants/${tenantId}/entities?page=2&limit=50`);
   assert.equal(result.ok, true);
   if (result.ok) assert.equal(result.value.items[0].displayName, 'edge-switch');
+});
+
+test('device read requests the selected entity page', async () => {
+  const seen = [];
+  const result = await loadDevices(tenantId, new AbortController().signal, async (path) => {
+    seen.push(String(path));
+    return new Response(JSON.stringify({
+      items: [],
+      page: 2,
+      limit: 50,
+      total: 51,
+      hasMore: false,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }, 2);
+  assert.equal(seen[0], `/api/v1/tenants/${tenantId}/entities?page=2&limit=50`);
+  assert.equal(result.ok, true);
+  if (result.ok) assert.equal(result.value.page, 2);
 });
 
 test('a missing tenant-list route is unavailable, not an empty estate', async () => {

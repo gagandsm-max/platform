@@ -1,0 +1,581 @@
+# Isolated POC-Lab Compose Definition (Isolated Stack Definition — All 12 Digests Pinned)
+#
+# Merged main SHA: 93cef1a2e796affe62cec035bc710431b894a5b0
+# Port check (read-only ss -ltun): chosen ports 41432, 41123, 41900, 41379,
+# 41443, 41300 in 41000-41999 were unused (avoiding protected 25432, 28123,
+# 29000, 26379, 28443, 23000 and existing local listener 41281).
+#
+# Image digest rule: copy only digests already pinned in main compose.yaml
+# and verified local host images; invent none. Services without a valid
+# @sha256 digest pin must be rejected by check_isolation.py.
+#
+# Runtime boundaries (supplied via per-run Stage 1 smoke override outside Git):
+#   1. All 12 services carry verified @sha256 digests (`kafka` from main; 9 local
+#      host digests from Cursor 8117520692; `simulator` built offline from pinned
+#      SNMP/device simulator sources + SHA-256 verified wheels).
+#   2. Supply per-run generated lab.env credentials (no change_in_prod defaults),
+#      mode-0700 private PKI cert mounts, and simulator device/credential mounts.
+#
+# Capacity budget (host 8 CPU, 32 GiB RAM, ~23 GiB free):
+#   Sum of limits:       7.50 CPU, 7168 MiB (7.00 GiB) RAM (< 23 GiB free)
+#   Sum of reservations: 2.75 CPU, 3008 MiB (2.94 GiB) RAM
+
+name: poc-lab
+
+networks:
+  poc-lab-net:
+    name: poc-lab-net
+    driver: bridge
+
+volumes:
+  poc-lab-pg-data:
+    name: poc-lab-pg-data
+  poc-lab-ch-data:
+    name: poc-lab-ch-data
+  poc-lab-kafka-data:
+    name: poc-lab-kafka-data
+  poc-lab-valkey-data:
+    name: poc-lab-valkey-data
+  poc-lab-sensor-net-spool:
+    name: poc-lab-sensor-net-spool
+  poc-lab-sensor-infra-spool:
+    name: poc-lab-sensor-infra-spool
+  poc-lab-keycloak-build:
+    name: poc-lab-keycloak-build
+
+services:
+  postgres:
+    # Local host image digest verified by Cursor (issue #391 comment 8117520692).
+    image: postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_DB: ${POC_LAB_POSTGRES_DB:-platform}
+      POSTGRES_USER: ${POC_LAB_POSTGRES_USER:-platform_app}
+      POSTGRES_PASSWORD: ${POC_LAB_POSTGRES_PASSWORD:-poc-lab-override-before-up}
+    ports:
+      - "127.0.0.1:41432:5432"
+    volumes:
+      - poc-lab-pg-data:/var/lib/postgresql/data
+      - ../../deploy/docker/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+      - /var/run/postgresql:rw,nosuid,nodev,size=16m
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-platform_app} -d $${POSTGRES_DB:-platform}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+
+  clickhouse:
+    # Local host image digest verified by Cursor (issue #391 comment 8117520692).
+    image: clickhouse/clickhouse-server:24.8-alpine@sha256:b002e56ed5c16e224c312527f6fcba7e77216fec5d7a88a7828f59efc614feb5
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CLICKHOUSE_DB: ${POC_LAB_CLICKHOUSE_DB:-platform}
+      CLICKHOUSE_USER: ${POC_LAB_CLICKHOUSE_USER:-platform_app}
+      CLICKHOUSE_PASSWORD: ${POC_LAB_CLICKHOUSE_PASSWORD:-poc-lab-override-before-up}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:41123:8123"
+      - "127.0.0.1:41900:9000"
+    volumes:
+      - poc-lab-ch-data:/var/lib/clickhouse
+      - ../../deploy/docker/clickhouse/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+      - /var/log/clickhouse-server:rw,nosuid,nodev,size=64m
+      - /etc/clickhouse-server/users.d:rw,nosuid,nodev,mode=1777,size=16m
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1536M
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+
+  clickhouse-migrate:
+    # Local host image digest verified by Cursor (issue #391 comment 8117520692).
+    image: clickhouse/clickhouse-server:24.8-alpine@sha256:b002e56ed5c16e224c312527f6fcba7e77216fec5d7a88a7828f59efc614feb5
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_NATIVE_PORT: "9000"
+      CLICKHOUSE_DB: ${POC_LAB_CLICKHOUSE_DB:-platform}
+      CLICKHOUSE_USER: ${POC_LAB_CLICKHOUSE_USER:-platform_app}
+      CLICKHOUSE_PASSWORD: ${POC_LAB_CLICKHOUSE_PASSWORD:-poc-lab-override-before-up}
+    volumes:
+      - ../../deploy/docker/clickhouse/migrations:/migrations:ro
+    tmpfs:
+      - /var/lib/clickhouse:rw,nosuid,nodev,size=64m
+      - /tmp:rw,nosuid,nodev,size=32m
+    networks:
+      - poc-lab-net
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "/migrations/run-all.sh"]
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+        reservations:
+          cpus: "0.1"
+          memory: 64M
+
+  kafka:
+    # Digest copied from .github/workflows/kafka-snapshot-qualification.yml and deploy/docker/kafka/STORAGE_MIGRATION.md.
+    image: apache/kafka:3.8.0@sha256:c89f315cff967322c5d2021434b32271393cb193aa7ec1d43e97341924e57069
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_NUM_PARTITIONS: "3"
+      KAFKA_CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - poc-lab-kafka-data:/var/lib/kafka/data
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,exec,mode=1777,size=64m
+      - /etc/kafka/secrets:rw,nosuid,nodev,mode=1777,size=16m
+      - /mnt/shared/config:rw,nosuid,nodev,mode=1777,size=16m
+      - /opt/kafka/config:rw,nosuid,nodev,mode=1777,size=16m
+      - /opt/kafka/logs:rw,nosuid,nodev,mode=1777,size=32m
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1024M
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+
+  valkey:
+    # Local host image digest verified by Cursor (issue #391 comment 8117520692).
+    image: valkey/valkey:7.2-alpine@sha256:7436ad9c95f743c8eb82f551366ca89b2e04cfa01f7cb4431919baeac2a9cfb9
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      VALKEY_PASSWORD: ${POC_LAB_VALKEY_PASSWORD:-poc-lab-override-before-up}
+    command: ["valkey-server", "--requirepass", "${POC_LAB_VALKEY_PASSWORD:-poc-lab-override-before-up}", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:41379:6379"
+    volumes:
+      - poc-lab-valkey-data:/data
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=32m
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli -a \"$${VALKEY_PASSWORD}\" ping | grep PONG || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+        reservations:
+          cpus: "0.1"
+          memory: 64M
+
+  core:
+    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
+    image: platform-core:poc-lab@sha256:e8483c4ab03c5be70391fcae7be66852a98743a705e63122aa17abe71f4143bc
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PLATFORM_ENV: poc-lab
+      PLATFORM_LOG_LEVEL: INFO
+      CORE_NODE_ID: poc-lab-core-01
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POC_LAB_POSTGRES_DB:-platform}
+      POSTGRES_USER: ${POC_LAB_POSTGRES_USER:-platform_app}
+      POSTGRES_PASSWORD: ${POC_LAB_POSTGRES_PASSWORD:-poc-lab-override-before-up}
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_HTTP_PORT: "8123"
+      CLICKHOUSE_USER: ${POC_LAB_CLICKHOUSE_USER:-platform_app}
+      CLICKHOUSE_PASSWORD: ${POC_LAB_CLICKHOUSE_PASSWORD:-poc-lab-override-before-up}
+      VALKEY_HOST: valkey
+      VALKEY_PORT: "6379"
+      VALKEY_PASSWORD: ${POC_LAB_VALKEY_PASSWORD:-poc-lab-override-before-up}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SPRING_KAFKA_LISTENER_AUTO_STARTUP: "true"
+      PLATFORM_TELEMETRY_CONSUMER_ENABLED: "true"
+      PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "true"
+      PLATFORM_SENSOR_CONTROL_DEV_CERT_DIR: /certs
+      PLATFORM_OIDC_ISSUER_URI: https://keycloak:8443/realms/poc-lab
+      PLATFORM_OIDC_AUDIENCE: platform-core-api
+      PLATFORM_OIDC_PROVIDER_INSTANCE_ID: poc-lab-keycloak
+      PLATFORM_SECURITY_DIRECTORIES_PERSISTENCE_ENABLED: "true"
+    entrypoint: ["/bin/sh", "-c", "exec java -XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -Djavax.net.ssl.trustStore=/certs/core-truststore.p12 \"-Djavax.net.ssl.trustStorePassword=$${CORE_TRUSTSTORE_PASSWORD}\" -Djavax.net.ssl.trustStoreType=PKCS12 -jar /app/platform-core.jar"]
+    ports:
+      - "127.0.0.1:41443:8443"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      clickhouse-migrate:
+        condition: service_completed_successfully
+      kafka:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -k -f https://127.0.0.1:8443/actuator/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.25"
+          memory: 1024M
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+
+  ui:
+    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
+    image: platform-ui:poc-lab@sha256:880aafc7ba3c6ce94d4b5077688962681663c31ba736be56a430f638e2f74e2c
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:41300:443"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=32m
+      - /var/cache/nginx:rw,nosuid,nodev,size=32m
+      - /var/run:rw,nosuid,nodev,size=16m
+    volumes:
+      - ../../tests/poc_lab_isolated/ui-oidc-config.json:/etc/nginx/oidc-config.json:ro
+    depends_on:
+      core:
+        condition: service_healthy
+      keycloak:
+        condition: service_healthy
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -k -f https://127.0.0.1:443/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+        reservations:
+          cpus: "0.1"
+          memory: 64M
+
+  sensor-net:
+    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
+    image: platform-sensor:poc-lab@sha256:62f3f74045ebc09807b16f432b8db34d4492b240c216cfedab16cdf97d32b117
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PLATFORM_ENV: poc-lab
+      PLATFORM_SENSOR_ID: sensor-net-01
+      PLATFORM_SENSOR_ROLE: NETWORK
+      PLATFORM_SENSOR_CORE_ENDPOINT: https://core:8443
+      PLATFORM_SENSOR_SPOOL_PATH: /var/lib/platform/sensor/spool
+      PLATFORM_SENSOR_HEALTH_ADDRESS: ":8088"
+      PLATFORM_SENSOR_TLS_CERT_FILE: /certs/sensor-net.crt
+      PLATFORM_SENSOR_TLS_KEY_FILE: /certs/sensor-net.key
+      PLATFORM_SENSOR_CA_FILE: /certs/ca.crt
+      PLATFORM_SENSOR_CONFIG_VERSION: "1"
+      PLATFORM_SENSOR_LOG_LEVEL: INFO
+      PLATFORM_SENSOR_ENABLED_CAPABILITIES: SNMP,ICMP
+      PLATFORM_SENSOR_STORAGE_WATERMARK_PERCENT: "80"
+      PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS: "8"
+      PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH: "16"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS: "64"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS: "24"
+      PLATFORM_SENSOR_SCHEDULER_MAX_PAYLOAD_BYTES: "1048576"
+      PLATFORM_SENSOR_SCHEDULER_DEFAULT_EXECUTION_TIMEOUT: 10s
+      PLATFORM_SENSOR_SCHEDULER_SHUTDOWN_GRACE: 5s
+      PLATFORM_SENSOR_SCHEDULER_RETRY_MAX_ATTEMPTS: "3"
+      PLATFORM_SENSOR_SCHEDULER_RETRY_INITIAL_BACKOFF: 100ms
+      PLATFORM_SENSOR_SCHEDULER_RETRY_MAX_BACKOFF: 2s
+      PLATFORM_SENSOR_SCHEDULER_RETRY_JITTER: "0.2"
+      PLATFORM_SENSOR_SCHEDULER_POOLS_JSON: '{"NETWORK_POLL":{"workers":4,"queueDepth":8},"STREAMING":{"workers":2,"queueDepth":4}}'
+      PLATFORM_SENSOR_TRANSPORT_REQUEST_TIMEOUT: 10s
+      PLATFORM_SENSOR_TRANSPORT_MAX_REQUEST_BYTES: "2097152"
+      PLATFORM_SENSOR_TRANSPORT_MAX_RESPONSE_BYTES: "2097152"
+      PLATFORM_SENSOR_UPLOAD_BATCH_RECORDS: "100"
+      PLATFORM_SENSOR_UPLOAD_BATCH_BYTES: "1048576"
+    volumes:
+      - poc-lab-sensor-net-spool:/var/lib/platform/sensor/spool
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=32m
+      - /var/lib/platform/sensor/capability-packs:rw,nosuid,nodev,mode=1777,size=32m
+    depends_on:
+      core:
+        condition: service_healthy
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://127.0.0.1:8088/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+        reservations:
+          cpus: "0.15"
+          memory: 128M
+
+  sensor-infra:
+    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
+    image: platform-sensor:poc-lab@sha256:62f3f74045ebc09807b16f432b8db34d4492b240c216cfedab16cdf97d32b117
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PLATFORM_ENV: poc-lab
+      PLATFORM_SENSOR_ID: sensor-infra-01
+      PLATFORM_SENSOR_ROLE: INFRASTRUCTURE
+      PLATFORM_SENSOR_CORE_ENDPOINT: https://core:8443
+      PLATFORM_SENSOR_SPOOL_PATH: /var/lib/platform/sensor/spool
+      PLATFORM_SENSOR_HEALTH_ADDRESS: ":8088"
+      PLATFORM_SENSOR_TLS_CERT_FILE: /certs/sensor-infra.crt
+      PLATFORM_SENSOR_TLS_KEY_FILE: /certs/sensor-infra.key
+      PLATFORM_SENSOR_CA_FILE: /certs/ca.crt
+      PLATFORM_SENSOR_CONFIG_VERSION: "1"
+      PLATFORM_SENSOR_LOG_LEVEL: INFO
+      PLATFORM_SENSOR_ENABLED_CAPABILITIES: INFRA,AGENT_INGRESS
+      PLATFORM_SENSOR_STORAGE_WATERMARK_PERCENT: "80"
+      PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS: "8"
+      PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH: "16"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS: "64"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS: "24"
+      PLATFORM_SENSOR_SCHEDULER_MAX_PAYLOAD_BYTES: "1048576"
+      PLATFORM_SENSOR_SCHEDULER_DEFAULT_EXECUTION_TIMEOUT: 10s
+      PLATFORM_SENSOR_SCHEDULER_SHUTDOWN_GRACE: 5s
+      PLATFORM_SENSOR_SCHEDULER_RETRY_MAX_ATTEMPTS: "3"
+      PLATFORM_SENSOR_SCHEDULER_RETRY_INITIAL_BACKOFF: 100ms
+      PLATFORM_SENSOR_SCHEDULER_RETRY_MAX_BACKOFF: 2s
+      PLATFORM_SENSOR_SCHEDULER_RETRY_JITTER: "0.2"
+      PLATFORM_SENSOR_SCHEDULER_POOLS_JSON: '{"INFRA":{"workers":4,"queueDepth":8},"STREAMING":{"workers":2,"queueDepth":4}}'
+      PLATFORM_SENSOR_TRANSPORT_REQUEST_TIMEOUT: 10s
+      PLATFORM_SENSOR_TRANSPORT_MAX_REQUEST_BYTES: "2097152"
+      PLATFORM_SENSOR_TRANSPORT_MAX_RESPONSE_BYTES: "2097152"
+      PLATFORM_SENSOR_UPLOAD_BATCH_RECORDS: "100"
+      PLATFORM_SENSOR_UPLOAD_BATCH_BYTES: "1048576"
+    volumes:
+      - poc-lab-sensor-infra-spool:/var/lib/platform/sensor/spool
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=32m
+      - /var/lib/platform/sensor/capability-packs:rw,nosuid,nodev,mode=1777,size=32m
+    depends_on:
+      core:
+        condition: service_healthy
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://127.0.0.1:8088/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+        reservations:
+          cpus: "0.1"
+          memory: 128M
+
+  analytics:
+    # Local host image id/RepoDigest verified by Cursor (issue #391 comment 8117520692).
+    image: platform-analytics:poc-lab@sha256:9d01a80ef19ae6c70a6f4a7884a51d8b8e6d6bc2930590c3c111455c901bb83d
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PLATFORM_ENV: poc-lab
+      PLATFORM_LOG_LEVEL: INFO
+      CORE_URL: https://core:8443
+      ANALYTICS_HEALTH_PORT: "8090"
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m
+    depends_on:
+      core:
+        condition: service_healthy
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://127.0.0.1:8090/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 512M
+        reservations:
+          cpus: "0.15"
+          memory: 128M
+
+  simulator:
+    # Separate service on poc-lab-net; locally built offline from PR #487/#498 simulator sources + SHA-256 verified wheels.
+    # Base image: python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1.
+    image: platform-poc-simulator:dev@sha256:4703537edae293ee118eafafd365b7e1768001859efae4fa3a21c307607fe674
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      POC_DEVICE_ID: D10
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=32m
+    networks:
+      - poc-lab-net
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+        reservations:
+          cpus: "0.1"
+          memory: 128M
+
+  keycloak:
+    # OSS-010, Apache-2.0. Isolated lab identity provider; no published host port.
+    # Embedded database is ephemeral: each run imports a realm with per-run credentials.
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+    restart: "no"
+    privileged: false
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    command:
+      - start
+      - --import-realm
+      - --http-enabled=false
+      - --https-port=8443
+      - --https-certificate-file=/run/poc-keycloak/keycloak.crt
+      - --https-certificate-key-file=/run/poc-keycloak/keycloak.key
+      - --hostname=https://keycloak:8443
+      - --cache=local
+    environment:
+      KC_DB: dev-file
+      KC_HEALTH_ENABLED: "false"
+      KC_METRICS_ENABLED: "false"
+      JAVA_OPTS_KC_HEAP: "-Xms128m -Xmx512m"
+    volumes:
+      # Docker initializes this named volume with the image's build files.
+      - poc-lab-keycloak-build:/opt/keycloak/lib/quarkus
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m
+      - /opt/keycloak/data:rw,nosuid,nodev,uid=1000,gid=0,mode=0770,size=128m
+    networks:
+      - poc-lab-net
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8443"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 90s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.75"
+          memory: 1024M
+        reservations:
+          cpus: "0.2"
+          memory: 512M

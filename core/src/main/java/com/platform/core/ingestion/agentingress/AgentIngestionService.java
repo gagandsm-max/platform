@@ -47,6 +47,41 @@ public class AgentIngestionService {
     private final KafkaTelemetryProducer kafkaProducer;
     private final IngestionMetrics metrics;
 
+    private com.platform.core.domain.alert.ThresholdAlertService thresholdAlerts;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setThresholdAlerts(com.platform.core.domain.alert.ThresholdAlertService thresholdAlerts) {
+        this.thresholdAlerts = thresholdAlerts;
+    }
+
+    private void evaluateThresholdAlerts(java.util.List<com.platform.core.ingestion.dto.CanonicalObservation> observations) {
+        if (thresholdAlerts == null) {
+            return;
+        }
+        try {
+            thresholdAlerts.evaluate(observations);
+        } catch (RuntimeException failure) {
+            // Measurement acceptance is already decided. Alert evaluation must not withhold the ACK.
+            log.warn("Threshold alert check failed; measurements remain accepted failureClass={}",
+                    failure.getClass().getSimpleName());
+        }
+    }
+
+    private void evaluateReplayThresholdAlerts(AgentTelemetryBatchRequest request, SensorScope scope) {
+        if (thresholdAlerts == null) {
+            return;
+        }
+        try {
+            // Replay ACK must not depend on a second extraction. Counter-only batches have no
+            // numeric observations, and an older accepted batch may no longer pass current binding checks.
+            AgentIngestionValidator.ValidatedBatch validated = validator.validateAndSnapshot(request, scope);
+            thresholdAlerts.evaluate(validated.observations());
+        } catch (RuntimeException failure) {
+            log.warn("Threshold alert check skipped on agent replay failureClass={}",
+                    failure.getClass().getSimpleName());
+        }
+    }
+
     public AgentIngestionService(
             AgentIngestionValidator validator,
             AgentIngressWatermarkStore watermarkStore,
@@ -119,6 +154,7 @@ public class AgentIngestionService {
                     scope.tenantId(), scope.sensorId(),
                     request.firstIngressSequence(), request.lastIngressSequence(),
                     reservation.ackedThroughSequence());
+            evaluateReplayThresholdAlerts(request, scope);
             return acceptedResponse(scope, request, reservation.ackedThroughSequence());
         }
 
@@ -320,6 +356,7 @@ public class AgentIngestionService {
 
         long acceptedThrough = reservation.ackedThroughSequence() == request.firstIngressSequence() - 1
                 ? request.lastIngressSequence() : reservation.ackedThroughSequence();
+        evaluateThresholdAlerts(observations);
         return acceptedResponse(scope, request, acceptedThrough);
     }
 

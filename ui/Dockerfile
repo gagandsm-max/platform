@@ -12,6 +12,9 @@ RUN npm ci
 # Copy source code and build production bundle
 COPY tsconfig.json vite.config.ts index.html ./
 COPY src ./src
+# Optional. Empty keeps the current UI. Pass true to tidy the 11 January demo screens.
+ARG VITE_DEMO_MODE=
+ENV VITE_DEMO_MODE=${VITE_DEMO_MODE}
 RUN npm run build
 
 # ==============================================================================

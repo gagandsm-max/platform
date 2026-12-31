@@ -26,6 +26,9 @@ public class AuthorizationRouteMapper {
             "^/api/v1/tenants/([0-9a-fA-F-]{36})(/.*)?$"
     );
 
+    // Any id segment: UUID parsing downstream also accepts short forms, which must not fall through to entity.read.
+    private static final Pattern NCM_ENTITY_ROUTE = Pattern.compile("^/entities/[^/]+/(ncm|configs)(/[^/]+)?/?$");
+
     private final AuthorizationEvaluator evaluator = new AuthorizationEvaluator();
 
     public Optional<AuthorizationDecision> evaluate(PrincipalContext principal, String method, String path) {
@@ -81,6 +84,19 @@ public class AuthorizationRouteMapper {
         boolean isPost = HttpMethod.POST.matches(method);
         boolean isPut = HttpMethod.PUT.matches(method);
 
+        if (remainder.contains("/poll-assignments")) {
+            if (!POLL_ASSIGNMENTS.matcher(remainder).matches()) {
+                return null;
+            }
+            if (isGet) {
+                return PlatformPermissions.ENTITY_READ;
+            }
+            if (isPut || HttpMethod.DELETE.matches(method)) {
+                return PlatformPermissions.ENTITY_UPDATE;
+            }
+            return null;
+        }
+
         if (remainder.isEmpty() || remainder.equals("/")) {
             // GET/PUT /api/v1/tenants/{id}
             if (isGet) {
@@ -121,6 +137,24 @@ public class AuthorizationRouteMapper {
             }
             if (isPost) {
                 return PlatformPermissions.TAG_CREATE;
+            }
+            return null;
+        }
+        if (NCM_ENTITY_ROUTE.matcher(remainder).matches() || remainder.equals("/ncm") || remainder.startsWith("/ncm/")) {
+            if (isGet) {
+                return PlatformPermissions.NCM_READ;
+            }
+            if (isPost || isPut) {
+                return PlatformPermissions.NCM_BACKUP;
+            }
+            return null;
+        }
+        if (remainder.equals("/credential-profiles")) {
+            if (isGet) {
+                return PlatformPermissions.CREDENTIAL_USE;
+            }
+            if (isPost) {
+                return PlatformPermissions.CREDENTIAL_EDIT;
             }
             return null;
         }
@@ -182,6 +216,12 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
+        if (remainder.startsWith("/alerts")) {
+            if (isGet) {
+                return PlatformPermissions.ALERTS_READ;
+            }
+            return null;
+        }
         if (remainder.startsWith("/capability-packs")) {
             if (isGet) {
                 return PlatformPermissions.CAPABILITY_PACK_READ;
@@ -193,6 +233,10 @@ public class AuthorizationRouteMapper {
         }
         return null;
     }
+
+    private static final Pattern POLL_ASSIGNMENTS = Pattern.compile(
+            "^/entities/[0-9a-fA-F-]{36}/poll-assignments$"
+    );
 
     private static final Pattern ENTITY_IDENTIFIER_NAMED = Pattern.compile(
             "^/entities/[0-9a-fA-F-]{36}/identifiers/([0-9a-fA-F-]{36})$"

@@ -66,3 +66,26 @@ test('an interface counter id is not requested by the CPU chart client', async (
   );
   assert.equal(result.ok, false);
 });
+
+test('utilization charts use a fixed percentage scale and keep a single point visible', async () => {
+  const { utilizationPlot, CHART_WIDTH, CHART_HEIGHT } = await import('../.test-dist/platform/metric-read.js');
+  const low = utilizationPlot([
+    { timestamp: '2026-12-27T10:00:00Z', value: 10 },
+    { timestamp: '2026-12-27T10:01:00Z', value: 12 },
+  ]);
+  assert.equal(low.min, 0);
+  assert.equal(low.max, 100);
+  assert.equal(low.coordinates[0].y, CHART_HEIGHT * 0.9);
+  assert.equal(low.coordinates[1].y, CHART_HEIGHT * 0.88);
+
+  const single = utilizationPlot([{ timestamp: '2026-12-27T10:00:00Z', value: 0 }]);
+  assert.deepEqual(single.coordinates, [
+    { x: CHART_WIDTH / 2, y: CHART_HEIGHT, timestamp: '2026-12-27T10:00:00Z', value: 0 },
+  ]);
+
+  const outside = utilizationPlot([{ timestamp: '2026-12-27T10:00:00Z', value: 120 }]);
+  assert.equal(outside.max, 120);
+  assert.equal(outside.coordinates[0].value, 120);
+  assert.equal(outside.coordinates[0].y, 0);
+  assert.deepEqual(utilizationPlot([]).coordinates, []);
+});
