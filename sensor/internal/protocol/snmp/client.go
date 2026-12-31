@@ -459,7 +459,77 @@ func (s *goSNMPSession) GetBulk(oids []string, nonRepeaters uint8, maxRepetition
 	return s.client.GetBulk(oids, nonRepeaters, maxRepetitions)
 }
 func (s *goSNMPSession) Walk(rootOID string, walkFn gosnmp.WalkFunc) error {
-	return s.client.Walk(rootOID, walkFn)
+	// gosnmp Walk returns nil when a response carries an error status, so a
+	// partial column would look complete. Check every GetNext response.
+	return walkGetNext(rootOID, s.GetNext, walkFn)
+}
+
+func walkGetNext(rootOID string, getNext func([]string) (*gosnmp.SnmpPacket, error), walkFn gosnmp.WalkFunc) error {
+	root, err := CanonicalOID(rootOID)
+	if err != nil {
+		return err
+	}
+	dottedRoot := "." + root
+	oid := dottedRoot
+	for {
+		packet, err := getNext([]string{oid})
+		if err != nil {
+			return err
+		}
+		if packet == nil || len(packet.Variables) == 0 {
+			return newError(CodeMalformedResponse, "SNMP walk response contains no variables", nil, false)
+		}
+		if err := packetError(packet.Error); err != nil {
+			return err
+		}
+		for _, pdu := range packet.Variables {
+			if pdu.Type == gosnmp.EndOfMibView || pdu.Type == gosnmp.NoSuchObject || pdu.Type == gosnmp.NoSuchInstance {
+				return nil
+			}
+			name, err := CanonicalOID(pdu.Name)
+			if err != nil {
+				return newError(CodeMalformedResponse, "SNMP walk response contains malformed OID", err, false)
+			}
+			if name != root && !strings.HasPrefix(name, root+".") {
+				return nil
+			}
+			if compareOID(oid, "."+name) >= 0 {
+				return newError(CodeProtocolError, "SNMP walk OID did not increase", nil, false)
+			}
+			if err := walkFn(pdu); err != nil {
+				return err
+			}
+			oid = "." + name
+		}
+	}
+}
+
+func compareOID(left, right string) int {
+	leftParts := strings.Split(strings.TrimPrefix(left, "."), ".")
+	rightParts := strings.Split(strings.TrimPrefix(right, "."), ".")
+	for i := 0; i < len(leftParts) && i < len(rightParts); i++ {
+		var leftArc, rightArc uint64
+		for _, ch := range leftParts[i] {
+			leftArc = leftArc*10 + uint64(ch-'0')
+		}
+		for _, ch := range rightParts[i] {
+			rightArc = rightArc*10 + uint64(ch-'0')
+		}
+		if leftArc != rightArc {
+			if leftArc < rightArc {
+				return -1
+			}
+			return 1
+		}
+	}
+	switch {
+	case len(leftParts) < len(rightParts):
+		return -1
+	case len(leftParts) > len(rightParts):
+		return 1
+	default:
+		return 0
+	}
 }
 func (s *goSNMPSession) BulkWalk(rootOID string, walkFn gosnmp.WalkFunc) error {
 	return s.client.BulkWalk(rootOID, walkFn)

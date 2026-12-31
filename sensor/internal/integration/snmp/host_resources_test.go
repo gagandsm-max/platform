@@ -492,6 +492,44 @@ func TestRealPollSlowOrFailedHostResourcesNeverLosesInterfacesOrInventsPartialAv
 		}
 	})
 
+	t.Run("processor walk error after the first row stores no CPU percentage", func(t *testing.T) {
+		srv := startSNMPTableServer(t, baseEntries, "1.3.6.1.2.1.25.3.3.1.2.196608", "")
+		got, _ := runRealLabPollThroughExecutor(t, srv, 128, 2*time.Second)
+		if metricValue(got, ".1.3.6.1.2.1.2.2.1.8.1") != 1 {
+			t.Fatal("interface reading lost when processor walk failed after the first row")
+		}
+		if hasMetric(got, cpuMetricID) {
+			t.Fatalf("stored a partial CPU percentage after the processor walk failed: %+v", got.Observations)
+		}
+		if metricValue(got, memoryMetricID) != 40 {
+			t.Fatalf("memory percent = %v, want 40", metricValue(got, memoryMetricID))
+		}
+	})
+
+	t.Run("storage walk error after the first row stores no memory percentage", func(t *testing.T) {
+		entries := append(standardInterfaceMIB(),
+			snmpMibEntry{oid: "1.3.6.1.2.1.25.3.3.1.2.196608", pduType: gosnmp.Integer, value: 10},
+			snmpMibEntry{oid: "1.3.6.1.2.1.25.3.3.1.2.196609", pduType: gosnmp.Integer, value: 30},
+			snmpMibEntry{oid: "1.3.6.1.2.1.25.2.3.1.2.1", pduType: gosnmp.ObjectIdentifier, value: ".1.3.6.1.2.1.25.2.1.2"},
+			snmpMibEntry{oid: "1.3.6.1.2.1.25.2.3.1.2.4", pduType: gosnmp.ObjectIdentifier, value: ".1.3.6.1.2.1.25.2.1.2"},
+			snmpMibEntry{oid: "1.3.6.1.2.1.25.2.3.1.5.1", pduType: gosnmp.Integer, value: 1000},
+			snmpMibEntry{oid: "1.3.6.1.2.1.25.2.3.1.5.4", pduType: gosnmp.Integer, value: 4000},
+			snmpMibEntry{oid: "1.3.6.1.2.1.25.2.3.1.6.1", pduType: gosnmp.Integer, value: 400},
+			snmpMibEntry{oid: "1.3.6.1.2.1.25.2.3.1.6.4", pduType: gosnmp.Integer, value: 1000},
+		)
+		srv := startSNMPTableServer(t, entries, "1.3.6.1.2.1.25.2.3.1.5.1", "")
+		got, _ := runRealLabPollThroughExecutor(t, srv, 128, 2*time.Second)
+		if metricValue(got, ".1.3.6.1.2.1.2.2.1.8.1") != 1 {
+			t.Fatal("interface reading lost when storage walk failed after the first row")
+		}
+		if metricValue(got, cpuMetricID) != 20 {
+			t.Fatalf("cpu average = %v, want 20", metricValue(got, cpuMetricID))
+		}
+		if hasMetric(got, memoryMetricID) {
+			t.Fatalf("stored a partial memory percentage after the storage walk failed: %+v", got.Observations)
+		}
+	})
+
 	t.Run("slow processor walk keeps interfaces and memory", func(t *testing.T) {
 		srv := startSNMPTableServer(t, baseEntries, "", "1.3.6.1.2.1.25.3.3.1.2")
 		got, _ := runRealLabPollThroughExecutor(t, srv, 128, 120*time.Millisecond)
