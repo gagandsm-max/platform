@@ -1,11 +1,4 @@
-/* Demo presentation only. Selectors apply when the build flag sets data-demo-mode=on. */
-html[data-demo-mode='on'] .health-overview__state-banner,
-html[data-demo-mode='on'] .health-overview > .page-state,
-html[data-demo-mode='on'] .health-overview__panels,
-html[data-demo-mode='on'] .health-overview__safeguards {
-  display: none;
-}
-
+/* Demo presentation only. */
 .device-list__row--clickable {
   cursor: pointer;
 }

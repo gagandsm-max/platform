@@ -1,8 +1,11 @@
 import React, { useState } from 'react';
 import { AlertConsole } from './AlertConsole';
 import { DeviceCharts } from './DeviceCharts';
+import { DeviceConfiguration } from './DeviceConfiguration';
+import { NcmOverview } from './NcmOverview';
 import { NetworkHealthOverview } from './health-overview/NetworkHealthOverview';
 import {
+  getWorkspaceById,
   nextWorkspaceTabIndex,
   workspaceTabDomId,
   workspaceTabPanelDomId,
@@ -105,6 +108,16 @@ export const DemoWorkspaceHost: React.FC<DemoWorkspaceHostProps> = ({
           <DeviceCharts locationSearch={locationSearch} />
         ) : workspace.id === 'ui-055' ? (
           <AlertConsole activeTab={activeTabLabel} />
+        ) : workspace.id === 'ui-062' ? (
+          <NcmOverview
+            activeTab={activeTabLabel}
+            onOpenDevice={() => {
+              const target = getWorkspaceById('ui-063');
+              if (target) onNavigatePath(target.path);
+            }}
+          />
+        ) : workspace.id === 'ui-063' ? (
+          <DeviceConfiguration activeTab={activeTabLabel} />
         ) : null}
       </section>
     </div>

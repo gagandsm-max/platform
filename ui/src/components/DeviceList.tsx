@@ -1,5 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { demoModeEnabled } from '../platform/demo-mode';
+import {
+  demoFailureText,
+  demoModeEnabled,
+  demoTenantTruncationNotice,
+} from '../platform/demo-mode';
 import {
   failureMessage,
   loadDevices,
@@ -77,7 +81,7 @@ export const DeviceList: React.FC<{
         setState({
           kind: 'failed',
           failure: tenants.kind,
-          message: tenants.message,
+          message: demoFailureText(tenants.message, tenants.kind, 'devices', demoMode),
           tenants: [],
           tenantId: '',
           tenantsTruncated: false,
@@ -109,7 +113,7 @@ export const DeviceList: React.FC<{
         setState({
           kind: 'failed',
           failure: devices.kind,
-          message: devices.message,
+          message: demoFailureText(devices.message, devices.kind, 'devices', demoMode),
           tenants: tenants.value.items,
           tenantId: selected,
           tenantsTruncated: tenants.value.hasMore,
@@ -133,7 +137,7 @@ export const DeviceList: React.FC<{
       setState({
         kind: 'failed',
         failure: 'unavailable',
-        message: failureMessage('unavailable'),
+        message: demoMode ? 'Unable to load devices.' : failureMessage('unavailable'),
         tenants: [],
         tenantId: '',
         tenantsTruncated: false,
@@ -155,10 +159,10 @@ export const DeviceList: React.FC<{
       <div className="device-list__status" role="alert" data-device-list-state={state.failure}>
         <TenantSelector tenants={state.tenants} tenantId={state.tenantId} onTenant={chooseTenant} />
         {state.tenantsTruncated ? (
-          <p role="status">Only the first page of authorized tenants is listed.</p>
+          <p role="status">{demoTenantTruncationNotice(demoMode)}</p>
         ) : null}
         <p>{state.message}</p>
-        <p>No device rows are shown. This is not a healthy empty estate.</p>
+        <p>{demoMode ? 'No device rows are shown.' : 'No device rows are shown. This is not a healthy empty estate.'}</p>
       </div>
     );
   }
@@ -171,8 +175,8 @@ export const DeviceList: React.FC<{
         </p>
       )}
       <TenantSelector tenants={state.tenants} tenantId={state.tenantId} onTenant={chooseTenant} />
-      {state.tenantsTruncated && !demoMode ? (
-        <p role="status">Only the first page of authorized tenants is listed.</p>
+      {state.tenantsTruncated ? (
+        <p role="status">{demoTenantTruncationNotice(demoMode)}</p>
       ) : null}
       {demoMode ? null : (
         <p className="device-list__status" role="status">

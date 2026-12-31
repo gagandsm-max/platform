@@ -244,28 +244,36 @@ export const AppShell: React.FC<AppShellProps> = ({
       <aside className="sidebar" aria-label="Primary navigation">
         <nav>
           {demoMode ? (
-            <section className="nav-group" aria-labelledby="nav-demo">
-              <h2 id="nav-demo" className="nav-group__title">
-                Operate
-              </h2>
-              <div className="nav-group__items">
-                {demoMenuItems.map((workspace) => {
-                  const isActive = activeWorkspace?.id === workspace.id;
-                  return (
-                    <button
-                      type="button"
-                      key={workspace.id}
-                      className={`nav-link ${isActive ? 'nav-link--active' : ''}`}
-                      aria-current={isActive ? 'page' : undefined}
-                      onClick={() => onNavigateWorkspace(workspace)}
-                    >
-                      <span className="nav-link__icon" aria-hidden="true">{workspace.shortLabel}</span>
-                      <span>{workspace.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
+            (Object.keys(GROUP_LABELS) as PrimaryNavGroup[]).map((group) => {
+              const groupItems = demoMenuItems.filter((workspace) => workspace.group === group);
+              if (groupItems.length === 0) {
+                return null;
+              }
+              return (
+                <section className="nav-group" key={group} aria-labelledby={`nav-demo-${group}`}>
+                  <h2 id={`nav-demo-${group}`} className="nav-group__title">
+                    {GROUP_LABELS[group]}
+                  </h2>
+                  <div className="nav-group__items">
+                    {groupItems.map((workspace) => {
+                      const isActive = activeWorkspace?.id === workspace.id;
+                      return (
+                        <button
+                          type="button"
+                          key={workspace.id}
+                          className={`nav-link ${isActive ? 'nav-link--active' : ''}`}
+                          aria-current={isActive ? 'page' : undefined}
+                          onClick={() => onNavigateWorkspace(workspace)}
+                        >
+                          <span className="nav-link__icon" aria-hidden="true">{workspace.shortLabel}</span>
+                          <span>{workspace.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </section>
+              );
+            })
           ) : (Object.keys(GROUP_LABELS) as PrimaryNavGroup[]).map((group) => {
             const groupItems = sidebarItems.filter((destination) => destination.group === group);
             if (groupItems.length === 0) {
@@ -377,7 +385,7 @@ export const AppShell: React.FC<AppShellProps> = ({
                 autoFocus
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="Search primary navigation and workspaces"
+                placeholder={demoMode ? 'Search screens' : 'Search primary navigation and workspaces'}
                 aria-label="Search accessible workspaces"
               />
               <button type="button" className="palette-close" onClick={closePalette}>
@@ -386,7 +394,9 @@ export const AppShell: React.FC<AppShellProps> = ({
             </div>
             <div className="command-palette__results">
               {filteredPrimary.length === 0 && filteredWorkspaces.length === 0 ? (
-                <p className="command-empty">No accessible destination matches this search.</p>
+                <p className="command-empty">
+                  {demoMode ? 'No matching screen found.' : 'No accessible destination matches this search.'}
+                </p>
               ) : (
                 <>
                   {filteredPrimary.map((destination) => (

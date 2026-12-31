@@ -177,9 +177,15 @@ export const App: React.FC = () => {
         setCurrentPath(nextPath);
         if (result.kind === 'signed-out') {
           setSession({ kind: 'signed-out', reason: result.reason });
-          setSessionNotice(result.reason === 'expired'
-            ? 'The sign-in session expired. Sign in again to read tenant data.'
-            : 'Sign-in was refused. No tenant data is shown.');
+          setSessionNotice(
+            demoModeEnabled()
+              ? (result.reason === 'expired'
+                  ? 'Session expired. Sign in again to continue.'
+                  : 'Sign-in was refused.')
+              : (result.reason === 'expired'
+                  ? 'The sign-in session expired. Sign in again to read tenant data.'
+                  : 'Sign-in was refused. No tenant data is shown.'),
+          );
           return;
         }
         setSessionNotice(null);
@@ -194,7 +200,11 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (session.kind === 'signed-out' && session.reason === 'expired') {
-      setSessionNotice('The sign-in session expired. Sign in again to read tenant data.');
+      setSessionNotice(
+        demoModeEnabled()
+          ? 'Session expired. Sign in again to continue.'
+          : 'The sign-in session expired. Sign in again to read tenant data.',
+      );
     }
   }, [session]);
 
@@ -288,7 +298,7 @@ export const App: React.FC = () => {
           session.kind === 'signed-in'
             ? (demoMode ? 'Signed in' : 'Signed in. Tenant access is decided by Core.')
             : session.kind === 'unconfigured'
-              ? 'Sign-in is not configured for this UI.'
+              ? (demoMode ? 'Sign-in is not configured.' : 'Sign-in is not configured for this UI.')
               : 'Signed out'
         }
         sessionAction={session.kind === 'signed-in' ? 'sign-out' : session.kind === 'signed-out' ? 'sign-in' : 'none'}
@@ -336,15 +346,23 @@ export const App: React.FC = () => {
           <PageState
             kind="permission-restricted"
             title="Permission restricted"
-            message={`The ${'label' in routeResolution.target ? routeResolution.target.label : 'destination'} route is hidden by the current UI presentation context. UI filtering is not security enforcement; server-side tenant and resource authorization remains authoritative.`}
+            message={
+              demoMode
+                ? `You do not have access to view ${'label' in routeResolution.target ? routeResolution.target.label : 'this screen'}.`
+                : `The ${'label' in routeResolution.target ? routeResolution.target.label : 'destination'} route is hidden by the current UI presentation context. UI filtering is not security enforcement; server-side tenant and resource authorization remains authoritative.`
+            }
             actionLabel={fallbackPrimary ? `Go to ${fallbackPrimary.label}` : undefined}
             onAction={fallbackAction}
           />
         ) : (
           <PageState
             kind="not-found"
-            title="Workspace not found"
-            message="The requested Platform route is not registered in primary navigation or the authoritative Platform_09 workspace registry."
+            title={demoMode ? 'Page not found' : 'Workspace not found'}
+            message={
+              demoMode
+                ? 'The requested page was not found.'
+                : 'The requested Platform route is not registered in primary navigation or the authoritative Platform_09 workspace registry.'
+            }
             actionLabel={fallbackPrimary ? `Go to ${fallbackPrimary.label}` : undefined}
             onAction={fallbackAction}
           />

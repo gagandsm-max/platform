@@ -1,7 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import {
+  demoFailureText,
   demoModeEnabled,
+  demoObservationStatusText,
   demoShouldHideEmptyMetricChart,
+  demoShouldShowNoHourlyData,
+  demoTenantTruncationNotice,
   readDemoDeviceSelection,
 } from '../platform/demo-mode';
 import { InterfaceCharts } from './InterfaceCharts';
@@ -63,7 +67,7 @@ const emptyReady = (entityId = ''): ChartState => ({
   memoryError: null,
 });
 
-const SeriesChart: React.FC<{
+export const SeriesChart: React.FC<{
   readonly title: string;
   readonly series: MetricSeries | null;
   readonly error: string | null;
@@ -114,7 +118,7 @@ const SeriesChart: React.FC<{
       <h3>{title}</h3>
       <p role="status">
         {demoMode
-          ? `Status: ${series.observationState} · Freshness: ${series.freshness}.${series.qualityNote ? ` ${series.qualityNote}` : ''}`
+          ? demoObservationStatusText(series.observationState, series.freshness, series.truncated)
           : (
             <>
               Observation state {series.observationState}. Freshness {series.freshness}.
@@ -124,7 +128,9 @@ const SeriesChart: React.FC<{
           )}
       </p>
       {!latest ? (
-        <p role="status">Core returned no numeric points for this window. This is not a zero reading.</p>
+        <p role="status">
+          {demoMode ? 'No data in the last hour.' : 'Core returned no numeric points for this window. This is not a zero reading.'}
+        </p>
       ) : (
         <>
           <p>
@@ -196,7 +202,10 @@ export const DeviceCharts: React.FC<{ readonly locationSearch?: string }> = ({ l
         setTenants(null);
         setActiveTenant('');
         setInventory(null);
-        setState({ kind: 'failed', message: loadedTenants.message });
+        setState({
+          kind: 'failed',
+          message: demoFailureText(loadedTenants.message, loadedTenants.kind, 'tenants', demoMode),
+        });
         return;
       }
       setTenants(loadedTenants.value);
@@ -212,7 +221,9 @@ export const DeviceCharts: React.FC<{ readonly locationSearch?: string }> = ({ l
         setInventory(null);
         setState({
           kind: 'failed',
-          message: 'The selected tenant is no longer in the authorized tenant list. Select another tenant.',
+          message: demoMode
+            ? 'The selected tenant is no longer available. Select another tenant.'
+            : 'The selected tenant is no longer in the authorized tenant list. Select another tenant.',
         });
         return;
       }
@@ -221,7 +232,10 @@ export const DeviceCharts: React.FC<{ readonly locationSearch?: string }> = ({ l
       if (controller.signal.aborted) return;
       if (!devices.ok) {
         setInventory(null);
-        setState({ kind: 'failed', message: devices.message });
+        setState({
+          kind: 'failed',
+          message: demoFailureText(devices.message, devices.kind, 'devices', demoMode),
+        });
         return;
       }
       setInventory({ tenantId, page: selection.page, data: devices.value });
@@ -242,15 +256,18 @@ export const DeviceCharts: React.FC<{ readonly locationSearch?: string }> = ({ l
         entityId: selected,
         cpu: cpu.ok ? cpu.value : null,
         memory: memory.ok ? memory.value : null,
-        cpuError: cpu.ok ? null : cpu.message,
-        memoryError: memory.ok ? null : memory.message,
+        cpuError: cpu.ok ? null : demoFailureText(cpu.message, cpu.kind, 'CPU telemetry', demoMode),
+        memoryError: memory.ok ? null : demoFailureText(memory.message, memory.kind, 'memory telemetry', demoMode),
       });
     };
 
     void run().catch(() => {
       if (controller.signal.aborted) return;
       setInventory(null);
-      setState({ kind: 'failed', message: failureMessage('unavailable') });
+      setState({
+        kind: 'failed',
+        message: demoMode ? 'Unable to load device telemetry.' : failureMessage('unavailable'),
+      });
     });
     return () => controller.abort();
   }, [selection]);
@@ -288,7 +305,7 @@ export const DeviceCharts: React.FC<{ readonly locationSearch?: string }> = ({ l
           </select>
         </label>
       ) : null}
-      {tenants?.hasMore && !demoMode ? <p role="status">Only the first page of authorized tenants is listed.</p> : null}
+      {tenants?.hasMore ? <p role="status">{demoTenantTruncationNotice(demoMode)}</p> : null}
       {devices && devices.items.length > 0 ? (
         <label>
           Device
@@ -346,6 +363,16 @@ export const DeviceCharts: React.FC<{ readonly locationSearch?: string }> = ({ l
           {devices && devices.items.length > 0 ? null : (
             <p role="status">{demoMode ? 'No devices available.' : 'Core returned no devices for the authorized tenant. No chart is drawn.'}</p>
           )}
+          {demoShouldShowNoHourlyData(
+            demoMode,
+            Boolean(devices && devices.items.length > 0),
+            state.cpu?.points.length ?? 0,
+            state.cpuError,
+            state.memory?.points.length ?? 0,
+            state.memoryError,
+          ) ? (
+            <p role="status">No data in the last hour.</p>
+          ) : null}
           <SeriesChart title="CPU utilization" series={state.cpu} error={state.cpuError} demoMode={demoMode} />
           <SeriesChart title="Memory utilization" series={state.memory} error={state.memoryError} demoMode={demoMode} />
         </>

@@ -43,6 +43,26 @@ public class SensorIngestionService {
         this.metrics = metrics;
     }
 
+    private com.platform.core.domain.alert.ThresholdAlertService thresholdAlerts;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setThresholdAlerts(com.platform.core.domain.alert.ThresholdAlertService thresholdAlerts) {
+        this.thresholdAlerts = thresholdAlerts;
+    }
+
+    private void evaluateThresholdAlerts(TelemetryObservationBatch observations) {
+        if (thresholdAlerts == null || observations == null) {
+            return;
+        }
+        try {
+            thresholdAlerts.evaluate(observations.numericObservations());
+        } catch (RuntimeException failure) {
+            // Measurement acceptance is already decided. Alert evaluation must not withhold the ACK.
+            log.warn("Threshold alert check failed; measurements remain accepted failureClass={}",
+                    failure.getClass().getSimpleName());
+        }
+    }
+
     private com.platform.core.sensorcontrol.pollgrant.LabPollDrainFence drainFence;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -101,6 +121,7 @@ public class SensorIngestionService {
             log.info("Idempotent replay detected for tenant={} sensor={} range=[{}..{}] watermark={}",
                     scope.tenantId(), scope.sensorId(), request.firstSequence(), request.lastSequence(),
                     reservation.ackedThroughSequence());
+            evaluateThresholdAlerts(observations);
             return new TelemetryAckResponse("ACCEPTED", reservation.ackedThroughSequence(), scope.sensorId());
         }
 
@@ -191,6 +212,7 @@ public class SensorIngestionService {
             throw publishOrFinalizeFailure;
         }
 
+        evaluateThresholdAlerts(observations);
         return new TelemetryAckResponse("ACCEPTED", request.lastSequence(), scope.sensorId());
     }
 

@@ -1,5 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { demoModeEnabled } from '../platform/demo-mode';
+import {
+  demoFailureText,
+  demoInterfaceTruncationNotice,
+  demoModeEnabled,
+  demoObservationStatusText,
+} from '../platform/demo-mode';
 import {
   interfaceKey,
   interfaceLabel,
@@ -47,7 +52,14 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
     void loadInterfaceInventory(tenantId, entityId, from.toISOString(), to.toISOString(), controller.signal)
       .then((result) => {
         if (controller.signal.aborted) return;
-        setInventory(result.ok ? { kind: 'ready', value: result.value } : { kind: 'failed', message: result.message });
+        setInventory(
+          result.ok
+            ? { kind: 'ready', value: result.value }
+            : {
+                kind: 'failed',
+                message: demoFailureText(result.message, result.kind, 'interface telemetry', demoMode),
+              },
+        );
       })
       .catch(() => {
         if (!controller.signal.aborted) {
@@ -71,7 +83,14 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
     void loadInterfaceSeries(tenantId, entityId, item, metric, data, controller.signal)
       .then((result) => {
         if (controller.signal.aborted) return;
-        setSeries(result.ok ? { kind: 'ready', value: result.value } : { kind: 'failed', message: result.message });
+        setSeries(
+          result.ok
+            ? { kind: 'ready', value: result.value }
+            : {
+                kind: 'failed',
+                message: demoFailureText(result.message, result.kind, 'interface telemetry', demoMode),
+              },
+        );
       })
       .catch(() => {
         if (!controller.signal.aborted) {
@@ -109,10 +128,7 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
       <>
         <p role="status">
           {demoMode ? (
-            <>
-              Status: {value.observationState} · Freshness: {value.freshness}.
-              {value.qualityNote ? ` ${value.qualityNote}` : ''}
-            </>
+            demoObservationStatusText(value.observationState, value.freshness, value.truncated)
           ) : (
             <>
               {item.source === 'AGENT' ? 'Shared Agent metric response' : 'Observation response'}: state {value.observationState}.
@@ -129,7 +145,11 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
           </p>
         ) : null}
         {!latest ? (
-          <p role="status">No observations for this interface were returned in this window. This is not a zero reading.</p>
+          <p role="status">
+            {demoMode
+              ? 'No data in the last hour.'
+              : 'No observations for this interface were returned in this window. This is not a zero reading.'}
+          </p>
         ) : (
           <>
             <p>
@@ -166,7 +186,11 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
               ))}
             </svg>
             {groups.size > 1 ? <p>Observations from {groups.size} sensors are drawn as separate lines.</p> : null}
-            {imperfect > 0 ? <p>{imperfect} displayed observations have unknown or degraded quality.</p> : null}
+            {imperfect > 0 ? (
+              <p>
+                {imperfect} displayed {demoMode ? 'samples' : 'observations'} have unknown or degraded quality.
+              </p>
+            ) : null}
           </>
         )}
         <p>{value.points.length} points shown for this interface.</p>
@@ -227,7 +251,7 @@ export const InterfaceCharts: React.FC<{ readonly tenantId: string; readonly ent
             {demoMode
               ? `Observed from ${data.from} to ${data.to}.`
               : `Interfaces observed in stored telemetry from ${data.from} to ${data.to}. SNMP ifIndex values are protocol indexes and can change.`}
-            {data.truncated && !demoMode ? ' Core truncated the interface list.' : ''}
+            {data.truncated ? demoInterfaceTruncationNotice(demoMode) : ''}
           </p>
           {renderSeries()}
         </>

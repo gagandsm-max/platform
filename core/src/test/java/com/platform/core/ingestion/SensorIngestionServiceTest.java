@@ -156,6 +156,33 @@ class SensorIngestionServiceTest {
     }
 
     @Test
+    void alertCheckFailureDoesNotStopAcceptedMeasurements() {
+        X509Certificate cert = createMockCert("sensor-net-01");
+        TelemetryBatchRequest req = new TelemetryBatchRequest(1, "sensor-net-01", "epoch-1", "b-1", 100, 105, "sum-123", List.of());
+        byte[] rawBody = "{}".getBytes();
+        TelemetryObservationBatch observations = TelemetryObservationBatch.ofNumeric(List.of(
+                new CanonicalObservation(tenantId.toString(), entityId.toString(), "icmp.packet_loss_pct", "sensor-net-01", Instant.now(), 100.0, 2, 0, "105", "icmp")
+        ));
+        when(validator.resolveAuthority(cert)).thenReturn(testScope);
+        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+
+        com.platform.core.domain.alert.ThresholdAlertService alerts =
+                mock(com.platform.core.domain.alert.ThresholdAlertService.class);
+        doThrow(new IllegalStateException("alert store unavailable")).when(alerts).evaluate(any());
+        service.setThresholdAlerts(alerts);
+
+        TelemetryAckResponse ack = service.ingestTelemetry(rawBody, req, "b-1", cert);
+
+        assertEquals("ACCEPTED", ack.status());
+        assertEquals(105L, ack.acceptedThroughSequence());
+        verify(kafkaProducer).publishBatchTransactionally(observations);
+        verify(watermarkStore).finalizeReservedBatch(
+                eq(tenantId), eq("sensor-net-01"), eq("epoch-1"), eq(100L), eq(105L), eq("sum-123"), eq("b-1"),
+                eq(ownerToken), eq(PUBLISHER_EPOCH));
+        verify(alerts).evaluate(observations.numericObservations());
+    }
+
+    @Test
     void testExactRetryReturnsCachedWatermarkWithoutRepublishing() {
         X509Certificate cert = createMockCert("sensor-net-01");
         TelemetryBatchRequest req = new TelemetryBatchRequest(1, "sensor-net-01", "epoch-1", "b-1", 100, 105, "sum-123", List.of());

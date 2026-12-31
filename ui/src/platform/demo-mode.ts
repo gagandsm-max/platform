@@ -3,7 +3,8 @@
  * Off unless VITE_DEMO_MODE is an explicit on value. Routes stay registered.
  */
 
-import { alertTabPlan } from './alert-read.js';
+import { ALERT_EMPTY_STATE, alertTabPlan } from './alert-read.js';
+import { ncmDeviceTabPlan } from './ncm-read.js';
 import {
   WORKSPACES,
   type WorkspaceDefinition,
@@ -18,7 +19,7 @@ declare global {
   }
 }
 
-export const DEMO_WORKSPACE_IDS = ['ui-009', 'ui-010', 'ui-055'] as const;
+export const DEMO_WORKSPACE_IDS = ['ui-009', 'ui-010', 'ui-055', 'ui-062', 'ui-063'] as const;
 
 export type DemoWorkspaceId = (typeof DEMO_WORKSPACE_IDS)[number];
 
@@ -79,6 +80,8 @@ export const demoSearchableWorkspaces = (
  * ui-009 Devices mounts the device list. Other health tabs are presentation only.
  * ui-010 Overview, Hardware and Interfaces mount device or interface charts.
  * ui-055 tabs follow the alert list filters the read API accepts.
+ * ui-062 Overview mounts the backup device status table.
+ * ui-063 tabs follow the read-only redacted configuration views.
  */
 export const demoVisibleTabs = (
   workspaceId: string,
@@ -92,6 +95,12 @@ export const demoVisibleTabs = (
   }
   if (workspaceId === 'ui-055') {
     return tabs.filter((tab) => alertTabPlan(tab).kind === 'query');
+  }
+  if (workspaceId === 'ui-062') {
+    return tabs.filter((tab) => tab === 'Overview');
+  }
+  if (workspaceId === 'ui-063') {
+    return tabs.filter((tab) => ncmDeviceTabPlan(tab).kind !== 'unavailable');
   }
   return tabs;
 };
@@ -124,6 +133,19 @@ export const demoShouldHideEmptyMetricChart = (
   pointCount: number = 0,
   error: string | null = null,
 ): boolean => enabled && !error && pointCount <= 0;
+
+export const demoShouldShowNoHourlyData = (
+  enabled: boolean = demoModeEnabled(),
+  hasDevices: boolean = false,
+  cpuPointCount: number = 0,
+  cpuError: string | null = null,
+  memoryPointCount: number = 0,
+  memoryError: string | null = null,
+): boolean =>
+  enabled &&
+  hasDevices &&
+  demoShouldHideEmptyMetricChart(enabled, cpuPointCount, cpuError) &&
+  demoShouldHideEmptyMetricChart(enabled, memoryPointCount, memoryError);
 
 export const demoDeviceDetailPath = (
   entityId: string,
@@ -168,3 +190,113 @@ export const demoSignedOutStatusNotice = (enabled: boolean = demoModeEnabled()):
   enabled
     ? 'Signed out. Sign in to view monitoring data.'
     : 'Signed out. Sign in to read tenant data. Core decides access.';
+
+/**
+ * Plain-language observation status for demo mode based on state, freshness and truncation.
+ * Replaces internal qualityNote strings without hiding degraded quality or truncation.
+ */
+export const demoObservationStatusText = (
+  observationState: string,
+  freshness: string,
+  truncated: boolean,
+): string => {
+  let summary: string;
+  switch (observationState) {
+    case 'NO_DATA':
+      summary = 'No data in the last hour.';
+      break;
+    case 'MONITORING_DEGRADED':
+      if (freshness === 'STALE') {
+        summary = 'Data quality is degraded and outdated.';
+      } else if (freshness === 'HISTORICAL') {
+        summary = 'Historical data with degraded quality.';
+      } else {
+        summary = 'Data quality is degraded.';
+      }
+      break;
+    case 'UNKNOWN':
+      if (freshness === 'STALE') {
+        summary = 'Data quality is unknown and outdated.';
+      } else if (freshness === 'HISTORICAL') {
+        summary = 'Historical data with unknown quality.';
+      } else {
+        summary = 'Data quality is unknown.';
+      }
+      break;
+    case 'STALE':
+      summary = 'Data is outdated.';
+      break;
+    case 'OK':
+      if (freshness === 'FRESH') {
+        summary = 'Data is up to date.';
+      } else if (freshness === 'HISTORICAL') {
+        summary = 'Historical data.';
+      } else if (freshness === 'STALE') {
+        summary = 'Data is outdated.';
+      } else {
+        summary = 'Data available.';
+      }
+      break;
+    default:
+      summary = 'Telemetry status is partial.';
+      break;
+  }
+  return truncated ? `${summary} Showing the latest samples only (truncated).` : summary;
+};
+
+export type DemoFailureKind =
+  | 'unauthorized'
+  | 'not-found'
+  | 'signed-out'
+  | 'refused'
+  | 'unavailable'
+  | 'invalid';
+
+export const demoFailureText = (
+  message: string,
+  kind: DemoFailureKind,
+  subject: string,
+  enabled: boolean = demoModeEnabled(),
+): string => {
+  if (!enabled) return message;
+  switch (kind) {
+    case 'unauthorized':
+    case 'signed-out':
+      return `Sign in to view ${subject}.`;
+    case 'not-found':
+    case 'refused':
+      return `You do not have access to this ${subject}, or it was not found.`;
+    case 'invalid':
+      return `Received unexpected ${subject} data.`;
+    default:
+      return `Unable to load ${subject}.`;
+  }
+};
+
+export const demoTenantTruncationNotice = (enabled: boolean = demoModeEnabled()): string =>
+  enabled
+    ? 'Only the first page of tenants is shown.'
+    : 'Only the first page of authorized tenants is listed.';
+
+export const demoInterfaceTruncationNotice = (enabled: boolean = demoModeEnabled()): string =>
+  enabled
+    ? ' Only part of the interface list is shown (truncated).'
+    : ' Core truncated the interface list.';
+
+export const demoAlertGenerationNotice = (enabled: boolean = demoModeEnabled()): string =>
+  enabled
+    ? 'Threshold alerts are evaluated automatically from incoming metrics. An empty list does not mean everything is healthy.'
+    : 'Core raises and clears threshold alerts from qualified measurements. This console reads those stored alerts. An empty list is not an all-clear.';
+
+export const demoAlertEmptyState = (enabled: boolean = demoModeEnabled()): string =>
+  enabled ? 'No alerts found for this filter.' : ALERT_EMPTY_STATE;
+
+export const demoNcmOverviewNotice = (enabled: boolean = demoModeEnabled()): string =>
+  enabled
+    ? 'Read-only backup status. Configuration text is shown redacted.'
+    : 'This screen reads stored backup status only. It does not start a backup, push, restore, or compliance check. Configuration text is shown only after Core returns it redacted.';
+
+export const demoNcmDeviceNotice = (enabled: boolean = demoModeEnabled()): string =>
+  enabled
+    ? 'Read-only redacted configuration versions and diffs. Secret lines remain redacted.'
+    : 'This screen reads redacted configuration versions and diffs only. Secret lines stay as Core returned them. It does not start a backup, push, or restore.';
