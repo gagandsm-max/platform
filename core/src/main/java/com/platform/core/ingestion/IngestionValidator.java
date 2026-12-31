@@ -38,6 +38,9 @@ public class IngestionValidator {
     private static final IcmpObservationDecoder ICMP_DECODER = new IcmpObservationDecoder();
 
     // Maximum safe integer representable without precision loss in IEEE 754 64-bit float (2^53 - 1)
+    private static final String CPU_UTILIZATION = "system.cpu.utilization";
+    private static final String MEMORY_UTILIZATION = "system.memory.utilization";
+
     private final ObjectMapper objectMapper;
     private final SensorAuthorityResolver authorityResolver;
     private final IngestionMetrics metrics;
@@ -600,6 +603,11 @@ public class IngestionValidator {
                         );
                     }
 
+                    String metricHint = obs.path("oid").asText(obs.path("sourceOid").asText("")).trim();
+                    if (skipOptionalHostResource(obs, metricHint) || skipInvalidNamedPercent(obs, metricHint)) {
+                        continue;
+                    }
+
                     String obsStatus = obs.path("status").asText("").trim();
                     if (!"VALUE".equalsIgnoreCase(obsStatus)) {
                         throw new IngestionException(
@@ -632,7 +640,8 @@ public class IngestionValidator {
                     String declaredKind = null;
                     if (valNode.hasNonNull("kind")) {
                         declaredKind = valNode.path("kind").asText("").trim().toUpperCase();
-                        if (!"INTEGER".equals(declaredKind) && !"UNSIGNED".equals(declaredKind) && !"COUNTER64".equals(declaredKind)) {
+                        boolean namedNumber = "NUMBER".equals(declaredKind) && namedUtilization(metricId);
+                        if (!"INTEGER".equals(declaredKind) && !"UNSIGNED".equals(declaredKind) && !"COUNTER64".equals(declaredKind) && !namedNumber) {
                             throw new IngestionException(
                                     HttpStatus.BAD_REQUEST,
                                     "ERR_UNSUPPORTED_RECORD_TYPE",
@@ -643,7 +652,8 @@ public class IngestionValidator {
 
                     int concreteNumericFields = (valNode.has("integer") ? 1 : 0)
                             + (valNode.has("unsigned") ? 1 : 0)
-                            + (valNode.has("counter64") ? 1 : 0);
+                            + (valNode.has("counter64") ? 1 : 0)
+                            + (valNode.has("number") ? 1 : 0);
                     if (concreteNumericFields > 1) {
                         throw new IngestionException(
                                 HttpStatus.BAD_REQUEST,
@@ -665,7 +675,25 @@ public class IngestionValidator {
                     }
 
                     Double numericVal = null;
-                    if (valNode.hasNonNull("integer")) {
+                    if (namedUtilization(metricId) && valNode.hasNonNull("number")) {
+                        if (declaredKind != null && !"NUMBER".equals(declaredKind)) {
+                            throw new IngestionException(
+                                    HttpStatus.BAD_REQUEST,
+                                    "ERR_VALUE_KIND_MISMATCH",
+                                    "Observation at sequence " + sequence + " ordinal " + ordinal
+                                            + " declares kind " + declaredKind + " but carries number"
+                            );
+                        }
+                        if (valNode.path("number").isNumber()) {
+                            numericVal = valNode.path("number").asDouble();
+                        } else {
+                            throw new IngestionException(
+                                    HttpStatus.BAD_REQUEST,
+                                    "ERR_MALFORMED_NUMERIC_VALUE",
+                                    "Observation at sequence " + sequence + " ordinal " + ordinal + " has malformed percentage value"
+                            );
+                        }
+                    } else if (valNode.hasNonNull("integer")) {
                         if (declaredKind != null && !"INTEGER".equals(declaredKind)) {
                             throw new IngestionException(
                                     HttpStatus.BAD_REQUEST,
@@ -782,6 +810,9 @@ public class IngestionValidator {
                                 "Observation at sequence " + sequence + " ordinal " + ordinal + " is not a finite numeric value"
                         );
                     }
+                    if (namedUtilization(metricId) && (numericVal < 0.0d || numericVal > 100.0d)) {
+                        continue;
+                    }
 
                     // P0 replay identity uses the durable Sensor spool stream generation.
                     // The v1 wire field remains named bootEpoch for compatibility, but the Sensor now
@@ -884,5 +915,52 @@ public class IngestionValidator {
         }
 
         return new TelemetryObservationBatch(numericResults, counterResults);
+    }
+
+    private static boolean namedUtilization(String metricId) {
+        return CPU_UTILIZATION.equals(metricId) || MEMORY_UTILIZATION.equals(metricId);
+    }
+
+    private static boolean skipOptionalHostResource(JsonNode obs, String metricId) {
+        String oid = canonicalSnmpOid(metricId);
+        if (!(oid.startsWith("1.3.6.1.2.1.25.3.3.1.")
+                || oid.startsWith("1.3.6.1.2.1.25.2.3.1.")
+                || "1.3.6.1.2.1.25.2.2.0".equals(oid))) {
+            return false;
+        }
+        if (!"VALUE".equalsIgnoreCase(obs.path("status").asText("").trim())) {
+            return true;
+        }
+        JsonNode valNode = obs.path("value");
+        return valNode.isMissingNode() || valNode.isNull() || !valNode.isObject()
+                || !(valNode.hasNonNull("integer") || valNode.hasNonNull("unsigned"));
+    }
+
+    private static boolean skipInvalidNamedPercent(JsonNode obs, String metricId) {
+        if (!namedUtilization(metricId)) {
+            return false;
+        }
+        if (!"VALUE".equalsIgnoreCase(obs.path("status").asText("").trim())) {
+            return true;
+        }
+        JsonNode valNode = obs.path("value");
+        if (valNode.isMissingNode() || valNode.isNull() || !valNode.isObject()) {
+            return true;
+        }
+        Double value = null;
+        if (valNode.hasNonNull("integer") && valNode.path("integer").isIntegralNumber()) {
+            value = valNode.path("integer").asDouble();
+        } else if (valNode.hasNonNull("number") && valNode.path("number").isNumber()) {
+            value = valNode.path("number").asDouble();
+        }
+        return value == null || !Double.isFinite(value) || value < 0.0d || value > 100.0d;
+    }
+
+    private static String canonicalSnmpOid(String oid) {
+        if (oid == null) {
+            return "";
+        }
+        String trimmed = oid.trim();
+        return trimmed.startsWith(".") ? trimmed.substring(1) : trimmed;
     }
 }
