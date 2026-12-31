@@ -203,7 +203,9 @@ func Diff(oldCfg, newCfg RuntimeConfig) []Change {
 	add("flow_udp_port", ChangeRestartRequired, oldCfg.FlowUDPPort != newCfg.FlowUDPPort)
 	add("syslog_udp_port", ChangeRestartRequired, oldCfg.SyslogUDPPort != newCfg.SyslogUDPPort)
 	add("trap_udp_port", ChangeRestartRequired, oldCfg.TrapUDPPort != newCfg.TrapUDPPort)
-	add("flow_bindings", ChangeRestartRequired, !reflect.DeepEqual(oldCfg.FlowBindings, newCfg.FlowBindings))
+	flowBindingsChanged := !(len(oldCfg.FlowBindings) == 0 && len(newCfg.FlowBindings) == 0) &&
+		!reflect.DeepEqual(oldCfg.FlowBindings, newCfg.FlowBindings)
+	add("flow_bindings", ChangeRestartRequired, flowBindingsChanged)
 	add("scheduler", ChangeRestartRequired, !reflect.DeepEqual(oldCfg.Scheduler, newCfg.Scheduler))
 	add("transport", ChangeRestartRequired, oldCfg.Transport != newCfg.Transport)
 	sort.Slice(changes, func(i, j int) bool { return changes[i].Field < changes[j].Field })
@@ -304,7 +306,7 @@ func (c RuntimeConfig) Validate() error {
 	if c.StorageWatermarkPercent != StorageProtectionWatermarkPercent { return fmt.Errorf("SENSOR_CONFIG_STORAGE_PROTECTION_FIXED: Sensor watermark must remain %d%%", StorageProtectionWatermarkPercent) }
 	if err := validateScheduler(c.Scheduler); err != nil { return err }
 	if err := validateTransport(c.Transport); err != nil { return err }
-	if err := validateFlowBindings(c.FlowBindings); err != nil { return err }
+	if err := ValidateFlowBindings(c.FlowBindings); err != nil { return err }
 	return nil
 }
 
@@ -322,13 +324,16 @@ func parseFlowBindings(raw string) ([]FlowBindingConfig, error) {
 	if err := dec.Decode(&trailing); err != io.EOF {
 		return nil, fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: trailing JSON document")
 	}
-	if err := validateFlowBindings(out); err != nil {
+	if err := ValidateFlowBindings(out); err != nil {
 		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
 	}
 	return out, nil
 }
 
-func validateFlowBindings(bindings []FlowBindingConfig) error {
+func ValidateFlowBindings(bindings []FlowBindingConfig) error {
 	if len(bindings) > maxFlowBindings {
 		return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_LIMIT: configured flow bindings exceed maximum %d", maxFlowBindings)
 	}

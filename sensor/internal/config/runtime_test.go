@@ -159,6 +159,20 @@ func TestFlowBindingsParsingAndValidation(t *testing.T) {
 		t.Fatal("SafeSnapshot aliased FlowBindings")
 	}
 
+	emptyListValues := validMap()
+	emptyListValues["PLATFORM_SENSOR_FLOW_BINDINGS_JSON"] = "[]"
+	emptyListCfg, err := LoadMap(emptyListValues)
+	if err != nil {
+		t.Fatalf("LoadMap empty flow bindings list error = %v", err)
+	}
+	unsetCfg, err := LoadMap(validMap())
+	if err != nil {
+		t.Fatalf("LoadMap unset flow bindings error = %v", err)
+	}
+	if changes := Diff(unsetCfg, emptyListCfg); len(changes) != 0 {
+		t.Fatalf("empty [] vs unset flow bindings produced unexpected diff: %+v", changes)
+	}
+
 	invalidCases := []string{
 		`[{"exporterAddr":"not-an-ip","tenantId":"t1","exporterEntityId":"e1"}]`,
 		`[{"exporterAddr":"2001:db8::1","tenantId":"t1","exporterEntityId":"e1"}]`,

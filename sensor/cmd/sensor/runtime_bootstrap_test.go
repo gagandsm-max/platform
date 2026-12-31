@@ -1199,4 +1199,25 @@ func TestSNMPBootstrapFlowBindingsAttributeAndQuarantineFailClosed(t *testing.T)
 	if env["tenantId"] != "018f0e0a-0000-7000-8000-000000000001" || env["exporterEntityId"] != "018f0e0a-0000-7000-8000-0000000000e1" {
 		t.Fatalf("unexpected bound scope=%+v", env)
 	}
+
+	// buildFlowBindingRegistry must reject IPv6 and concrete collectorAddr even when invoked directly.
+	badV6 := testRuntime()
+	badV6.FlowBindings = []config.FlowBindingConfig{{
+		ExporterAddr:     "2001:db8::1",
+		TenantID:         "t1",
+		ExporterEntityID: "e1",
+	}}
+	if _, err := buildFlowBindingRegistry(badV6); err == nil {
+		t.Fatal("expected buildFlowBindingRegistry to reject IPv6 exporterAddr")
+	}
+	badCollector := testRuntime()
+	badCollector.FlowBindings = []config.FlowBindingConfig{{
+		ExporterAddr:     "127.0.0.1",
+		CollectorAddr:    "127.0.0.1",
+		TenantID:         "t1",
+		ExporterEntityID: "e1",
+	}}
+	if _, err := buildFlowBindingRegistry(badCollector); err == nil {
+		t.Fatal("expected buildFlowBindingRegistry to reject concrete collectorAddr while bound 0.0.0.0")
+	}
 }

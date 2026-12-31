@@ -368,6 +368,9 @@ func newSyntheticBootstrap(cfg config.RuntimeConfig, sink observation.Sink, logg
 // configured Sensor flow bindings. When no bindings are configured, it returns an empty
 // registry so unbound exporters stay fail-closed and quarantine instead of guessing tenant scope.
 func buildFlowBindingRegistry(cfg config.RuntimeConfig) (*flowintegration.BindingRegistry, error) {
+	if err := config.ValidateFlowBindings(cfg.FlowBindings); err != nil {
+		return nil, err
+	}
 	registry, err := flowintegration.NewBindingRegistry()
 	if err != nil {
 		return nil, err
