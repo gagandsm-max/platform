@@ -29,6 +29,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -434,6 +435,259 @@ class AlertNotificationTransportTest {
             service.shutdown();
         }
         assertTrue(deliveredIds.contains(UUID.fromString("018f0e0a-0000-7000-8000-0000000000e2")));
+    }
+
+    @Test
+    void tlsTrickledHandshakeAndResponseEnforceOverallDeadlineAcrossBothSenders() throws Exception {
+        InetAddress checkedIp = InetAddress.getByAddress(new byte[] { (byte) 198, 51, 100, 66 });
+        WebhookTargetGuard guard = new WebhookTargetGuard(host -> new InetAddress[] { checkedIp }, Set.of());
+
+        // 1. HTTPS webhook trickled TLS handshake: 1 byte every 80ms < 250ms socket timeout -> timer cuts it off.
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread trickler = new Thread(() -> {
+                try (Socket client = server.accept()) {
+                    byte[] clientHello = new byte[256];
+                    client.getInputStream().read(clientHello);
+                    OutputStream out = client.getOutputStream();
+                    // Minimal incomplete TLS ServerHello header trickled slowly so each read sees bytes within soTimeout.
+                    byte[] record = { 0x16, 0x03, 0x03, 0x00, 0x40, 0x02, 0x00, 0x00, 0x3c };
+                    for (byte b : record) {
+                        out.write(b);
+                        out.flush();
+                        Thread.sleep(70);
+                    }
+                    Thread.sleep(2_000);
+                } catch (Exception ignored) {
+                }
+            }, "https-handshake-trickle");
+            trickler.setDaemon(true);
+            trickler.start();
+
+            WebhookSender sender = new WebhookSender(
+                    guard,
+                    (SSLSocketFactory) SSLSocketFactory.getDefault(),
+                    pinnedWebhookBridge(checkedIp, server.getLocalPort()),
+                    Duration.ofMillis(220)
+            );
+            long startedNs = System.nanoTime();
+            assertEquals("WEBHOOK_DELIVERY_FAILED", assertThrows(NotifyDeliveryException.class, () ->
+                    sender.send("https://hooks.example.test/hook", "{\"event\":\"OPEN\"}")).code());
+            assertTrue(Duration.ofNanos(System.nanoTime() - startedNs).toMillis() < 1_000);
+        }
+
+        // 2. SMTP STARTTLS trickled TLS handshake: timer cuts off handshake within deadline.
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread trickler = new Thread(() -> {
+                try (Socket client = server.accept()) {
+                    BufferedReader reader = new BufferedReader(
+                            new InputStreamReader(client.getInputStream(), StandardCharsets.US_ASCII));
+                    OutputStream out = client.getOutputStream();
+                    out.write("220 stub\r\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    reader.readLine(); // EHLO
+                    out.write("250-stub\r\n250 STARTTLS\r\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    reader.readLine(); // STARTTLS
+                    out.write("220 ready\r\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    client.getInputStream().read(new byte[256]);
+                    byte[] record = { 0x16, 0x03, 0x03, 0x00, 0x40, 0x02, 0x00, 0x00, 0x3c };
+                    for (byte b : record) {
+                        out.write(b);
+                        out.flush();
+                        Thread.sleep(70);
+                    }
+                    Thread.sleep(2_000);
+                } catch (Exception ignored) {
+                }
+            }, "smtp-handshake-trickle");
+            trickler.setDaemon(true);
+            trickler.start();
+
+            SmtpMailSender sender = new SmtpMailSender(
+                    guard,
+                    (SSLSocketFactory) SSLSocketFactory.getDefault(),
+                    pinnedBridge(checkedIp, server.getLocalPort()),
+                    Duration.ofMillis(220)
+            );
+            long startedNs = System.nanoTime();
+            assertEquals("SMTP_DELIVERY_FAILED", assertThrows(NotifyDeliveryException.class, () ->
+                    sender.send(new SmtpMailSender.Target(
+                            "mail.customer.test", server.getLocalPort(), true, "mailer", "secret",
+                            "alerts@example.test", "noc@example.test"
+                    ), "Alert OPEN", "event=OPEN\n")).code());
+            assertTrue(Duration.ofNanos(System.nanoTime() - startedNs).toMillis() < 1_000);
+        }
+
+        // 3. HTTPS webhook trickled TLS response body after valid TLS handshake.
+        TlsFixture webhookTls = buildTlsFixture("hooks.example.test");
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread responder = new Thread(() -> {
+                try (Socket raw = server.accept();
+                     SSLSocket tls = (SSLSocket) webhookTls.sslContext().getSocketFactory()
+                             .createSocket(raw, null, raw.getPort(), true)) {
+                    tls.setUseClientMode(false);
+                    tls.startHandshake();
+                    BufferedReader req = new BufferedReader(
+                            new InputStreamReader(tls.getInputStream(), StandardCharsets.US_ASCII));
+                    String line;
+                    while ((line = req.readLine()) != null && !line.isEmpty()) {
+                        // consume headers
+                    }
+                    OutputStream out = tls.getOutputStream();
+                    out.write("HTTP/1.1 200 OK\r\nContent-Length: 4000\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+                    out.flush();
+                    for (int i = 0; i < 30; i++) {
+                        out.write('a');
+                        out.flush();
+                        Thread.sleep(60);
+                    }
+                } catch (Exception ignored) {
+                }
+            }, "https-body-trickle");
+            responder.setDaemon(true);
+            responder.start();
+
+            WebhookSender sender = new WebhookSender(
+                    guard,
+                    webhookTls.sslContext().getSocketFactory(),
+                    pinnedWebhookBridge(checkedIp, server.getLocalPort()),
+                    Duration.ofMillis(250)
+            );
+            long startedNs = System.nanoTime();
+            assertEquals("WEBHOOK_DELIVERY_FAILED", assertThrows(NotifyDeliveryException.class, () ->
+                    sender.send("https://hooks.example.test/hook", "{\"event\":\"OPEN\"}")).code());
+            assertTrue(Duration.ofNanos(System.nanoTime() - startedNs).toMillis() < 1_000);
+        }
+
+        // 4. SMTP STARTTLS trickled response inside TLS session.
+        TlsFixture smtpTls = buildTlsFixture("mail.customer.test");
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            Thread responder = new Thread(() -> {
+                try (Socket raw = server.accept()) {
+                    BufferedReader plainIn = new BufferedReader(
+                            new InputStreamReader(raw.getInputStream(), StandardCharsets.US_ASCII));
+                    OutputStream plainOut = raw.getOutputStream();
+                    plainOut.write("220 stub\r\n".getBytes(StandardCharsets.US_ASCII));
+                    plainOut.flush();
+                    plainIn.readLine(); // EHLO
+                    plainOut.write("250-stub\r\n250 STARTTLS\r\n".getBytes(StandardCharsets.US_ASCII));
+                    plainOut.flush();
+                    plainIn.readLine(); // STARTTLS
+                    plainOut.write("220 ready\r\n".getBytes(StandardCharsets.US_ASCII));
+                    plainOut.flush();
+                    try (SSLSocket tls = (SSLSocket) smtpTls.sslContext().getSocketFactory()
+                            .createSocket(raw, null, raw.getPort(), true)) {
+                        tls.setUseClientMode(false);
+                        tls.startHandshake();
+                        BufferedReader tlsIn = new BufferedReader(
+                                new InputStreamReader(tls.getInputStream(), StandardCharsets.US_ASCII));
+                        OutputStream tlsOut = tls.getOutputStream();
+                        tlsIn.readLine(); // EHLO inside TLS
+                        for (int i = 0; i < 30; i++) {
+                            tlsOut.write(("250-slow-" + i + "\r\n").getBytes(StandardCharsets.US_ASCII));
+                            tlsOut.flush();
+                            Thread.sleep(60);
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }, "smtp-tls-body-trickle");
+            responder.setDaemon(true);
+            responder.start();
+
+            SmtpMailSender sender = new SmtpMailSender(
+                    guard,
+                    smtpTls.sslContext().getSocketFactory(),
+                    pinnedBridge(checkedIp, server.getLocalPort()),
+                    Duration.ofMillis(250)
+            );
+            long startedNs = System.nanoTime();
+            assertEquals("SMTP_DELIVERY_FAILED", assertThrows(NotifyDeliveryException.class, () ->
+                    sender.send(new SmtpMailSender.Target(
+                            "mail.customer.test", server.getLocalPort(), true, "mailer", "secret",
+                            "alerts@example.test", "noc@example.test"
+                    ), "Alert OPEN", "event=OPEN\n")).code());
+            assertTrue(Duration.ofNanos(System.nanoTime() - startedNs).toMillis() < 1_000);
+        }
+    }
+
+    @Test
+    void drainDueTimesOutBoundedWaitAndDoesNotReclaimRunningDelivery() throws Exception {
+        Path keyFile = tempDir.resolve("in-flight.key");
+        Files.write(keyFile, "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.US_ASCII));
+        SecretSealer sealer = new SecretSealer(keyFile.toString());
+        InetAddress checkedIp = InetAddress.getByAddress(new byte[] { (byte) 198, 51, 100, 67 });
+        WebhookTargetGuard guard = new WebhookTargetGuard(host -> new InetAddress[] { checkedIp }, Set.of());
+
+        UUID tenant = UUID.fromString("018f0e0a-0000-7000-8000-0000000000f1");
+        UUID alertId = UUID.fromString("018f0e0a-0000-7000-8000-0000000000f2");
+        UUID deliveryId = UUID.fromString("018f0e0a-0000-7000-8000-0000000000f3");
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger calls = new AtomicInteger();
+        List<Collection<UUID>> observedExcludes = new ArrayList<>();
+
+        AlertNotifyRepository repo = new AlertNotifyRepository(null) {
+            @Override
+            public void failExhausted(Instant now, int maxAttempts, Collection<UUID> excludeIds) {
+            }
+
+            @Override
+            public synchronized List<Delivery> claimDue(
+                    Instant now, int limit, int maxAttempts, Collection<UUID> excludeIds
+            ) {
+                observedExcludes.add(List.copyOf(excludeIds));
+                if (excludeIds.contains(deliveryId)) {
+                    return List.of();
+                }
+                return List.of(new Delivery(deliveryId, tenant, alertId, "OPEN", "WEBHOOK", "SENDING", 1));
+            }
+
+            @Override
+            public Optional<Config> findConfig(UUID tenantId) {
+                return Optional.of(new Config(tenantId, false, null, null, true, null, null, null, null,
+                        null, null, true, "https://hooks.example.test/hook"));
+            }
+
+            @Override
+            public Optional<AlertNotice> findAlert(UUID tenantId, UUID id) {
+                return Optional.of(new AlertNotice(id, tenantId, UUID.randomUUID(), "Link down", "HIGH", "OPEN"));
+            }
+        };
+
+        AlertNotificationService service = new AlertNotificationService(
+                repo,
+                sealer,
+                guard,
+                Clock.systemUTC(),
+                (target, subject, body) -> { },
+                (url, body) -> {
+                    calls.incrementAndGet();
+                    entered.countDown();
+                    try {
+                        release.await(5, TimeUnit.SECONDS);
+                    } catch (InterruptedException ex) {
+                        Thread.currentThread().interrupt();
+                    }
+                },
+                2,
+                Duration.ofMillis(120)
+        );
+        try {
+            long startedNs = System.nanoTime();
+            service.drainDue();
+            assertTrue(Duration.ofNanos(System.nanoTime() - startedNs).toMillis() < 800, "drainDue waited too long");
+            assertTrue(entered.await(2, TimeUnit.SECONDS));
+
+            // Second poll while delivery is still running must exclude deliveryId and never re-run it.
+            service.drainDue();
+            assertEquals(1, calls.get());
+            assertTrue(observedExcludes.size() >= 2 && observedExcludes.get(1).contains(deliveryId));
+        } finally {
+            release.countDown();
+            service.shutdown();
+        }
     }
 
     private static SmtpMailSender.SocketConnector pinnedBridge(InetAddress expectedIp, int actualLoopbackPort) {

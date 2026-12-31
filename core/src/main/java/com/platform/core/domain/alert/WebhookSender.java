@@ -56,19 +56,18 @@ public class WebhookSender {
     public void send(String url, String jsonBody) {
         WebhookTargetGuard.PinnedWebhook pinned = guard.resolveAndCheckWebhook(url);
         URI target = pinned.uri();
-        long deadlineNanos = System.nanoTime() + Math.max(1L, totalDeadline.toNanos());
         byte[] payload = (jsonBody == null ? "" : jsonBody).getBytes(StandardCharsets.UTF_8);
-        Socket socket = null;
-        try {
-            socket = connector.connect(pinned.address(), pinned.port(), remainingMillis(deadlineNanos));
-            socket.setSoTimeout(remainingMillis(deadlineNanos));
+        try (DeliveryDeadline deadline = new DeliveryDeadline(totalDeadline, "WEBHOOK_DELIVERY_FAILED")) {
+            Socket socket = connectPinned(pinned.address(), pinned.port(), deadline);
+            socket.setSoTimeout(deadline.remainingMillis());
             if ("https".equalsIgnoreCase(target.getScheme())) {
                 SSLSocket ssl = (SSLSocket) sslSocketFactory.createSocket(
                         socket, target.getHost(), pinned.port(), true);
+                deadline.trackTls(ssl);
                 SSLParameters params = ssl.getSSLParameters();
                 params.setEndpointIdentificationAlgorithm("HTTPS");
                 ssl.setSSLParameters(params);
-                ssl.setSoTimeout(remainingMillis(deadlineNanos));
+                ssl.setSoTimeout(deadline.remainingMillis());
                 ssl.startHandshake();
                 socket = ssl;
             }
@@ -79,7 +78,7 @@ public class WebhookSender {
             out.flush();
 
             InputStream in = socket.getInputStream();
-            String statusLine = readLineBounded(socket, in, deadlineNanos, MAX_HEADER_LINE_BYTES);
+            String statusLine = readLineBounded(socket, in, deadline, MAX_HEADER_LINE_BYTES);
             int status = parseStatus(statusLine);
             if (status < 200 || status > 299) {
                 throw new NotifyDeliveryException("WEBHOOK_DELIVERY_FAILED");
@@ -90,7 +89,7 @@ public class WebhookSender {
                 if (headerCount >= MAX_HEADER_LINES) {
                     throw new NotifyDeliveryException("WEBHOOK_DELIVERY_FAILED");
                 }
-                String header = readLineBounded(socket, in, deadlineNanos, MAX_HEADER_LINE_BYTES);
+                String header = readLineBounded(socket, in, deadline, MAX_HEADER_LINE_BYTES);
                 if (header.isEmpty()) {
                     break;
                 }
@@ -111,38 +110,32 @@ public class WebhookSender {
                 }
             }
             if (status != 204 && status != 205 && status != 304 && contentLength != 0) {
-                drainBoundedBody(socket, in, deadlineNanos, contentLength);
+                drainBoundedBody(socket, in, deadline, contentLength);
             }
         } catch (NotifyDeliveryException ex) {
             throw ex;
         } catch (Exception ex) {
             throw new NotifyDeliveryException("WEBHOOK_DELIVERY_FAILED");
-        } finally {
-            if (socket != null) {
-                try {
-                    socket.close();
-                } catch (IOException ignored) {
-                    // Delivery status is recorded by the caller.
-                }
-            }
         }
     }
 
+    private Socket connectPinned(InetAddress address, int port, DeliveryDeadline deadline) throws IOException {
+        if (connector == DEFAULT_CONNECTOR) {
+            Socket socket = deadline.trackRaw(new Socket());
+            socket.connect(new InetSocketAddress(address, port), deadline.remainingMillis());
+            return socket;
+        }
+        return deadline.trackRaw(connector.connect(address, port, deadline.remainingMillis()));
+    }
+
+    private static final SocketConnector DEFAULT_CONNECTOR = (address, port, timeoutMs) -> {
+        Socket socket = new Socket();
+        socket.connect(new InetSocketAddress(address, port), timeoutMs);
+        return socket;
+    };
+
     private static SocketConnector defaultConnector() {
-        return (address, port, timeoutMs) -> {
-            Socket socket = new Socket();
-            try {
-                socket.connect(new InetSocketAddress(address, port), timeoutMs);
-                return socket;
-            } catch (IOException ex) {
-                try {
-                    socket.close();
-                } catch (IOException ignored) {
-                    // Primary connect failure takes precedence.
-                }
-                throw ex;
-            }
-        };
+        return DEFAULT_CONNECTOR;
     }
 
     private static String buildRequestHead(URI target, int contentLength) {
@@ -177,13 +170,13 @@ public class WebhookSender {
         }
     }
 
-    private static void drainBoundedBody(Socket socket, InputStream in, long deadlineNanos, long contentLength)
+    private static void drainBoundedBody(Socket socket, InputStream in, DeliveryDeadline deadline, long contentLength)
             throws IOException {
         byte[] discard = new byte[1024];
         long totalRead = 0;
         long targetLimit = contentLength > 0 ? Math.min(contentLength, MAX_BODY_BYTES) : MAX_BODY_BYTES;
         while (true) {
-            socket.setSoTimeout(remainingMillis(deadlineNanos));
+            socket.setSoTimeout(deadline.remainingMillis());
             int toRead = (int) Math.min(discard.length, (MAX_BODY_BYTES + 1L) - totalRead);
             int read = in.read(discard, 0, toRead);
             if (read < 0) {
@@ -191,6 +184,9 @@ public class WebhookSender {
                     throw new NotifyDeliveryException("WEBHOOK_DELIVERY_FAILED");
                 }
                 return;
+            }
+            if (deadline.isExpired()) {
+                throw new NotifyDeliveryException("WEBHOOK_DELIVERY_FAILED");
             }
             totalRead += read;
             if (totalRead > MAX_BODY_BYTES) {
@@ -202,13 +198,13 @@ public class WebhookSender {
         }
     }
 
-    private static String readLineBounded(Socket socket, InputStream in, long deadlineNanos, int maxBytes)
+    private static String readLineBounded(Socket socket, InputStream in, DeliveryDeadline deadline, int maxBytes)
             throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream(128);
         while (true) {
-            socket.setSoTimeout(remainingMillis(deadlineNanos));
+            socket.setSoTimeout(deadline.remainingMillis());
             int ch = in.read();
-            if (ch < 0) {
+            if (ch < 0 || deadline.isExpired()) {
                 throw new NotifyDeliveryException("WEBHOOK_DELIVERY_FAILED");
             }
             if (ch == '\n') {
@@ -224,14 +220,5 @@ public class WebhookSender {
             }
             buffer.write(ch);
         }
-    }
-
-    private static int remainingMillis(long deadlineNanos) {
-        long remainingNs = deadlineNanos - System.nanoTime();
-        if (remainingNs <= 0L) {
-            throw new NotifyDeliveryException("WEBHOOK_DELIVERY_FAILED");
-        }
-        long millis = (remainingNs + 999_999L) / 1_000_000L;
-        return (int) Math.min(Integer.MAX_VALUE, Math.max(1L, millis));
     }
 }

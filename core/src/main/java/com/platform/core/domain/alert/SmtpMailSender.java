@@ -83,48 +83,47 @@ public class SmtpMailSender {
             throw new NotifyDeliveryException("SMTP_TLS_REQUIRED");
         }
         WebhookTargetGuard.PinnedSmtp pinned = guard.resolveAndCheckSmtp(target.host(), target.port());
-        long deadlineNanos = System.nanoTime() + Math.max(1L, totalDeadline.toNanos());
-        Socket socket = null;
-        try {
-            socket = connector.connect(pinned.address(), pinned.port(), remainingMillis(deadlineNanos));
-            socket.setSoTimeout(remainingMillis(deadlineNanos));
+        try (DeliveryDeadline deadline = new DeliveryDeadline(totalDeadline, "SMTP_DELIVERY_FAILED")) {
+            Socket socket = connectPinned(pinned.address(), pinned.port(), deadline);
+            socket.setSoTimeout(deadline.remainingMillis());
             InputStream in = socket.getInputStream();
             BufferedWriter writer = writer(socket);
-            expect(socket, in, deadlineNanos, 220);
-            ehlo(socket, in, writer, deadlineNanos);
+            expect(socket, in, deadline, 220);
+            ehlo(socket, in, writer, deadline);
             if (target.startTls()) {
-                command(socket, writer, deadlineNanos, "STARTTLS");
-                expect(socket, in, deadlineNanos, 220);
+                command(socket, writer, deadline, "STARTTLS");
+                expect(socket, in, deadline, 220);
                 SSLSocket ssl = (SSLSocket) sslSocketFactory.createSocket(
                         socket, pinned.host(), pinned.port(), true);
+                deadline.trackTls(ssl);
                 SSLParameters params = ssl.getSSLParameters();
                 params.setEndpointIdentificationAlgorithm("HTTPS");
                 ssl.setSSLParameters(params);
-                ssl.setSoTimeout(remainingMillis(deadlineNanos));
+                ssl.setSoTimeout(deadline.remainingMillis());
                 ssl.startHandshake();
                 socket = ssl;
                 in = socket.getInputStream();
                 writer = writer(socket);
-                ehlo(socket, in, writer, deadlineNanos);
+                ehlo(socket, in, writer, deadline);
             }
             if (!blank(target.username())) {
-                command(socket, writer, deadlineNanos, "AUTH LOGIN");
-                expect(socket, in, deadlineNanos, 334);
-                command(socket, writer, deadlineNanos,
+                command(socket, writer, deadline, "AUTH LOGIN");
+                expect(socket, in, deadline, 334);
+                command(socket, writer, deadline,
                         Base64.getEncoder().encodeToString(target.username().getBytes(StandardCharsets.UTF_8)));
-                expect(socket, in, deadlineNanos, 334);
+                expect(socket, in, deadline, 334);
                 String secret = target.password() == null ? "" : target.password();
-                command(socket, writer, deadlineNanos,
+                command(socket, writer, deadline,
                         Base64.getEncoder().encodeToString(secret.getBytes(StandardCharsets.UTF_8)));
-                expect(socket, in, deadlineNanos, 235);
+                expect(socket, in, deadline, 235);
             }
-            command(socket, writer, deadlineNanos, "MAIL FROM:<" + target.mailFrom() + ">");
-            expect(socket, in, deadlineNanos, 250);
-            command(socket, writer, deadlineNanos, "RCPT TO:<" + target.mailTo() + ">");
-            expect(socket, in, deadlineNanos, 250);
-            command(socket, writer, deadlineNanos, "DATA");
-            expect(socket, in, deadlineNanos, 354);
-            socket.setSoTimeout(remainingMillis(deadlineNanos));
+            command(socket, writer, deadline, "MAIL FROM:<" + target.mailFrom() + ">");
+            expect(socket, in, deadline, 250);
+            command(socket, writer, deadline, "RCPT TO:<" + target.mailTo() + ">");
+            expect(socket, in, deadline, 250);
+            command(socket, writer, deadline, "DATA");
+            expect(socket, in, deadline, 354);
+            socket.setSoTimeout(deadline.remainingMillis());
             writer.write("From: " + target.mailFrom() + "\r\n");
             writer.write("To: " + target.mailTo() + "\r\n");
             writer.write("Subject: " + (subject == null ? "" : subject) + "\r\n");
@@ -132,58 +131,52 @@ public class SmtpMailSender {
             writer.write((body == null ? "" : body).replace("\n.", "\n.."));
             writer.write("\r\n.\r\n");
             writer.flush();
-            expect(socket, in, deadlineNanos, 250);
-            command(socket, writer, deadlineNanos, "QUIT");
+            expect(socket, in, deadline, 250);
+            command(socket, writer, deadline, "QUIT");
         } catch (NotifyDeliveryException ex) {
             throw ex;
         } catch (IOException ex) {
             throw new NotifyDeliveryException("SMTP_DELIVERY_FAILED");
-        } finally {
-            if (socket != null) {
-                try {
-                    socket.close();
-                } catch (IOException ignored) {
-                    // Delivery status is recorded by the caller.
-                }
-            }
         }
     }
 
+    private Socket connectPinned(InetAddress address, int port, DeliveryDeadline deadline) throws IOException {
+        if (connector == DEFAULT_CONNECTOR) {
+            Socket socket = deadline.trackRaw(new Socket());
+            socket.connect(new InetSocketAddress(address, port), deadline.remainingMillis());
+            return socket;
+        }
+        return deadline.trackRaw(connector.connect(address, port, deadline.remainingMillis()));
+    }
+
+    private static final SocketConnector DEFAULT_CONNECTOR = (address, port, timeoutMs) -> {
+        Socket socket = new Socket();
+        socket.connect(new InetSocketAddress(address, port), timeoutMs);
+        return socket;
+    };
+
     private static SocketConnector defaultConnector() {
-        return (address, port, timeoutMs) -> {
-            Socket socket = new Socket();
-            try {
-                socket.connect(new InetSocketAddress(address, port), timeoutMs);
-                return socket;
-            } catch (IOException ex) {
-                try {
-                    socket.close();
-                } catch (IOException ignored) {
-                    // Primary connect failure takes precedence.
-                }
-                throw ex;
-            }
-        };
+        return DEFAULT_CONNECTOR;
     }
 
-    private static void ehlo(Socket socket, InputStream in, BufferedWriter writer, long deadlineNanos)
+    private static void ehlo(Socket socket, InputStream in, BufferedWriter writer, DeliveryDeadline deadline)
             throws IOException {
-        command(socket, writer, deadlineNanos, "EHLO platform-core");
-        expect(socket, in, deadlineNanos, 250);
+        command(socket, writer, deadline, "EHLO platform-core");
+        expect(socket, in, deadline, 250);
     }
 
-    private static void command(Socket socket, BufferedWriter writer, long deadlineNanos, String command)
+    private static void command(Socket socket, BufferedWriter writer, DeliveryDeadline deadline, String command)
             throws IOException {
-        socket.setSoTimeout(remainingMillis(deadlineNanos));
+        socket.setSoTimeout(deadline.remainingMillis());
         writer.write(command);
         writer.write("\r\n");
         writer.flush();
     }
 
-    private static void expect(Socket socket, InputStream in, long deadlineNanos, int code) throws IOException {
+    private static void expect(Socket socket, InputStream in, DeliveryDeadline deadline, int code) throws IOException {
         String prefix = Integer.toString(code);
         for (int lines = 0; lines < MAX_REPLY_LINES; lines++) {
-            String line = readLineBounded(socket, in, deadlineNanos);
+            String line = readLineBounded(socket, in, deadline);
             if (!line.startsWith(prefix)) {
                 throw new NotifyDeliveryException("SMTP_DELIVERY_FAILED");
             }
@@ -197,12 +190,12 @@ public class SmtpMailSender {
         throw new NotifyDeliveryException("SMTP_DELIVERY_FAILED");
     }
 
-    private static String readLineBounded(Socket socket, InputStream in, long deadlineNanos) throws IOException {
+    private static String readLineBounded(Socket socket, InputStream in, DeliveryDeadline deadline) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream(128);
         while (true) {
-            socket.setSoTimeout(remainingMillis(deadlineNanos));
+            socket.setSoTimeout(deadline.remainingMillis());
             int ch = in.read();
-            if (ch < 0) {
+            if (ch < 0 || deadline.isExpired()) {
                 throw new NotifyDeliveryException("SMTP_DELIVERY_FAILED");
             }
             if (ch == '\n') {
@@ -218,15 +211,6 @@ public class SmtpMailSender {
             }
             buffer.write(ch);
         }
-    }
-
-    private static int remainingMillis(long deadlineNanos) {
-        long remainingNs = deadlineNanos - System.nanoTime();
-        if (remainingNs <= 0L) {
-            throw new NotifyDeliveryException("SMTP_DELIVERY_FAILED");
-        }
-        long millis = (remainingNs + 999_999L) / 1_000_000L;
-        return (int) Math.min(Integer.MAX_VALUE, Math.max(1L, millis));
     }
 
     private static BufferedWriter writer(Socket socket) throws IOException {

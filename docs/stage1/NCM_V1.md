@@ -24,7 +24,15 @@ Names follow `Platform_17` section 15.2.
 
 ## Secrets
 
-- Core reads a 32-byte key from the file named by `PLATFORM_SECRET_KEY_FILE`. Without it, credential and configuration writes are refused.
+- Core reads a 32-byte key (raw 32 bytes or base64 encoding of 32 bytes) from the file named by `PLATFORM_SECRET_KEY_FILE`. Leave it empty by default when no key is installed: Core starts normally and refuses saving device credentials, configurations, and mail passwords (`HTTP 503`, `NCM_SECRET_KEY_UNAVAILABLE`). Never commit a key to Git or generate one ephemerally inside container `/tmp`.
+- To enable sealed secrets in Compose (`core` and HA `core-standby`), create the key file **once** outside the container and outside Git, owned by the `platform` container user (`UID 100`, `GID 101`, mode `0400` in a `0700` directory):
+  ```bash
+  sudo install -d -m 0700 -o 100 -g 101 /etc/platform/secrets
+  (umask 077 && openssl rand -base64 32 | tr -d '\r\n' | sudo tee /etc/platform/secrets/secret.key >/dev/null && printf '\n' | sudo tee -a /etc/platform/secrets/secret.key >/dev/null)
+  sudo chown 100:101 /etc/platform/secrets/secret.key
+  sudo chmod 0400 /etc/platform/secrets/secret.key
+  ```
+- Mount the **same** host file read-only (`:ro`) into both `core` and `core-standby` (for example via a gitignored local `compose.override.yaml` mounting `/etc/platform/secrets/secret.key:/run/platform/secret.key:ro`) and set `PLATFORM_SECRET_KEY_FILE=/run/platform/secret.key` so standby failover keeps stored credentials and mail logins readable.
 - Secrets and configurations are sealed with AES-256-GCM. The associated data binds tenant and record id, so a sealed value cannot be moved.
 - No API returns a secret. It leaves Core only in the task response to the assigned Sensor over mTLS, and is not written to job rows or logs. The Sensor keeps it in memory for that one job.
 - Configurations contain secrets. Stored content is complete; API output and diffs replace secret lines with `<redacted:xxxxxxxx>`, a keyed digest, so a changed secret still shows as a change. The patterns are best effort, so `ncm.read` must be treated as sensitive.

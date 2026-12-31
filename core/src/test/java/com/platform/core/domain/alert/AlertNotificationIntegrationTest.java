@@ -273,6 +273,12 @@ class AlertNotificationIntegrationTest {
                 Thread.sleep(20);
             }
             assertEquals("DELIVERED", statusOf(tenantB, "OPEN", "WEBHOOK"));
+
+            // Even after advancing past the 60s stale window while tenant A's delivery is still running,
+            // another drainDue must not re-claim tenant A's in-flight row.
+            clock.advanceSeconds(120);
+            notifications.drainDue();
+            assertEquals(1, mailCalls.get());
         } finally {
             mailRelease.countDown();
             drain.join(5_000L);

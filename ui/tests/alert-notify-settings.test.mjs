@@ -106,6 +106,35 @@ test('send test reports a rate limit in plain words', async () => {
   }
 });
 
+test('save reports missing Core secret key clearly on HTTP 503', async () => {
+  const blocked = await saveNotifySettings(
+    tenantId,
+    {
+      emailEnabled: true,
+      smtpHost: 'smtp.example.test',
+      smtpPort: '587',
+      smtpStartTls: true,
+      smtpUsername: 'mailer',
+      smtpPassword: 'secret-login',
+      mailFrom: 'alerts@example.test',
+      mailTo: 'noc@example.test',
+      webhookEnabled: false,
+      webhookUrl: '',
+    },
+    new AbortController().signal,
+    async () =>
+      new Response(
+        JSON.stringify({ code: 'NCM_SECRET_KEY_UNAVAILABLE', message: 'No secret key is configured' }),
+        { status: 503, headers: { 'content-type': 'application/json' } },
+      ),
+  );
+  assert.equal(blocked.ok, false);
+  if (!blocked.ok) {
+    assert.equal(blocked.kind, 'unavailable');
+    assert.match(blocked.message, /secret key is not configured/i);
+  }
+});
+
 test('administration screen uses plain words and stays available in demo mode', () => {
   const screen = readFileSync(new URL('../src/components/AlertNotificationSettings.tsx', import.meta.url), 'utf8');
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');

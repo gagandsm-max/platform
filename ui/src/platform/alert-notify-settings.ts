@@ -204,6 +204,16 @@ const notifyRequest = async (
     const problem = await readMessage(response);
     return { ok: false, kind: 'invalid', message: problem ?? 'Check the notification settings and try again.' };
   }
+  if (response.status === 503) {
+    const unavailableCode = await readCode(response);
+    if (unavailableCode === 'NCM_SECRET_KEY_UNAVAILABLE') {
+      return {
+        ok: false,
+        kind: 'unavailable',
+        message: 'A secret key is not configured on Core, so mail logins cannot be saved yet.',
+      };
+    }
+  }
   if (!response.ok) return { ok: false, kind: 'unavailable', message: NOTIFY_UNAVAILABLE };
   const payload = await readJson(response);
   if (carriesLogin(payload)) return { ok: false, kind: 'invalid', message: NOTIFY_UNAVAILABLE };
@@ -218,6 +228,13 @@ const readJson = async (response: Response): Promise<unknown> => {
   } catch {
     return null;
   }
+};
+
+const readCode = async (response: Response): Promise<string | null> => {
+  const payload = await readJson(response);
+  if (!payload || typeof payload !== 'object' || carriesLogin(payload)) return null;
+  const code = (payload as Record<string, unknown>).code;
+  return typeof code === 'string' && code.length > 0 && code.length <= 80 ? code : null;
 };
 
 const readMessage = async (response: Response): Promise<string | null> => {

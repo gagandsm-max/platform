@@ -24,11 +24,16 @@ import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -101,6 +106,8 @@ public class AlertNotificationService {
     private final MailTransport mail;
     private final WebhookTransport webhook;
     private final ExecutorService deliveryExecutor;
+    private final Duration drainWaitTimeout;
+    private final Set<UUID> inFlightDeliveries = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<UUID, Deque<Instant>> testAttempts = new ConcurrentHashMap<>();
 
     @Autowired
@@ -111,7 +118,8 @@ public class AlertNotificationService {
             @Value("${platform.alert-notify.workers:4}") int workers
     ) {
         this(store, sealer, webhookGuard, Clock.systemUTC(),
-                new SmtpMailSender(webhookGuard)::send, new WebhookSender(webhookGuard)::send, workers);
+                new SmtpMailSender(webhookGuard)::send, new WebhookSender(webhookGuard)::send, workers,
+                Duration.ofSeconds(15));
     }
 
     AlertNotificationService(
@@ -122,7 +130,7 @@ public class AlertNotificationService {
             MailTransport mail,
             WebhookTransport webhook
     ) {
-        this(store, sealer, webhookGuard, clock, mail, webhook, 4);
+        this(store, sealer, webhookGuard, clock, mail, webhook, 4, Duration.ofSeconds(15));
     }
 
     AlertNotificationService(
@@ -134,12 +142,26 @@ public class AlertNotificationService {
             WebhookTransport webhook,
             int workers
     ) {
+        this(store, sealer, webhookGuard, clock, mail, webhook, workers, Duration.ofSeconds(15));
+    }
+
+    AlertNotificationService(
+            AlertNotifyRepository store,
+            SecretSealer sealer,
+            WebhookTargetGuard webhookGuard,
+            Clock clock,
+            MailTransport mail,
+            WebhookTransport webhook,
+            int workers,
+            Duration drainWaitTimeout
+    ) {
         this.store = store;
         this.sealer = sealer;
         this.webhookGuard = webhookGuard;
         this.clock = clock;
         this.mail = mail;
         this.webhook = webhook;
+        this.drainWaitTimeout = Duration.ofMillis(Math.max(10L, drainWaitTimeout.toMillis()));
         int poolThreads = Math.max(2, Math.min(16, workers) * 2);
         AtomicInteger seq = new AtomicInteger();
         this.deliveryExecutor = Executors.newFixedThreadPool(poolThreads, runnable -> {
@@ -392,16 +414,54 @@ public class AlertNotificationService {
 
     void drainDue(int limit) {
         Instant now = clock.instant();
-        store.failExhausted(now, MAX_ATTEMPTS);
-        List<Delivery> claimed = store.claimDue(now, Math.max(1, limit), MAX_ATTEMPTS);
+        Set<UUID> activeSnapshot = Set.copyOf(inFlightDeliveries);
+        store.failExhausted(now, MAX_ATTEMPTS, activeSnapshot);
+        List<Delivery> claimed = store.claimDue(now, Math.max(1, limit), MAX_ATTEMPTS, activeSnapshot);
         if (claimed.isEmpty()) {
             return;
         }
-        List<CompletableFuture<Void>> futures = new ArrayList<>(claimed.size());
+        List<InFlightFuture> dispatched = new ArrayList<>(claimed.size());
         for (Delivery delivery : claimed) {
-            futures.add(CompletableFuture.runAsync(() -> deliverOne(delivery), deliveryExecutor));
+            if (!inFlightDeliveries.add(delivery.deliveryId())) {
+                continue;
+            }
+            AtomicBoolean started = new AtomicBoolean();
+            CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
+                if (!started.compareAndSet(false, true)) {
+                    return;
+                }
+                try {
+                    deliverOne(delivery);
+                } finally {
+                    inFlightDeliveries.remove(delivery.deliveryId());
+                }
+            }, deliveryExecutor);
+            dispatched.add(new InFlightFuture(delivery.deliveryId(), started, future));
         }
-        CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
+        if (dispatched.isEmpty()) {
+            return;
+        }
+        CompletableFuture<?>[] all = dispatched.stream()
+                .map(InFlightFuture::future)
+                .toArray(CompletableFuture[]::new);
+        try {
+            CompletableFuture.allOf(all).get(drainWaitTimeout.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException ex) {
+            LOG.warn("Alert notification batch wait timed out count={}", dispatched.size());
+            for (InFlightFuture item : dispatched) {
+                if (item.started().compareAndSet(false, true)) {
+                    item.future().cancel(false);
+                    inFlightDeliveries.remove(item.deliveryId());
+                }
+            }
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException ex) {
+            LOG.warn("Alert notification batch execution failed");
+        }
+    }
+
+    private record InFlightFuture(UUID deliveryId, AtomicBoolean started, CompletableFuture<Void> future) {
     }
 
     private void deliverOne(Delivery delivery) {

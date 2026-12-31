@@ -6,6 +6,7 @@ import org.springframework.stereotype.Repository;
 
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -165,8 +166,15 @@ public class AlertNotifyRepository {
     }
 
     public void failExhausted(Instant now, int maxAttempts) {
-        jdbc.update(
-                """
+        failExhausted(now, maxAttempts, List.of());
+    }
+
+    public void failExhausted(Instant now, int maxAttempts, Collection<UUID> excludeIds) {
+        if (jdbc == null) {
+            return;
+        }
+        boolean hasExcluded = excludeIds != null && !excludeIds.isEmpty();
+        String sql = """
                 UPDATE platform.alert_notify_delivery
                    SET status = 'FAILED',
                        last_error_code = 'NOTIFY_ATTEMPTS_EXHAUSTED',
@@ -174,17 +182,31 @@ public class AlertNotifyRepository {
                  WHERE status = 'SENDING'
                    AND attempts >= :maxAttempts
                    AND updated_at <= :staleBefore
-                """,
-                new MapSqlParameterSource()
-                        .addValue("now", Timestamp.from(now))
-                        .addValue("maxAttempts", maxAttempts)
-                        .addValue("staleBefore", Timestamp.from(now.minusSeconds(60)))
-        );
+                """ + (hasExcluded ? "   AND delivery_id NOT IN (:excludeIds)\n" : "");
+        MapSqlParameterSource params = new MapSqlParameterSource()
+                .addValue("now", Timestamp.from(now))
+                .addValue("maxAttempts", maxAttempts)
+                .addValue("staleBefore", Timestamp.from(now.minusSeconds(60)));
+        if (hasExcluded) {
+            params.addValue("excludeIds", excludeIds);
+        }
+        jdbc.update(sql, params);
     }
 
     public List<Delivery> claimDue(Instant now, int limit, int maxAttempts) {
-        return jdbc.query(
-                """
+        return claimDueSql(now, limit, maxAttempts, List.of());
+    }
+
+    public List<Delivery> claimDue(Instant now, int limit, int maxAttempts, Collection<UUID> excludeIds) {
+        if (jdbc == null) {
+            return claimDue(now, limit, maxAttempts);
+        }
+        return claimDueSql(now, limit, maxAttempts, excludeIds);
+    }
+
+    private List<Delivery> claimDueSql(Instant now, int limit, int maxAttempts, Collection<UUID> excludeIds) {
+        boolean hasExcluded = excludeIds != null && !excludeIds.isEmpty();
+        String sql = """
                 UPDATE platform.alert_notify_delivery
                    SET status = 'SENDING',
                        attempts = attempts + 1,
@@ -197,17 +219,24 @@ public class AlertNotifyRepository {
                             (status = 'PENDING' AND next_attempt_at <= :now)
                          OR (status = 'SENDING' AND updated_at <= :staleBefore)
                        )
+                """ + (hasExcluded ? "                       AND delivery_id NOT IN (:excludeIds)\n" : "") + """
                      ORDER BY created_at
                      LIMIT :limit
                      FOR UPDATE SKIP LOCKED
                  )
                 RETURNING delivery_id, tenant_id, alert_id, event_kind, channel, status, attempts
-                """,
-                new MapSqlParameterSource()
-                        .addValue("now", Timestamp.from(now))
-                        .addValue("staleBefore", Timestamp.from(now.minusSeconds(60)))
-                        .addValue("limit", limit)
-                        .addValue("maxAttempts", maxAttempts),
+                """;
+        MapSqlParameterSource params = new MapSqlParameterSource()
+                .addValue("now", Timestamp.from(now))
+                .addValue("staleBefore", Timestamp.from(now.minusSeconds(60)))
+                .addValue("limit", limit)
+                .addValue("maxAttempts", maxAttempts);
+        if (hasExcluded) {
+            params.addValue("excludeIds", excludeIds);
+        }
+        return jdbc.query(
+                sql,
+                params,
                 (rs, n) -> new Delivery(
                         rs.getObject("delivery_id", UUID.class),
                         rs.getObject("tenant_id", UUID.class),

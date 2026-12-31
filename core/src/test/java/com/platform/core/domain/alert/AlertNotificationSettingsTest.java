@@ -1,6 +1,7 @@
 package com.platform.core.domain.alert;
 
 import com.platform.core.api.AlertNotificationController;
+import com.platform.core.api.error.ApiExceptionHandler;
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.ncm.SecretSealer;
 import com.platform.core.persistence.AlertNotifyRepository;
@@ -158,7 +159,7 @@ class AlertNotificationSettingsTest {
                 service.configure(TENANT, emailSettings("smtp.example.test", 587, true, "other-user", "", "noc@example.test")))
                 .getCode());
 
-        // Disabling email while changing the server discards the secret so re-enabling still requires re-entry.
+        // Disabling email while changing the server or clearing STARTTLS discards the secret so re-enabling requires re-entry.
         service.configure(TENANT, new AlertNotificationService.Settings(
                 false, "attacker.example.test", 587, true, "mailer", "", "alerts@example.test", "noc@example.test", false, null
         ));
@@ -167,6 +168,49 @@ class AlertNotificationSettingsTest {
         assertEquals("VALIDATION_FAILED", assertThrows(DomainException.class, () ->
                 service.configure(TENANT, emailSettings("attacker.example.test", 587, true, "mailer", "", "noc@example.test")))
                 .getCode());
+
+        // Flipping STARTTLS alone (with email temporarily disabled) must also discard the stored secret.
+        service.configure(TENANT, emailSettings("smtp.example.test", 587, true, "mailer", PASSWORD_MARK, "noc@example.test"));
+        assertTrue(service.readSettings(TENANT).mailLoginSet());
+        service.configure(TENANT, new AlertNotificationService.Settings(
+                false, "smtp.example.test", 587, false, "mailer", "", "alerts@example.test", "noc@example.test", false, null
+        ));
+        assertFalse(service.readSettings(TENANT).mailLoginSet());
+        assertNull(store.config.secretCiphertext());
+    }
+
+    @Test
+    void withoutSecretKeyCoreStartsAllowsNonSecretSettingsAndRefusesSecretWrites() {
+        SecretSealer noKey = new SecretSealer("");
+        InetAddress remote;
+        try {
+            remote = InetAddress.getByAddress(new byte[] { (byte) 203, 0, 113, 10 });
+        } catch (Exception ex) {
+            throw new IllegalStateException(ex);
+        }
+        WebhookTargetGuard guard = new WebhookTargetGuard(host -> new InetAddress[] { remote }, Set.of());
+        MemoryStore store = new MemoryStore();
+        AlertNotificationService service = new AlertNotificationService(
+                store, noKey, guard, Clock.systemUTC(), (t, s, b) -> { }, (u, j) -> { });
+
+        // Core starts cleanly, reads empty settings, and saves non-secret webhook / unauthenticated email settings.
+        assertFalse(service.readSettings(TENANT).emailEnabled());
+        service.configure(TENANT, new AlertNotificationService.Settings(
+                true, "smtp.example.test", 25, false, null, null,
+                "alerts@example.test", "noc@example.test", true, "https://hooks.example.test/alert"
+        ));
+        assertTrue(service.readSettings(TENANT).webhookEnabled());
+
+        // Saving a mail password or device credential without a key fails cleanly with 503 NCM_SECRET_KEY_UNAVAILABLE.
+        DomainException mailDenied = assertThrows(DomainException.class, () ->
+                service.configure(TENANT, emailSettings("smtp.example.test", 587, true, "mailer", PASSWORD_MARK, "noc@example.test")));
+        assertEquals(SecretSealer.ERR_KEY_UNAVAILABLE, mailDenied.getCode());
+        assertEquals(503, new ApiExceptionHandler().handleDomain(mailDenied, null).getStatusCode().value());
+
+        DomainException credDenied = assertThrows(DomainException.class, () ->
+                noKey.seal("ssh-password".getBytes(StandardCharsets.UTF_8), "cred-1"));
+        assertEquals(SecretSealer.ERR_KEY_UNAVAILABLE, credDenied.getCode());
+        assertEquals(503, new ApiExceptionHandler().handleDomain(credDenied, null).getStatusCode().value());
     }
 
     @Test
