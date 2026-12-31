@@ -1238,3 +1238,44 @@ kbd {
   outline: 3px solid var(--focus);
   outline-offset: 2px;
 }
+
+.notify-settings {
+  display: grid;
+  gap: 1rem;
+  max-width: 40rem;
+}
+
+.notify-settings__form {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.notify-settings__field,
+.notify-settings__check {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.notify-settings__check {
+  grid-template-columns: auto 1fr;
+  align-items: center;
+}
+
+.notify-settings__field input,
+.notify-settings__field select {
+  padding: 0.45rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.notify-settings__hint {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.notify-settings__actions {
+  display: flex;
+  gap: 0.75rem;
+}
