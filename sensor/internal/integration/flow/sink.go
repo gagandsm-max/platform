@@ -48,23 +48,25 @@ func (c SinkConfig) Validate() error {
 }
 
 type DurableSink struct {
-	cfg          SinkConfig
-	spool        SpoolAppender
-	mu           sync.Mutex
-	degraded     bool
-	lastErr      ErrorCode
-	quarantined    atomic.Uint64
-	unboundDropped atomic.Uint64
-	acceptedFlow   atomic.Uint64
+	cfg              SinkConfig
+	spool            SpoolAppender
+	mu               sync.Mutex
+	degraded         bool
+	lastErr          ErrorCode
+	quarantined      atomic.Uint64
+	unboundDropped   atomic.Uint64
+	ambiguousDropped atomic.Uint64
+	acceptedFlow     atomic.Uint64
 }
 
 type SinkSnapshot struct {
-	Degraded       bool
-	LastErrorCode  ErrorCode
-	Quarantined    uint64
-	UnboundDropped uint64
-	UnboundReason  ErrorCode
-	AcceptedFlow   uint64
+	Degraded         bool
+	LastErrorCode    ErrorCode
+	Quarantined      uint64
+	UnboundDropped   uint64
+	AmbiguousDropped uint64
+	UnboundReason    ErrorCode
+	AcceptedFlow     uint64
 }
 
 func NewDurableSink(cfg SinkConfig, durable SpoolAppender) (*DurableSink, error) {
@@ -84,12 +86,13 @@ func (s *DurableSink) Snapshot() SinkSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return SinkSnapshot{
-		Degraded:      s.degraded,
-		LastErrorCode: s.lastErr,
-		Quarantined:    s.quarantined.Load(),
-		UnboundDropped: s.unboundDropped.Load(),
-		UnboundReason:  CodeExporterUnbound,
-		AcceptedFlow:   s.acceptedFlow.Load(),
+		Degraded:         s.degraded,
+		LastErrorCode:    s.lastErr,
+		Quarantined:      s.quarantined.Load(),
+		UnboundDropped:   s.unboundDropped.Load(),
+		AmbiguousDropped: s.ambiguousDropped.Load(),
+		UnboundReason:    CodeExporterUnbound,
+		AcceptedFlow:     s.acceptedFlow.Load(),
 	}
 }
 
@@ -146,21 +149,26 @@ func (s *DurableSink) AcceptSFlow(ctx context.Context, obs *protocolflow.SFlowV5
 func (s *DurableSink) acceptResolved(ctx context.Context, protocol, recordType string, recordCount int, createdAt time.Time, lookup BindingLookup, packet any) error {
 	resolution, err := s.cfg.Bindings.Resolve(lookup)
 	if err != nil {
-		// Unconfigured sources are counted and dropped. They must not enter the
-		// shared upload spool, and a drop must not clear an earlier storage failure.
-		if CodeOf(err) == CodeExporterUnbound {
-			return s.dropUnbound(ctx)
+		// Unconfigured and conflicting-authority sources are counted and dropped
+		// without writing quarantine envelopes into the shared upload spool,
+		// and a drop must not clear an earlier storage failure.
+		switch CodeOf(err) {
+		case CodeExporterUnbound:
+			return s.dropRejected(ctx, &s.unboundDropped)
+		case CodeExporterAmbiguous:
+			return s.dropRejected(ctx, &s.ambiguousDropped)
+		default:
+			return s.quarantine(ctx, protocol, recordType, createdAt, lookup, err)
 		}
-		return s.quarantine(ctx, protocol, recordType, createdAt, lookup, err)
 	}
 	return s.appendNormalized(ctx, protocol, recordType, recordCount, createdAt, resolution, packet)
 }
 
-func (s *DurableSink) dropUnbound(ctx context.Context) error {
+func (s *DurableSink) dropRejected(ctx context.Context, counter *atomic.Uint64) error {
 	if err := contextError(ctx); err != nil {
 		return err
 	}
-	s.unboundDropped.Add(1)
+	counter.Add(1)
 	return nil
 }
 

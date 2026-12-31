@@ -213,6 +213,54 @@ func TestDurableSinkUnboundDropDoesNotClearStorageFailure(t *testing.T) {
 	}
 }
 
+func TestDurableSinkDropsAmbiguousWithoutPoisoningSpool(t *testing.T) {
+	disk, err := spool.Open(spool.Config{Dir: t.TempDir(), MaxRecordBytes: 1 << 20, Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = disk.Close() })
+	reg, err := NewBindingRegistry(
+		ExporterBinding{
+			ExporterAddr: netip.MustParseAddr("198.51.100.40"), TenantID: "tenant-1", ExporterEntityID: "entity-1",
+		},
+		ExporterBinding{
+			ExporterAddr: netip.MustParseAddr("198.51.100.40"), TenantID: "tenant-2", ExporterEntityID: "entity-2",
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewDurableSink(SinkConfig{
+		SensorID: "sensor-amb", Bindings: reg, MaxPacketBytes: 1 << 20, MaxEnvelopeBytes: 1 << 20,
+	}, disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkt := &protocolflow.PacketV5{
+		Transport: protocolflow.TransportProvenance{
+			CollectorAddress: net.ParseIP("127.0.0.1"), CollectorPort: 2055,
+			ReceivedAt: time.Now().UTC(), SensorID: "sensor-amb",
+		},
+		Exporter: protocolflow.ExporterProvenance{
+			ExporterAddress: net.ParseIP("198.51.100.40"), ExporterPort: 40000,
+		},
+	}
+	if err := sink.AcceptV5(context.Background(), pkt); err != nil {
+		t.Fatal(err)
+	}
+	stats, err := disk.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.RecordCount != 0 || stats.NextSequence != 1 {
+		t.Fatalf("ambiguous flow packet wrote to spool: %+v", stats)
+	}
+	snap := sink.Snapshot()
+	if snap.AmbiguousDropped != 1 || snap.Quarantined != 0 || snap.AcceptedFlow != 0 {
+		t.Fatalf("unexpected ambiguous sink snapshot: %+v", snap)
+	}
+}
+
 type failingSpool struct{}
 
 func (failingSpool) Append(spool.AppendRequest) (spool.Record, error) {

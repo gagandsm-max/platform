@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -122,15 +123,16 @@ const (
 )
 
 type Stats struct {
-	NextSequence       uint64
-	AckedThrough       uint64
-	RecordCount        int
-	SpoolBytes         int64
-	OldestRecordAge    time.Duration
-	FilesystemUsedPct  float64
-	ProtectionState    ProtectionState
-	QuarantinedRecords uint64
-	CorruptionDetected bool
+	NextSequence          uint64
+	AckedThrough          uint64
+	RecordCount           int
+	SpoolBytes            int64
+	OldestRecordAge       time.Duration
+	FilesystemUsedPct     float64
+	ProtectionState       ProtectionState
+	QuarantinedRecords    uint64
+	FlowQuarantineCleared uint64
+	CorruptionDetected    bool
 }
 type diskState struct {
 	SchemaVersion int    `json:"schemaVersion"`
@@ -157,9 +159,10 @@ type DiskSpool struct {
 	// final directory fsync, or outbound-window sidecar clear/fsync did not
 	// complete. Cleared only by successful ReconcileAckedCleanup (or Open
 	// recover that fully removes acked orphans / stale sidecars).
-	cleanupUnresolved bool
-	quarantined       uint64
-	space             func(int64) (spaceStatus, error)
+	cleanupUnresolved     bool
+	quarantined           uint64
+	flowQuarantineCleared atomic.Uint64
+	space                 func(int64) (spaceStatus, error)
 	// removeFile is an optional test seam for post-ACK unlink failures. Nil uses os.Remove.
 	removeFile func(string) error
 	// removeOutboundWindow is an optional test seam for outbound-window sidecar

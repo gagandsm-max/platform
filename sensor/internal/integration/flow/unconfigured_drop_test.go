@@ -1,6 +1,7 @@
 package flowintegration
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -9,6 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,23 +26,27 @@ import (
 	"platform/sensor/internal/uploader"
 )
 
-// rejectingQuarantineCore accepts a batch unless it contains FLOW_QUARANTINE_UNBOUND,
-// which Core rejects with ERR_UNSUPPORTED_RECORD_TYPE.
+// rejectingQuarantineCore accepts a batch unless it contains FLOW_QUARANTINE_UNBOUND
+// or FLOW_QUARANTINE_AMBIGUOUS, which Core rejects with ERR_UNSUPPORTED_RECORD_TYPE.
 type rejectingQuarantineCore struct {
-	uploads int
+	uploads       int
+	uploadedTypes []string
 }
 
 func (c *rejectingQuarantineCore) Upload(_ context.Context, b coreclient.Batch) (coreclient.UploadAck, error) {
 	c.uploads++
+	var types []string
 	for _, raw := range b.Records {
 		var rec spool.Record
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			return coreclient.UploadAck{}, err
 		}
-		if rec.Type == RecordTypeQuarantineUnbound {
+		if rec.Type == RecordTypeQuarantineUnbound || rec.Type == RecordTypeQuarantineAmbiguous {
 			return coreclient.UploadAck{}, permanentCoreReject{}
 		}
+		types = append(types, rec.Type)
 	}
+	c.uploadedTypes = append(c.uploadedTypes, types...)
 	seq := b.LastSequence
 	return coreclient.UploadAck{Status: "ACCEPTED", AcceptedThroughSequence: &seq, SensorIdentity: b.SensorID}, nil
 }
@@ -232,6 +240,117 @@ func TestUnconfiguredFlowDropKeepsSharedUploadQueueMoving(t *testing.T) {
 	}
 	if bound.Snapshot().Sink.AcceptedFlow != 1 || bound.Snapshot().Sink.UnboundDropped != 0 {
 		t.Fatalf("bound sink=%+v", bound.Snapshot().Sink)
+	}
+}
+
+func TestPreUpgradeFlowQuarantineUnblocksUploadQueueAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	disk, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate a spool upgraded from before this fix: queued unbound & ambiguous flow
+	// quarantine records (with addresses on disk), valid SNMP & ICMP records, plus a
+	// frozen outbound-window.json batch spanning seq 1..2 that Core permanently rejects.
+	if _, err := disk.Append(spool.AppendRequest{
+		Class:     spool.ClassOperational,
+		Type:      RecordTypeQuarantineUnbound,
+		Payload:   []byte(`{"exporterAddr":"198.51.100.77","collectorAddr":"192.0.2.88"}`),
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := disk.Append(spool.AppendRequest{
+		Class:     spool.ClassMetric,
+		Type:      "snmp.if_in_octets",
+		Payload:   []byte(`{"metric":"snmp"}`),
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := disk.Append(spool.AppendRequest{
+		Class:     spool.ClassMetric,
+		Type:      "icmp.rtt_ms",
+		Payload:   []byte(`{"metric":"ping"}`),
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := disk.Append(spool.AppendRequest{
+		Class:     spool.ClassOperational,
+		Type:      RecordTypeQuarantineAmbiguous,
+		Payload:   []byte(`{"exporterAddr":"198.51.100.99","collectorAddr":"192.0.2.88"}`),
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := disk.Append(spool.AppendRequest{
+		Class:     spool.ClassMetric,
+		Type:      "metric.sample",
+		Payload:   []byte(`{"value":42}`),
+		CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	frozenWindow, err := json.Marshal(map[string]any{
+		"schemaVersion": 1,
+		"streamId":      disk.StreamID(),
+		"firstSequence": 1,
+		"lastSequence":  2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "outbound-window.json"), frozenWindow, 0640); err != nil {
+		t.Fatal(err)
+	}
+	if err := disk.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	reopened, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+
+	core := &rejectingQuarantineCore{}
+	up, err := uploader.New(uploader.Config{
+		SensorID: "sensor-upgrade-1", StreamID: reopened.StreamID(),
+		MaxBatchRecords: 10, MaxBatchPayloadBytes: 1 << 20, MaxRequestBytes: 2 << 20,
+		MaxAttempts: 2, InitialBackoff: 10 * time.Millisecond, MaxBackoff: 20 * time.Millisecond,
+		JitterFraction: 0, IdleInterval: 20 * time.Millisecond,
+	}, reopened, core)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, uerr := up.RunOnce(context.Background()); uerr != nil || !ok {
+		t.Fatalf("first upload pass ok=%v err=%v", ok, uerr)
+	}
+	if ok, uerr := up.RunOnce(context.Background()); uerr != nil || !ok {
+		t.Fatalf("second upload pass ok=%v err=%v", ok, uerr)
+	}
+
+	if len(core.uploadedTypes) != 3 ||
+		core.uploadedTypes[0] != "snmp.if_in_octets" ||
+		core.uploadedTypes[1] != "icmp.rtt_ms" ||
+		core.uploadedTypes[2] != "metric.sample" {
+		t.Fatalf("valid SNMP/ping/metric records lost or reordered: %v", core.uploadedTypes)
+	}
+	stats, err := reopened.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.RecordCount != 0 || stats.AckedThrough != 5 || stats.FlowQuarantineCleared != 2 ||
+		reopened.FlowQuarantineCleared() != 2 || stats.CorruptionDetected || stats.QuarantinedRecords != 0 {
+		t.Fatalf("unexpected post-recovery stats=%+v", stats)
+	}
+	if logs := logBuf.String(); strings.Contains(logs, "198.51.100") || strings.Contains(logs, "192.0.2") {
+		t.Fatalf("quarantine cleanup logged IP address: %s", logs)
 	}
 }
 

@@ -73,11 +73,13 @@ type agentDeliveryStatusProvider interface {
 	Snapshot() agentdrain.DeliveryStatus
 }
 
-// FlowDropStatus is the bounded unbound-flow drop count shown on Sensor health.
+// FlowDropStatus is the bounded dropped/cleared flow counts shown on Sensor health.
 // The count never asserts device failure and never changes readiness.
 type FlowDropStatus struct {
-	UnboundDropped uint64
-	ReasonCode     string
+	UnboundDropped        uint64
+	AmbiguousDropped      uint64
+	FlowQuarantineCleared uint64
+	ReasonCode            string
 }
 
 type flowDropStatusProvider interface {
@@ -614,6 +616,8 @@ func supportCounters(ev evaluation) map[string]uint64 {
 	}
 	if ev.flowDropsPresent {
 		out["flow_unbound_dropped"] = safeCounter(ev.flowDrops.UnboundDropped)
+		out["flow_ambiguous_dropped"] = safeCounter(ev.flowDrops.AmbiguousDropped)
+		out["flow_quarantine_cleared"] = safeCounter(ev.flowDrops.FlowQuarantineCleared)
 	}
 	return out
 }

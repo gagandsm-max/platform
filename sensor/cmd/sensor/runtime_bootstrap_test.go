@@ -1231,6 +1231,14 @@ func TestSNMPBootstrapFlowBindingsAttributeAndQuarantineFailClosed(t *testing.T)
 	if _, err := buildFlowBindingRegistry(badCollector); err == nil {
 		t.Fatal("expected buildFlowBindingRegistry to reject concrete collectorAddr while bound 0.0.0.0")
 	}
+	conflicting := testRuntime()
+	conflicting.FlowBindings = []config.FlowBindingConfig{
+		{ExporterAddr: "127.0.0.1", TenantID: "t1", ExporterEntityID: "e1"},
+		{ExporterAddr: "127.0.0.1", TenantID: "t2", ExporterEntityID: "e2"},
+	}
+	if _, err := buildFlowBindingRegistry(conflicting); err == nil {
+		t.Fatal("expected buildFlowBindingRegistry to reject conflicting bindings for the same exporter address")
+	}
 }
 
 func TestSNMPBootstrapFlowBindingUnspecifiedCollectorAddrAcceptsPacket(t *testing.T) {
