@@ -57,6 +57,22 @@ public class SecurityAuditEmitter {
                 metadata == null ? Map.of() : metadata);
     }
 
+    /**
+     * Records an authenticated user action. Metadata must never contain secrets.
+     */
+    public void emitUserEvent(
+            AuditCategory category,
+            com.platform.core.security.audit.AuditAction action,
+            AuditOutcome outcome,
+            UUID actorSubjectId,
+            UUID tenantId,
+            String reasonCode,
+            Map<String, String> metadata
+    ) {
+        emit(category, action, outcome, ActorType.USER, actorSubjectId, tenantId, reasonCode,
+                metadata == null ? Map.of() : metadata);
+    }
+
     private void emit(
             AuditCategory category,
             com.platform.core.security.audit.AuditAction action,
@@ -100,10 +116,11 @@ public class SecurityAuditEmitter {
                     metadata
             );
             log.info(
-                    "security_audit event_id={} correlation_id={} tenant_id={} category={} action={} outcome={} reason={} metadata={}",
+                    "security_audit event_id={} correlation_id={} tenant_id={} actor_subject_id={} category={} action={} outcome={} reason={} metadata={}",
                     event.eventId(),
                     event.correlationId().value(),
                     event.tenantId() == null ? "" : event.tenantId(),
+                    event.actorSubjectId() == null ? "" : event.actorSubjectId(),
                     event.category(),
                     event.action().value(),
                     event.outcome(),

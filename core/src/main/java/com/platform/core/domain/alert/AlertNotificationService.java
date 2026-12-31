@@ -14,10 +14,14 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Deque;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Tenant alert notifications. Enqueue stays inside the alert transaction.
@@ -30,6 +34,29 @@ public class AlertNotificationService {
 
     static final int MAX_ATTEMPTS = 3;
     static final int CLAIM_LIMIT = 20;
+    static final int TEST_LIMIT = 3;
+    static final Duration TEST_WINDOW = Duration.ofMinutes(10);
+
+    public record SettingsView(
+            boolean emailEnabled,
+            String smtpHost,
+            Integer smtpPort,
+            boolean smtpStartTls,
+            String smtpUsername,
+            boolean mailLoginSet,
+            String mailFrom,
+            String mailTo,
+            boolean webhookEnabled,
+            String webhookUrl
+    ) {
+        @Override
+        public String toString() {
+            return "AlertNotifySettingsView[login omitted]";
+        }
+    }
+
+    public record TestResult(boolean ok, String message, String email, String webhook) {
+    }
 
     public record Settings(
             boolean emailEnabled,
@@ -65,6 +92,7 @@ public class AlertNotificationService {
     private final Clock clock;
     private final MailTransport mail;
     private final WebhookTransport webhook;
+    private final ConcurrentHashMap<UUID, Deque<Instant>> testAttempts = new ConcurrentHashMap<>();
 
     @Autowired
     public AlertNotificationService(
@@ -90,6 +118,128 @@ public class AlertNotificationService {
         this.clock = clock;
         this.mail = mail;
         this.webhook = webhook;
+    }
+
+    public SettingsView readSettings(UUID tenantId) {
+        if (tenantId == null) {
+            throw new DomainException("VALIDATION_FAILED", "Notification settings are required");
+        }
+        Config config = store.findConfig(tenantId).orElse(null);
+        if (config == null) {
+            return new SettingsView(false, null, null, true, null, false, null, null, false, null);
+        }
+        boolean loginSet = config.secretNonce() != null
+                && config.secretCiphertext() != null
+                && config.keyId() != null;
+        return new SettingsView(
+                config.emailEnabled(),
+                config.smtpHost(),
+                config.smtpPort(),
+                config.smtpStartTls(),
+                config.smtpUsername(),
+                loginSet,
+                config.mailFrom(),
+                config.mailTo(),
+                config.webhookEnabled(),
+                config.webhookUrl()
+        );
+    }
+
+    public TestResult sendTest(UUID tenantId) {
+        if (tenantId == null) {
+            throw new DomainException("VALIDATION_FAILED", "Notification settings are required");
+        }
+        Config config = store.findConfig(tenantId).orElse(null);
+        if (config == null || (!config.emailEnabled() && !config.webhookEnabled())) {
+            throw new DomainException("VALIDATION_FAILED", "Turn on email or the webhook and save before sending a test");
+        }
+        requireTestAllowance(tenantId);
+        boolean emailOk = true;
+        boolean webhookOk = true;
+        String email = "skipped";
+        String webhook = "skipped";
+        if (config.emailEnabled()) {
+            try {
+                sendTestEmail(config);
+                email = "sent";
+            } catch (RuntimeException ex) {
+                emailOk = false;
+                email = "failed";
+            }
+        }
+        if (config.webhookEnabled()) {
+            try {
+                webhookGuard.requireAllowed(config.webhookUrl());
+                webhook.send(config.webhookUrl(), "{\"event\":\"TEST\"}");
+                webhook = "sent";
+            } catch (RuntimeException ex) {
+                webhookOk = false;
+                webhook = "failed";
+            }
+        }
+        if (emailOk && webhookOk) {
+            return new TestResult(true, "The test was sent.", email, webhook);
+        }
+        if (!emailOk && !webhookOk) {
+            return new TestResult(false, "The test email and the test webhook could not be sent.", email, webhook);
+        }
+        if (!emailOk) {
+            return new TestResult(false, "The test email could not be sent.", email, webhook);
+        }
+        return new TestResult(false, "The test webhook could not be sent.", email, webhook);
+    }
+
+    private void requireTestAllowance(UUID tenantId) {
+        Instant now = clock.instant();
+        Instant cutoff = now.minus(TEST_WINDOW);
+        Deque<Instant> attempts = testAttempts.computeIfAbsent(tenantId, ignored -> new ArrayDeque<>());
+        synchronized (attempts) {
+            while (!attempts.isEmpty() && attempts.peekFirst().isBefore(cutoff)) {
+                attempts.removeFirst();
+            }
+            if (attempts.size() >= TEST_LIMIT) {
+                throw new DomainException("NOTIFY_TEST_RATE_LIMITED", "Wait before sending another test");
+            }
+            attempts.addLast(now);
+        }
+        if (testAttempts.size() > 10_000) {
+            testAttempts.entrySet().removeIf(entry -> {
+                Deque<Instant> times = entry.getValue();
+                synchronized (times) {
+                    return times.isEmpty() || times.peekLast().isBefore(cutoff);
+                }
+            });
+        }
+    }
+
+    private void sendTestEmail(Config config) {
+        String password = null;
+        byte[] opened = null;
+        try {
+            if (config.smtpUsername() != null && !config.smtpUsername().isBlank()) {
+                if (config.secretNonce() == null || config.secretCiphertext() == null || config.keyId() == null) {
+                    throw new NotifyDeliveryException("SMTP_CONFIG_INVALID");
+                }
+                opened = sealer.open(
+                        new SecretSealer.Sealed(config.secretNonce(), config.secretCiphertext(), config.keyId()),
+                        associatedData(config.tenantId())
+                );
+                password = new String(opened, StandardCharsets.UTF_8);
+            }
+            mail.send(new SmtpMailSender.Target(
+                    config.smtpHost(),
+                    config.smtpPort() == null ? 0 : config.smtpPort(),
+                    config.smtpStartTls(),
+                    config.smtpUsername(),
+                    password,
+                    config.mailFrom(),
+                    config.mailTo()
+            ), "Notification test", "event=TEST\n");
+        } finally {
+            if (opened != null) {
+                Arrays.fill(opened, (byte) 0);
+            }
+        }
     }
 
     @Transactional("transactionManager")

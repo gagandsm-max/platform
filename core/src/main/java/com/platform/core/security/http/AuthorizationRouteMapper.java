@@ -216,6 +216,17 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
+        if (remainder.equals("/alert-notifications") || remainder.equals("/alert-notifications/test")) {
+            // Tenant notification settings are administration. Read, save, and test use tenant.update.
+            // No new permission. alerts.read does not grant this route.
+            if (remainder.equals("/alert-notifications/test")) {
+                return isPost ? PlatformPermissions.TENANT_UPDATE : null;
+            }
+            if (isGet || isPut) {
+                return PlatformPermissions.TENANT_UPDATE;
+            }
+            return null;
+        }
         if (remainder.startsWith("/alerts")) {
             if (isGet) {
                 return PlatformPermissions.ALERTS_READ;
