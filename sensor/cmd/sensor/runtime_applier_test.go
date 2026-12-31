@@ -115,6 +115,45 @@ func TestRuntimeApplierLogLevelPlusSchedulerAtomic(t *testing.T) {
 	}
 }
 
+func TestRuntimeApplierFlowBindingsDeepCopyAndRestartRequired(t *testing.T) {
+	lv := new(slog.LevelVar)
+	_ = config.ApplyLogLevel(lv, "INFO")
+	initialPort := uint16(2055)
+	initial := applierBaseline()
+	initial.FlowBindings = []config.FlowBindingConfig{{
+		ExporterAddr:     "198.51.100.10",
+		CollectorPort:    &initialPort,
+		TenantID:         "t1",
+		ExporterEntityID: "e1",
+	}}
+	state := newRuntimeConfigState(initial, lv)
+	initial.FlowBindings[0].TenantID = "mutated-initial"
+	*initial.FlowBindings[0].CollectorPort = 9999
+
+	snap := state.Snapshot()
+	if snap.FlowBindings[0].TenantID != "t1" || *snap.FlowBindings[0].CollectorPort != 2055 {
+		t.Fatalf("initial mutation leaked into runtimeConfigState: %+v", snap.FlowBindings)
+	}
+	snap.FlowBindings[0].TenantID = "mutated-snap"
+	*snap.FlowBindings[0].CollectorPort = 8888
+	if got := state.Snapshot().FlowBindings[0]; got.TenantID != "t1" || *got.CollectorPort != 2055 {
+		t.Fatalf("Snapshot mutation leaked into runtimeConfigState: %+v", got)
+	}
+
+	candidate := state.Snapshot()
+	candidate.FlowBindings[0].ExporterEntityID = "e2"
+	if err := state.Apply(context.Background(), 2, "c", candidate); control.CodeOf(err) != control.CodeRestartRequired {
+		t.Fatalf("expected restart required on flow_bindings change, got %v", err)
+	}
+
+	emptyState := newRuntimeConfigState(applierBaseline(), lv)
+	emptySliceCandidate := applierBaseline()
+	emptySliceCandidate.FlowBindings = []config.FlowBindingConfig{}
+	if err := emptyState.Apply(context.Background(), 2, "c", emptySliceCandidate); err != nil {
+		t.Fatalf("empty FlowBindings slice should equal nil, got %v", err)
+	}
+}
+
 func TestRuntimeApplierLogLevelPlusTransportAtomic(t *testing.T) {
 	lv := new(slog.LevelVar)
 	_ = config.ApplyLogLevel(lv, "INFO")
