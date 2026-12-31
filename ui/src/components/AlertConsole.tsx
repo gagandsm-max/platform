@@ -1,5 +1,12 @@
 import React, { useEffect, useState } from 'react';
-import { ALERT_EMPTY_STATE, alertTabPlan, loadAlerts, type AlertRow } from '../platform/alert-read';
+import { alertTabPlan, loadAlerts, type AlertRow } from '../platform/alert-read';
+import {
+  demoAlertEmptyState,
+  demoAlertGenerationNotice,
+  demoFailureText,
+  demoModeEnabled,
+  demoTenantTruncationNotice,
+} from '../platform/demo-mode';
 import {
   loadTenants,
   tenantOptionLabel,
@@ -9,8 +16,6 @@ import {
 
 const STATES = ['', 'NEW', 'ACKNOWLEDGED', 'ASSIGNED', 'INVESTIGATING', 'MONITORING_RECOVERY', 'RESOLVED', 'CLOSED'] as const;
 const SEVERITY_TOKEN = /^[A-Za-z][A-Za-z0-9_]{0,11}$/;
-const GENERATION_NOTICE =
-  'Core raises and clears threshold alerts from qualified measurements. This console reads those stored alerts. An empty list is not an all-clear.';
 
 type ConsoleState =
   | { readonly kind: 'loading' }
@@ -41,6 +46,7 @@ type ConsoleState =
     };
 
 export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ activeTab = 'All' }) => {
+  const demoMode = demoModeEnabled();
   const [tenantId, setTenantId] = useState('');
   const [stateFilter, setStateFilter] = useState('');
   const [severityFilter, setSeverityFilter] = useState('');
@@ -59,7 +65,7 @@ export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ active
         setState({
           kind: 'failed',
           failure: tenants.kind,
-          message: tenants.message,
+          message: demoFailureText(tenants.message, tenants.kind, 'alerts', demoMode),
           tenants: [],
           tenantId: '',
           tenantsTruncated: false,
@@ -98,7 +104,9 @@ export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ active
         setState({
           kind: 'failed',
           failure: 'invalid',
-          message: 'The severity filter is not a bounded alert severity token. No alert rows are shown.',
+          message: demoMode
+            ? 'Enter a valid severity filter (letters, numbers, or underscores).'
+            : 'The severity filter is not a bounded alert severity token. No alert rows are shown.',
           tenants: tenants.value.items,
           tenantId: selected,
           tenantsTruncated: tenants.value.hasMore,
@@ -118,7 +126,7 @@ export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ active
         setState({
           kind: 'failed',
           failure: alerts.kind,
-          message: alerts.message,
+          message: demoFailureText(alerts.message, alerts.kind, 'alerts', demoMode),
           tenants: tenants.value.items,
           tenantId: selected,
           tenantsTruncated: tenants.value.hasMore,
@@ -142,7 +150,9 @@ export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ active
       setState({
         kind: 'failed',
         failure: 'unavailable',
-        message: 'The alert list could not be read from Core. No alert rows are shown.',
+        message: demoMode
+          ? 'Unable to load alerts.'
+          : 'The alert list could not be read from Core. No alert rows are shown.',
         tenants: [],
         tenantId: '',
         tenantsTruncated: false,
@@ -186,7 +196,7 @@ export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ active
         </select>
       </label>
       <label className="device-list__tenant">
-        Severity token
+        {demoMode ? 'Severity' : 'Severity token'}
         <input
           value={severityFilter}
           onChange={(event) => setSeverityFilter(event.target.value)}
@@ -201,22 +211,22 @@ export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ active
   return (
     <div className="device-list" data-alert-console-state={state.kind === 'failed' ? state.failure : state.kind}>
       <p className="device-list__status" role="status">
-        {GENERATION_NOTICE}
+        {demoAlertGenerationNotice(demoMode)}
       </p>
       {selector}
       {filters}
       {tenantsTruncated ? (
-        <p role="status">Only the first page of authorized tenants is listed.</p>
+        <p role="status">{demoTenantTruncationNotice(demoMode)}</p>
       ) : null}
       {state.kind === 'loading' ? (
         <p className="device-list__status" role="status">
-          Reading the authorized alert list from Core.
+          {demoMode ? 'Loading alerts...' : 'Reading the authorized alert list from Core.'}
         </p>
       ) : null}
       {state.kind === 'failed' ? (
         <div role="alert">
           <p>{state.message}</p>
-          <p>No alert rows are shown. This is not an empty healthy estate.</p>
+          <p>{demoMode ? 'No alert rows are shown.' : 'No alert rows are shown. This is not an empty healthy estate.'}</p>
         </div>
       ) : null}
       {state.kind === 'unavailable-tab' ? (
@@ -226,20 +236,25 @@ export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ active
       ) : null}
       {state.kind === 'ready' && state.tenantReadEmpty ? (
         <p className="device-list__status" role="status">
-          Core returned no authorized tenants. No alert list was requested.
+          {demoMode
+            ? 'No tenants available for this account.'
+            : 'Core returned no authorized tenants. No alert list was requested.'}
         </p>
       ) : null}
       {state.kind === 'ready' && !state.tenantReadEmpty ? (
         <>
-          <p className="device-list__status" role="status">
-            Rows below are the authorized Core alert list. Severity and semantic state stay separate.
-            {tabState ? ` The ${activeTab} tab requests lifecycle state ${tabState}.` : ''}
-          </p>
+          {demoMode ? null : (
+            <p className="device-list__status" role="status">
+              Rows below are the authorized Core alert list. Severity and semantic state stay separate.
+              {tabState ? ` The ${activeTab} tab requests lifecycle state ${tabState}.` : ''}
+            </p>
+          )}
           <div className="health-overview__table-scroll" role="region" tabIndex={0} aria-label="Alert list">
             <table className="health-overview__table">
               <caption>
-                Alerts returned by Core for the selected tenant. {state.total} total.
-                {state.hasMore ? ' More alerts exist beyond this page.' : ''}
+                {demoMode
+                  ? `Alerts (${state.total} total).${state.hasMore ? ' More alerts exist beyond this page.' : ''}`
+                  : `Alerts returned by Core for the selected tenant. ${state.total} total.${state.hasMore ? ' More alerts exist beyond this page.' : ''}`}
               </caption>
               <thead>
                 <tr>
@@ -256,7 +271,7 @@ export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ active
                   <tr>
                     <td colSpan={6}>
                       <div className="health-overview__empty-rows" role="status">
-                        {ALERT_EMPTY_STATE}
+                        {demoAlertEmptyState(demoMode)}
                       </div>
                     </td>
                   </tr>

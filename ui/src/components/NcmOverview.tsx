@@ -1,4 +1,10 @@
 import React, { useEffect, useState } from 'react';
+import {
+  demoFailureText,
+  demoModeEnabled,
+  demoNcmOverviewNotice,
+  demoTenantTruncationNotice,
+} from '../platform/demo-mode';
 import { tenantOptionLabel, type TenantChoice } from '../platform/entity-read';
 import {
   NCM_EMPTY_DEVICES,
@@ -41,6 +47,7 @@ export const NcmOverview: React.FC<{
   readonly activeTab?: string;
   readonly onOpenDevice: (tenantId: string, entityId: string) => void;
 }> = ({ activeTab = 'Overview', onOpenDevice }) => {
+  const demoMode = demoModeEnabled();
   const [tenantId, setTenantId] = useState('');
   const [page, setPage] = useState(1);
   const [state, setState] = useState<OverviewState>({ kind: 'loading' });
@@ -60,7 +67,7 @@ export const NcmOverview: React.FC<{
         setState({
           kind: 'failed',
           failure: tenants.kind,
-          message: tenants.message,
+          message: demoFailureText(tenants.message, tenants.kind, 'backup devices', demoMode),
           tenants: [],
           tenantId: '',
           tenantsTruncated: false,
@@ -91,7 +98,7 @@ export const NcmOverview: React.FC<{
         setState({
           kind: 'failed',
           failure: devices.kind,
-          message: devices.message,
+          message: demoFailureText(devices.message, devices.kind, 'backup devices', demoMode),
           tenants: tenants.value.items,
           tenantId: selected,
           tenantsTruncated: tenants.value.hasMore,
@@ -115,7 +122,9 @@ export const NcmOverview: React.FC<{
       setState({
         kind: 'failed',
         failure: 'unavailable',
-        message: 'The configuration read could not be completed. No configuration is shown.',
+        message: demoMode
+          ? 'Unable to load backup devices.'
+          : 'The configuration read could not be completed. No configuration is shown.',
         tenants: [],
         tenantId: '',
         tenantsTruncated: false,
@@ -131,8 +140,7 @@ export const NcmOverview: React.FC<{
   return (
     <div className="device-list" data-ncm-overview-state={state.kind === 'failed' ? state.failure : state.kind}>
       <p className="device-list__status" role="status">
-        This screen reads stored backup status only. It does not start a backup, push, restore, or compliance check.
-        Configuration text is shown only after Core returns it redacted.
+        {demoNcmOverviewNotice(demoMode)}
       </p>
       {tenants.length > 1 ? (
         <label className="device-list__tenant">
@@ -152,29 +160,36 @@ export const NcmOverview: React.FC<{
           </select>
         </label>
       ) : null}
-      {tenantsTruncated ? <p role="status">Only the first page of authorized tenants is listed.</p> : null}
+      {tenantsTruncated ? <p role="status">{demoTenantTruncationNotice(demoMode)}</p> : null}
       {state.kind === 'loading' ? (
-        <p className="device-list__status" role="status">Reading configured backup devices from Core.</p>
+        <p className="device-list__status" role="status">
+          {demoMode ? 'Loading backup devices...' : 'Reading configured backup devices from Core.'}
+        </p>
       ) : null}
       {state.kind === 'failed' ? (
         <div role="alert">
           <p>{state.message}</p>
-          <p>No device rows are shown. This is not an empty backup estate.</p>
+          <p>{demoMode ? 'No device rows are shown.' : 'No device rows are shown. This is not an empty backup estate.'}</p>
         </div>
       ) : null}
       {state.kind === 'unavailable-tab' ? (
         <p className="device-list__status" role="status">{state.message}</p>
       ) : null}
       {state.kind === 'ready' && state.tenantReadEmpty ? (
-        <p className="device-list__status" role="status">Core returned no authorized tenants. No device list was requested.</p>
+        <p className="device-list__status" role="status">
+          {demoMode
+            ? 'No tenants available for this account.'
+            : 'Core returned no authorized tenants. No device list was requested.'}
+        </p>
       ) : null}
       {state.kind === 'ready' && !state.tenantReadEmpty ? (
         <>
           <div className="health-overview__table-scroll" role="region" tabIndex={0} aria-label="Backup device list">
             <table className="health-overview__table">
               <caption>
-                Configured devices returned by Core. {state.total} total.
-                {state.hasMore ? ' More devices exist beyond this page.' : ''}
+                {demoMode
+                  ? `Backup devices (${state.total} total).${state.hasMore ? ' More devices exist beyond this page.' : ''}`
+                  : `Configured devices returned by Core. ${state.total} total.${state.hasMore ? ' More devices exist beyond this page.' : ''}`}
               </caption>
               <thead>
                 <tr>
@@ -189,7 +204,9 @@ export const NcmOverview: React.FC<{
                 {state.devices.length === 0 ? (
                   <tr>
                     <td colSpan={5}>
-                      <div className="health-overview__empty-rows" role="status">{NCM_EMPTY_DEVICES}</div>
+                      <div className="health-overview__empty-rows" role="status">
+                        {demoMode ? 'No configured backup devices.' : NCM_EMPTY_DEVICES}
+                      </div>
                     </td>
                   </tr>
                 ) : (
