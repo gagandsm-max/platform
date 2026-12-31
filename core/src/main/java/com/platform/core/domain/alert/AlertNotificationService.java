@@ -156,37 +156,37 @@ public class AlertNotificationService {
         requireTestAllowance(tenantId);
         boolean emailOk = true;
         boolean webhookOk = true;
-        String email = "skipped";
-        String webhook = "skipped";
+        String emailStatus = "skipped";
+        String webhookStatus = "skipped";
         if (config.emailEnabled()) {
             try {
                 sendTestEmail(config);
-                email = "sent";
+                emailStatus = "sent";
             } catch (RuntimeException ex) {
                 emailOk = false;
-                email = "failed";
+                emailStatus = "failed";
             }
         }
         if (config.webhookEnabled()) {
             try {
                 webhookGuard.requireAllowed(config.webhookUrl());
                 webhook.send(config.webhookUrl(), "{\"event\":\"TEST\"}");
-                webhook = "sent";
+                webhookStatus = "sent";
             } catch (RuntimeException ex) {
                 webhookOk = false;
-                webhook = "failed";
+                webhookStatus = "failed";
             }
         }
         if (emailOk && webhookOk) {
-            return new TestResult(true, "The test was sent.", email, webhook);
+            return new TestResult(true, "The test was sent.", emailStatus, webhookStatus);
         }
         if (!emailOk && !webhookOk) {
-            return new TestResult(false, "The test email and the test webhook could not be sent.", email, webhook);
+            return new TestResult(false, "The test email and the test webhook could not be sent.", emailStatus, webhookStatus);
         }
         if (!emailOk) {
-            return new TestResult(false, "The test email could not be sent.", email, webhook);
+            return new TestResult(false, "The test email could not be sent.", emailStatus, webhookStatus);
         }
-        return new TestResult(false, "The test webhook could not be sent.", email, webhook);
+        return new TestResult(false, "The test webhook could not be sent.", emailStatus, webhookStatus);
     }
 
     private void requireTestAllowance(UUID tenantId) {
@@ -198,7 +198,7 @@ public class AlertNotificationService {
                 attempts.removeFirst();
             }
             if (attempts.size() >= TEST_LIMIT) {
-                throw new DomainException("NOTIFY_TEST_RATE_LIMITED", "Wait before sending another test");
+                throw new DomainException("NOTIFY_TEST_RATE_LIMITED", "Wait before sending another test.");
             }
             attempts.addLast(now);
         }
