@@ -179,6 +179,38 @@ services:
           memory: 1024M
     logging: *platform-logging
 
+  # Creates telemetry.flow.v1 after the broker is healthy. The kafka service
+  # definition stays unchanged so the legacy storage contract remains valid.
+  kafka-flow-topic:
+    profiles: ["dev", "test", "ha", "scale", "security", "dr"]
+    image: apache/kafka:3.8.0
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - platform_net
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -euo pipefail
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists --topic telemetry.flow.v1 --partitions 3 --replication-factor 1
+        exec sleep infinity
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic telemetry.flow.v1 >/dev/null 2>&1"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+      start_period: 2s
+    cpus: 0.25
+    mem_limit: 256m
+    deploy:
+      resources:
+        limits:
+          cpus: '0.25'
+          memory: 256M
+    logging: *platform-logging
+
   # ----------------------------------------------------------------------------
   # Valkey: Ephemeral State and Fast Cache
   # ----------------------------------------------------------------------------

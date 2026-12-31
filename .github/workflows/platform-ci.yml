@@ -946,6 +946,12 @@ jobs:
           PLATFORM_CI_TERM_GRACE_SECONDS: "50"
         run: '"$RUNNER_TEMP/platform-ci-disk" make test-clickhouse-replay-migration'
 
+      - name: Require telemetry.flow.v1 in compose, lab compose, and the integration suite
+        run: |
+          grep -F 'telemetry.flow.v1' compose.yaml
+          grep -F 'telemetry.flow.v1' tests/poc_lab_isolated/compose.poc-lab.yaml
+          grep -F 'telemetry.flow.v1' tests/run-all-tests.sh
+
       - name: Run 20-test integration suite
         run: '"$RUNNER_TEMP/platform-ci-disk" make test-integration'
 
