@@ -1,5 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import {
+  demoFailureText,
+  demoModeEnabled,
+  demoTenantTruncationNotice,
+} from '../platform/demo-mode';
+import {
   failureMessage,
   loadDevices,
   loadTenants,
@@ -50,7 +55,10 @@ const TenantSelector: React.FC<{
   );
 };
 
-export const DeviceList: React.FC = () => {
+export const DeviceList: React.FC<{
+  readonly onSelectDevice?: (device: DeviceRow, tenantId: string, page: number) => void;
+}> = ({ onSelectDevice }) => {
+  const demoMode = demoModeEnabled();
   const [tenantId, setTenantId] = useState<string>('');
   const [page, setPage] = useState(1);
   const [state, setState] = useState<ListState>({ kind: 'loading' });
@@ -73,7 +81,7 @@ export const DeviceList: React.FC = () => {
         setState({
           kind: 'failed',
           failure: tenants.kind,
-          message: tenants.message,
+          message: demoFailureText(tenants.message, tenants.kind, 'devices', demoMode),
           tenants: [],
           tenantId: '',
           tenantsTruncated: false,
@@ -105,7 +113,7 @@ export const DeviceList: React.FC = () => {
         setState({
           kind: 'failed',
           failure: devices.kind,
-          message: devices.message,
+          message: demoFailureText(devices.message, devices.kind, 'devices', demoMode),
           tenants: tenants.value.items,
           tenantId: selected,
           tenantsTruncated: tenants.value.hasMore,
@@ -129,7 +137,7 @@ export const DeviceList: React.FC = () => {
       setState({
         kind: 'failed',
         failure: 'unavailable',
-        message: failureMessage('unavailable'),
+        message: demoMode ? 'Unable to load devices.' : failureMessage('unavailable'),
         tenants: [],
         tenantId: '',
         tenantsTruncated: false,
@@ -141,7 +149,7 @@ export const DeviceList: React.FC = () => {
   if (state.kind === 'loading') {
     return (
       <p className="device-list__status" role="status">
-        Reading the authorized device inventory from Core.
+        {demoMode ? 'Loading devices...' : 'Reading the authorized device inventory from Core.'}
       </p>
     );
   }
@@ -151,26 +159,30 @@ export const DeviceList: React.FC = () => {
       <div className="device-list__status" role="alert" data-device-list-state={state.failure}>
         <TenantSelector tenants={state.tenants} tenantId={state.tenantId} onTenant={chooseTenant} />
         {state.tenantsTruncated ? (
-          <p role="status">Only the first page of authorized tenants is listed.</p>
+          <p role="status">{demoTenantTruncationNotice(demoMode)}</p>
         ) : null}
         <p>{state.message}</p>
-        <p>No device rows are shown. This is not a healthy empty estate.</p>
+        <p>{demoMode ? 'No device rows are shown.' : 'No device rows are shown. This is not a healthy empty estate.'}</p>
       </div>
     );
   }
 
   return (
     <div className="device-list" data-device-list-state="ready">
-      <p className="device-list__status" role="status">
-        Rows below are the authorized Core entity list. Health panels on this page stay unbound.
-      </p>
+      {demoMode ? null : (
+        <p className="device-list__status" role="status">
+          Rows below are the authorized Core entity list. Health panels on this page stay unbound.
+        </p>
+      )}
       <TenantSelector tenants={state.tenants} tenantId={state.tenantId} onTenant={chooseTenant} />
       {state.tenantsTruncated ? (
-        <p role="status">Only the first page of authorized tenants is listed.</p>
+        <p role="status">{demoTenantTruncationNotice(demoMode)}</p>
       ) : null}
-      <p className="device-list__status" role="status">
-        Device page {state.page}. Core orders this list by creation time and entity id.
-      </p>
+      {demoMode ? null : (
+        <p className="device-list__status" role="status">
+          Device page {state.page}. Core orders this list by creation time and entity id.
+        </p>
+      )}
       <div className="device-list__pages">
         <button type="button" disabled={state.page <= 1} onClick={() => setPage(state.page - 1)}>
           Previous page
@@ -182,7 +194,9 @@ export const DeviceList: React.FC = () => {
       <div className="health-overview__table-scroll" role="region" tabIndex={0} aria-label="Device list">
         <table className="health-overview__table">
           <caption>
-            Devices returned by Core for the selected tenant. {state.total} total.
+            {demoMode
+              ? `Devices (${state.total} total).${onSelectDevice ? ' Select a device to inspect.' : ''}`
+              : `Devices returned by Core for the selected tenant. ${state.total} total.`}
             {state.hasMore ? ' More devices exist beyond this page.' : ''}
           </caption>
           <thead>
@@ -199,14 +213,35 @@ export const DeviceList: React.FC = () => {
               <tr>
                 <td colSpan={5}>
                   <div className="health-overview__empty-rows" role="status">
-                    Core returned no devices for this tenant. This is an authorized empty page, not a fabricated inventory.
+                    {demoMode
+                      ? 'No devices found.'
+                      : 'Core returned no devices for this tenant. This is an authorized empty page, not a fabricated inventory.'}
                   </div>
                 </td>
               </tr>
             ) : (
               state.devices.map((device) => (
-                <tr key={device.entityId}>
-                  <td>{device.displayName}</td>
+                <tr
+                  key={device.entityId}
+                  className={onSelectDevice ? 'device-list__row--clickable' : undefined}
+                  onClick={onSelectDevice ? () => onSelectDevice(device, state.tenantId, state.page) : undefined}
+                >
+                  <td>
+                    {onSelectDevice ? (
+                      <button
+                        type="button"
+                        className="device-list__link"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onSelectDevice(device, state.tenantId, state.page);
+                        }}
+                      >
+                        {device.displayName}
+                      </button>
+                    ) : (
+                      device.displayName
+                    )}
+                  </td>
                   <td>{device.entityType}</td>
                   <td>{device.lifecycleState}</td>
                   <td>{device.criticality ?? 'Not reported'}</td>

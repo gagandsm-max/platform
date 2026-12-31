@@ -23,7 +23,15 @@ import {
   type OidcBrowserConfig,
   type SessionView,
 } from './platform/oidc-session';
+import {
+  demoLandingPath,
+  demoModeEnabled,
+  demoSignedInPath,
+  demoSignedInStatusNotice,
+  demoSignedOutStatusNotice,
+} from './platform/demo-mode';
 import './App.css';
+import './demo-mode.css';
 
 /**
  * Foundation-only presentation context used until the real authenticated session bridge exists.
@@ -95,7 +103,10 @@ const applyTheme = (mode: ThemeMode): (() => void) => {
 };
 
 export const App: React.FC = () => {
-  const [currentPath, setCurrentPath] = useState(window.location.pathname || '/');
+  const demoMode = demoModeEnabled();
+  const [currentPath, setCurrentPath] = useState(() =>
+    (window.location.pathname || '/') + (demoMode ? window.location.search : ''),
+  );
   const [theme, setTheme] = useState<ThemeMode>(readThemePreference);
   const [density, setDensity] = useState<DensityMode>(readDensityPreference);
   const [oidcConfig, setOidcConfig] = useState<OidcBrowserConfig | null>(null);
@@ -136,10 +147,11 @@ export const App: React.FC = () => {
       : undefined;
 
   useEffect(() => {
-    const onPopState = () => setCurrentPath(window.location.pathname || '/');
+    const onPopState = () =>
+      setCurrentPath((window.location.pathname || '/') + (demoMode ? window.location.search : ''));
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
-  }, []);
+  }, [demoMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -158,13 +170,22 @@ export const App: React.FC = () => {
       if (window.location.pathname === '/oidc/callback') {
         const result = await completeLogin(config, window.sessionStorage, window.location.search);
         if (cancelled) return;
-        window.history.replaceState({}, '', result.returnPath);
-        setCurrentPath(result.returnPath);
+        const nextPath = result.kind === 'signed-in' && demoModeEnabled()
+          ? demoLandingPath()
+          : result.returnPath;
+        window.history.replaceState({}, '', nextPath);
+        setCurrentPath(nextPath);
         if (result.kind === 'signed-out') {
           setSession({ kind: 'signed-out', reason: result.reason });
-          setSessionNotice(result.reason === 'expired'
-            ? 'The sign-in session expired. Sign in again to read tenant data.'
-            : 'Sign-in was refused. No tenant data is shown.');
+          setSessionNotice(
+            demoModeEnabled()
+              ? (result.reason === 'expired'
+                  ? 'Session expired. Sign in again to continue.'
+                  : 'Sign-in was refused.')
+              : (result.reason === 'expired'
+                  ? 'The sign-in session expired. Sign in again to read tenant data.'
+                  : 'Sign-in was refused. No tenant data is shown.'),
+          );
           return;
         }
         setSessionNotice(null);
@@ -179,12 +200,30 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (session.kind === 'signed-out' && session.reason === 'expired') {
-      setSessionNotice('The sign-in session expired. Sign in again to read tenant data.');
+      setSessionNotice(
+        demoModeEnabled()
+          ? 'Session expired. Sign in again to continue.'
+          : 'The sign-in session expired. Sign in again to read tenant data.',
+      );
     }
   }, [session]);
 
   useEffect(() => applyTheme(theme), [theme]);
   useEffect(() => applyDensity(density), [density]);
+  useEffect(() => {
+    if (demoModeEnabled()) {
+      document.documentElement.dataset.demoMode = 'on';
+    } else {
+      delete document.documentElement.dataset.demoMode;
+    }
+  }, []);
+  useEffect(() => {
+    if (!demoModeEnabled() || session.kind !== 'signed-in') return;
+    const nextPath = demoSignedInPath(currentPath);
+    if (nextPath === currentPath) return;
+    window.history.replaceState({}, '', nextPath);
+    setCurrentPath(nextPath);
+  }, [currentPath, session.kind]);
 
   useEffect(() => {
     if (routeResolution.kind === 'workspace') {
@@ -209,7 +248,8 @@ export const App: React.FC = () => {
   };
 
   const navigateTo = (path: string) => {
-    if (path !== window.location.pathname) {
+    const currentUrl = window.location.pathname + (demoMode ? window.location.search : '');
+    if (path !== currentUrl) {
       window.history.pushState({}, '', path);
     }
     setCurrentPath(path);
@@ -236,6 +276,12 @@ export const App: React.FC = () => {
     );
   }
 
+  const signedInNotice = demoSignedInStatusNotice(demoMode);
+  const locationSearch = (() => {
+    const q = currentPath.indexOf('?');
+    return q >= 0 ? currentPath.slice(q) : '';
+  })();
+
   return (
     <ErrorBoundary>
       <AppShell
@@ -250,9 +296,9 @@ export const App: React.FC = () => {
         onDensityChange={changeDensity}
         sessionLabel={
           session.kind === 'signed-in'
-            ? 'Signed in. Tenant access is decided by Core.'
+            ? (demoMode ? 'Signed in' : 'Signed in. Tenant access is decided by Core.')
             : session.kind === 'unconfigured'
-              ? 'Sign-in is not configured for this UI.'
+              ? (demoMode ? 'Sign-in is not configured.' : 'Sign-in is not configured for this UI.')
               : 'Signed out'
         }
         sessionAction={session.kind === 'signed-in' ? 'sign-out' : session.kind === 'signed-out' ? 'sign-in' : 'none'}
@@ -260,7 +306,7 @@ export const App: React.FC = () => {
           if (session.kind === 'signed-in') {
             const logout = signOut(oidcConfig);
             setSession(sessionView(oidcConfig !== null));
-            setSessionNotice('Signed out. Tenant data is hidden until the next sign-in.');
+            setSessionNotice(demoMode ? 'Signed out.' : 'Signed out. Tenant data is hidden until the next sign-in.');
             if (logout) window.location.assign(logout);
             return;
           }
@@ -274,15 +320,17 @@ export const App: React.FC = () => {
         {sessionNotice ? (
           <p role="status">{sessionNotice}</p>
         ) : session.kind === 'signed-out' ? (
-          <p role="status">Signed out. Sign in to read tenant data. Core decides access.</p>
-        ) : session.kind === 'signed-in' ? (
-          <p role="status">Signed in. The tenant list comes from Core for this account.</p>
+          <p role="status">{demoSignedOutStatusNotice(demoMode)}</p>
+        ) : session.kind === 'signed-in' && signedInNotice ? (
+          <p role="status">{signedInNotice}</p>
         ) : null}
         {session.kind === 'loading' || (oidcConfig !== null && session.kind !== 'signed-in') ? null : routeResolution.kind === 'workspace' ? (
           <WorkspacePage
             workspace={routeResolution.workspace}
             access={FOUNDATION_ACCESS}
+            locationSearch={locationSearch}
             onNavigate={(workspace) => navigateTo(workspace.path)}
+            onNavigatePath={navigateTo}
           />
         ) : routeResolution.kind === 'primary' ? (
           <CategoryLanding
@@ -298,15 +346,23 @@ export const App: React.FC = () => {
           <PageState
             kind="permission-restricted"
             title="Permission restricted"
-            message={`The ${'label' in routeResolution.target ? routeResolution.target.label : 'destination'} route is hidden by the current UI presentation context. UI filtering is not security enforcement; server-side tenant and resource authorization remains authoritative.`}
+            message={
+              demoMode
+                ? `You do not have access to view ${'label' in routeResolution.target ? routeResolution.target.label : 'this screen'}.`
+                : `The ${'label' in routeResolution.target ? routeResolution.target.label : 'destination'} route is hidden by the current UI presentation context. UI filtering is not security enforcement; server-side tenant and resource authorization remains authoritative.`
+            }
             actionLabel={fallbackPrimary ? `Go to ${fallbackPrimary.label}` : undefined}
             onAction={fallbackAction}
           />
         ) : (
           <PageState
             kind="not-found"
-            title="Workspace not found"
-            message="The requested Platform route is not registered in primary navigation or the authoritative Platform_09 workspace registry."
+            title={demoMode ? 'Page not found' : 'Workspace not found'}
+            message={
+              demoMode
+                ? 'The requested page was not found.'
+                : 'The requested Platform route is not registered in primary navigation or the authoritative Platform_09 workspace registry.'
+            }
             actionLabel={fallbackPrimary ? `Go to ${fallbackPrimary.label}` : undefined}
             onAction={fallbackAction}
           />

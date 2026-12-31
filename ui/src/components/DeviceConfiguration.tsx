@@ -1,4 +1,9 @@
 import React, { useEffect, useState } from 'react';
+import {
+  demoFailureText,
+  demoModeEnabled,
+  demoNcmDeviceNotice,
+} from '../platform/demo-mode';
 import { tenantOptionLabel } from '../platform/entity-read';
 import {
   NCM_EMPTY_DEVICES,
@@ -16,6 +21,7 @@ type ConfigState = { readonly kind: 'loading' } | NcmDeviceScreenState;
 export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
   activeTab = 'Current Configuration',
 }) => {
+  const demoMode = demoModeEnabled();
   const recalled = recalledNcmDevice();
   const [tenantId, setTenantId] = useState(recalled?.tenantId ?? '');
   const [entityId, setEntityId] = useState(recalled?.entityId ?? '');
@@ -50,7 +56,7 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
       setState({
         kind: 'failed',
         failure: 'unavailable',
-        message: ncmFailureMessage('unavailable'),
+        message: demoMode ? 'Unable to load configuration.' : ncmFailureMessage('unavailable'),
         tenants: [],
         tenantId: '',
         devices: [],
@@ -83,8 +89,7 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
   return (
     <div className="device-list" data-ncm-device-state={state.kind === 'failed' ? state.failure : state.kind}>
       <p className="device-list__status" role="status">
-        This screen reads redacted configuration versions and diffs only. Secret lines stay as Core returned them.
-        It does not start a backup, push, or restore.
+        {demoNcmDeviceNotice(demoMode)}
       </p>
       {tenants.length > 1 ? (
         <label className="device-list__tenant">
@@ -168,32 +173,46 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
         </>
       ) : null}
       {state.kind === 'loading' ? (
-        <p className="device-list__status" role="status">Reading redacted configuration from Core.</p>
+        <p className="device-list__status" role="status">
+          {demoMode ? 'Loading configuration...' : 'Reading redacted configuration from Core.'}
+        </p>
       ) : null}
       {state.kind === 'failed' ? (
         <div role="alert">
-          <p>{state.message}</p>
-          <p>No configuration text is shown. This is not an empty version list.</p>
+          <p>{demoFailureText(state.message, state.failure, 'configuration', demoMode)}</p>
+          <p>{demoMode ? 'No configuration text is shown.' : 'No configuration text is shown. This is not an empty version list.'}</p>
         </div>
       ) : null}
       {state.kind === 'unavailable-tab' ? (
         <p className="device-list__status" role="status">{state.message}</p>
       ) : null}
       {state.kind === 'ready' && state.tenantReadEmpty ? (
-        <p className="device-list__status" role="status">Core returned no authorized tenants. No configuration was requested.</p>
+        <p className="device-list__status" role="status">
+          {demoMode
+            ? 'No tenants available for this account.'
+            : 'Core returned no authorized tenants. No configuration was requested.'}
+        </p>
       ) : null}
       {state.kind === 'ready' && state.deviceReadEmpty ? (
-        <p className="device-list__status" role="status">{NCM_EMPTY_DEVICES}</p>
+        <p className="device-list__status" role="status">
+          {demoMode ? 'No configured backup devices.' : NCM_EMPTY_DEVICES}
+        </p>
       ) : null}
       {state.kind === 'ready' && !state.tenantReadEmpty && !state.deviceReadEmpty ? (
         <>
           {state.versions.length === 0 ? (
-            <p className="device-list__status" role="status">{NCM_EMPTY_VERSIONS}</p>
+            <p className="device-list__status" role="status">
+              {demoMode ? 'No configuration versions found for this device.' : NCM_EMPTY_VERSIONS}
+            </p>
           ) : null}
           {tabPlan.kind === 'versions' && state.versions.length > 0 ? (
             <div className="health-overview__table-scroll" role="region" tabIndex={0} aria-label="Configuration versions">
               <table className="health-overview__table">
-                <caption>Configuration versions returned by Core, newest first. Content is not included in this list.</caption>
+                <caption>
+                  {demoMode
+                    ? 'Configuration versions, newest first.'
+                    : 'Configuration versions returned by Core, newest first. Content is not included in this list.'}
+                </caption>
                 <thead>
                   <tr>
                     <th scope="col">Captured</th>
@@ -228,7 +247,7 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
                   {state.displayedVersion.configVersionId}
                 </p>
               ) : null}
-              <p>Only the redacted text returned by Core is shown.</p>
+              <p>{demoMode ? 'Redacted configuration text.' : 'Only the redacted text returned by Core is shown.'}</p>
               <pre className="ncm-config" tabIndex={0}>{state.redactedContent}</pre>
             </section>
           ) : null}
@@ -265,7 +284,7 @@ export const DeviceConfiguration: React.FC<{ readonly activeTab?: string }> = ({
               {state.unifiedDiff !== null ? (
                 <section aria-label="Redacted configuration diff">
                   <h2>Redacted diff</h2>
-                  <p>The diff is the redacted unified diff returned by Core.</p>
+                  <p>{demoMode ? 'Redacted unified diff.' : 'The diff is the redacted unified diff returned by Core.'}</p>
                   <pre className="ncm-config" tabIndex={0}>{state.unifiedDiff}</pre>
                 </section>
               ) : null}
