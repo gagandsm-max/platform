@@ -70,6 +70,29 @@ func TestBindingRegistryUnboundAndAmbiguous(t *testing.T) {
 	}
 }
 
+func TestBindingRegistryUnspecifiedCollectorMatchesIPv6LocalAddress(t *testing.T) {
+	reg, err := NewBindingRegistry(ExporterBinding{
+		ExporterAddr:     netip.MustParseAddr("127.0.0.1"),
+		CollectorAddr:    netip.MustParseAddr("0.0.0.0"),
+		SensorID:         "sensor-a",
+		TenantID:         "t1",
+		ExporterEntityID: "e1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := reg.Resolve(BindingLookup{
+		ExporterAddr:  netip.MustParseAddr("127.0.0.1"),
+		ExporterPort:  40000,
+		CollectorAddr: netip.MustParseAddr("::"),
+		CollectorPort: 2055,
+		SensorID:      "sensor-a",
+	})
+	if err != nil || got.TenantID != "t1" || got.ExporterEntityID != "e1" {
+		t.Fatalf("unspecified collector binding did not match dual-stack local address: %+v err=%v", got, err)
+	}
+}
+
 func TestBindingRegistryConcurrentResolve(t *testing.T) {
 	reg, err := NewBindingRegistry(ExporterBinding{
 		ExporterAddr: netip.MustParseAddr("192.0.2.50"), TenantID: "tenant-c", ExporterEntityID: "exp-c",

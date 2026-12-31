@@ -386,6 +386,11 @@ func buildFlowBindingRegistry(cfg config.RuntimeConfig) (*flowintegration.Bindin
 			if err != nil {
 				return nil, fmt.Errorf("FLOW_BINDING_INVALID: %w", err)
 			}
+			// 0.0.0.0 is the only collector address validation accepts. Leave it
+			// unset so the binding matches the listener's reported local address.
+			if collectorAddr.Unmap().IsUnspecified() {
+				collectorAddr = netip.Addr{}
+			}
 		}
 		if err := registry.Add(flowintegration.ExporterBinding{
 			ExporterAddr:     addr,
