@@ -142,3 +142,52 @@ func TestDeterministicCapabilityParsing(t *testing.T) {
 	want := []sensorruntime.Capability{sensorruntime.CapabilitySNMP, sensorruntime.CapabilityICMP}
 	if !reflect.DeepEqual(cfg.EnabledCapabilities, want) { t.Fatalf("capabilities=%v want=%v", cfg.EnabledCapabilities, want) }
 }
+
+func TestFlowBindingsParsingAndValidation(t *testing.T) {
+	values := validMap()
+	values["PLATFORM_SENSOR_FLOW_BINDINGS_JSON"] = `[{"exporterAddr":"198.51.100.10","tenantId":"018f0e0a-0000-7000-8000-000000000001","exporterEntityId":"018f0e0a-0000-7000-8000-0000000000e1","ingressContext":"flow-udp"}]`
+	cfg, err := LoadMap(values)
+	if err != nil {
+		t.Fatalf("LoadMap valid flow bindings error = %v", err)
+	}
+	if len(cfg.FlowBindings) != 1 || cfg.FlowBindings[0].ExporterAddr != "198.51.100.10" {
+		t.Fatalf("FlowBindings=%+v", cfg.FlowBindings)
+	}
+	snap := cfg.Snapshot()
+	snap.FlowBindings[0].TenantID = "mutated"
+	if cfg.FlowBindings[0].TenantID == "mutated" {
+		t.Fatal("SafeSnapshot aliased FlowBindings")
+	}
+
+	emptyListValues := validMap()
+	emptyListValues["PLATFORM_SENSOR_FLOW_BINDINGS_JSON"] = "[]"
+	emptyListCfg, err := LoadMap(emptyListValues)
+	if err != nil {
+		t.Fatalf("LoadMap empty flow bindings list error = %v", err)
+	}
+	unsetCfg, err := LoadMap(validMap())
+	if err != nil {
+		t.Fatalf("LoadMap unset flow bindings error = %v", err)
+	}
+	if changes := Diff(unsetCfg, emptyListCfg); len(changes) != 0 {
+		t.Fatalf("empty [] vs unset flow bindings produced unexpected diff: %+v", changes)
+	}
+
+	invalidCases := []string{
+		`[{"exporterAddr":"not-an-ip","tenantId":"t1","exporterEntityId":"e1"}]`,
+		`[{"exporterAddr":"2001:db8::1","tenantId":"t1","exporterEntityId":"e1"}]`,
+		`[{"exporterAddr":"198.51.100.10","collectorAddr":"203.0.113.1","tenantId":"t1","exporterEntityId":"e1"}]`,
+		`[{"exporterAddr":"198.51.100.10","tenantId":"","exporterEntityId":"e1"}]`,
+		`[{"exporterAddr":"198.51.100.10","tenantId":"t1","exporterEntityId":""}]`,
+		`[{"exporterAddr":"198.51.100.10","exporterPort":0,"tenantId":"t1","exporterEntityId":"e1"}]`,
+		`[{"exporterAddr":"198.51.100.10","tenantId":"t1","exporterEntityId":"e1","unknownField":1}]`,
+		`[] {}`,
+	}
+	for _, raw := range invalidCases {
+		bad := validMap()
+		bad["PLATFORM_SENSOR_FLOW_BINDINGS_JSON"] = raw
+		if _, err := LoadMap(bad); err == nil {
+			t.Fatalf("expected invalid flow bindings %s to fail", raw)
+		}
+	}
+}

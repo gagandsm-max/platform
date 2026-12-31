@@ -241,6 +241,10 @@ services:
       PLATFORM_TELEMETRY_CONSUMER_ENABLED: "true"
       PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "true"
       PLATFORM_SENSOR_CONTROL_DEV_CERT_DIR: /certs
+      # Optional 32-byte sealing key (raw or base64) created once outside Git/container, owned by 100:101 mode 0400,
+      # mounted :ro identically into core and core-standby (empty keeps Core running while refusing secret writes).
+      PLATFORM_SECRET_KEY_FILE: ${PLATFORM_SECRET_KEY_FILE:-}
+      PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS: ${PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS:-}
     ports:
       - "127.0.0.1:${PLATFORM_CORE_HOST_PORT:-28443}:8443"
     volumes:
@@ -307,6 +311,9 @@ services:
       VALKEY_PASSWORD: ${VALKEY_PASSWORD:-platform_dev_valkey_password_change_in_prod}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       SPRING_KAFKA_LISTENER_AUTO_STARTUP: "true"
+      # Must point to the same read-only 32-byte key file (UID/GID 100:101, mode 0400) as core.
+      PLATFORM_SECRET_KEY_FILE: ${PLATFORM_SECRET_KEY_FILE:-}
+      PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS: ${PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS:-}
     volumes:
       - ./deploy/docker/certs/readers/core/ca.crt:/certs/ca.crt:ro
       - ./deploy/docker/certs/readers/core/core-keystore.p12:/certs/core-keystore.p12:ro

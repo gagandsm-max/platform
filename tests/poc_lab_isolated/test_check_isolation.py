@@ -693,6 +693,56 @@ echo "NGINX_ALLOWLIST_AND_CSP_OK"
         self.assertIn("icmp.packet_loss_pct", step6ab)
         self.assertNotIn("SKIP | step6a_icmp_metrics", step6ab)
 
+    def test_compose_leaves_secret_key_empty_by_default_and_lab_prepare_reuses_key(self):
+        import re
+        import shutil
+        import subprocess
+
+        root = HERE.parents[1]
+        lab_parsed = ci.parse_compose_yaml((HERE / "compose.poc-lab.yaml").read_text(encoding="utf-8"))
+        lab_core = lab_parsed["services"]["core"]
+        self.assertEqual((lab_core.get("environment") or {}).get("PLATFORM_SECRET_KEY_FILE"), "${PLATFORM_SECRET_KEY_FILE:-}")
+        self.assertNotIn("/tmp/platform-secret.key", " ".join(lab_core.get("entrypoint") or []))
+
+        main_text = (root / "compose.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("/tmp/platform-secret.key", main_text)
+        for svc_name in ("core", "core-standby"):
+            match = re.search(rf"(?ms)^  {svc_name}:\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)", main_text)
+            self.assertIsNotNone(match, svc_name)
+            block = match.group(1)
+            self.assertIn("PLATFORM_SECRET_KEY_FILE: ${PLATFORM_SECRET_KEY_FILE:-}", block, svc_name)
+            self.assertNotIn("entrypoint:", block, svc_name)
+
+        if not shutil.which("openssl"):
+            self.skipTest("openssl CLI unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pki = tmp_path / "certs"
+            pki.mkdir()
+            env_file = tmp_path / "lab.env"
+            env_file.touch()
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", str(pki / "ca.key"), "-out", str(pki / "ca.crt"),
+                 "-days", "1", "-subj", "/CN=test-ca"],
+                check=True, capture_output=True, text=True,
+            )
+            out_dir = tmp_path / "keycloak"
+            subprocess.run(
+                ["bash", str(HERE / "prepare_operator_login.sh"), str(pki), str(out_dir), str(env_file)],
+                check=True, capture_output=True, text=True,
+            )
+            key_path = out_dir / "core" / "secret.key"
+            self.assertTrue(key_path.is_file())
+            first_key = key_path.read_text(encoding="utf-8")
+            self.assertIn("PLATFORM_SECRET_KEY_FILE=/run/poc-ncm/secret.key", env_file.read_text(encoding="utf-8"))
+
+            subprocess.run(
+                ["bash", str(HERE / "prepare_operator_login.sh"), str(pki), str(out_dir), str(env_file)],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(first_key, key_path.read_text(encoding="utf-8"))
+
 
 class SensorIdentityConfigurationTests(unittest.TestCase):
     def test_lab_sensor_ids_match_core_development_enrollment(self):

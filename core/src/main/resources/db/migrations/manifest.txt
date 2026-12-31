@@ -23,3 +23,4 @@ V022__entity_agent_binding_history.sql|Immutable Agent-to-entity binding interva
 V023__ncm_config_backup.sql|NCM v1 credential profiles devices backup jobs and configuration versions
 V024__alert_current_read_foundation.sql|Tenant-scoped current alert table for authorized read; no seeded alert rows
 V025__threshold_alert_rules.sql|POC threshold rules and tenant-scoped evaluation state for current alerts
+V026__alert_notification.sql|Tenant alert email and webhook settings with delivery status

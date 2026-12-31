@@ -28,10 +28,16 @@ public class ThresholdAlertService {
 
     private final ThresholdAlertRepository store;
     private final Clock clock;
+    private AlertNotificationService notifications;
 
     @Autowired
     public ThresholdAlertService(ThresholdAlertRepository store) {
         this(store, Clock.systemUTC());
+    }
+
+    @Autowired(required = false)
+    void setNotifications(AlertNotificationService notifications) {
+        this.notifications = notifications;
     }
 
     ThresholdAlertService(ThresholdAlertRepository store, Clock clock) {
@@ -127,11 +133,13 @@ public class ThresholdAlertService {
                         observation.timestamp(),
                         rule.title()
                 );
+                notify(tenantId, openAlertId, "OPEN");
             } else {
                 store.touchAlert(tenantId, openAlertId, observation.timestamp());
             }
         } else if (!breach && openAlertId != null) {
             store.closeAlert(tenantId, openAlertId, observation.timestamp());
+            notify(tenantId, openAlertId, "CLEAR");
             openAlertId = null;
         }
         store.saveState(
@@ -151,5 +159,12 @@ public class ThresholdAlertService {
 
     static String alertKey(UUID ruleId, UUID entityId) {
         return "threshold:" + ruleId + ":" + entityId;
+    }
+
+    private void notify(UUID tenantId, UUID alertId, String eventKind) {
+        if (notifications == null) {
+            return;
+        }
+        notifications.enqueue(tenantId, alertId, eventKind);
     }
 }

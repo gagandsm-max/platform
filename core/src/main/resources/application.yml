@@ -96,6 +96,10 @@ platform:
   secrets:
     # File holding the 32-byte key (raw or base64) that seals NCM credentials and configurations.
     key-file: ${PLATFORM_SECRET_KEY_FILE:}
+  alert-notify:
+    # Installer-configured comma-separated internal CIDR/IP allowlist for customer mail servers or webhooks.
+    allowed-internal-cidrs: ${PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS:}
+    workers: ${PLATFORM_ALERT_NOTIFY_WORKERS:4}
   ingestion:
     kafka:
       topic: ${TELEMETRY_NUMERIC_TOPIC:telemetry.numeric.v1}
