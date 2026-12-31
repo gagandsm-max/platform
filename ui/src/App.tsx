@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AppShell, DensityMode, ThemeMode } from './components/AppShell';
+import { AlertNotificationSettings } from './components/AlertNotificationSettings';
 import { CategoryLanding } from './components/CategoryLanding';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PageState } from './components/PageState';
@@ -333,15 +334,19 @@ export const App: React.FC = () => {
             onNavigatePath={navigateTo}
           />
         ) : routeResolution.kind === 'primary' ? (
-          <CategoryLanding
-            destination={routeResolution.destination}
-            access={FOUNDATION_ACCESS}
-            onNavigateWorkspace={(workspace) => navigateTo(workspace.path)}
-            onNavigatePrimary={(destination) => navigateTo(destination.path)}
-            studioChildren={
-              routeResolution.destination.id === 'studios' ? studioChildren : []
-            }
-          />
+          routeResolution.destination.id === 'administration' ? (
+            <AlertNotificationSettings />
+          ) : (
+            <CategoryLanding
+              destination={routeResolution.destination}
+              access={FOUNDATION_ACCESS}
+              onNavigateWorkspace={(workspace) => navigateTo(workspace.path)}
+              onNavigatePrimary={(destination) => navigateTo(destination.path)}
+              studioChildren={
+                routeResolution.destination.id === 'studios' ? studioChildren : []
+              }
+            />
+          )
         ) : routeResolution.kind === 'permission-restricted' ? (
           <PageState
             kind="permission-restricted"

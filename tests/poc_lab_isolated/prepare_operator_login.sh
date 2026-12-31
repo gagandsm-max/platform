@@ -18,14 +18,26 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 [[ -f "$PKI_DIR/ca.crt" && -f "$PKI_DIR/ca.key" && -f "$ENV_FILE" ]] || {
   echo "ERROR: lab PKI or private env file is missing" >&2; exit 2;
 }
-[[ ! -e "$OUT_DIR" ]] || { echo "ERROR: output directory already exists" >&2; exit 2; }
+[[ ! -L "$OUT_DIR" ]] || { echo "ERROR: output directory must not be a symlink" >&2; exit 2; }
+if [[ -e "$OUT_DIR" && ! -d "$OUT_DIR" ]]; then
+  echo "ERROR: output path exists and is not a directory" >&2
+  exit 2
+fi
+mkdir -p "$OUT_DIR"
 PARENT="$(cd "$(dirname "$OUT_DIR")" && pwd -P)"
 case "$PARENT/" in
   "$REPO_ROOT/"*) echo "ERROR: output directory must be outside the repository" >&2; exit 2 ;;
 esac
 
-mkdir -p "$OUT_DIR/server" "$OUT_DIR/client"
+mkdir -p "$OUT_DIR/server" "$OUT_DIR/client" "$OUT_DIR/core"
 chmod 0755 "$OUT_DIR" "$OUT_DIR/server" "$OUT_DIR/client"
+chmod 0700 "$OUT_DIR/core"
+
+CORE_KEY_FILE="$OUT_DIR/core/secret.key"
+if [[ ! -s "$CORE_KEY_FILE" ]]; then
+  (umask 077 && openssl rand -base64 32 | tr -d '\r\n' > "$CORE_KEY_FILE" && printf '\n' >> "$CORE_KEY_FILE")
+  chmod 0600 "$CORE_KEY_FILE"
+fi
 
 POC_LAB_OIDC_CLIENT_SECRET="$(openssl rand -hex 24)"
 POC_LAB_OIDC_OPERATOR_PASSWORD="$(openssl rand -hex 24)"
@@ -37,6 +49,9 @@ POC_LAB_OIDC_CLIENT_SECRET=${POC_LAB_OIDC_CLIENT_SECRET}
 POC_LAB_OIDC_OPERATOR_PASSWORD=${POC_LAB_OIDC_OPERATOR_PASSWORD}
 POC_LAB_OIDC_DENIED_PASSWORD=${POC_LAB_OIDC_DENIED_PASSWORD}
 EOF
+if ! grep -q '^PLATFORM_SECRET_KEY_FILE=' "$ENV_FILE"; then
+  printf 'PLATFORM_SECRET_KEY_FILE=/run/poc-ncm/secret.key\n' >> "$ENV_FILE"
+fi
 chmod 0600 "$ENV_FILE"
 
 # The smoke runner already uses host Python for its offline checks.
