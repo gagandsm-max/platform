@@ -151,7 +151,7 @@ public class AlertNotificationService {
         }
         Config config = store.findConfig(tenantId).orElse(null);
         if (config == null || (!config.emailEnabled() && !config.webhookEnabled())) {
-            throw new DomainException("VALIDATION_FAILED", "Turn on email or the webhook and save before sending a test");
+            throw new DomainException("VALIDATION_FAILED", "Turn on email or the webhook and save before sending a test.");
         }
         requireTestAllowance(tenantId);
         boolean emailOk = true;
