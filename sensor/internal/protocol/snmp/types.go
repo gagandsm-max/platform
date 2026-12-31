@@ -79,6 +79,7 @@ type Request struct {
 	Version          Version
 	Credentials      Credentials
 	OIDs             []string
+	HostResourceOIDs []string
 	Operation        Operation
 	Timeout          time.Duration
 	ExecutionTimeout time.Duration

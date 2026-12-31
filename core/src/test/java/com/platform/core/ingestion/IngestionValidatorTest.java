@@ -981,6 +981,52 @@ class IngestionValidatorTest {
                 + "}";
     }
 
+    @Test
+    void testSnmpHostResourcesPercentagesStoredUnderNamedMetrics() throws Exception {
+        String recordJson = "{\"sequence\":1,\"type\":\"SNMP_OBSERVATION_BATCH\",\"payload\":{"
+                + "\"tenantId\":\"" + tenantId + "\",\"entityId\":\"" + entityId + "\",\"collectedAt\":\"2026-09-09T10:00:00Z\","
+                + "\"protocol\":\"SNMP\",\"quality\":\"GOOD\","
+                + "\"protocolPayload\":{\"observations\":["
+                + "{\"oid\":\".1.3.6.1.2.1.2.2.1.8.1\",\"status\":\"VALUE\",\"value\":{\"kind\":\"INTEGER\",\"integer\":1}},"
+                + "{\"oid\":\"system.cpu.utilization\",\"status\":\"VALUE\",\"value\":{\"kind\":\"INTEGER\",\"integer\":20}},"
+                + "{\"oid\":\"system.memory.utilization\",\"status\":\"VALUE\",\"value\":{\"kind\":\"NUMBER\",\"number\":33.333333333333336}}"
+                + "]}}}";
+        TelemetryObservationBatch obs = validateSnmpRecord(recordJson);
+        assertEquals(3, obs.numericObservations().size());
+        assertEquals("system.cpu.utilization", obs.numericObservations().get(1).metricId());
+        assertEquals(20.0, obs.numericObservations().get(1).value());
+        assertEquals("system.memory.utilization", obs.numericObservations().get(2).metricId());
+        assertEquals(33.333333333333336, obs.numericObservations().get(2).value());
+    }
+
+    @Test
+    void testSnmpMissingHostResourcesKeepsInterfaceReadingAndInventsNoPercent() throws Exception {
+        String recordJson = "{\"sequence\":1,\"type\":\"SNMP_OBSERVATION_BATCH\",\"payload\":{"
+                + "\"tenantId\":\"" + tenantId + "\",\"entityId\":\"" + entityId + "\",\"collectedAt\":\"2026-09-09T10:00:00Z\","
+                + "\"protocol\":\"SNMP\",\"quality\":\"GOOD\","
+                + "\"protocolPayload\":{\"observations\":["
+                + "{\"oid\":\".1.3.6.1.2.1.2.2.1.8.1\",\"status\":\"VALUE\",\"value\":{\"kind\":\"INTEGER\",\"integer\":1}},"
+                + "{\"oid\":\".1.3.6.1.2.1.25.3.3.1.2.1\",\"status\":\"EXCEPTION\",\"value\":{\"kind\":\"EXCEPTION\"}},"
+                + "{\"oid\":\".1.3.6.1.2.1.25.2.3.1.2.1\",\"status\":\"VALUE\",\"value\":{\"kind\":\"OBJECT_IDENTIFIER\",\"text\":\"1.3.6.1.2.1.25.2.1.2\"}},"
+                + "{\"oid\":\"system.cpu.utilization\",\"status\":\"VALUE\",\"value\":{\"kind\":\"INTEGER\",\"integer\":140}}"
+                + "]}}}";
+        TelemetryObservationBatch obs = validateSnmpRecord(recordJson);
+        assertEquals(1, obs.numericObservations().size());
+        assertEquals(".1.3.6.1.2.1.2.2.1.8.1", obs.numericObservations().get(0).metricId());
+        assertEquals(1.0, obs.numericObservations().get(0).value());
+    }
+
+    private TelemetryObservationBatch validateSnmpRecord(String recordJson) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] hash = digest.digest(recordJson.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder();
+        for (byte b : hash) sb.append(String.format("%02x", b));
+        String json = "{\"schemaVersion\":1,\"sensorId\":\"sensor-net-01\",\"bootEpoch\":\"epoch-1\",\"batchId\":\"b-1\",\"firstSequence\":1,\"lastSequence\":1,\"checksum\":\""
+                + sb + "\",\"records\":[" + recordJson + "]}";
+        TelemetryBatchRequest req = objectMapper.readValue(json, TelemetryBatchRequest.class);
+        return validator.validateAndExtract(json.getBytes(StandardCharsets.UTF_8), req, testScope);
+    }
+
     /**
      * Authentic observation.Envelope carrying SNMP numeric observations[], matching
      * field order from sensor/internal/observation/envelope.go for future reuse.

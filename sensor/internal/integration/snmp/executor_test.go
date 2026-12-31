@@ -203,6 +203,52 @@ func TestSuccessfulSNMPResultDurablySpoolsAndPreservesFields(t *testing.T) {
 	if !bytes.Contains(batch.Records[0].Payload, []byte("18446744073709551615")) { t.Fatal("Counter64 decimal string not retained after reopen") }
 }
 
+func TestHostResourcesPercentagesAreSpooled(t *testing.T) {
+	oper, cpu, size, used := int64(1), int64(20), int64(1048576), int64(524288)
+	ram := "1.3.6.1.2.1.25.2.1.2"
+	sink := &fakeSink{max: 128 * 1024}
+	e := newTestExecutor(t, &fakeBase{result: scheduler.ExecutionResult{Payload: sampleResult(t,
+		valueObs(".1.3.6.1.2.1.2.2.1.8.1", ".1.3.6.1.2.1.2.2.1.8.1", 2, "Integer", protocolsnmp.Value{Kind: protocolsnmp.ValueInteger, Integer: &oper}),
+		valueObs(".1.3.6.1.2.1.25.3.3.1.2.1", ".1.3.6.1.2.1.25.3.3.1.2.1", 2, "Integer", protocolsnmp.Value{Kind: protocolsnmp.ValueInteger, Integer: &cpu}),
+		valueObs(".1.3.6.1.2.1.25.2.3.1.2.1", ".1.3.6.1.2.1.25.2.3.1.2.1", 6, "ObjectIdentifier", protocolsnmp.Value{Kind: protocolsnmp.ValueOID, Text: &ram}),
+		valueObs(".1.3.6.1.2.1.25.2.3.1.5.1", ".1.3.6.1.2.1.25.2.3.1.5.1", 2, "Integer", protocolsnmp.Value{Kind: protocolsnmp.ValueInteger, Integer: &size}),
+		valueObs(".1.3.6.1.2.1.25.2.3.1.6.1", ".1.3.6.1.2.1.25.2.3.1.6.1", 2, "Integer", protocolsnmp.Value{Kind: protocolsnmp.ValueInteger, Integer: &used}),
+	)}}, sink)
+	if _, err := e.Execute(context.Background(), jobWithPayload(`{}`)); err != nil { t.Fatal(err) }
+	payload := string(sink.last().ProtocolPayload)
+	if !strings.Contains(payload, `"oid":"system.cpu.utilization"`) || !strings.Contains(payload, `"integer":20`) {
+		t.Fatalf("cpu percentage missing: %s", payload)
+	}
+	if !strings.Contains(payload, `"oid":"system.memory.utilization"`) || !strings.Contains(payload, `"integer":50`) {
+		t.Fatalf("memory percentage missing: %s", payload)
+	}
+	if strings.Contains(payload, ram) { t.Fatal("non-numeric storage type was kept") }
+	for _, rawOID := range []string{"25.3.3.1.2.1", "25.2.3.1.5.1", "25.2.3.1.6.1"} {
+		if strings.Contains(payload, rawOID) {
+			t.Fatalf("raw host-resource OID %s was kept after computing percentage: %s", rawOID, payload)
+		}
+	}
+}
+
+func TestMissingHostResourcesDoNotInventPercentages(t *testing.T) {
+	oper := int64(1)
+	sink := &fakeSink{max: 128 * 1024}
+	e := newTestExecutor(t, &fakeBase{result: scheduler.ExecutionResult{Payload: sampleResult(t,
+		valueObs(".1.3.6.1.2.1.2.2.1.8.1", ".1.3.6.1.2.1.2.2.1.8.1", 2, "Integer", protocolsnmp.Value{Kind: protocolsnmp.ValueInteger, Integer: &oper}),
+		exceptionObs(".1.3.6.1.2.1.25.3.3.1.2.1", ".1.3.6.1.2.1.25.3.3.1.2.1", protocolsnmp.CodeNoSuchObject),
+		exceptionObs(".1.3.6.1.2.1.25.2.3.1.5.1", ".1.3.6.1.2.1.25.2.3.1.5.1", protocolsnmp.CodeNoSuchObject),
+		exceptionObs(".1.3.6.1.2.1.25.2.3.1.6.1", ".1.3.6.1.2.1.25.2.3.1.6.1", protocolsnmp.CodeNoSuchObject),
+	)}}, sink)
+	if _, err := e.Execute(context.Background(), jobWithPayload(`{}`)); err != nil { t.Fatal(err) }
+	env := sink.last()
+	payload := string(env.ProtocolPayload)
+	if strings.Contains(payload, "system.cpu.utilization") || strings.Contains(payload, "system.memory.utilization") {
+		t.Fatalf("missing HOST-RESOURCES objects invented a percentage: %s", payload)
+	}
+	if !strings.Contains(payload, ".1.3.6.1.2.1.2.2.1.8.1") { t.Fatal("interface reading was dropped") }
+	if env.Status != "COLLECTED" { t.Fatalf("status=%s", env.Status) }
+}
+
 func TestSNMPExceptionsPersistIntentionally(t *testing.T) {
 	for _, code := range []protocolsnmp.ErrorCode{protocolsnmp.CodeNoSuchObject, protocolsnmp.CodeNoSuchInstance, protocolsnmp.CodeEndOfMibView} {
 		t.Run(string(code), func(t *testing.T) {

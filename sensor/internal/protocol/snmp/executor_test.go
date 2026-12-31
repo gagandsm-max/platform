@@ -174,6 +174,31 @@ func TestSchedulerContextCancellationPropagates(t *testing.T) {
 	}
 }
 
+func TestSchedulerHostResourceOIDsRoundTripAndValidation(t *testing.T) {
+	req := baseV2Request()
+	req.HostResourceOIDs = []string{".1.3.6.1.2.1.25.3.3.1.2", ".1.3.6.1.2.1.25.2.3.1.2"}
+	payload, err := EncodeSchedulerPayload(req)
+	if err != nil {
+		t.Fatalf("EncodeSchedulerPayload() error = %v", err)
+	}
+	decoded, err := DecodeSchedulerPayload(payload, 1<<20)
+	if err != nil {
+		t.Fatalf("DecodeSchedulerPayload() error = %v", err)
+	}
+	if len(decoded.HostResourceOIDs) != 2 || decoded.HostResourceOIDs[0] != ".1.3.6.1.2.1.25.3.3.1.2" {
+		t.Fatalf("decoded.HostResourceOIDs = %v", decoded.HostResourceOIDs)
+	}
+
+	tooMany := baseV2Request()
+	tooMany.HostResourceOIDs = make([]string, 17)
+	for i := range tooMany.HostResourceOIDs {
+		tooMany.HostResourceOIDs[i] = ".1.3.6.1.2.1.25.3.3.1.2"
+	}
+	if _, err := EncodeSchedulerPayload(tooMany); !IsCode(err, CodeResourceLimit) {
+		t.Fatalf("expected CodeResourceLimit, got %v", err)
+	}
+}
+
 func FuzzSchedulerPayloadDecode(f *testing.F) {
 	seed, _ := EncodeSchedulerPayload(baseV2Request())
 	f.Add(seed)
