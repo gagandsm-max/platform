@@ -2,7 +2,6 @@ package flowintegration
 
 import (
 	"context"
-	"encoding/json"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -120,33 +119,85 @@ func TestDurableSinkQuarantinesUnboundWithoutTenantAttribution(t *testing.T) {
 			ExporterAddress: net.ParseIP("198.51.100.99"), ExporterPort: 9999,
 		},
 	}
+	before, err := disk.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := sink.AcceptV5(context.Background(), pkt); err != nil {
 		t.Fatal(err)
+	}
+	after, err := disk.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.RecordCount != before.RecordCount || after.NextSequence != before.NextSequence {
+		t.Fatalf("unbound drop wrote spool: before=%+v after=%+v", before, after)
 	}
 	batch, err := disk.ReadBatch(10, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(batch.Records) != 1 {
-		t.Fatalf("records=%d", len(batch.Records))
+	if len(batch.Records) != 0 {
+		t.Fatalf("unbound drop stored records=%d", len(batch.Records))
 	}
-	rec := batch.Records[0]
-	if rec.Class != spool.ClassOperational || rec.Type != RecordTypeQuarantineUnbound {
-		t.Fatalf("class=%s type=%s", rec.Class, rec.Type)
-	}
-	var env map[string]any
-	if err := json.Unmarshal(rec.Payload, &env); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := env["tenantId"]; ok {
-		t.Fatalf("quarantine must not attribute tenantId: %v", env)
-	}
-	if env["disposition"] != "QUARANTINE" {
-		t.Fatalf("disposition=%v", env["disposition"])
-	}
-	if sink.Snapshot().Quarantined != 1 || sink.Snapshot().AcceptedFlow != 0 {
-		t.Fatalf("snap=%+v", sink.Snapshot())
+	snap := sink.Snapshot()
+	if snap.UnboundDropped != 1 || snap.UnboundReason != CodeExporterUnbound || snap.Quarantined != 0 || snap.AcceptedFlow != 0 || snap.Degraded {
+		t.Fatalf("snap=%+v", snap)
 	}
 }
+
+func TestDurableSinkUnboundDropDoesNotClearStorageFailure(t *testing.T) {
+	reg, err := NewBindingRegistry(ExporterBinding{
+		ExporterAddr: netip.MustParseAddr("198.51.100.20"), TenantID: "tenant-a", ExporterEntityID: "exp-a",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewDurableSink(SinkConfig{
+		SensorID: "sensor-q", Bindings: reg, MaxPacketBytes: 1 << 20, MaxEnvelopeBytes: 1 << 20,
+	}, failingSpool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := &protocolflow.PacketV5{
+		Transport: protocolflow.TransportProvenance{
+			CollectorAddress: net.ParseIP("127.0.0.1"), CollectorPort: 2055,
+			ReceivedAt: time.Now().UTC(), SensorID: "sensor-q",
+		},
+		Exporter: protocolflow.ExporterProvenance{
+			ExporterAddress: net.ParseIP("198.51.100.20"), ExporterPort: 9999,
+		},
+	}
+	if err := sink.AcceptV5(context.Background(), bound); err == nil {
+		t.Fatal("bound append failure was accepted")
+	}
+	failed := sink.Snapshot()
+	if !failed.Degraded || failed.LastErrorCode == "" {
+		t.Fatalf("storage failure not recorded: %+v", failed)
+	}
+	unbound := &protocolflow.PacketV5{
+		Transport: bound.Transport,
+		Exporter: protocolflow.ExporterProvenance{
+			ExporterAddress: net.ParseIP("198.51.100.99"), ExporterPort: 9999,
+		},
+	}
+	if err := sink.AcceptV5(context.Background(), unbound); err != nil {
+		t.Fatal(err)
+	}
+	after := sink.Snapshot()
+	if !after.Degraded || after.LastErrorCode != failed.LastErrorCode || after.UnboundDropped != 1 {
+		t.Fatalf("drop cleared storage failure: before=%+v after=%+v", failed, after)
+	}
+}
+
+type failingSpool struct{}
+
+func (failingSpool) Append(spool.AppendRequest) (spool.Record, error) {
+	return spool.Record{}, errString("spool unavailable")
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
 
 func uint16Ptr(v uint16) *uint16 { return &v }

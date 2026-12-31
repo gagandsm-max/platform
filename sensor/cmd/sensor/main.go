@@ -198,6 +198,13 @@ func main() {
 	if bootstrap.Runtime != nil {
 		healthServer.SetRuntime(runtimeHealthAdapter{rt: bootstrap.Runtime})
 	}
+	if bootstrap.Flow != nil {
+		flowComponent := bootstrap.Flow
+		healthServer.SetFlowUnboundDrops(flowDropHealthAdapter{snapshot: func() health.FlowDropStatus {
+			snap := flowComponent.Snapshot().Sink
+			return health.FlowDropStatus{UnboundDropped: snap.UnboundDropped, ReasonCode: string(snap.UnboundReason)}
+		}})
+	}
 	go func() {
 		if err := healthServer.Start(); err != nil {
 			logger.Error("Health server encountered error",

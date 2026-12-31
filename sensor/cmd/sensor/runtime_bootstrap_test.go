@@ -879,12 +879,23 @@ func TestProductionBootstrapFlowReceivesV5(t *testing.T) {
 	if snap := b.Flow.Snapshot().Receiver; snap.ParsedV5 != 1 || snap.SinkSuccess != 1 {
 		t.Fatalf("receiver=%+v", snap)
 	}
+	sinkSnap := b.Flow.Snapshot().Sink
+	if sinkSnap.UnboundDropped != 1 || sinkSnap.UnboundReason != flowintegration.CodeExporterUnbound || sinkSnap.Degraded {
+		t.Fatalf("unbound production bootstrap must count and drop, sink=%+v", sinkSnap)
+	}
+	stats, err := disk.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.RecordCount != 0 || stats.NextSequence != 1 {
+		t.Fatalf("unbound production bootstrap wrote spool: %+v", stats)
+	}
 	batch, err := disk.ReadBatch(10, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(batch.Records) != 1 || batch.Records[0].Class != spool.ClassOperational || batch.Records[0].Type != flowintegration.RecordTypeQuarantineUnbound {
-		t.Fatalf("unbound production bootstrap must quarantine, spool=%+v", batch.Records)
+	if len(batch.Records) != 0 {
+		t.Fatalf("unbound production bootstrap must not spool, spool=%+v", batch.Records)
 	}
 }
 

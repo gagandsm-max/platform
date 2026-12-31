@@ -29,7 +29,7 @@ type SinkConfig struct {
 	IngressContext   string
 	MaxPacketBytes   int
 	MaxEnvelopeBytes int
-	// Bindings is the sole tenant authority source. An empty registry quarantines
+	// Bindings is the sole tenant authority source. An empty registry drops
 	// unbound exporters instead of inventing tenant scope from UDP peer fields.
 	Bindings *BindingRegistry
 }
@@ -53,15 +53,18 @@ type DurableSink struct {
 	mu           sync.Mutex
 	degraded     bool
 	lastErr      ErrorCode
-	quarantined  atomic.Uint64
-	acceptedFlow atomic.Uint64
+	quarantined    atomic.Uint64
+	unboundDropped atomic.Uint64
+	acceptedFlow   atomic.Uint64
 }
 
 type SinkSnapshot struct {
-	Degraded      bool
-	LastErrorCode ErrorCode
-	Quarantined   uint64
-	AcceptedFlow  uint64
+	Degraded       bool
+	LastErrorCode  ErrorCode
+	Quarantined    uint64
+	UnboundDropped uint64
+	UnboundReason  ErrorCode
+	AcceptedFlow   uint64
 }
 
 func NewDurableSink(cfg SinkConfig, durable SpoolAppender) (*DurableSink, error) {
@@ -83,8 +86,10 @@ func (s *DurableSink) Snapshot() SinkSnapshot {
 	return SinkSnapshot{
 		Degraded:      s.degraded,
 		LastErrorCode: s.lastErr,
-		Quarantined:   s.quarantined.Load(),
-		AcceptedFlow:  s.acceptedFlow.Load(),
+		Quarantined:    s.quarantined.Load(),
+		UnboundDropped: s.unboundDropped.Load(),
+		UnboundReason:  CodeExporterUnbound,
+		AcceptedFlow:   s.acceptedFlow.Load(),
 	}
 }
 
@@ -141,9 +146,22 @@ func (s *DurableSink) AcceptSFlow(ctx context.Context, obs *protocolflow.SFlowV5
 func (s *DurableSink) acceptResolved(ctx context.Context, protocol, recordType string, recordCount int, createdAt time.Time, lookup BindingLookup, packet any) error {
 	resolution, err := s.cfg.Bindings.Resolve(lookup)
 	if err != nil {
+		// Unconfigured sources are counted and dropped. They must not enter the
+		// shared upload spool, and a drop must not clear an earlier storage failure.
+		if CodeOf(err) == CodeExporterUnbound {
+			return s.dropUnbound(ctx)
+		}
 		return s.quarantine(ctx, protocol, recordType, createdAt, lookup, err)
 	}
 	return s.appendNormalized(ctx, protocol, recordType, recordCount, createdAt, resolution, packet)
+}
+
+func (s *DurableSink) dropUnbound(ctx context.Context) error {
+	if err := contextError(ctx); err != nil {
+		return err
+	}
+	s.unboundDropped.Add(1)
+	return nil
 }
 
 func (s *DurableSink) quarantine(ctx context.Context, protocol, attemptedType string, createdAt time.Time, lookup BindingLookup, resolveErr error) error {

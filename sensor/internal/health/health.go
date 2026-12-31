@@ -73,6 +73,17 @@ type agentDeliveryStatusProvider interface {
 	Snapshot() agentdrain.DeliveryStatus
 }
 
+// FlowDropStatus is the bounded unbound-flow drop count shown on Sensor health.
+// The count never asserts device failure and never changes readiness.
+type FlowDropStatus struct {
+	UnboundDropped uint64
+	ReasonCode     string
+}
+
+type flowDropStatusProvider interface {
+	Snapshot() FlowDropStatus
+}
+
 type Option func(*HealthServer)
 
 // WithIdentity binds health/supportability responses to the same immutable
@@ -97,6 +108,7 @@ type HealthServer struct {
 	scheduler     schedulerStatusProvider
 	control       controlStatusProvider
 	runtime       runtimeStatusProvider
+	flowDrops     flowDropStatusProvider
 	mu            sync.RWMutex
 	logger        *slog.Logger
 
@@ -211,6 +223,14 @@ func (hs *HealthServer) SetRuntime(provider runtimeStatusProvider) {
 	hs.runtime = provider
 }
 
+// SetFlowUnboundDrops optionally wires the unbound flow drop counter into /health.
+// Nil clears the provider. A drop count does not change readiness or liveness.
+func (hs *HealthServer) SetFlowUnboundDrops(provider flowDropStatusProvider) {
+	hs.mu.Lock()
+	defer hs.mu.Unlock()
+	hs.flowDrops = provider
+}
+
 // MarkShuttingDown changes only process/readiness semantics. It does not infer
 // monitored-target failure and does not mutate scheduler/control authority.
 func (hs *HealthServer) MarkShuttingDown() {
@@ -253,6 +273,8 @@ type evaluation struct {
 	controlPresent       bool
 	runtime              RuntimeHealth
 	runtimePresent       bool
+	flowDrops            FlowDropStatus
+	flowDropsPresent     bool
 }
 
 func (e *evaluation) degrade(reason string) {
@@ -315,6 +337,7 @@ func (hs *HealthServer) evaluate() evaluation {
 	schedulerProvider := hs.scheduler
 	controlProvider := hs.control
 	runtimeProvider := hs.runtime
+	flowDrops := hs.flowDrops
 	hs.mu.RUnlock()
 
 	if agentSpool != nil {
@@ -389,6 +412,13 @@ func (hs *HealthServer) evaluate() evaluation {
 		default:
 			ev.degrade(reasonControlDegraded)
 		}
+	}
+
+	// Unbound flow drops are operator counters only. They do not mark the Sensor
+	// degraded, withhold readiness, or indicate that a device is down.
+	if flowDrops != nil {
+		ev.flowDropsPresent = true
+		ev.flowDrops = flowDrops.Snapshot()
 	}
 
 	// Optional: NETWORK runtime with activated protocol components. Absent on
@@ -467,6 +497,9 @@ func (hs *HealthServer) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		if ev.agentDelivery.ReasonCode != "" {
 			body["agent_delivery_reason_code"] = ev.agentDelivery.ReasonCode
 		}
+	}
+	if ev.flowDropsPresent && ev.flowDrops.ReasonCode != "" {
+		body["flow_unbound_reason_code"] = ev.flowDrops.ReasonCode
 	}
 
 	counters := supportCounters(ev)
@@ -578,6 +611,9 @@ func supportCounters(ev evaluation) map[string]uint64 {
 		out["agent_delivery_pending_bytes"] = safeCounter(uint64(maxInt64Zero(ev.agentDelivery.PendingBytes)))
 		out["agent_delivery_failures_permanent"] = safeCounter(ev.agentDelivery.FailuresPerm)
 		out["agent_delivery_durable_acks"] = safeCounter(ev.agentDelivery.DurableAcks)
+	}
+	if ev.flowDropsPresent {
+		out["flow_unbound_dropped"] = safeCounter(ev.flowDrops.UnboundDropped)
 	}
 	return out
 }
