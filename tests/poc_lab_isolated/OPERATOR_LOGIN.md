@@ -45,13 +45,14 @@ For an authorized manual lab run, after generating the per-run PKI:
 bash tests/poc_lab_isolated/prepare_operator_login.sh /tmp/my-lab/certs /tmp/my-lab/keycloak /tmp/my-lab/lab.env
 ```
 
-Make the files in `keycloak/server` readable by Keycloak (UID 1000), keeping private files mode 0600. Add a private Compose override mounting:
+`prepare_operator_login.sh` also creates `keycloak/core/secret.key` once in the output directory and reuses it on re-runs so restarting or recreating containers keeps sealed credentials, configurations, and mail passwords readable. Make the files in `keycloak/server` readable by Keycloak (UID 1000) and `keycloak/core/secret.key` readable only by Core (UID 100, GID 101, mode `0400`), keeping private files mode `0600` or `0400`. Add a private Compose override mounting:
 
 - `keycloak/server/poc-lab-realm.json` to `/opt/keycloak/data/import/poc-lab-realm.json`
 - `keycloak/server/keycloak.crt` to `/run/poc-keycloak/keycloak.crt`
 - `keycloak/server/keycloak.key` to `/run/poc-keycloak/keycloak.key`
+- `keycloak/core/secret.key` to `/run/poc-ncm/secret.key`
 
-All mounts must be read-only. After Core is healthy, apply the directory seed only to `poc-lab`:
+All mounts must be read-only. If you run the isolated lab without mounting a secret key (and leave `PLATFORM_SECRET_KEY_FILE` empty), Core still starts and refuses saving mail logins or device credentials. After Core is healthy, apply the directory seed only to `poc-lab`:
 
 ```bash
 docker compose -p poc-lab --env-file /tmp/my-lab/lab.env \

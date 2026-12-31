@@ -271,6 +271,8 @@ services:
       PLATFORM_OIDC_AUDIENCE: platform-core-api
       PLATFORM_OIDC_PROVIDER_INSTANCE_ID: poc-lab-keycloak
       PLATFORM_SECURITY_DIRECTORIES_PERSISTENCE_ENABLED: "true"
+      PLATFORM_SECRET_KEY_FILE: ${PLATFORM_SECRET_KEY_FILE:-}
+      PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS: ${PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS:-}
     entrypoint: ["/bin/sh", "-c", "exec java -XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -Djavax.net.ssl.trustStore=/certs/core-truststore.p12 \"-Djavax.net.ssl.trustStorePassword=$${CORE_TRUSTSTORE_PASSWORD}\" -Djavax.net.ssl.trustStoreType=PKCS12 -jar /app/platform-core.jar"]
     ports:
       - "127.0.0.1:41443:8443"
