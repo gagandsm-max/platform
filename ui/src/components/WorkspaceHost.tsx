@@ -1,6 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import { PageState } from './PageState';
+import { AlertConsole } from './AlertConsole';
 import { DeviceCharts } from './DeviceCharts';
+import { DeviceConfiguration } from './DeviceConfiguration';
+import { NcmOverview } from './NcmOverview';
 import { InfrastructureHealthOverview } from './health-overview/InfrastructureHealthOverview';
 import { NetworkHealthOverview } from './health-overview/NetworkHealthOverview';
 import {
@@ -13,6 +16,7 @@ import {
   workspaceTabPanelDomId,
 } from '../platform/navigation';
 import { resolveHealthOverviewHostDataState } from '../platform/health-overview';
+import { getWorkspaceById } from '../platform/navigation';
 import type { PageStateKind, ScreenDataState } from '../platform/screen-state';
 
 interface WorkspaceHostProps {
@@ -183,8 +187,10 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             dataState={dataState}
             dataBound={dataState !== undefined}
           />
-        ) : workspace.id === 'ui-010' && (activeTabLabel === 'Overview' || activeTabLabel === 'Hardware') ? (
+        ) : workspace.id === 'ui-010' && (activeTabLabel === 'Overview' || activeTabLabel === 'Hardware' || activeTabLabel === 'Interfaces') ? (
           <DeviceCharts />
+        ) : workspace.id === 'ui-055' ? (
+          <AlertConsole activeTab={activeTabLabel} />
         ) : workspace.id === 'ui-029' ? (
           <InfrastructureHealthOverview
             workspace={workspace}
@@ -192,6 +198,16 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
             dataState={dataState}
             dataBound={dataState !== undefined}
           />
+        ) : workspace.id === 'ui-062' ? (
+          <NcmOverview
+            activeTab={activeTabLabel}
+            onOpenDevice={() => {
+              const target = getWorkspaceById('ui-063');
+              if (target) onNavigate(target);
+            }}
+          />
+        ) : workspace.id === 'ui-063' ? (
+          <DeviceConfiguration activeTab={activeTabLabel} />
         ) : (
           <PageState
             kind={resolvedDataState}

@@ -221,6 +221,45 @@ class AgentIngestionServiceTest {
     }
 
     @Test
+    void repeatedCounterOnlyOrOlderAgentBatchIsAcceptedAgain() {
+        X509Certificate c = cert();
+        AgentTelemetryBatchRequest counterOnly = req(10, 12, "chk-abc");
+        when(validator.resolveAuthority(c)).thenReturn(scope);
+        when(watermarkStore.reserveBatchWithBody(
+                tenantId, "sensor-infra-01", STREAM, 10L, 12L, "chk-abc", "batch-1", "corr-1", BODY_SHA))
+                .thenReturn(ReplayReservation.alreadyAcked(12L));
+        when(validator.validateAndExtract("{}".getBytes(), counterOnly, scope))
+                .thenThrow(new IngestionException(HttpStatus.BAD_REQUEST,
+                        "ERR_NO_CANONICAL_OBSERVATIONS", "counter-only batch"));
+        when(validator.validateAndSnapshot(eq(counterOnly), eq(scope)))
+                .thenReturn(new AgentIngestionValidator.ValidatedBatch(List.of(), List.of(), List.of()));
+        com.platform.core.domain.alert.ThresholdAlertService alerts =
+                mock(com.platform.core.domain.alert.ThresholdAlertService.class);
+        service.setThresholdAlerts(alerts);
+
+        AgentTelemetryAckResponse counterAck =
+                service.ingestAgentTelemetry("{}".getBytes(), counterOnly, "batch-1", c);
+        assertEquals("ACCEPTED", counterAck.status());
+        assertEquals(12L, counterAck.acceptedThroughIngressSequence());
+        verify(validator, never()).validateAndExtract(any(), any(), any());
+        verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+
+        AgentTelemetryBatchRequest older = req(10, 12, "chk-old");
+        when(watermarkStore.reserveBatchWithBody(
+                tenantId, "sensor-infra-01", STREAM, 10L, 12L, "chk-old", "batch-1", "corr-1", BODY_SHA))
+                .thenReturn(ReplayReservation.alreadyAcked(12L));
+        when(validator.validateAndSnapshot(eq(older), eq(scope)))
+                .thenThrow(new IngestionException(HttpStatus.FORBIDDEN,
+                        "ERR_AGENT_ENTITY_BINDING_INACTIVE", "accepted batch is now older than current binding"));
+
+        AgentTelemetryAckResponse olderAck =
+                service.ingestAgentTelemetry("{}".getBytes(), older, "batch-1", c);
+        assertEquals("ACCEPTED", olderAck.status());
+        assertEquals(12L, olderAck.acceptedThroughIngressSequence());
+        verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+    }
+
+    @Test
     void exactReplayReturnsAckWithoutRepublish() {
         X509Certificate c = cert();
         AgentTelemetryBatchRequest request = req(10, 12, "chk-abc");

@@ -1,0 +1,21 @@
+/* Demo presentation only. */
+.device-list__row--clickable {
+  cursor: pointer;
+}
+
+.device-list__row--clickable:hover {
+  background: var(--surface-subtle, rgba(127, 127, 127, 0.08));
+}
+
+.device-list__link {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  text-align: left;
+}

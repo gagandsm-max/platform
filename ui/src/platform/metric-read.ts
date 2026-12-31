@@ -96,3 +96,36 @@ export const loadMetricSeries = async (
   if (!series) return { ok: false, kind: 'invalid', message: failureMessage('invalid') };
   return { ok: true, value: series };
 };
+
+export const CHART_WIDTH = 320;
+export const CHART_HEIGHT = 80;
+
+export interface ChartCoordinate {
+  readonly x: number;
+  readonly y: number;
+  readonly timestamp: string;
+  readonly value: number;
+}
+
+export interface UtilizationPlot {
+  readonly min: number;
+  readonly max: number;
+  readonly coordinates: readonly ChartCoordinate[];
+}
+
+/** CPU and memory are reported by the Agent as percentages. */
+export const utilizationPlot = (points: readonly MetricPoint[]): UtilizationPlot => {
+  let min = 0;
+  let max = 100;
+  for (const point of points) {
+    if (point.value < min) min = point.value;
+    if (point.value > max) max = point.value;
+  }
+  const coordinates = points.map((point, index) => ({
+    x: points.length === 1 ? CHART_WIDTH / 2 : (index / (points.length - 1)) * CHART_WIDTH,
+    y: CHART_HEIGHT - ((point.value - min) / (max - min)) * CHART_HEIGHT,
+    timestamp: point.timestamp,
+    value: point.value,
+  }));
+  return { min, max, coordinates };
+};
