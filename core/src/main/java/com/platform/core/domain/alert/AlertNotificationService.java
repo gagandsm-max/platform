@@ -1,0 +1,338 @@
+package com.platform.core.domain.alert;
+
+import com.platform.core.domain.DomainException;
+import com.platform.core.domain.ncm.SecretSealer;
+import com.platform.core.persistence.AlertNotifyRepository;
+import com.platform.core.persistence.AlertNotifyRepository.AlertNotice;
+import com.platform.core.persistence.AlertNotifyRepository.Config;
+import com.platform.core.persistence.AlertNotifyRepository.Delivery;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Clock;
+import java.time.Instant;
+import java.util.Arrays;
+import java.util.List;
+import java.util.UUID;
+
+/**
+ * Tenant alert notifications. Enqueue stays inside the alert transaction.
+ * SMTP and webhook calls run later, off the ingestion path.
+ */
+@Service
+public class AlertNotificationService {
+
+    private static final Logger LOG = LoggerFactory.getLogger(AlertNotificationService.class);
+
+    static final int MAX_ATTEMPTS = 3;
+    static final int CLAIM_LIMIT = 20;
+
+    public record Settings(
+            boolean emailEnabled,
+            String smtpHost,
+            Integer smtpPort,
+            boolean smtpStartTls,
+            String smtpUsername,
+            String smtpPassword,
+            String mailFrom,
+            String mailTo,
+            boolean webhookEnabled,
+            String webhookUrl
+    ) {
+        @Override
+        public String toString() {
+            return "AlertNotifySettings[login omitted]";
+        }
+    }
+
+    @FunctionalInterface
+    interface MailTransport {
+        void send(SmtpMailSender.Target target, String subject, String body);
+    }
+
+    @FunctionalInterface
+    interface WebhookTransport {
+        void send(String url, String jsonBody);
+    }
+
+    private final AlertNotifyRepository store;
+    private final SecretSealer sealer;
+    private final WebhookTargetGuard webhookGuard;
+    private final Clock clock;
+    private final MailTransport mail;
+    private final WebhookTransport webhook;
+
+    @Autowired
+    public AlertNotificationService(
+            AlertNotifyRepository store,
+            SecretSealer sealer,
+            WebhookTargetGuard webhookGuard
+    ) {
+        this(store, sealer, webhookGuard, Clock.systemUTC(),
+                new SmtpMailSender()::send, new WebhookSender(webhookGuard)::send);
+    }
+
+    AlertNotificationService(
+            AlertNotifyRepository store,
+            SecretSealer sealer,
+            WebhookTargetGuard webhookGuard,
+            Clock clock,
+            MailTransport mail,
+            WebhookTransport webhook
+    ) {
+        this.store = store;
+        this.sealer = sealer;
+        this.webhookGuard = webhookGuard;
+        this.clock = clock;
+        this.mail = mail;
+        this.webhook = webhook;
+    }
+
+    @Transactional("transactionManager")
+    public void configure(UUID tenantId, Settings settings) {
+        if (tenantId == null || settings == null) {
+            throw new DomainException("VALIDATION_FAILED", "Notification settings are required");
+        }
+        Config previous = store.findConfig(tenantId).orElse(null);
+        boolean emailEnabled = settings.emailEnabled();
+        String smtpHost = trimToNull(settings.smtpHost());
+        Integer smtpPort = settings.smtpPort();
+        String smtpUsername = trimToNull(settings.smtpUsername());
+        String mailFrom = trimToNull(settings.mailFrom());
+        String mailTo = trimToNull(settings.mailTo());
+        byte[] nonce = previous == null ? null : previous.secretNonce();
+        byte[] ciphertext = previous == null ? null : previous.secretCiphertext();
+        String keyId = previous == null ? null : previous.keyId();
+        if (settings.smtpPassword() != null && !settings.smtpPassword().isBlank()) {
+            if (settings.smtpPassword().getBytes(StandardCharsets.UTF_8).length > 16_384) {
+                throw new DomainException("VALIDATION_FAILED", "Mail login is too long");
+            }
+            SecretSealer.Sealed sealed = sealer.seal(
+                    settings.smtpPassword().getBytes(StandardCharsets.UTF_8),
+                    associatedData(tenantId)
+            );
+            nonce = sealed.nonce();
+            ciphertext = sealed.ciphertext();
+            keyId = sealed.keyId();
+        }
+        if (emailEnabled) {
+            if (smtpHost == null || smtpHost.length() > 255 || hasBreak(smtpHost)
+                    || smtpPort == null || smtpPort < 1 || smtpPort > 65535
+                    || !safeAddress(mailFrom) || !safeAddress(mailTo)) {
+                throw new DomainException("VALIDATION_FAILED", "Email notification settings are incomplete");
+            }
+            if (smtpUsername != null && (smtpUsername.length() > 128 || hasBreak(smtpUsername))) {
+                throw new DomainException("VALIDATION_FAILED", "Mail login name is invalid");
+            }
+            if (smtpUsername != null && (nonce == null || ciphertext == null || keyId == null)) {
+                throw new DomainException("VALIDATION_FAILED", "Mail login secret is required");
+            }
+        }
+        String webhookUrl = trimToNull(settings.webhookUrl());
+        if (settings.webhookEnabled()) {
+            webhookGuard.requireAllowed(webhookUrl);
+        } else if (webhookUrl != null) {
+            webhookGuard.requireAllowed(webhookUrl);
+        }
+        store.upsertConfig(new Config(
+                tenantId,
+                emailEnabled,
+                smtpHost,
+                smtpPort,
+                settings.smtpStartTls(),
+                smtpUsername,
+                nonce,
+                ciphertext,
+                keyId,
+                mailFrom,
+                mailTo,
+                settings.webhookEnabled(),
+                webhookUrl
+        ), clock.instant());
+    }
+
+    @Transactional("transactionManager")
+    public void enqueue(UUID tenantId, UUID alertId, String eventKind) {
+        if (tenantId == null || alertId == null || eventKind == null) {
+            return;
+        }
+        if (!"OPEN".equals(eventKind) && !"CLEAR".equals(eventKind)) {
+            return;
+        }
+        Config config = store.findConfig(tenantId).orElse(null);
+        if (config == null) {
+            return;
+        }
+        Instant now = clock.instant();
+        if (config.emailEnabled()) {
+            store.enqueue(UUID.randomUUID(), tenantId, alertId, eventKind, "EMAIL", now);
+        }
+        if (config.webhookEnabled()) {
+            store.enqueue(UUID.randomUUID(), tenantId, alertId, eventKind, "WEBHOOK", now);
+        }
+    }
+
+    public void drainDue() {
+        Instant now = clock.instant();
+        store.failExhausted(now, MAX_ATTEMPTS);
+        List<Delivery> claimed = store.claimDue(now, CLAIM_LIMIT, MAX_ATTEMPTS);
+        for (Delivery delivery : claimed) {
+            deliverOne(delivery);
+        }
+    }
+
+    private void deliverOne(Delivery delivery) {
+        Instant now = clock.instant();
+        try {
+            Config config = store.findConfig(delivery.tenantId()).orElse(null);
+            AlertNotice alert = store.findAlert(delivery.tenantId(), delivery.alertId()).orElse(null);
+            if (config == null || alert == null) {
+                store.markRetryOrFailed(delivery.deliveryId(), delivery.attempts(), "NOTIFY_CONTEXT_MISSING", now, MAX_ATTEMPTS);
+                return;
+            }
+            if ("EMAIL".equals(delivery.channel())) {
+                if (!config.emailEnabled()) {
+                    store.markRetryOrFailed(delivery.deliveryId(), MAX_ATTEMPTS, "NOTIFY_CHANNEL_DISABLED", now, MAX_ATTEMPTS);
+                    return;
+                }
+                sendEmail(config, alert, delivery.eventKind());
+            } else if ("WEBHOOK".equals(delivery.channel())) {
+                if (!config.webhookEnabled()) {
+                    store.markRetryOrFailed(delivery.deliveryId(), MAX_ATTEMPTS, "NOTIFY_CHANNEL_DISABLED", now, MAX_ATTEMPTS);
+                    return;
+                }
+                webhookGuard.requireAllowed(config.webhookUrl());
+                webhook.send(config.webhookUrl(), webhookBody(alert, delivery.eventKind()));
+            } else {
+                store.markRetryOrFailed(delivery.deliveryId(), MAX_ATTEMPTS, "NOTIFY_CHANNEL_UNKNOWN", now, MAX_ATTEMPTS);
+                return;
+            }
+            store.markDelivered(delivery.deliveryId(), clock.instant());
+        } catch (NotifyDeliveryException ex) {
+            recordFailure(delivery, ex.code());
+        } catch (DomainException ex) {
+            String code = ex.getCode() == null ? "NOTIFY_DELIVERY_FAILED" : ex.getCode();
+            recordFailure(delivery, code);
+        } catch (RuntimeException ex) {
+            recordFailure(delivery, "NOTIFY_DELIVERY_FAILED");
+        }
+    }
+
+    private void sendEmail(Config config, AlertNotice alert, String eventKind) {
+        String password = null;
+        byte[] opened = null;
+        try {
+            if (config.smtpUsername() != null && !config.smtpUsername().isBlank()) {
+                if (config.secretNonce() == null || config.secretCiphertext() == null || config.keyId() == null) {
+                    throw new NotifyDeliveryException("SMTP_CONFIG_INVALID");
+                }
+                opened = sealer.open(
+                        new SecretSealer.Sealed(config.secretNonce(), config.secretCiphertext(), config.keyId()),
+                        associatedData(config.tenantId())
+                );
+                password = new String(opened, StandardCharsets.UTF_8);
+            }
+            String subject = "Alert " + eventKind + ": " + safeText(alert.title());
+            String body = "event=" + eventKind
+                    + "\nalertId=" + alert.alertId()
+                    + "\ntenantId=" + alert.tenantId()
+                    + "\nentityId=" + alert.entityId()
+                    + "\nseverity=" + safeText(alert.severity())
+                    + "\ntitle=" + safeText(alert.title())
+                    + "\nstate=" + safeText(alert.lifecycleState())
+                    + "\n";
+            mail.send(new SmtpMailSender.Target(
+                    config.smtpHost(),
+                    config.smtpPort() == null ? 0 : config.smtpPort(),
+                    config.smtpStartTls(),
+                    config.smtpUsername(),
+                    password,
+                    config.mailFrom(),
+                    config.mailTo()
+            ), subject, body);
+        } finally {
+            if (opened != null) {
+                Arrays.fill(opened, (byte) 0);
+            }
+        }
+    }
+
+    private void recordFailure(Delivery delivery, String errorCode) {
+        String code = errorCode == null || errorCode.isBlank() ? "NOTIFY_DELIVERY_FAILED" : errorCode;
+        if (code.length() > 64) {
+            code = code.substring(0, 64);
+        }
+        store.markRetryOrFailed(delivery.deliveryId(), delivery.attempts(), code, clock.instant(), MAX_ATTEMPTS);
+        LOG.warn("Alert notification delivery failed deliveryId={} channel={} code={}",
+                delivery.deliveryId(), delivery.channel(), code);
+    }
+
+    static String associatedData(UUID tenantId) {
+        return "alert-notify|" + tenantId;
+    }
+
+    private static String webhookBody(AlertNotice alert, String eventKind) {
+        return "{"
+                + "\"event\":\"" + json(eventKind) + "\","
+                + "\"alertId\":\"" + alert.alertId() + "\","
+                + "\"tenantId\":\"" + alert.tenantId() + "\","
+                + "\"entityId\":\"" + alert.entityId() + "\","
+                + "\"severity\":\"" + json(alert.severity()) + "\","
+                + "\"title\":\"" + json(alert.title()) + "\","
+                + "\"state\":\"" + json(alert.lifecycleState()) + "\""
+                + "}";
+    }
+
+    private static String json(String value) {
+        if (value == null) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder(value.length());
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '"' -> out.append("\\\"");
+                case '\\' -> out.append("\\\\");
+                case '\n' -> out.append("\\n");
+                case '\r' -> out.append("\\r");
+                case '\t' -> out.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        out.append(' ');
+                    } else {
+                        out.append(c);
+                    }
+                }
+            }
+        }
+        return out.toString();
+    }
+
+    private static String safeText(String value) {
+        if (value == null) {
+            return "";
+        }
+        return value.replace('\r', ' ').replace('\n', ' ');
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static boolean safeAddress(String value) {
+        return value != null && value.indexOf('@') > 0 && !hasBreak(value)
+                && value.indexOf('<') < 0 && value.indexOf('>') < 0 && value.length() <= 320;
+    }
+
+    private static boolean hasBreak(String value) {
+        return value != null && (value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0);
+    }
+}
