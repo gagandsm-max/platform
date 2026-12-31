@@ -211,8 +211,8 @@ export const AlertNotificationSettings: React.FC = () => {
           </label>
           <p className="notify-settings__hint">
             {state.settings.mailLoginSet
-              ? 'A mail login is saved. Leave this blank to keep it. The saved login is never shown.'
-              : 'The mail login is saved and never shown again.'}
+              ? 'A mail login is saved. Leave this blank to keep it unless you change the server, port, login name, or STARTTLS. The saved login is never shown.'
+              : 'No mail login is saved yet. Any login you save is never shown again.'}
           </p>
           <label className="notify-settings__field">
             From address

@@ -80,6 +80,8 @@ public final class AuditActions {
     /** Tenant alert notification settings change. Metadata must not contain the mail login or destinations. */
     public static final AuditAction ALERT_NOTIFY_SETTINGS_UPDATE =
             new AuditAction("alert.notify.settings.update");
+    public static final AuditAction ALERT_NOTIFY_TEST_SEND =
+            new AuditAction("alert.notify.test.send");
 
     private AuditActions() {}
 }

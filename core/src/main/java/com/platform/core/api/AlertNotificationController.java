@@ -84,7 +84,16 @@ public class AlertNotificationController {
 
     @PostMapping("/test")
     public TestResult sendTest(@PathVariable UUID tenantId) {
-        return notifications.sendTest(tenantId);
+        try {
+            TestResult result = notifications.sendTest(tenantId);
+            recordTest(tenantId, result.ok() ? AuditOutcome.SUCCESS : AuditOutcome.FAILURE,
+                    result.ok() ? "ALERT_NOTIFY_TEST_SENT" : "ALERT_NOTIFY_TEST_FAILED",
+                    result.email(), result.webhook());
+            return result;
+        } catch (RuntimeException ex) {
+            recordTest(tenantId, AuditOutcome.FAILURE, "ALERT_NOTIFY_TEST_REFUSED", "skipped", "skipped");
+            throw ex;
+        }
     }
 
     private void recordChange(UUID tenantId, SettingsView saved, boolean loginChanged) {
@@ -92,6 +101,9 @@ public class AlertNotificationController {
         UUID actor = parseSubject(principal.subjectId());
         Map<String, String> metadata = new LinkedHashMap<>();
         metadata.put("email_enabled", Boolean.toString(saved.emailEnabled()));
+        metadata.put("smtp_host", saved.smtpHost() == null ? "" : saved.smtpHost());
+        metadata.put("smtp_port", saved.smtpPort() == null ? "" : Integer.toString(saved.smtpPort()));
+        metadata.put("smtp_start_tls", Boolean.toString(saved.smtpStartTls()));
         metadata.put("webhook_enabled", Boolean.toString(saved.webhookEnabled()));
         metadata.put("mail_login_set", Boolean.toString(saved.mailLoginSet()));
         metadata.put("mail_login_changed", Boolean.toString(loginChanged));
@@ -102,6 +114,29 @@ public class AlertNotificationController {
                 actor,
                 tenantId,
                 "ALERT_NOTIFY_SETTINGS_UPDATED",
+                metadata
+        );
+    }
+
+    private void recordTest(
+            UUID tenantId,
+            AuditOutcome outcome,
+            String reasonCode,
+            String emailStatus,
+            String webhookStatus
+    ) {
+        PrincipalContext principal = PlatformSecurityContext.requirePrincipal();
+        UUID actor = parseSubject(principal.subjectId());
+        Map<String, String> metadata = new LinkedHashMap<>();
+        metadata.put("email_status", emailStatus == null ? "skipped" : emailStatus);
+        metadata.put("webhook_status", webhookStatus == null ? "skipped" : webhookStatus);
+        audit.emitUserEvent(
+                AuditCategory.SECURITY_ADMINISTRATION,
+                AuditActions.ALERT_NOTIFY_TEST_SEND,
+                outcome,
+                actor,
+                tenantId,
+                reasonCode,
                 metadata
         );
     }

@@ -6,9 +6,11 @@ import com.platform.core.persistence.AlertNotifyRepository;
 import com.platform.core.persistence.AlertNotifyRepository.AlertNotice;
 import com.platform.core.persistence.AlertNotifyRepository.Config;
 import com.platform.core.persistence.AlertNotifyRepository.Delivery;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -17,11 +19,17 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Tenant alert notifications. Enqueue stays inside the alert transaction.
@@ -92,16 +100,18 @@ public class AlertNotificationService {
     private final Clock clock;
     private final MailTransport mail;
     private final WebhookTransport webhook;
+    private final ExecutorService deliveryExecutor;
     private final ConcurrentHashMap<UUID, Deque<Instant>> testAttempts = new ConcurrentHashMap<>();
 
     @Autowired
     public AlertNotificationService(
             AlertNotifyRepository store,
             SecretSealer sealer,
-            WebhookTargetGuard webhookGuard
+            WebhookTargetGuard webhookGuard,
+            @Value("${platform.alert-notify.workers:4}") int workers
     ) {
         this(store, sealer, webhookGuard, Clock.systemUTC(),
-                new SmtpMailSender()::send, new WebhookSender(webhookGuard)::send);
+                new SmtpMailSender(webhookGuard)::send, new WebhookSender(webhookGuard)::send, workers);
     }
 
     AlertNotificationService(
@@ -112,12 +122,36 @@ public class AlertNotificationService {
             MailTransport mail,
             WebhookTransport webhook
     ) {
+        this(store, sealer, webhookGuard, clock, mail, webhook, 4);
+    }
+
+    AlertNotificationService(
+            AlertNotifyRepository store,
+            SecretSealer sealer,
+            WebhookTargetGuard webhookGuard,
+            Clock clock,
+            MailTransport mail,
+            WebhookTransport webhook,
+            int workers
+    ) {
         this.store = store;
         this.sealer = sealer;
         this.webhookGuard = webhookGuard;
         this.clock = clock;
         this.mail = mail;
         this.webhook = webhook;
+        int poolThreads = Math.max(2, Math.min(16, workers) * 2);
+        AtomicInteger seq = new AtomicInteger();
+        this.deliveryExecutor = Executors.newFixedThreadPool(poolThreads, runnable -> {
+            Thread thread = new Thread(runnable, "alert-notify-delivery-" + seq.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    @PreDestroy
+    void shutdown() {
+        deliveryExecutor.shutdownNow();
     }
 
     public SettingsView readSettings(UUID tenantId) {
@@ -217,6 +251,9 @@ public class AlertNotificationService {
         byte[] opened = null;
         try {
             if (config.smtpUsername() != null && !config.smtpUsername().isBlank()) {
+                if (!config.smtpStartTls()) {
+                    throw new NotifyDeliveryException("SMTP_TLS_REQUIRED");
+                }
                 if (config.secretNonce() == null || config.secretCiphertext() == null || config.keyId() == null) {
                     throw new NotifyDeliveryException("SMTP_CONFIG_INVALID");
                 }
@@ -251,9 +288,16 @@ public class AlertNotificationService {
         boolean emailEnabled = settings.emailEnabled();
         String smtpHost = trimToNull(settings.smtpHost());
         Integer smtpPort = settings.smtpPort();
+        boolean smtpStartTls = settings.smtpStartTls();
         String smtpUsername = trimToNull(settings.smtpUsername());
         String mailFrom = trimToNull(settings.mailFrom());
         String mailTo = trimToNull(settings.mailTo());
+        boolean bindingChanged = previous != null && (
+                !sameHost(previous.smtpHost(), smtpHost)
+                        || !Objects.equals(previous.smtpPort(), smtpPort)
+                        || !Objects.equals(trimToNull(previous.smtpUsername()), smtpUsername)
+                        || previous.smtpStartTls() != smtpStartTls
+        );
         byte[] nonce = previous == null ? null : previous.secretNonce();
         byte[] ciphertext = previous == null ? null : previous.secretCiphertext();
         String keyId = previous == null ? null : previous.keyId();
@@ -261,13 +305,23 @@ public class AlertNotificationService {
             if (settings.smtpPassword().getBytes(StandardCharsets.UTF_8).length > 16_384) {
                 throw new DomainException("VALIDATION_FAILED", "Mail login is too long");
             }
-            SecretSealer.Sealed sealed = sealer.seal(
-                    settings.smtpPassword().getBytes(StandardCharsets.UTF_8),
-                    associatedData(tenantId)
-            );
-            nonce = sealed.nonce();
-            ciphertext = sealed.ciphertext();
-            keyId = sealed.keyId();
+            if (smtpUsername != null) {
+                SecretSealer.Sealed sealed = sealer.seal(
+                        settings.smtpPassword().getBytes(StandardCharsets.UTF_8),
+                        associatedData(tenantId)
+                );
+                nonce = sealed.nonce();
+                ciphertext = sealed.ciphertext();
+                keyId = sealed.keyId();
+            } else {
+                nonce = null;
+                ciphertext = null;
+                keyId = null;
+            }
+        } else if (previous == null || bindingChanged || smtpUsername == null) {
+            nonce = null;
+            ciphertext = null;
+            keyId = null;
         }
         if (emailEnabled) {
             if (smtpHost == null || smtpHost.length() > 255 || hasBreak(smtpHost)
@@ -278,9 +332,15 @@ public class AlertNotificationService {
             if (smtpUsername != null && (smtpUsername.length() > 128 || hasBreak(smtpUsername))) {
                 throw new DomainException("VALIDATION_FAILED", "Mail login name is invalid");
             }
+            if (smtpUsername != null && !smtpStartTls) {
+                throw new DomainException("VALIDATION_FAILED", "STARTTLS is required when mail login is set");
+            }
             if (smtpUsername != null && (nonce == null || ciphertext == null || keyId == null)) {
                 throw new DomainException("VALIDATION_FAILED", "Mail login secret is required");
             }
+            webhookGuard.requireAllowedSmtp(smtpHost, smtpPort);
+        } else if (smtpHost != null && smtpPort != null) {
+            webhookGuard.requireAllowedSmtp(smtpHost, smtpPort);
         }
         String webhookUrl = trimToNull(settings.webhookUrl());
         if (settings.webhookEnabled()) {
@@ -327,12 +387,21 @@ public class AlertNotificationService {
     }
 
     public void drainDue() {
+        drainDue(CLAIM_LIMIT);
+    }
+
+    void drainDue(int limit) {
         Instant now = clock.instant();
         store.failExhausted(now, MAX_ATTEMPTS);
-        List<Delivery> claimed = store.claimDue(now, CLAIM_LIMIT, MAX_ATTEMPTS);
-        for (Delivery delivery : claimed) {
-            deliverOne(delivery);
+        List<Delivery> claimed = store.claimDue(now, Math.max(1, limit), MAX_ATTEMPTS);
+        if (claimed.isEmpty()) {
+            return;
         }
+        List<CompletableFuture<Void>> futures = new ArrayList<>(claimed.size());
+        for (Delivery delivery : claimed) {
+            futures.add(CompletableFuture.runAsync(() -> deliverOne(delivery), deliveryExecutor));
+        }
+        CompletableFuture.allOf(futures.toArray(CompletableFuture[]::new)).join();
     }
 
     private void deliverOne(Delivery delivery) {
@@ -377,6 +446,9 @@ public class AlertNotificationService {
         byte[] opened = null;
         try {
             if (config.smtpUsername() != null && !config.smtpUsername().isBlank()) {
+                if (!config.smtpStartTls()) {
+                    throw new NotifyDeliveryException("SMTP_TLS_REQUIRED");
+                }
                 if (config.secretNonce() == null || config.secretCiphertext() == null || config.keyId() == null) {
                     throw new NotifyDeliveryException("SMTP_CONFIG_INVALID");
                 }
@@ -467,6 +539,12 @@ public class AlertNotificationService {
             return "";
         }
         return value.replace('\r', ' ').replace('\n', ' ');
+    }
+
+    private static boolean sameHost(String previous, String current) {
+        String left = trimToNull(previous);
+        String right = trimToNull(current);
+        return left == null ? right == null : left.equalsIgnoreCase(right);
     }
 
     private static String trimToNull(String value) {

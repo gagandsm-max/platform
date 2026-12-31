@@ -249,6 +249,38 @@ class AlertNotificationIntegrationTest {
     }
 
     @Test
+    void slowTenantDeliveryDoesNotHoldFastTenantDeliveryInPostgresDrain() throws Exception {
+        notifications.configure(tenantA, settings(true, false, null));
+        notifications.configure(tenantB, settings(false, true, "https://fast-b.example.test/hook"));
+        mailEntered = new CountDownLatch(1);
+        mailRelease = new CountDownLatch(1);
+        Instant sample = Instant.now().minusSeconds(20);
+        alerts.evaluate(List.of(
+                loss(tenantA, entityA, 100, "seq-slow-a", sample),
+                loss(tenantB, entityB, 100, "seq-fast-b", sample)
+        ));
+
+        Thread drain = new Thread(notifications::drainDue, "notify-drain-multi");
+        drain.start();
+        try {
+            assertTrue(mailEntered.await(5, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (webhookCalls.get() == 0 && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertEquals(1, webhookCalls.get(), "fast tenant B waited for slow tenant A");
+            while (!"DELIVERED".equals(statusOf(tenantB, "OPEN", "WEBHOOK")) && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertEquals("DELIVERED", statusOf(tenantB, "OPEN", "WEBHOOK"));
+        } finally {
+            mailRelease.countDown();
+            drain.join(5_000L);
+        }
+        assertEquals("DELIVERED", statusOf(tenantA, "OPEN", "EMAIL"));
+    }
+
+    @Test
     void webhookThatPointsAtThisServerIsRejected() {
         AlertNotificationService guarded = new AlertNotificationService(
                 new AlertNotifyRepository(pg.namedJdbc()),
