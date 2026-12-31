@@ -68,7 +68,11 @@ public class LabPollAssignmentService {
     static final List<String> OIDS = List.of(
             ".1.3.6.1.2.1.2.2.1.8.1",
             ".1.3.6.1.2.1.31.1.1.1.6.1",
-            ".1.3.6.1.2.1.31.1.1.1.10.1");
+            ".1.3.6.1.2.1.31.1.1.1.10.1",
+            ".1.3.6.1.2.1.25.3.3.1.2",
+            ".1.3.6.1.2.1.25.2.3.1.2",
+            ".1.3.6.1.2.1.25.2.3.1.5",
+            ".1.3.6.1.2.1.25.2.3.1.6");
 
     private static final String OWNED =
             " g.profile_plan_version = 'stage1-lab-v1'"

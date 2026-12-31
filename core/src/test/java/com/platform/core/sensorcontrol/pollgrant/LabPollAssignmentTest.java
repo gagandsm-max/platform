@@ -143,6 +143,14 @@ class LabPollAssignmentTest {
                 "2026-12-28T00:00:00Z", "2026-12-29T00:00:00Z");
         when(service.forSensor(tenant, "sensor-net-01")).thenReturn(List.of(assignment));
         assertEquals(200, controller.get(request).getStatusCode().value());
+        assertEquals(List.of(
+                ".1.3.6.1.2.1.2.2.1.8.1",
+                ".1.3.6.1.2.1.31.1.1.1.6.1",
+                ".1.3.6.1.2.1.31.1.1.1.10.1",
+                ".1.3.6.1.2.1.25.3.3.1.2",
+                ".1.3.6.1.2.1.25.2.3.1.2",
+                ".1.3.6.1.2.1.25.2.3.1.5",
+                ".1.3.6.1.2.1.25.2.3.1.6"), LabPollAssignmentService.OIDS);
     }
 
     private static PrincipalContext principal(UUID tenant, UUID entity, Permission permission) {

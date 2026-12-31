@@ -30,19 +30,27 @@ const (
 	labPollLease       = 20 * time.Second
 	labPollMax         = 8
 	labPollMaxVersion  = uint64(9007199254740991)
-	labICMPSamples     = 3
-	labICMPTimeout     = time.Second
-	labICMPInterval    = 100 * time.Millisecond
-	labICMPPayloadSize = 32
+	labICMPSamples                 = 3
+	labICMPTimeout                 = time.Second
+	labICMPInterval                = 100 * time.Millisecond
+	labICMPPayloadSize             = 32
+	labHostResourceMaxWalkEntries  = 128
 )
 
 var (
-	labPollUUID = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	labPollOIDs = []string{
+	labPollUUID      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	labInterfaceOIDs = []string{
 		".1.3.6.1.2.1.2.2.1.8.1",
 		".1.3.6.1.2.1.31.1.1.1.6.1",
 		".1.3.6.1.2.1.31.1.1.1.10.1",
 	}
+	labHostResourceOIDs = []string{
+		".1.3.6.1.2.1.25.3.3.1.2",
+		".1.3.6.1.2.1.25.2.3.1.2",
+		".1.3.6.1.2.1.25.2.3.1.5",
+		".1.3.6.1.2.1.25.2.3.1.6",
+	}
+	labPollOIDs = append(append([]string(nil), labInterfaceOIDs...), labHostResourceOIDs...)
 )
 
 type labPollSubmitter interface {
@@ -435,14 +443,15 @@ func (p *labPoller) submitOne(state *labPollState, key scheduler.AssignmentKey, 
 			Port:             a.Port,
 			Version:          protocolsnmp.Version2c,
 			Credentials:      protocolsnmp.Credentials{Community: &protocolsnmp.CommunityCredentials{Community: protocolsnmp.Secret(community)}},
-			OIDs:             append([]string(nil), labPollOIDs...),
+			OIDs:             append([]string(nil), labInterfaceOIDs...),
+			HostResourceOIDs: append([]string(nil), labHostResourceOIDs...),
 			Operation:        protocolsnmp.OperationGet,
 			Timeout:          requestTimeout,
 			ExecutionTimeout: timeout,
 			Retry:            protocolsnmp.RetryPolicy{MaxAttempts: 1},
 			Limits: protocolsnmp.Limits{
-				MaxOIDs: 3, MaxWalkEntries: 3, MaxBulkRepetitions: 1,
-				MaxResults: 3, MaxResultBytes: 65536,
+				MaxOIDs: len(labInterfaceOIDs), MaxWalkEntries: labHostResourceMaxWalkEntries, MaxBulkRepetitions: 1,
+				MaxResults: labHostResourceMaxWalkEntries, MaxResultBytes: 65536,
 			},
 			CorrelationID: jobID,
 		})
