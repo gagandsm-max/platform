@@ -181,6 +181,8 @@ func TestFlowBindingsParsingAndValidation(t *testing.T) {
 		`[{"exporterAddr":"198.51.100.10","tenantId":"t1","exporterEntityId":""}]`,
 		`[{"exporterAddr":"198.51.100.10","exporterPort":0,"tenantId":"t1","exporterEntityId":"e1"}]`,
 		`[{"exporterAddr":"198.51.100.10","tenantId":"t1","exporterEntityId":"e1","unknownField":1}]`,
+		`[{"exporterAddr":"198.51.100.10","tenantId":"t1","exporterEntityId":"e1"},{"exporterAddr":"198.51.100.10","tenantId":"t2","exporterEntityId":"e2"}]`,
+		`[{"exporterAddr":"198.51.100.10","tenantId":"t1","exporterEntityId":"e1"},{"exporterAddr":"198.51.100.10","collectorPort":2055,"tenantId":"t1","exporterEntityId":"e2"}]`,
 		`[] {}`,
 	}
 	for _, raw := range invalidCases {
@@ -188,6 +190,15 @@ func TestFlowBindingsParsingAndValidation(t *testing.T) {
 		bad["PLATFORM_SENSOR_FLOW_BINDINGS_JSON"] = raw
 		if _, err := LoadMap(bad); err == nil {
 			t.Fatalf("expected invalid flow bindings %s to fail", raw)
+		} else if strings.Contains(err.Error(), "198.51.100.10") {
+			t.Fatalf("flow binding validation error leaked exporter address: %v", err)
 		}
+	}
+
+	// Non-overlapping collector ports on the same exporter address remain valid.
+	disjoint := validMap()
+	disjoint["PLATFORM_SENSOR_FLOW_BINDINGS_JSON"] = `[{"exporterAddr":"198.51.100.10","collectorPort":2055,"tenantId":"t1","exporterEntityId":"e1"},{"exporterAddr":"198.51.100.10","collectorPort":2056,"tenantId":"t2","exporterEntityId":"e2"}]`
+	if _, err := LoadMap(disjoint); err != nil {
+		t.Fatalf("disjoint collectorPort bindings failed: %v", err)
 	}
 }
