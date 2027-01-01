@@ -178,6 +178,45 @@ class ThresholdAlertServiceTest {
     }
 
     @Test
+    void batchLoadsEachMetricOnceAndEvaluatesAtMostTheEnabledRuleCap() {
+        store.rules.clear();
+        for (int i = 0; i < ThresholdRuleService.MAX_ENABLED_RULES_PER_METRIC + 3; i++) {
+            store.rules.add(new ThresholdRule(
+                    UUID.randomUUID(),
+                    TENANT_A,
+                    "Memory " + i,
+                    "system.memory.utilization",
+                    "GE",
+                    50.0,
+                    1,
+                    "WARNING",
+                    "SKIP",
+                    true,
+                    NOW,
+                    NOW
+            ));
+        }
+        List<CanonicalObservation> batch = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            batch.add(sample(
+                    TENANT_A,
+                    ENTITY_A,
+                    "system.memory.utilization",
+                    90,
+                    1,
+                    "seq-cap-" + i,
+                    NOW.minusSeconds(50 - i)
+            ));
+        }
+
+        service.evaluate(batch);
+
+        assertEquals(1, store.ruleLoads);
+        assertEquals(1, store.entityChecks);
+        assertEquals(ThresholdRuleService.MAX_ENABLED_RULES_PER_METRIC, store.openAlerts(TENANT_A).size());
+    }
+
+    @Test
     void productionConstructorIsTheSpringInjectionPoint() throws Exception {
         Constructor<ThresholdAlertService> production =
                 ThresholdAlertService.class.getConstructor(ThresholdAlertRepository.class);
@@ -218,6 +257,8 @@ class ThresholdAlertServiceTest {
         private final List<Alert> alerts = new ArrayList<>();
         private final ReentrantLock evaluationLock = new ReentrantLock();
         private boolean serializeEvaluation;
+        private int ruleLoads;
+        private int entityChecks;
 
         private MemoryStore() {
             super(null);
@@ -247,6 +288,7 @@ class ThresholdAlertServiceTest {
 
         @Override
         public List<ThresholdRule> rulesForTenantMetric(UUID tenantId, String metricId) {
+            ruleLoads++;
             return rules.stream()
                     .filter(rule -> rule.enabled() && rule.metricId().equals(metricId))
                     .filter(rule -> rule.tenantId() == null || rule.tenantId().equals(tenantId))
@@ -255,6 +297,7 @@ class ThresholdAlertServiceTest {
 
         @Override
         public boolean entityExists(UUID tenantId, UUID entityId) {
+            entityChecks++;
             return entities.contains(tenantId + ":" + entityId);
         }
 

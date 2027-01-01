@@ -3,6 +3,8 @@ package com.platform.core.domain.alert;
 import com.platform.core.ingestion.dto.CanonicalObservation;
 import com.platform.core.persistence.ThresholdAlertRepository;
 import com.platform.core.persistence.ThresholdAlertRepository.EvalState;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -12,7 +14,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -22,6 +26,8 @@ import java.util.UUID;
  */
 @Service
 public class ThresholdAlertService {
+
+    private static final Logger LOG = LoggerFactory.getLogger(ThresholdAlertService.class);
 
     static final Duration MAX_SAMPLE_AGE = Duration.ofSeconds(300);
     static final int QUALITY_UNKNOWN = 0;
@@ -55,12 +61,19 @@ public class ThresholdAlertService {
         ordered.sort(Comparator
                 .comparing(CanonicalObservation::timestamp, Comparator.nullsLast(Comparator.naturalOrder()))
                 .thenComparing(CanonicalObservation::sequenceId, Comparator.nullsLast(Comparator.naturalOrder())));
+        Map<String, Boolean> entitySeen = new HashMap<>();
+        Map<String, List<ThresholdRule>> rulesByMetric = new HashMap<>();
         for (CanonicalObservation observation : ordered) {
-            evaluateOne(observation, evaluatedAt);
+            evaluateOne(observation, evaluatedAt, entitySeen, rulesByMetric);
         }
     }
 
-    private void evaluateOne(CanonicalObservation observation, Instant evaluatedAt) {
+    private void evaluateOne(
+            CanonicalObservation observation,
+            Instant evaluatedAt,
+            Map<String, Boolean> entitySeen,
+            Map<String, List<ThresholdRule>> rulesByMetric
+    ) {
         if (observation == null || observation.metricId() == null || observation.timestamp() == null) {
             return;
         }
@@ -75,18 +88,58 @@ public class ThresholdAlertService {
         } catch (RuntimeException ex) {
             return;
         }
-        if (!store.entityExists(tenantId, entityId)) {
+        String entityKey = tenantId + ":" + entityId;
+        Boolean exists = entitySeen.get(entityKey);
+        if (exists == null) {
+            exists = store.entityExists(tenantId, entityId);
+            entitySeen.put(entityKey, exists);
+        }
+        if (!exists) {
             return;
         }
-        for (ThresholdRule rule : store.rulesForTenantMetric(tenantId, observation.metricId())) {
+        String ruleKey = tenantId + ":" + observation.metricId();
+        List<ThresholdRule> rules = rulesByMetric.get(ruleKey);
+        if (rules == null) {
+            // FOR SHARE is taken once per tenant and metric and held for this transaction,
+            // before any evaluation-state row lock. Disable and metric edits update the
+            // rule row first, so they wait until this batch commits and then close alerts
+            // the batch opened.
+            rules = boundRules(tenantId, store.rulesForTenantMetric(tenantId, observation.metricId()));
+            rulesByMetric.put(ruleKey, rules);
+        }
+        for (ThresholdRule rule : rules) {
+            apply(tenantId, entityId, rule, observation);
+        }
+    }
+
+    private static List<ThresholdRule> boundRules(UUID tenantId, List<ThresholdRule> loaded) {
+        List<ThresholdRule> shared = new ArrayList<>();
+        List<ThresholdRule> tenantRules = new ArrayList<>();
+        for (ThresholdRule rule : loaded) {
             if (!rule.enabled()) {
                 continue;
             }
             if (rule.tenantId() != null && !rule.tenantId().equals(tenantId)) {
                 continue;
             }
-            apply(tenantId, entityId, rule, observation);
+            if (rule.tenantId() == null) {
+                shared.add(rule);
+            } else {
+                tenantRules.add(rule);
+            }
         }
+        if (tenantRules.size() > ThresholdRuleService.MAX_ENABLED_RULES_PER_METRIC) {
+            tenantRules.sort(Comparator.comparing(ThresholdRule::ruleId));
+            LOG.warn(
+                    "Threshold evaluation limited enabled rules for one metric kept={}",
+                    ThresholdRuleService.MAX_ENABLED_RULES_PER_METRIC
+            );
+            tenantRules = new ArrayList<>(tenantRules.subList(0, ThresholdRuleService.MAX_ENABLED_RULES_PER_METRIC));
+        }
+        List<ThresholdRule> bounded = new ArrayList<>(shared.size() + tenantRules.size());
+        bounded.addAll(shared);
+        bounded.addAll(tenantRules);
+        return bounded;
     }
 
     static boolean qualified(CanonicalObservation observation, Instant evaluatedAt) {

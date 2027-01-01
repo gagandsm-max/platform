@@ -25,6 +25,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 
 @Tag("postgres")
 class JdbcThresholdRuleIntegrationTest {
@@ -125,5 +127,45 @@ class JdbcThresholdRuleIntegrationTest {
                 ruleService.update(tenantA, SHARED_PING_RULE, new RuleCommand(
                         "Attempt", "icmp.packet_loss_pct", "GE", 50.0, 1, "INFO", "SKIP", true)));
         assertEquals("THRESHOLD_RULE_SHARED_DEFAULT", shared.getCode());
+    }
+
+    @Test
+    void disableAndMetricChangeQueueClearForClosedAlerts() {
+        AlertNotificationService notifications = mock(AlertNotificationService.class);
+        ruleService.setNotifications(notifications);
+
+        ThresholdRule memory = ruleService.create(tenantA, new RuleCommand(
+                "Tenant A Memory", "system.memory.utilization", "GE", 80.0, 1, "WARNING", "SKIP", true));
+        alertService.evaluate(List.of(
+                new CanonicalObservation(tenantA.toString(), entityA.toString(), "system.memory.utilization",
+                        "sensor-1", NOW.minusSeconds(10), 90.0, 1, 0, "seq-clear-1", "snmp")
+        ));
+        UUID memoryAlert = openAlertId(tenantA);
+        ruleService.setEnabled(tenantA, memory.ruleId(), false);
+        verify(notifications).enqueue(tenantA, memoryAlert, "CLEAR");
+        assertEquals(1, alertRepo.count(tenantA, "CLOSED", null, null, null));
+
+        ThresholdRule cpu = ruleService.create(tenantA, new RuleCommand(
+                "Tenant A CPU", "system.cpu.utilization", "GE", 80.0, 1, "WARNING", "SKIP", true));
+        alertService.evaluate(List.of(
+                new CanonicalObservation(tenantA.toString(), entityA.toString(), "system.cpu.utilization",
+                        "sensor-1", NOW.minusSeconds(8), 95.0, 1, 0, "seq-clear-2", "snmp")
+        ));
+        UUID cpuAlert = openAlertId(tenantA);
+        ruleService.update(tenantA, cpu.ruleId(), new RuleCommand(
+                "Tenant A CPU", "system.memory.utilization", "GE", 80.0, 1, "WARNING", "SKIP", true));
+        verify(notifications).enqueue(tenantA, cpuAlert, "CLEAR");
+        assertEquals(0, alertRepo.count(tenantA, null, null, null, null));
+    }
+
+    private UUID openAlertId(UUID tenantId) {
+        return pg.jdbc().queryForObject(
+                """
+                SELECT alert_id FROM platform.alert_current
+                 WHERE tenant_id = ? AND lifecycle_state <> 'CLOSED'
+                """,
+                UUID.class,
+                tenantId
+        );
     }
 }

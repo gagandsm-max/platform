@@ -23,6 +23,12 @@ import java.util.UUID;
 public class ThresholdRuleService {
 
     static final int MAX_TENANT_RULES = 200;
+    /**
+     * Enabled tenant rules on one metric. Evaluation runs inside the ingestion
+     * request, so this cap bounds work for a maximum 1000-sample batch.
+     * Shared defaults are additional and fixed by migration.
+     */
+    static final int MAX_ENABLED_RULES_PER_METRIC = 4;
     static final int MAX_TITLE_LENGTH = 128;
     static final int MAX_CONSECUTIVE_SAMPLES = 100;
 
@@ -49,10 +55,16 @@ public class ThresholdRuleService {
     private final ThresholdAlertRepository store;
     private final TenantService tenants;
     private final Clock clock;
+    private AlertNotificationService notifications;
 
     @Autowired
     public ThresholdRuleService(ThresholdAlertRepository store, TenantService tenants) {
         this(store, tenants, Clock.systemUTC());
+    }
+
+    @Autowired(required = false)
+    void setNotifications(AlertNotificationService notifications) {
+        this.notifications = notifications;
     }
 
     ThresholdRuleService(ThresholdAlertRepository store, TenantService tenants, Clock clock) {
@@ -90,6 +102,9 @@ public class ThresholdRuleService {
             );
         }
         boolean enabled = command.enabled() == null || command.enabled();
+        if (enabled) {
+            requireEnabledMetricCapacity(tenantId, valid.metricId(), null);
+        }
         Instant now = clock.instant();
         UUID ruleId = UUID.randomUUID();
         return store.insertRule(
@@ -116,6 +131,10 @@ public class ThresholdRuleService {
         ThresholdRule existing = requireMutableTenantRule(tenantId, ruleId);
         ValidatedRule valid = validate(command);
         Instant now = clock.instant();
+        boolean metricChanged = !existing.metricId().equals(valid.metricId());
+        if (metricChanged && existing.enabled()) {
+            requireEnabledMetricCapacity(tenantId, valid.metricId(), ruleId);
+        }
         ThresholdRule updated = store.updateTenantRule(
                 tenantId,
                 ruleId,
@@ -128,10 +147,9 @@ public class ThresholdRuleService {
                 valid.unknownBehavior(),
                 now
         ).orElseThrow(() -> new DomainException("THRESHOLD_RULE_NOT_FOUND", "Threshold rule not found"));
-        boolean metricChanged = !existing.metricId().equals(valid.metricId());
         store.resetRuleEvalState(tenantId, ruleId, metricChanged);
         if (metricChanged) {
-            store.closeOpenAlertsForRule(tenantId, ruleId, now);
+            notifyCleared(tenantId, store.closeOpenAlertsForRule(tenantId, ruleId, now));
         }
         return updated;
     }
@@ -146,14 +164,37 @@ public class ThresholdRuleService {
         if (existing.enabled() == enabled) {
             return existing;
         }
+        if (enabled) {
+            requireEnabledMetricCapacity(tenantId, existing.metricId(), ruleId);
+        }
         Instant now = clock.instant();
         ThresholdRule updated = store.setTenantRuleEnabled(tenantId, ruleId, enabled, now)
                 .orElseThrow(() -> new DomainException("THRESHOLD_RULE_NOT_FOUND", "Threshold rule not found"));
         store.resetRuleEvalState(tenantId, ruleId, !enabled);
         if (!enabled) {
-            store.closeOpenAlertsForRule(tenantId, ruleId, now);
+            notifyCleared(tenantId, store.closeOpenAlertsForRule(tenantId, ruleId, now));
         }
         return updated;
+    }
+
+    private void requireEnabledMetricCapacity(UUID tenantId, String metricId, UUID excludingRuleId) {
+        if (store.countEnabledTenantRulesForMetric(tenantId, metricId, excludingRuleId)
+                >= MAX_ENABLED_RULES_PER_METRIC) {
+            throw new DomainException(
+                    "THRESHOLD_RULE_LIMIT_EXCEEDED",
+                    "Enabled threshold rule limit reached for this metric ("
+                            + MAX_ENABLED_RULES_PER_METRIC + ")"
+            );
+        }
+    }
+
+    private void notifyCleared(UUID tenantId, List<UUID> alertIds) {
+        if (notifications == null || alertIds == null) {
+            return;
+        }
+        for (UUID alertId : alertIds) {
+            notifications.enqueue(tenantId, alertId, "CLEAR");
+        }
     }
 
     private ThresholdRule requireMutableTenantRule(UUID tenantId, UUID ruleId) {

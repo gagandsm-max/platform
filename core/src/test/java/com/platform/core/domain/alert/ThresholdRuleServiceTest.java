@@ -22,6 +22,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.doNothing;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 class ThresholdRuleServiceTest {
 
@@ -122,6 +124,64 @@ class ThresholdRuleServiceTest {
         assertValidationError(new RuleCommand("Bad unknown", "system.cpu.utilization", "GE", 80.0, 1, "WARNING", "FAIL", true));
     }
 
+    @Test
+    void disablingOrMovingAMetricQueuesClearForEachClosedAlert() {
+        AlertNotificationService notifications = mock(AlertNotificationService.class);
+        service.setNotifications(notifications);
+        ThresholdRule memory = service.create(TENANT_A, new RuleCommand(
+                "Memory high", "system.memory.utilization", "GE", 85.0, 1, "WARNING", "SKIP", true));
+        UUID memoryAlert = UUID.fromString("018f0e12-0000-7000-8000-0000000000c1");
+        store.rememberOpenAlert(TENANT_A, memory.ruleId(), memoryAlert);
+
+        service.setEnabled(TENANT_A, memory.ruleId(), false);
+        verify(notifications).enqueue(TENANT_A, memoryAlert, "CLEAR");
+
+        ThresholdRule cpu = service.create(TENANT_A, new RuleCommand(
+                "CPU high", "system.cpu.utilization", "GE", 90.0, 1, "MAJOR", "SKIP", true));
+        UUID cpuAlert = UUID.fromString("018f0e12-0000-7000-8000-0000000000c2");
+        store.rememberOpenAlert(TENANT_A, cpu.ruleId(), cpuAlert);
+        service.update(TENANT_A, cpu.ruleId(), new RuleCommand(
+                "CPU high", "system.memory.utilization", "GE", 90.0, 1, "MAJOR", "SKIP", true));
+        verify(notifications).enqueue(TENANT_A, cpuAlert, "CLEAR");
+    }
+
+    @Test
+    void titleOnlyEditDoesNotQueueClear() {
+        AlertNotificationService notifications = mock(AlertNotificationService.class);
+        service.setNotifications(notifications);
+        ThresholdRule memory = service.create(TENANT_A, new RuleCommand(
+                "Memory high", "system.memory.utilization", "GE", 85.0, 1, "WARNING", "SKIP", true));
+        store.rememberOpenAlert(TENANT_A, memory.ruleId(), UUID.randomUUID());
+
+        service.update(TENANT_A, memory.ruleId(), new RuleCommand(
+                "Memory warning", "system.memory.utilization", "GE", 85.0, 1, "WARNING", "SKIP", true));
+        verifyNoInteractions(notifications);
+    }
+
+    @Test
+    void refusesMoreEnabledRulesOnOneMetricThanEvaluationWillApply() {
+        for (int i = 0; i < ThresholdRuleService.MAX_ENABLED_RULES_PER_METRIC; i++) {
+            service.create(TENANT_A, new RuleCommand(
+                    "Memory " + i, "system.memory.utilization", "GE", 80.0 + i, 1, "WARNING", "SKIP", true));
+        }
+        DomainException create = assertThrows(DomainException.class, () -> service.create(TENANT_A, new RuleCommand(
+                "Memory overflow", "system.memory.utilization", "GE", 70.0, 1, "WARNING", "SKIP", true)));
+        assertEquals("THRESHOLD_RULE_LIMIT_EXCEEDED", create.getCode());
+
+        ThresholdRule disabled = service.create(TENANT_A, new RuleCommand(
+                "Memory parked", "system.memory.utilization", "GE", 60.0, 1, "INFO", "SKIP", false));
+        DomainException enable = assertThrows(DomainException.class, () ->
+                service.setEnabled(TENANT_A, disabled.ruleId(), true));
+        assertEquals("THRESHOLD_RULE_LIMIT_EXCEEDED", enable.getCode());
+
+        ThresholdRule other = service.create(TENANT_A, new RuleCommand(
+                "CPU high", "system.cpu.utilization", "GE", 90.0, 1, "WARNING", "SKIP", true));
+        DomainException moved = assertThrows(DomainException.class, () -> service.update(TENANT_A, other.ruleId(),
+                new RuleCommand("CPU high", "system.memory.utilization", "GE", 90.0, 1, "WARNING", "SKIP", true)));
+        assertEquals("THRESHOLD_RULE_LIMIT_EXCEEDED", moved.getCode());
+        assertEquals("system.cpu.utilization", service.get(TENANT_A, other.ruleId()).metricId());
+    }
+
     private void assertValidationError(RuleCommand cmd) {
         DomainException ex = assertThrows(DomainException.class, () -> service.create(TENANT_A, cmd));
         assertEquals("VALIDATION_FAILED", ex.getCode());
@@ -151,6 +211,16 @@ class ThresholdRuleServiceTest {
         @Override
         public long countTenantRules(UUID tenantId) {
             return rules.values().stream().filter(r -> tenantId.equals(r.tenantId())).count();
+        }
+
+        @Override
+        public long countEnabledTenantRulesForMetric(UUID tenantId, String metricId, UUID excludingRuleId) {
+            return rules.values().stream()
+                    .filter(r -> tenantId.equals(r.tenantId()))
+                    .filter(r -> metricId.equals(r.metricId()))
+                    .filter(ThresholdRule::enabled)
+                    .filter(r -> excludingRuleId == null || !excludingRuleId.equals(r.ruleId()))
+                    .count();
         }
 
         @Override
@@ -202,8 +272,16 @@ class ThresholdRuleServiceTest {
         }
 
         @Override
-        public void closeOpenAlertsForRule(UUID tenantId, UUID ruleId, Instant evaluatedAt) {
+        public List<UUID> closeOpenAlertsForRule(UUID tenantId, UUID ruleId, Instant evaluatedAt) {
             closedAlertsForRules.add(tenantId + ":" + ruleId);
+            List<UUID> open = openAlerts.remove(tenantId + ":" + ruleId);
+            return open == null ? List.of() : List.copyOf(open);
         }
+
+        void rememberOpenAlert(UUID tenantId, UUID ruleId, UUID alertId) {
+            openAlerts.computeIfAbsent(tenantId + ":" + ruleId, key -> new java.util.ArrayList<>()).add(alertId);
+        }
+
+        private final Map<String, List<UUID>> openAlerts = new LinkedHashMap<>();
     }
 }

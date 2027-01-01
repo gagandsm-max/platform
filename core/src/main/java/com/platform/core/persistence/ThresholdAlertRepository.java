@@ -56,6 +56,7 @@ public class ThresholdAlertRepository {
                    AND enabled = TRUE
                    AND (tenant_id IS NULL OR tenant_id = :tenantId)
                  ORDER BY tenant_id NULLS FIRST, rule_id
+                 FOR SHARE
                 """,
                 new MapSqlParameterSource()
                         .addValue("tenantId", tenantId)
@@ -100,6 +101,24 @@ public class ThresholdAlertRepository {
                 new MapSqlParameterSource("tenantId", tenantId),
                 Long.class
         );
+        return count == null ? 0L : count;
+    }
+
+    public long countEnabledTenantRulesForMetric(UUID tenantId, String metricId, UUID excludingRuleId) {
+        MapSqlParameterSource params = new MapSqlParameterSource()
+                .addValue("tenantId", tenantId)
+                .addValue("metricId", metricId);
+        String sql = """
+                SELECT COUNT(*) FROM platform.threshold_rule
+                 WHERE tenant_id = :tenantId
+                   AND metric_id = :metricId
+                   AND enabled = TRUE
+                """;
+        if (excludingRuleId != null) {
+            sql += " AND rule_id <> :excludingRuleId";
+            params.addValue("excludingRuleId", excludingRuleId);
+        }
+        Long count = jdbc.queryForObject(sql, params, Long.class);
         return count == null ? 0L : count;
     }
 
@@ -217,8 +236,8 @@ public class ThresholdAlertRepository {
         );
     }
 
-    public void closeOpenAlertsForRule(UUID tenantId, UUID ruleId, Instant evaluatedAt) {
-        jdbc.update(
+    public List<UUID> closeOpenAlertsForRule(UUID tenantId, UUID ruleId, Instant evaluatedAt) {
+        return jdbc.query(
                 """
                 UPDATE platform.alert_current
                    SET lifecycle_state = 'CLOSED',
@@ -226,11 +245,13 @@ public class ThresholdAlertRepository {
                  WHERE tenant_id = :tenantId
                    AND policy_id = :ruleId
                    AND lifecycle_state <> 'CLOSED'
+                RETURNING alert_id
                 """,
                 new MapSqlParameterSource()
                         .addValue("tenantId", tenantId)
                         .addValue("ruleId", ruleId)
-                        .addValue("evaluatedAt", Timestamp.from(evaluatedAt))
+                        .addValue("evaluatedAt", Timestamp.from(evaluatedAt)),
+                (rs, rowNum) -> rs.getObject("alert_id", UUID.class)
         );
     }
 
