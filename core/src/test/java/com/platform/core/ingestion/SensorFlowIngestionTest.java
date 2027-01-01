@@ -36,6 +36,7 @@ class SensorFlowIngestionTest {
     private final SensorScope scope = new SensorScope("sensor-net-01", tenantId, null, Set.of(exporterEntityId), false);
     private final UUID ownerToken = UUID.fromString("018f0e0a-0000-7000-8000-00000000cafe");
 
+    private IngestionMetrics metrics;
     private IngestionValidator validator;
     private TelemetryWatermarkStore watermarkStore;
     private KafkaTelemetryProducer kafkaProducer;
@@ -45,10 +46,11 @@ class SensorFlowIngestionTest {
     void setUp() {
         TestSensorAuthorityResolver resolver = new TestSensorAuthorityResolver();
         resolver.registerScope("sensor-net-01", scope);
-        validator = new IngestionValidator(objectMapper, resolver, new IngestionMetrics());
+        metrics = new IngestionMetrics();
+        validator = new IngestionValidator(objectMapper, resolver, metrics);
         watermarkStore = mock(TelemetryWatermarkStore.class);
         kafkaProducer = mock(KafkaTelemetryProducer.class);
-        service = new SensorIngestionService(validator, resolver, watermarkStore, kafkaProducer, new IngestionMetrics());
+        service = new SensorIngestionService(validator, resolver, watermarkStore, kafkaProducer, metrics);
         when(watermarkStore.reserveBatch(any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString()))
                 .thenReturn(ReplayReservation.reserved(0));
         when(watermarkStore.claimPublisherLease(any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString()))
@@ -187,6 +189,53 @@ class SensorFlowIngestionTest {
         TelemetryBatchRequest req = objectMapper.readValue(raw, TelemetryBatchRequest.class);
         ValidatedTelemetryBatch accepted = validator.validateAndExtractSensorBatch(raw, req, scope);
         assertTrue(accepted.isEmpty());
+        assertEquals(1L, metrics.getFlowRecordsDropped());
+    }
+
+    @Test
+    void oversizedFlowRecordIsDroppedAndCountedWithoutBlockingMetricInSameBatch() throws Exception {
+        String largePadding = "a".repeat(520 * 1024);
+        String oversizedEnvelope = "{\"schemaVersion\":1,\"protocol\":\"IPFIX\",\"sensorId\":\"sensor-net-01\",\"tenantId\":\""
+                + tenantId + "\",\"exporterEntityId\":\"" + exporterEntityId
+                + "\",\"receivedAt\":\"2026-12-28T10:00:00Z\",\"recordCount\":1,\"packet\":{\"pad\":\"" + largePadding + "\"}}";
+        String oversizedFlow = recordJson(1, "FLOW", "IPFIX_PACKET", oversizedEnvelope);
+        byte[] raw = batch("b-oversized-mixed", 1, 2, oversizedFlow, metricRecord(2));
+        assertTrue(raw.length < IngestionValidator.MAX_BATCH_BYTES);
+        TelemetryBatchRequest req = objectMapper.readValue(raw, TelemetryBatchRequest.class);
+
+        // Fail-closed typed validator still rejects the oversized flow record.
+        IngestionException typedEx = assertThrows(IngestionException.class,
+                () -> validator.validateAndExtractTyped(raw, req, scope));
+        assertEquals("ERR_RECORD_TOO_LARGE", typedEx.getCode());
+
+        // Sensor upload path drops and counts it while accepting and publishing the metric.
+        TelemetryAckResponse ack = service.ingestTelemetry(raw, req, "b-oversized-mixed", cert());
+        assertEquals("ACCEPTED", ack.status());
+        assertEquals(2L, ack.acceptedThroughSequence());
+        assertEquals(1L, metrics.getFlowOversizedDropped());
+        assertEquals(1L, metrics.getFlowRecordsDropped());
+
+        ArgumentCaptor<ValidatedTelemetryBatch> published = ArgumentCaptor.forClass(ValidatedTelemetryBatch.class);
+        verify(kafkaProducer).publishSensorBatchTransactionally(published.capture());
+        assertTrue(published.getValue().flows().isEmpty());
+        assertEquals(1, published.getValue().metrics().numericObservations().size());
+    }
+
+    @Test
+    void oversizedFlowOnlyBatchUnderRequestLimitIsAcknowledgedAndCounted() throws Exception {
+        String largePadding = "b".repeat(520 * 1024);
+        String oversizedEnvelope = "{\"schemaVersion\":1,\"protocol\":\"NETFLOW_V5\",\"sensorId\":\"sensor-net-01\",\"tenantId\":\""
+                + tenantId + "\",\"exporterEntityId\":\"" + exporterEntityId
+                + "\",\"receivedAt\":\"2026-12-28T10:00:00Z\",\"recordCount\":1,\"packet\":{\"pad\":\"" + largePadding + "\"}}";
+        byte[] raw = batch("b-oversized-only", 1, 1, recordJson(1, "FLOW", "NETFLOW_V5_PACKET", oversizedEnvelope));
+        assertTrue(raw.length < IngestionValidator.MAX_BATCH_BYTES);
+        TelemetryBatchRequest req = objectMapper.readValue(raw, TelemetryBatchRequest.class);
+
+        TelemetryAckResponse ack = service.ingestTelemetry(raw, req, "b-oversized-only", cert());
+        assertEquals("ACCEPTED", ack.status());
+        assertEquals(1L, ack.acceptedThroughSequence());
+        assertEquals(1L, metrics.getFlowOversizedDropped());
+        verify(kafkaProducer).publishSensorBatchTransactionally(argThat(ValidatedTelemetryBatch::isEmpty));
     }
 
     private X509Certificate cert() {

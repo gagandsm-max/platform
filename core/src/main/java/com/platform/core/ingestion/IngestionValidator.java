@@ -164,7 +164,7 @@ public class IngestionValidator {
         }
 
         try {
-            validateBatchBounds(batch, rawBody, scope);
+            validateBatchBounds(batch, rawBody, scope, true);
             ValidatedTelemetryBatch observations = extractTypedObservations(batch, scope, FlowMode.DROP_REJECTED);
             if (observations.isEmpty() && !containsFlowRecord(batch)) {
                 throw new IngestionException(
@@ -209,6 +209,15 @@ public class IngestionValidator {
     }
 
     public void validateBatchBounds(TelemetryBatchRequest batch, byte[] rawBody, SensorScope scope) {
+        validateBatchBounds(batch, rawBody, scope, false);
+    }
+
+    private void validateBatchBounds(
+            TelemetryBatchRequest batch,
+            byte[] rawBody,
+            SensorScope scope,
+            boolean allowOversizedFlowDrop
+    ) {
         if (rawBody != null && rawBody.length > MAX_BATCH_BYTES) {
             throw new IngestionException(
                     HttpStatus.PAYLOAD_TOO_LARGE,
@@ -313,7 +322,7 @@ public class IngestionValidator {
 
             try {
                 byte[] recordBytes = objectMapper.writeValueAsBytes(recordNode);
-                if (recordBytes.length > MAX_RECORD_BYTES) {
+                if (recordBytes.length > MAX_RECORD_BYTES && !(allowOversizedFlowDrop && isFlowRecord(recordNode))) {
                     throw new IngestionException(
                             HttpStatus.PAYLOAD_TOO_LARGE,
                             "ERR_RECORD_TOO_LARGE",
@@ -485,6 +494,7 @@ public class IngestionValidator {
             String recordType = recordNode.path("type").asText("").trim().toUpperCase();
             if (flowMode != FlowMode.NONE && isFlowRecord(recordNode)) {
                 try {
+                    enforceFlowRecordBounds(recordNode, sequence);
                     if (!FlowPacketExtractor.isSupportedFlowRecord(recordClass, recordType)) {
                         throw new IngestionException(
                                 HttpStatus.BAD_REQUEST,
@@ -504,12 +514,25 @@ public class IngestionValidator {
                     if (flowMode != FlowMode.DROP_REJECTED) {
                         throw flowFailure;
                     }
+                    metrics.recordFlowDropped(flowFailure.getCode());
                     log.warn(
                             "Dropped rejected flow record tenant={} sensor={} sequence={} error_code={}",
                             scope.tenantId(),
                             scope.sensorId(),
                             sequence,
                             flowFailure.getCode()
+                    );
+                } catch (RuntimeException unexpectedFlowFailure) {
+                    if (flowMode != FlowMode.DROP_REJECTED) {
+                        throw unexpectedFlowFailure;
+                    }
+                    metrics.recordFlowDropped("ERR_MALFORMED_RECORD_PAYLOAD");
+                    log.warn(
+                            "Dropped malformed flow record tenant={} sensor={} sequence={} error_code={}",
+                            scope.tenantId(),
+                            scope.sensorId(),
+                            sequence,
+                            "ERR_MALFORMED_RECORD_PAYLOAD"
                     );
                 }
                 continue;
@@ -1045,6 +1068,22 @@ public class IngestionValidator {
         }
 
         return new ValidatedTelemetryBatch(new TelemetryObservationBatch(numericResults, counterResults), flowResults);
+    }
+
+    private void enforceFlowRecordBounds(JsonNode recordNode, long sequence) {
+        byte[] recordBytes;
+        try {
+            recordBytes = objectMapper.writeValueAsBytes(recordNode);
+        } catch (Exception e) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST, "ERR_MALFORMED_RECORD", "Failed to inspect flow record bounds");
+        }
+        if (recordBytes.length > MAX_RECORD_BYTES) {
+            throw new IngestionException(
+                    HttpStatus.PAYLOAD_TOO_LARGE,
+                    "ERR_RECORD_TOO_LARGE",
+                    "Record sequence " + sequence + " size (" + recordBytes.length + " bytes) exceeds maximum limit of " + MAX_RECORD_BYTES + " bytes"
+            );
+        }
     }
 
     private JsonNode parsePayloadEnvelope(JsonNode payloadNode, long sequence) {
