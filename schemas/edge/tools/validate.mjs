@@ -58,7 +58,16 @@ const SCHEMAS = {
   'sensor-control-applied-state': validateSensorControlAppliedState,
   'sensor-control-desired-state': validateSensorControlDesiredState,
   'standard-error': validateStandardError,
+  'sensor-enrollment-request': validateSensorEnrollmentRequest,
+  'sensor-enrollment-response': validateSensorEnrollmentResponse,
 };
+
+/** SPECIFIED first-slice enrollment bounds. Not a runtime implementation claim. */
+const ENROLLMENT_TOKEN_MAX = 512;
+const ENROLLMENT_CSR_MAX = 8192;
+const ENROLLMENT_CERT_MAX = 16384;
+const ENROLLMENT_CA_MAX = 65536;
+const ENROLLMENT_ROLES = new Set(['NETWORK', 'INFRASTRUCTURE']);
 
 function fail(codes, code, message) {
   codes.push(code);
@@ -789,6 +798,85 @@ function validateStandardError(doc, codes) {
   if (typeof doc.message !== 'string' || !doc.message) fail(codes, 'INVALID_CONTRACT', 'message');
 }
 
+function pemContainsPrivateKey(value) {
+  return typeof value === 'string' && /BEGIN [A-Z ]*PRIVATE KEY/.test(value);
+}
+
+function assertPemEnvelope(value, begin, end, maxChars, field, codes) {
+  if (typeof value !== 'string' || value.length < 1 || value.length > maxChars) {
+    fail(codes, 'INVALID_CONTRACT', field);
+    return;
+  }
+  if (!value.includes(begin) || !value.includes(end)) {
+    fail(codes, 'INVALID_PEM', field);
+  }
+  if (pemContainsPrivateKey(value)) {
+    fail(codes, 'FORBIDDEN_PRIVATE_KEY', field);
+  }
+}
+
+/**
+ * SPECIFIED first-slice enrollment request. The token is required bootstrap proof.
+ * Secret scanning still rejects every other secret-shaped field, and private-key PEM.
+ */
+function validateSensorEnrollmentRequest(doc, codes) {
+  const allowed = new Set(['token', 'role', 'siteId', 'poolId', 'csrPem']);
+  assertExactKeys(doc, allowed, ['token', 'role', 'csrPem'], codes);
+  if (!isPlainObject(doc)) return;
+  if (typeof doc.token !== 'string' || doc.token.length < 1 || doc.token.length > ENROLLMENT_TOKEN_MAX) {
+    fail(codes, 'INVALID_CONTRACT', 'token');
+  }
+  if (!ENROLLMENT_ROLES.has(doc.role)) {
+    fail(codes, 'INVALID_CONTRACT', 'role');
+  }
+  if ('siteId' in doc) assertUuid(doc.siteId, 'siteId', codes);
+  if ('poolId' in doc) {
+    if (typeof doc.poolId !== 'string' || doc.poolId.length > 128) {
+      fail(codes, 'INVALID_CONTRACT', 'poolId');
+    } else if (doc.poolId.trim() !== '') {
+      fail(codes, 'ENROLLMENT_POOL_REFUSED', 'poolId');
+    }
+  }
+  assertPemEnvelope(
+    doc.csrPem,
+    '-----BEGIN CERTIFICATE REQUEST-----',
+    '-----END CERTIFICATE REQUEST-----',
+    ENROLLMENT_CSR_MAX,
+    'csrPem',
+    codes,
+  );
+  const scanned = { ...doc };
+  delete scanned.token;
+  assertNoSecrets(scanned, codes);
+  if (typeof doc.token === 'string' && pemContainsPrivateKey(doc.token)) {
+    fail(codes, 'FORBIDDEN_PRIVATE_KEY', 'token');
+  }
+}
+
+function validateSensorEnrollmentResponse(doc, codes) {
+  const allowed = new Set(['sensorId', 'certificatePem', 'caBundlePem']);
+  assertExactKeys(doc, allowed, ['sensorId', 'certificatePem', 'caBundlePem'], codes);
+  if (!isPlainObject(doc)) return;
+  assertSensorId(doc.sensorId, 'sensorId', codes);
+  assertPemEnvelope(
+    doc.certificatePem,
+    '-----BEGIN CERTIFICATE-----',
+    '-----END CERTIFICATE-----',
+    ENROLLMENT_CERT_MAX,
+    'certificatePem',
+    codes,
+  );
+  assertPemEnvelope(
+    doc.caBundlePem,
+    '-----BEGIN CERTIFICATE-----',
+    '-----END CERTIFICATE-----',
+    ENROLLMENT_CA_MAX,
+    'caBundlePem',
+    codes,
+  );
+  assertNoSecrets(doc, codes);
+}
+
 function deepClone(v) {
   return JSON.parse(JSON.stringify(v));
 }
@@ -971,6 +1059,28 @@ function runSchemaSetSelfCheck(loadedSchemas) {
   }
   if (common.$defs?.AGENT_INGRESS_MAX_RECORDS?.const !== AGENT_INGRESS_MAX_RECORDS) {
     codes.push('AGENT_INGRESS_MAX_RECORDS_DEF_MISMATCH');
+  }
+  const enrollmentRequest = loadedSchemas['sensor-enrollment-request.schema.json'];
+  const enrollmentResponse = loadedSchemas['sensor-enrollment-response.schema.json'];
+  if (!enrollmentRequest) {
+    codes.push('MISSING_SENSOR_ENROLLMENT_REQUEST_SCHEMA');
+  } else {
+    if (enrollmentRequest.properties?.token?.maxLength !== ENROLLMENT_TOKEN_MAX) {
+      codes.push('ENROLLMENT_TOKEN_MAX_MISMATCH');
+    }
+    if (enrollmentRequest.properties?.csrPem?.maxLength !== ENROLLMENT_CSR_MAX) {
+      codes.push('ENROLLMENT_CSR_MAX_MISMATCH');
+    }
+  }
+  if (!enrollmentResponse) {
+    codes.push('MISSING_SENSOR_ENROLLMENT_RESPONSE_SCHEMA');
+  } else {
+    if (enrollmentResponse.properties?.certificatePem?.maxLength !== ENROLLMENT_CERT_MAX) {
+      codes.push('ENROLLMENT_CERT_MAX_MISMATCH');
+    }
+    if (enrollmentResponse.properties?.caBundlePem?.maxLength !== ENROLLMENT_CA_MAX) {
+      codes.push('ENROLLMENT_CA_MAX_MISMATCH');
+    }
   }
 
   const agentBatch = loadedSchemas['agent-telemetry-batch.schema.json'];
