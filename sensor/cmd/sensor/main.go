@@ -203,10 +203,9 @@ func main() {
 		healthServer.SetFlowUnboundDrops(flowDropHealthAdapter{snapshot: func() health.FlowDropStatus {
 			snap := flowComponent.Snapshot().Sink
 			return health.FlowDropStatus{
-				UnboundDropped:        snap.UnboundDropped,
-				AmbiguousDropped:      snap.AmbiguousDropped,
-				FlowQuarantineCleared: diskSpool.FlowQuarantineCleared(),
-				ReasonCode:            string(snap.UnboundReason),
+				UnboundDropped:   snap.UnboundDropped,
+				AmbiguousDropped: snap.AmbiguousDropped,
+				ReasonCode:       string(snap.UnboundReason),
 			}
 		}})
 	}

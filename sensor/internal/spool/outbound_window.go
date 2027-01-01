@@ -55,20 +55,8 @@ func (s *DiskSpool) ReadOrReserveOutboundBatch(maxRecords, maxPayloadBytes int) 
 			if err != nil {
 				return Batch{}, err
 			}
-			// Pre-upgrade frozen batches may contain rejected flow quarantine records
-			// that Core will never accept. Clear that unaccepted window safely so
-			// leading quarantine records can be skipped without dropping valid telemetry.
-			if !batchContainsFlowQuarantine(batch.Records) {
-				return batch, nil
-			}
-			if err := s.clearOutboundWindowLocked(); err != nil {
-				return Batch{}, err
-			}
+			return batch, nil
 		}
-	}
-
-	if err := s.clearLeadingFlowQuarantineLocked(); err != nil {
-		return Batch{}, err
 	}
 
 	batch, err := s.readBatchLocked(maxRecords, maxPayloadBytes)
@@ -340,9 +328,6 @@ func (s *DiskSpool) readBatchLocked(maxRecords, maxPayloadBytes int) (Batch, err
 			s.degraded = true
 			return Batch{}, err
 		}
-		if isFlowQuarantineRecord(rec) {
-			break
-		}
 		if len(batch.Records) == maxRecords || (len(batch.Records) > 0 && batch.PayloadBytes+rec.ContentLength > maxPayloadBytes) {
 			break
 		}
@@ -358,75 +343,4 @@ func (s *DiskSpool) readBatchLocked(maxRecords, maxPayloadBytes int) (Batch, err
 		expected++
 	}
 	return batch, nil
-}
-
-// FlowQuarantineCleared reports how many queued flow quarantine records were
-// cleared locally without uploading them or failing valid telemetry behind them.
-func (s *DiskSpool) FlowQuarantineCleared() uint64 {
-	if s == nil {
-		return 0
-	}
-	return s.flowQuarantineCleared.Load()
-}
-
-func (s *DiskSpool) clearLeadingFlowQuarantineLocked() error {
-	seqs, err := s.pendingSequencesLocked()
-	if err != nil {
-		return err
-	}
-	expected := s.state.AckedThrough + 1
-	var clearThrough uint64
-	var cleared uint64
-	for _, seq := range seqs {
-		if seq < expected {
-			continue
-		}
-		if seq != expected {
-			s.degraded = true
-			return newError(CodeSequence, "pending spool contains a sequence gap", nil)
-		}
-		path := filepath.Join(s.dir, recordFileName(seq))
-		rec, err := s.readRecordFileLocked(path, seq)
-		if err != nil {
-			_ = s.quarantineLocked(path, "corrupt")
-			s.degraded = true
-			return err
-		}
-		if !isFlowQuarantineRecord(rec) {
-			break
-		}
-		clearThrough = seq
-		cleared++
-		expected++
-	}
-	if cleared == 0 {
-		return nil
-	}
-	if err := s.acknowledgeThroughLocked(clearThrough); err != nil {
-		return err
-	}
-	s.flowQuarantineCleared.Add(cleared)
-	if s.logger != nil {
-		s.logger.Warn("cleared legacy flow quarantine records from upload queue",
-			"error_code", "FLOW_QUARANTINE_CLEARED",
-			"safe_context", map[string]any{
-				"cleared_count": cleared,
-				"spool_type":    string(s.kind),
-			})
-	}
-	return nil
-}
-
-func batchContainsFlowQuarantine(records []Record) bool {
-	for _, rec := range records {
-		if isFlowQuarantineRecord(rec) {
-			return true
-		}
-	}
-	return false
-}
-
-func isFlowQuarantineRecord(rec Record) bool {
-	return rec.Class == ClassOperational &&
-		(rec.Type == "FLOW_QUARANTINE_UNBOUND" || rec.Type == "FLOW_QUARANTINE_AMBIGUOUS")
 }

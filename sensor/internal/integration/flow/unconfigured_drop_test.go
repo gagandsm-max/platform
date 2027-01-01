@@ -1,10 +1,10 @@
 package flowintegration
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -26,35 +25,53 @@ import (
 	"platform/sensor/internal/uploader"
 )
 
-// rejectingQuarantineCore accepts a batch unless it contains FLOW_QUARANTINE_UNBOUND
-// or FLOW_QUARANTINE_AMBIGUOUS, which Core rejects with ERR_UNSUPPORTED_RECORD_TYPE.
-type rejectingQuarantineCore struct {
-	uploads       int
-	uploadedTypes []string
+// sequenceEnforcingCore mimics Core's PostgresTelemetryWatermarkStore continuity rule
+// (firstSequence must equal ackedThrough + 1) and toggles #548 quarantine-drop support.
+type sequenceEnforcingCore struct {
+	uploads              int
+	ackedThrough         uint64
+	acceptFlowQuarantine bool
+	uploadedTypes        []string
+	droppedFlowTypes     []string
 }
 
-func (c *rejectingQuarantineCore) Upload(_ context.Context, b coreclient.Batch) (coreclient.UploadAck, error) {
+func (c *sequenceEnforcingCore) Upload(_ context.Context, b coreclient.Batch) (coreclient.UploadAck, error) {
 	c.uploads++
+	if b.FirstSequence != c.ackedThrough+1 {
+		return coreclient.UploadAck{}, permanentCoreError("ERR_SEQUENCE_GAP")
+	}
 	var types []string
+	var dropped []string
+	expectedSeq := b.FirstSequence
 	for _, raw := range b.Records {
 		var rec spool.Record
 		if err := json.Unmarshal(raw, &rec); err != nil {
 			return coreclient.UploadAck{}, err
 		}
+		if rec.Sequence != expectedSeq {
+			return coreclient.UploadAck{}, permanentCoreError("ERR_SEQUENCE_GAP")
+		}
+		expectedSeq++
 		if rec.Type == RecordTypeQuarantineUnbound || rec.Type == RecordTypeQuarantineAmbiguous {
-			return coreclient.UploadAck{}, permanentCoreReject{}
+			if !c.acceptFlowQuarantine {
+				return coreclient.UploadAck{}, permanentCoreError("ERR_UNSUPPORTED_RECORD_TYPE")
+			}
+			dropped = append(dropped, rec.Type)
+			continue
 		}
 		types = append(types, rec.Type)
 	}
 	c.uploadedTypes = append(c.uploadedTypes, types...)
+	c.droppedFlowTypes = append(c.droppedFlowTypes, dropped...)
+	c.ackedThrough = b.LastSequence
 	seq := b.LastSequence
 	return coreclient.UploadAck{Status: "ACCEPTED", AcceptedThroughSequence: &seq, SensorIdentity: b.SensorID}, nil
 }
 
-type permanentCoreReject struct{}
+type permanentCoreError string
 
-func (permanentCoreReject) Error() string   { return "ERR_UNSUPPORTED_RECORD_TYPE" }
-func (permanentCoreReject) Transient() bool { return false }
+func (e permanentCoreError) Error() string   { return string(e) }
+func (e permanentCoreError) Transient() bool { return false }
 
 type flowDropHealth struct {
 	component *Component
@@ -109,7 +126,7 @@ func TestUnconfiguredFlowDropKeepsSharedUploadQueueMoving(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	core := &rejectingQuarantineCore{}
+	core := &sequenceEnforcingCore{}
 	up, err := uploader.New(uploader.Config{
 		SensorID: "sensor-drop-1", StreamID: disk.StreamID(),
 		MaxBatchRecords: 10, MaxBatchPayloadBytes: 1 << 20, MaxRequestBytes: 2 << 20,
@@ -243,7 +260,7 @@ func TestUnconfiguredFlowDropKeepsSharedUploadQueueMoving(t *testing.T) {
 	}
 }
 
-func TestPreUpgradeFlowQuarantineUnblocksUploadQueueAcrossRestart(t *testing.T) {
+func TestPreUpgradeFlowQuarantineRecoversWhenCoreUpgradesTo548(t *testing.T) {
 	dir := t.TempDir()
 	disk, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Logger: slog.Default()})
 	if err != nil {
@@ -251,8 +268,8 @@ func TestPreUpgradeFlowQuarantineUnblocksUploadQueueAcrossRestart(t *testing.T) 
 	}
 
 	// Simulate a spool upgraded from before this fix: queued unbound & ambiguous flow
-	// quarantine records (with addresses on disk), valid SNMP & ICMP records, plus a
-	// frozen outbound-window.json batch spanning seq 1..2 that Core permanently rejects.
+	// quarantine records, valid SNMP & ICMP records, plus a frozen outbound-window.json
+	// batch spanning seq 1..2 that pre-#548 Core permanently rejected.
 	if _, err := disk.Append(spool.AppendRequest{
 		Class:     spool.ClassOperational,
 		Type:      RecordTypeQuarantineUnbound,
@@ -309,15 +326,15 @@ func TestPreUpgradeFlowQuarantineUnblocksUploadQueueAcrossRestart(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	var logBuf bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
-	reopened, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Logger: logger})
+	reopened, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Logger: slog.Default()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = reopened.Close() })
 
-	core := &rejectingQuarantineCore{}
+	// Before Core has #548, Sensor must preserve queued sequence continuity (never drop
+	// locally and create ERR_SEQUENCE_GAP).
+	core := &sequenceEnforcingCore{acceptFlowQuarantine: false}
 	up, err := uploader.New(uploader.Config{
 		SensorID: "sensor-upgrade-1", StreamID: reopened.StreamID(),
 		MaxBatchRecords: 10, MaxBatchPayloadBytes: 1 << 20, MaxRequestBytes: 2 << 20,
@@ -328,11 +345,28 @@ func TestPreUpgradeFlowQuarantineUnblocksUploadQueueAcrossRestart(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	if ok, uerr := up.RunOnce(context.Background()); uerr != nil || !ok {
-		t.Fatalf("first upload pass ok=%v err=%v", ok, uerr)
+	if ok, uerr := up.RunOnce(context.Background()); uerr == nil || ok || !errors.Is(uerr, permanentCoreError("ERR_UNSUPPORTED_RECORD_TYPE")) {
+		t.Fatalf("expected pre-#548 Core rejection without local gap, ok=%v err=%v", ok, uerr)
 	}
-	if ok, uerr := up.RunOnce(context.Background()); uerr != nil || !ok {
-		t.Fatalf("second upload pass ok=%v err=%v", ok, uerr)
+	preStats, err := reopened.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preStats.RecordCount != 5 || preStats.AckedThrough != 0 {
+		t.Fatalf("Sensor mutated queued sequences before Core upgrade: %+v", preStats)
+	}
+
+	// Once Core is upgraded to #548 (accepts & drops FLOW_QUARANTINE_* while still
+	// enforcing strict sequence continuity), the stuck Sensor recovers cleanly.
+	core.acceptFlowQuarantine = true
+	for i := 0; i < 4; i++ {
+		uploaded, uerr := up.RunOnce(context.Background())
+		if uerr != nil {
+			t.Fatalf("post-#548 Core upload failed on pass %d: %v", i+1, uerr)
+		}
+		if !uploaded {
+			break
+		}
 	}
 
 	if len(core.uploadedTypes) != 3 ||
@@ -341,16 +375,17 @@ func TestPreUpgradeFlowQuarantineUnblocksUploadQueueAcrossRestart(t *testing.T) 
 		core.uploadedTypes[2] != "metric.sample" {
 		t.Fatalf("valid SNMP/ping/metric records lost or reordered: %v", core.uploadedTypes)
 	}
+	if len(core.droppedFlowTypes) != 2 ||
+		core.droppedFlowTypes[0] != RecordTypeQuarantineUnbound ||
+		core.droppedFlowTypes[1] != RecordTypeQuarantineAmbiguous {
+		t.Fatalf("expected Core #548 to drop both quarantine records in sequence: %v", core.droppedFlowTypes)
+	}
 	stats, err := reopened.Stats()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stats.RecordCount != 0 || stats.AckedThrough != 5 || stats.FlowQuarantineCleared != 2 ||
-		reopened.FlowQuarantineCleared() != 2 || stats.CorruptionDetected || stats.QuarantinedRecords != 0 {
-		t.Fatalf("unexpected post-recovery stats=%+v", stats)
-	}
-	if logs := logBuf.String(); strings.Contains(logs, "198.51.100") || strings.Contains(logs, "192.0.2") {
-		t.Fatalf("quarantine cleanup logged IP address: %s", logs)
+	if stats.RecordCount != 0 || stats.AckedThrough != 5 || core.ackedThrough != 5 || stats.CorruptionDetected {
+		t.Fatalf("unexpected post-recovery stats=%+v coreAck=%d", stats, core.ackedThrough)
 	}
 }
 

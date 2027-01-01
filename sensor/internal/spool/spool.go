@@ -203,17 +203,7 @@ func (s *DiskSpool) Stats() (Stats, error) {
 	if s.degraded {
 		state = ProtectionDegraded
 	}
-	out := Stats{
-		NextSequence:          s.state.NextSequence,
-		AckedThrough:          s.state.AckedThrough,
-		RecordCount:           len(seqs),
-		SpoolBytes:            bytes,
-		FilesystemUsedPct:     status.usedPct,
-		ProtectionState:       state,
-		QuarantinedRecords:    s.quarantined,
-		FlowQuarantineCleared: s.flowQuarantineCleared.Load(),
-		CorruptionDetected:    s.degraded,
-	}
+	out := Stats{NextSequence: s.state.NextSequence, AckedThrough: s.state.AckedThrough, RecordCount: len(seqs), SpoolBytes: bytes, FilesystemUsedPct: status.usedPct, ProtectionState: state, QuarantinedRecords: s.quarantined, CorruptionDetected: s.degraded}
 	if !oldest.IsZero() {
 		out.OldestRecordAge = time.Since(oldest)
 		if out.OldestRecordAge < 0 {
