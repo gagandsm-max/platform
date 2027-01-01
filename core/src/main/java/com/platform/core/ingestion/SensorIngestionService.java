@@ -4,6 +4,7 @@ import com.platform.core.ingestion.authority.SensorAuthorityResolver;
 import com.platform.core.ingestion.authority.SensorScope;
 import com.platform.core.ingestion.dto.TelemetryAckResponse;
 import com.platform.core.ingestion.dto.TelemetryBatchRequest;
+import com.platform.core.ingestion.dto.ValidatedTelemetryBatch;
 import com.platform.core.ingestion.replay.PublisherClaimResult;
 import com.platform.core.ingestion.replay.ReplayReservation;
 import com.platform.core.ingestion.replay.TelemetryWatermarkStore;
@@ -103,7 +104,12 @@ public class SensorIngestionService {
 
         requireIdempotencyKey(idempotencyHeader, request.batchId());
 
-        TelemetryObservationBatch observations = validator.validateAndExtract(rawBody, request, scope);
+        ValidatedTelemetryBatch accepted = validator.validateAndExtractSensorBatch(rawBody, request, scope);
+        TelemetryObservationBatch observations = accepted.metrics() == null
+                ? new TelemetryObservationBatch(java.util.List.of(), java.util.List.of())
+                : accepted.metrics();
+        // Flow records are not poll-grant telemetry. The fence examines metric entities only,
+        // so a flow-only batch passes when it carries no metric entity ids.
         checkDrainFence(scope, observations);
 
         ReplayReservation reservation = watermarkStore.reserveBatch(
@@ -170,7 +176,7 @@ public class SensorIngestionService {
         UUID owner = claim.ownerToken();
         long epoch = claim.publisherEpoch();
         try {
-            kafkaProducer.publishBatchTransactionally(observations);
+            kafkaProducer.publishSensorBatchTransactionally(accepted);
             watermarkStore.finalizeReservedBatch(
                     scope.tenantId(),
                     scope.sensorId(),
