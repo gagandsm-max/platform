@@ -1,0 +1,154 @@
+# One-node install overlay. Used only with scripts/install-one-node.sh.
+# Development password defaults in compose.yaml must be replaced by the install env file.
+# This overlay does not start the HA standby.
+
+services:
+  postgres:
+    container_name: platform-install-postgres
+    ports: !override []
+
+  clickhouse:
+    container_name: platform-install-clickhouse
+    ports: !override []
+
+  clickhouse-migrate:
+    container_name: platform-install-clickhouse-migrate
+
+  kafka:
+    container_name: platform-install-kafka
+
+  valkey:
+    container_name: platform-install-valkey
+    ports: !override []
+    environment:
+      VALKEY_PASSWORD: ${VALKEY_PASSWORD:?VALKEY_PASSWORD is required}
+    command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD:?VALKEY_PASSWORD is required}", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD-SHELL", "valkey-cli -a \"$$VALKEY_PASSWORD\" ping | grep PONG || exit 1"]
+
+  core:
+    container_name: platform-install-core
+    ports: !override []
+    entrypoint:
+      - /bin/sh
+      - -c
+      - exec java -XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -Djavax.net.ssl.trustStore=/certs/core-truststore.p12 "-Djavax.net.ssl.trustStorePassword=$${CORE_TRUSTSTORE_PASSWORD}" -Djavax.net.ssl.trustStoreType=PKCS12 -jar /app/platform-core.jar
+    environment:
+      PLATFORM_ENV: production
+      PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "false"
+      PLATFORM_SECRET_KEY_FILE: /run/platform/secret.key
+      CORE_KEYSTORE_PASSWORD: ${CORE_KEYSTORE_PASSWORD:?CORE_KEYSTORE_PASSWORD is required}
+      CORE_TRUSTSTORE_PASSWORD: ${CORE_TRUSTSTORE_PASSWORD:?CORE_TRUSTSTORE_PASSWORD is required}
+      PLATFORM_OIDC_ISSUER_URI: https://keycloak:8443/realms/platform
+      PLATFORM_OIDC_AUDIENCE: platform-core-api
+      PLATFORM_OIDC_PROVIDER_INSTANCE_ID: platform-keycloak
+      PLATFORM_SECURITY_DIRECTORIES_PERSISTENCE_ENABLED: "true"
+    volumes:
+      - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/core/ca.crt:/certs/ca.crt:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/core-keystore.p12:/certs/core-keystore.p12:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/core-truststore.p12:/certs/core-truststore.p12:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-net.crt:/certs/sensor-net.crt:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-infra.crt:/certs/sensor-infra.crt:ro
+      - ${PLATFORM_INSTALL_SECRET_KEY:?PLATFORM_INSTALL_SECRET_KEY is required}:/run/platform/secret.key:ro
+    depends_on:
+      keycloak:
+        condition: service_healthy
+
+  core-standby:
+    container_name: platform-install-core-standby
+    entrypoint:
+      - /bin/sh
+      - -c
+      - exec java -XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -Djavax.net.ssl.trustStore=/certs/core-truststore.p12 "-Djavax.net.ssl.trustStorePassword=$${CORE_TRUSTSTORE_PASSWORD}" -Djavax.net.ssl.trustStoreType=PKCS12 -jar /app/platform-core.jar
+    environment:
+      PLATFORM_ENV: production
+      PLATFORM_SECRET_KEY_FILE: /run/platform/secret.key
+      CORE_KEYSTORE_PASSWORD: ${CORE_KEYSTORE_PASSWORD:?CORE_KEYSTORE_PASSWORD is required}
+      CORE_TRUSTSTORE_PASSWORD: ${CORE_TRUSTSTORE_PASSWORD:?CORE_TRUSTSTORE_PASSWORD is required}
+      PLATFORM_OIDC_ISSUER_URI: https://keycloak:8443/realms/platform
+      PLATFORM_OIDC_AUDIENCE: platform-core-api
+      PLATFORM_OIDC_PROVIDER_INSTANCE_ID: platform-keycloak
+      PLATFORM_SECURITY_DIRECTORIES_PERSISTENCE_ENABLED: "true"
+    volumes:
+      - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/core/ca.crt:/certs/ca.crt:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/core-keystore.p12:/certs/core-keystore.p12:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/core-truststore.p12:/certs/core-truststore.p12:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-net.crt:/certs/sensor-net.crt:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-infra.crt:/certs/sensor-infra.crt:ro
+      - ${PLATFORM_INSTALL_SECRET_KEY:?PLATFORM_INSTALL_SECRET_KEY is required}:/run/platform/secret.key:ro
+
+  ui:
+    container_name: platform-install-ui
+    ports: !override
+      - "127.0.0.1:${PLATFORM_UI_HOST_PORT:-443}:443"
+    volumes:
+      - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/ui/platform-dev.crt:/etc/nginx/certs/platform-dev.crt:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/ui/platform-dev.key:/etc/nginx/certs/platform-dev.key:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/ui/ca.crt:/etc/nginx/certs/ca.crt:ro
+      - ${PLATFORM_INSTALL_UI_DIR:?PLATFORM_INSTALL_UI_DIR is required}/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ${PLATFORM_INSTALL_UI_DIR}/oidc-config.json:/etc/nginx/oidc-config.json:ro
+
+  sensor-net:
+    container_name: platform-install-sensor-net
+    environment:
+      PLATFORM_ENV: production
+    volumes:
+      - platform_sensor_net_spool:/var/lib/platform/sensor/spool
+      - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/sensor-net/sensor-net.crt:/certs/sensor-net.crt:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/sensor-net/sensor-net.key:/certs/sensor-net.key:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/sensor-net/ca.crt:/certs/ca.crt:ro
+
+  sensor-infra:
+    container_name: platform-install-sensor-infra
+    environment:
+      PLATFORM_ENV: production
+    volumes:
+      - platform_sensor_infra_spool:/var/lib/platform/sensor/spool
+      - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/sensor-infra/sensor-infra.crt:/certs/sensor-infra.crt:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/sensor-infra/sensor-infra.key:/certs/sensor-infra.key:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/sensor-infra/ca.crt:/certs/ca.crt:ro
+
+  analytics:
+    container_name: platform-install-analytics
+    environment:
+      PLATFORM_ENV: production
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:7e66a96e4739239070aeaf72e4c5decf0f7f682cfc725b9f7ea2b336eaba38b3
+    container_name: platform-install-keycloak
+    restart: unless-stopped
+    command:
+      - start
+      - --import-realm
+      - --http-enabled=false
+      - --https-port=8443
+      - --https-certificate-file=/run/platform-keycloak/keycloak.crt
+      - --https-certificate-key-file=/run/platform-keycloak/keycloak.key
+      - --hostname=https://keycloak:8443
+      - --cache=local
+    environment:
+      KC_DB: dev-file
+      KC_HEALTH_ENABLED: "false"
+      JAVA_OPTS_KC_HEAP: "-Xms128m -Xmx512m"
+    volumes:
+      - platform_install_keycloak_build:/opt/keycloak/lib/quarkus
+      - ${PLATFORM_INSTALL_REALM:?PLATFORM_INSTALL_REALM is required}:/opt/keycloak/data/import/platform-realm.json:ro
+      - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/keycloak.crt:/run/platform-keycloak/keycloak.crt:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/keycloak.key:/run/platform-keycloak/keycloak.key:ro
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m
+      - /opt/keycloak/data:rw,nosuid,nodev,uid=1000,gid=0,mode=0770,size=128m
+    networks:
+      - platform_net
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8443"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 90s
+    cpus: 0.75
+    mem_limit: 1024m
+
+volumes:
+  platform_install_keycloak_build:
+    name: ${PLATFORM_INSTALL_KEYCLOAK_BUILD_VOLUME:-platform_install_keycloak_build}

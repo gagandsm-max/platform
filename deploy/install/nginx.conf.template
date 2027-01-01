@@ -1,0 +1,123 @@
+# One-node install UI proxy. HTTPS only. No port 80 listener.
+events {
+    worker_connections 1024;
+}
+
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+
+    map $http_referer $safe_http_referer {
+        ~^([^?#]+) $1;
+        default    "";
+    }
+
+    log_format json_combined escape=json
+      '{"timestamp":"$time_iso8601",'
+      '"remote_addr":"$remote_addr",'
+      '"request":"$request_method $uri $server_protocol",'
+      '"status":$status,'
+      '"body_bytes_sent":$body_bytes_sent,'
+      '"request_time":$request_time,'
+      '"http_referrer":"$safe_http_referer",'
+      '"http_user_agent":"$http_user_agent"}';
+
+    access_log /var/log/nginx/access.log json_combined;
+    error_log  /var/log/nginx/error.log warn;
+
+    sendfile        on;
+    keepalive_timeout 65;
+    gzip            on;
+    gzip_types      text/plain text/css application/json application/javascript text/xml application/xml;
+
+    resolver 127.0.0.11 valid=10s ipv6=off;
+
+    server {
+        listen 443 ssl;
+        server_name localhost;
+
+        ssl_certificate     /etc/nginx/certs/platform-dev.crt;
+        ssl_certificate_key /etc/nginx/certs/platform-dev.key;
+        ssl_protocols       TLSv1.2 TLSv1.3;
+        ssl_ciphers         HIGH:!aNULL:!MD5;
+        ssl_prefer_server_ciphers on;
+
+        add_header X-Frame-Options "DENY" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-XSS-Protection "1; mode=block" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+        root /usr/share/nginx/html;
+        index index.html;
+
+        location / {
+            try_files $uri $uri/ /index.html;
+        }
+
+        location /api/ {
+            set $core_backend "core:8443";
+            proxy_pass https://$core_backend$request_uri;
+            proxy_ssl_trusted_certificate /etc/nginx/certs/ca.crt;
+            proxy_ssl_verify on;
+            proxy_ssl_server_name on;
+            proxy_ssl_name core;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_read_timeout 90;
+        }
+
+        location /actuator/ {
+            set $core_backend "core:8443";
+            proxy_pass https://$core_backend$request_uri;
+            proxy_ssl_trusted_certificate /etc/nginx/certs/ca.crt;
+            proxy_ssl_verify on;
+            proxy_ssl_server_name on;
+            proxy_ssl_name core;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+        }
+
+        location = /oidc-config.json {
+            default_type application/json;
+            alias /etc/nginx/oidc-config.json;
+        }
+
+        location = /idp {
+            return 404;
+        }
+
+        location /idp/ {
+            return 404;
+        }
+
+        location ~ '^/idp/(?:realms/platform/(?:protocol/openid-connect/(?:auth|token|logout|logout/logout-confirm)|login-actions/[^;]+)|resources/[^;]+)$' {
+            set $idp_backend "keycloak:8443";
+            rewrite ^/idp/(.*)$ /$1 break;
+            proxy_pass https://$idp_backend;
+            proxy_ssl_trusted_certificate /etc/nginx/certs/ca.crt;
+            proxy_ssl_verify on;
+            proxy_ssl_server_name on;
+            proxy_ssl_name keycloak;
+            proxy_http_version 1.1;
+            proxy_set_header Host keycloak:8443;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header Accept-Encoding "";
+            proxy_redirect https://keycloak:8443/ __UI_ORIGIN__/idp/;
+            proxy_cookie_path ~^/(.*)$ /idp/$1;
+            sub_filter_once off;
+            sub_filter_types text/css application/javascript;
+            sub_filter 'https://keycloak:8443' '__UI_ORIGIN__/idp';
+            sub_filter 'href="/' 'href="/idp/';
+            sub_filter 'src="/' 'src="/idp/';
+            sub_filter 'action="/' 'action="/idp/';
+            sub_filter '"/resources/' '"/idp/resources/';
+            sub_filter '"/realms/' '"/idp/realms/';
+        }
+    }
+}
