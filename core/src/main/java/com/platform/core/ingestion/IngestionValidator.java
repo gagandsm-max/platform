@@ -5,9 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.core.ingestion.authority.SensorAuthorityResolver;
 import com.platform.core.ingestion.authority.SensorScope;
 import com.platform.core.ingestion.dto.CanonicalCounterObservation;
+import com.platform.core.ingestion.dto.CanonicalFlowRecord;
 import com.platform.core.ingestion.dto.CanonicalObservation;
 import com.platform.core.ingestion.dto.TelemetryObservationBatch;
 import com.platform.core.ingestion.dto.TelemetryBatchRequest;
+import com.platform.core.ingestion.dto.ValidatedTelemetryBatch;
 import com.platform.core.ingestion.icmp.IcmpDecodeException;
 import com.platform.core.ingestion.icmp.IcmpEvidence;
 import com.platform.core.ingestion.icmp.IcmpObservationDecoder;
@@ -94,6 +96,41 @@ public class IngestionValidator {
                         HttpStatus.BAD_REQUEST,
                         "ERR_NO_CANONICAL_OBSERVATIONS",
                         "Batch contains zero supported canonical numeric observations"
+                );
+            }
+            return observations;
+        } catch (IngestionException e) {
+            metrics.recordBatchRejected(e.getCode());
+            throw e;
+        }
+    }
+
+    /**
+     * Validates the signed Sensor batch and extracts both numeric/counter telemetry
+     * and typed ClassFlow records when enabled by the Sensor ingestion service.
+     */
+    public ValidatedTelemetryBatch validateAndExtractTyped(
+            byte[] rawBody,
+            TelemetryBatchRequest batch,
+            SensorScope scope
+    ) {
+        if (scope == null) {
+            metrics.recordBatchRejected("ERR_SENSOR_AUTHORITY_UNAVAILABLE");
+            throw new IngestionException(
+                    HttpStatus.FORBIDDEN,
+                    "ERR_SENSOR_AUTHORITY_UNAVAILABLE",
+                    "Authoritative Sensor Scope is required; telemetry ingestion is fail-closed"
+            );
+        }
+
+        try {
+            validateBatchBounds(batch, rawBody, scope);
+            ValidatedTelemetryBatch observations = extractTypedObservations(batch, scope, true);
+            if (observations.isEmpty()) {
+                throw new IngestionException(
+                        HttpStatus.BAD_REQUEST,
+                        "ERR_NO_CANONICAL_OBSERVATIONS",
+                        "Batch contains zero supported canonical telemetry observations"
                 );
             }
             return observations;
@@ -354,8 +391,17 @@ public class IngestionValidator {
     }
 
     public TelemetryObservationBatch extractCanonicalObservations(TelemetryBatchRequest batch, SensorScope scope) {
+        return extractTypedObservations(batch, scope, false).metrics();
+    }
+
+    private ValidatedTelemetryBatch extractTypedObservations(
+            TelemetryBatchRequest batch,
+            SensorScope scope,
+            boolean allowFlows
+    ) {
         List<CanonicalObservation> numericResults = new ArrayList<>();
         List<CanonicalCounterObservation> counterResults = new ArrayList<>();
+        List<CanonicalFlowRecord> flowResults = new ArrayList<>();
         String authoritativeTenantId = scope.tenantId().toString();
         String authoritativeSensorId = scope.sensorId();
 
@@ -364,15 +410,27 @@ public class IngestionValidator {
         sortedRecords.sort(Comparator.comparingLong(r -> r.path("sequence").asLong(0)));
 
         for (JsonNode recordNode : sortedRecords) {
-            int initialCount = numericResults.size() + counterResults.size();
+            int initialCount = numericResults.size() + counterResults.size() + flowResults.size();
             long sequence = recordNode.path("sequence").asLong(0);
+
+            String recordClass = recordNode.path("class").asText("").trim().toUpperCase();
+            String recordType = recordNode.path("type").asText("").trim().toUpperCase();
+            if (allowFlows && FlowPacketExtractor.isSupportedFlowRecord(recordClass, recordType)) {
+                JsonNode envelopeNode = parsePayloadEnvelope(recordNode.path("payload"), sequence);
+                flowResults.addAll(FlowPacketExtractor.extract(
+                        envelopeNode,
+                        recordType,
+                        scope,
+                        batch.bootEpoch(),
+                        sequence
+                ));
+                continue;
+            }
 
             // P0-3: Fail closed on non-numeric telemetry / unsupported record types.
             // Sensor ClassFlow/ClassSyslog durable records use spool class FLOW/SYSLOG with
             // protocol-specific type names (e.g. NETFLOW_V5_PACKET). Reject both the class
             // and known type discriminators until a typed event acceptance contract is admitted.
-            String recordClass = recordNode.path("class").asText("").trim().toUpperCase();
-            String recordType = recordNode.path("type").asText("").trim().toUpperCase();
             if ("FLOW".equals(recordClass) || "SYSLOG".equals(recordClass)
                     || "STATE".equals(recordType) || "EVENT".equals(recordType) || "TRAP".equals(recordType)
                     || "SYSLOG".equals(recordType) || "FLOW".equals(recordType)
@@ -398,23 +456,7 @@ public class IngestionValidator {
             }
 
             JsonNode payloadNode = recordNode.path("payload");
-            JsonNode envelopeNode = payloadNode;
-            if (payloadNode.isTextual()) {
-                try {
-                    byte[] decoded = Base64.getDecoder().decode(payloadNode.asText());
-                    envelopeNode = objectMapper.readTree(decoded);
-                } catch (Exception e) {
-                    try {
-                        envelopeNode = objectMapper.readTree(payloadNode.asText());
-                    } catch (Exception parseEx) {
-                        throw new IngestionException(
-                                HttpStatus.BAD_REQUEST,
-                                "ERR_MALFORMED_RECORD_PAYLOAD",
-                                "Record sequence " + sequence + " has malformed payload JSON"
-                        );
-                    }
-                }
-            }
+            JsonNode envelopeNode = parsePayloadEnvelope(payloadNode, sequence);
 
             // Tenant verification: payload claim cannot override authoritative tenant
             if (envelopeNode.hasNonNull("tenantId")) {
@@ -903,9 +945,9 @@ public class IngestionValidator {
             }
 
             // Every source spool record in an accepted batch must be completely accounted for.
-            // If any source record contains unsupported telemetry or yields zero numeric observations,
+            // If any source record contains unsupported telemetry or yields zero valid facts,
             // reject the entire batch (fail closed at Sensor spool).
-            if (numericResults.size() + counterResults.size() == initialCount) {
+            if (numericResults.size() + counterResults.size() + flowResults.size() == initialCount) {
                 throw new IngestionException(
                         HttpStatus.BAD_REQUEST,
                         "ERR_NON_NUMERIC_RECORD",
@@ -914,7 +956,27 @@ public class IngestionValidator {
             }
         }
 
-        return new TelemetryObservationBatch(numericResults, counterResults);
+        return new ValidatedTelemetryBatch(new TelemetryObservationBatch(numericResults, counterResults), flowResults);
+    }
+
+    private JsonNode parsePayloadEnvelope(JsonNode payloadNode, long sequence) {
+        if (!payloadNode.isTextual()) {
+            return payloadNode;
+        }
+        try {
+            byte[] decoded = Base64.getDecoder().decode(payloadNode.asText());
+            return objectMapper.readTree(decoded);
+        } catch (Exception e) {
+            try {
+                return objectMapper.readTree(payloadNode.asText());
+            } catch (Exception parseEx) {
+                throw new IngestionException(
+                        HttpStatus.BAD_REQUEST,
+                        "ERR_MALFORMED_RECORD_PAYLOAD",
+                        "Record sequence " + sequence + " has malformed payload JSON"
+                );
+            }
+        }
     }
 
     private static boolean namedUtilization(String metricId) {
