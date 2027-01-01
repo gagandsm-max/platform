@@ -34,6 +34,8 @@ public class IngestionMetrics {
     private final AtomicLong publisherLeaseContentions = new AtomicLong(0);
     private final AtomicLong finalizeFailures = new AtomicLong(0);
     private final AtomicLong pendingReservationsObserved = new AtomicLong(0);
+    private final AtomicLong flowRecordsDropped = new AtomicLong(0);
+    private final AtomicLong flowOversizedDropped = new AtomicLong(0);
 
     private final AtomicReference<Instant> lastPersistenceTimestamp = new AtomicReference<>(null);
     private final AtomicReference<String> lastError = new AtomicReference<>("");
@@ -106,6 +108,12 @@ public class IngestionMetrics {
         lastError.set(stableOrEmpty(errorCode));
     }
     public void recordPendingReservationObserved() { pendingReservationsObserved.incrementAndGet(); }
+    public void recordFlowDropped(String errorCode) {
+        flowRecordsDropped.incrementAndGet();
+        if ("ERR_RECORD_TOO_LARGE".equals(errorCode)) {
+            flowOversizedDropped.incrementAndGet();
+        }
+    }
 
     public long getBatchesReceived() { return batchesReceived.get(); }
     public long getBatchesRejected() { return batchesRejected.get(); }
@@ -132,6 +140,8 @@ public class IngestionMetrics {
     public long getPublisherLeaseContentions() { return publisherLeaseContentions.get(); }
     public long getFinalizeFailures() { return finalizeFailures.get(); }
     public long getPendingReservationsObserved() { return pendingReservationsObserved.get(); }
+    public long getFlowRecordsDropped() { return flowRecordsDropped.get(); }
+    public long getFlowOversizedDropped() { return flowOversizedDropped.get(); }
 
     public Instant getLastPersistenceTimestamp() { return lastPersistenceTimestamp.get(); }
     public String getLastError() { return lastError.get(); }

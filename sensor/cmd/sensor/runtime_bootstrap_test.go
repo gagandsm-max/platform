@@ -880,12 +880,23 @@ func TestProductionBootstrapFlowReceivesV5(t *testing.T) {
 	if snap := b.Flow.Snapshot().Receiver; snap.ParsedV5 != 1 || snap.SinkSuccess != 1 {
 		t.Fatalf("receiver=%+v", snap)
 	}
+	sinkSnap := b.Flow.Snapshot().Sink
+	if sinkSnap.UnboundDropped != 1 || sinkSnap.UnboundReason != flowintegration.CodeExporterUnbound || sinkSnap.Degraded {
+		t.Fatalf("unbound production bootstrap must count and drop, sink=%+v", sinkSnap)
+	}
+	stats, err := disk.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.RecordCount != 0 || stats.NextSequence != 1 {
+		t.Fatalf("unbound production bootstrap wrote spool: %+v", stats)
+	}
 	batch, err := disk.ReadBatch(10, 1<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(batch.Records) != 1 || batch.Records[0].Class != spool.ClassOperational || batch.Records[0].Type != flowintegration.RecordTypeQuarantineUnbound {
-		t.Fatalf("unbound production bootstrap must quarantine, spool=%+v", batch.Records)
+	if len(batch.Records) != 0 {
+		t.Fatalf("unbound production bootstrap must not spool, spool=%+v", batch.Records)
 	}
 }
 
@@ -1220,6 +1231,14 @@ func TestSNMPBootstrapFlowBindingsAttributeAndQuarantineFailClosed(t *testing.T)
 	if _, err := buildFlowBindingRegistry(badCollector); err == nil {
 		t.Fatal("expected buildFlowBindingRegistry to reject concrete collectorAddr while bound 0.0.0.0")
 	}
+	conflicting := testRuntime()
+	conflicting.FlowBindings = []config.FlowBindingConfig{
+		{ExporterAddr: "127.0.0.1", TenantID: "t1", ExporterEntityID: "e1"},
+		{ExporterAddr: "127.0.0.1", TenantID: "t2", ExporterEntityID: "e2"},
+	}
+	if _, err := buildFlowBindingRegistry(conflicting); err == nil {
+		t.Fatal("expected buildFlowBindingRegistry to reject conflicting bindings for the same exporter address")
+	}
 }
 
 func TestSNMPBootstrapFlowBindingUnspecifiedCollectorAddrAcceptsPacket(t *testing.T) {
@@ -1316,5 +1335,44 @@ func TestSNMPBootstrapFlowBindingUnspecifiedCollectorAddrAcceptsPacket(t *testin
 	}
 	if len(batch.Records) != 1 || batch.Records[0].Class != spool.ClassFlow || batch.Records[0].Type != flowintegration.RecordTypeNetFlowV5Packet {
 		t.Fatalf("expected bound ClassFlow record for collectorAddr 0.0.0.0, got %+v", batch.Records)
+	}
+}
+
+func TestFlowBootstrapCapsFlowEnvelopeBelowCoreRecordLimit(t *testing.T) {
+	probe, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+
+	cfg := testRuntime()
+	cfg.EnabledCapabilities = []sensorruntime.Capability{sensorruntime.CapabilityFlow}
+	cfg.FlowUDPPort = port
+	dir := t.TempDir()
+	disk, err := spool.Open(spool.Config{Dir: dir, MaxRecordBytes: 1 << 20, Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	sink, err := observation.NewDiskSink(disk, cfg.Scheduler.MaxPayloadBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := startProductionBootstrapWithSpool(context.Background(), cfg, sink, disk, slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = b.shutdown(ctx)
+	})
+	if b.Flow == nil {
+		t.Fatal("FLOW component missing")
+	}
+	maxBase64 := ((flowintegration.MaxCoreSafeEnvelopeBytes + 2) / 3) * 4
+	if maxBase64+256 > 512*1024 {
+		t.Fatalf("MaxCoreSafeEnvelopeBytes (%d) base64 wire size exceeds 512 KiB Core record cap", flowintegration.MaxCoreSafeEnvelopeBytes)
 	}
 }
