@@ -263,7 +263,7 @@ class G0IamMigrationIntegrationTest {
         jdbc.update("UPDATE platform.schema_history SET checksum='deadbeef' WHERE version='V016'");
         MigrationException ex = assertThrows(MigrationException.class, pg::migrate);
         assertEquals("MIGRATION_CHECKSUM_MISMATCH", ex.getCode());
-        assertEquals(26, jdbc.queryForObject(
+        assertEquals(27, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
                 "Checksum mismatch must not invent additional history rows");
     }
@@ -486,7 +486,7 @@ class G0IamMigrationIntegrationTest {
                 "SELECT COUNT(*) FROM platform.permission_grant", Integer.class));
 
         pg.migrate();
-        assertEquals(26, jdbc.queryForObject(
+        assertEquals(27, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
                 "Successful repeat must remain idempotent at twenty-one history rows");
         assertEquals(44, countNamedPlatformTables(jdbc, COMBINED_PLATFORM_TABLES));

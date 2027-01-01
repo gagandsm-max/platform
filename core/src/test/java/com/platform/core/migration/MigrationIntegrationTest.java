@@ -1537,7 +1537,7 @@ class MigrationIntegrationTest {
         assertTrue(v018Checksum.matches("[a-f0-9]{64}"));
 
         pg.migrate();
-        assertEquals(26, jdbc.queryForObject(
+        assertEquals(27, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
                 "Successful repeat must remain idempotent at twenty-one history rows");
     }
