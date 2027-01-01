@@ -87,6 +87,15 @@ public class IngestionMetrics {
         lastError.set(com.platform.core.logging.CoreSupportabilityEventCodes.TELEMETRY_POISON_EVENT);
     }
 
+    /**
+     * Records a malformed/rejected flow message that was skipped and offset-acknowledged
+     * without stalling the partition or latching consumer readiness as permanently degraded.
+     */
+    public void recordFlowConsumerPoisonSkipped() {
+        consumerPoisonEvents.incrementAndGet();
+        lastError.set(com.platform.core.logging.CoreSupportabilityEventCodes.TELEMETRY_POISON_EVENT);
+    }
+
     public void recordConsumerDegraded(String reasonCode) {
         consumerDegraded.set(true);
         consumerDegradedReason.set(stableOrEmpty(reasonCode));

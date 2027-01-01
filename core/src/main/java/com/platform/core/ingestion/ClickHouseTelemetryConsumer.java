@@ -3,6 +3,7 @@ package com.platform.core.ingestion;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.core.ingestion.dto.CanonicalCounterObservation;
+import com.platform.core.ingestion.dto.CanonicalFlowRecord;
 import com.platform.core.ingestion.dto.CanonicalObservation;
 import com.platform.core.logging.CoreSupportabilityEventCodes;
 import com.platform.core.logging.SupportabilityMdc;
@@ -63,22 +64,8 @@ public class ClickHouseTelemetryConsumer {
         try {
             insert = resolveInsert(record.value());
         } catch (Exception e) {
-            String failureClass = e.getClass().getSimpleName();
-            int payloadBytes = record.value() == null
-                    ? 0
-                    : record.value().getBytes(StandardCharsets.UTF_8).length;
-            SupportabilityMdc.withEventCode(CoreSupportabilityEventCodes.TELEMETRY_POISON_EVENT, () ->
-                    log.error(
-                            "Poison/malformed telemetry message from Kafka topic={} partition={} offset={} failureClass={} payloadBytes={} code={}",
-                            record.topic(),
-                            record.partition(),
-                            record.offset(),
-                            failureClass,
-                            payloadBytes,
-                            ERR_KAFKA_POISON_EVENT
-                    )
-            );
-            metrics.recordConsumerPoisonEvent(record.topic(), record.offset(), failureClass);
+            logPoisonEvent(record, e);
+            metrics.recordConsumerPoisonEvent(record.topic(), record.offset(), e.getClass().getSimpleName());
             throw new IngestionException(
                     org.springframework.http.HttpStatus.BAD_REQUEST,
                     ERR_KAFKA_POISON_EVENT,
@@ -86,6 +73,41 @@ public class ClickHouseTelemetryConsumer {
             );
         }
 
+        persistWithRetries(record, acknowledgment, insert, false);
+    }
+
+    @KafkaListener(
+            topics = "${platform.ingestion.kafka.flow-topic:telemetry.flow.v1}",
+            groupId = "${spring.kafka.consumer.flow-group-id:platform-core-flow-group}",
+            autoStartup = "${platform.telemetry.flow.consumer.enabled:${platform.telemetry.consumer.enabled:false}}",
+            containerFactory = "flowKafkaListenerContainerFactory"
+    )
+    public void consumeFlow(ConsumerRecord<String, String> record, Acknowledgment acknowledgment) {
+        final CanonicalFlowRecord flow;
+        try {
+            flow = parseAndValidateFlowRecord(record == null ? null : record.value());
+        } catch (Exception e) {
+            skipBadFlowRecord(record, acknowledgment, e);
+            return;
+        }
+
+        persistWithRetries(record, acknowledgment, () -> {
+            try {
+                clickHouseClient.insertFlowBatch(List.of(flow));
+            } catch (RuntimeException re) {
+                throw re;
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        }, true);
+    }
+
+    private void persistWithRetries(
+            ConsumerRecord<String, String> record,
+            Acknowledgment acknowledgment,
+            Runnable insert,
+            boolean skipPermanentRejection
+    ) {
         Exception lastException = null;
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
             try {
@@ -95,28 +117,38 @@ public class ClickHouseTelemetryConsumer {
                 }
                 metrics.recordConsumerHealthy();
                 return;
+            } catch (ClickHouseClient.ClickHouseRejectedRecordException rejected) {
+                if (skipPermanentRejection) {
+                    skipBadFlowRecord(record, acknowledgment, rejected);
+                    return;
+                }
+                lastException = rejected;
             } catch (Exception e) {
+                if (skipPermanentRejection && findRejectedCause(e) != null) {
+                    skipBadFlowRecord(record, acknowledgment, findRejectedCause(e));
+                    return;
+                }
                 lastException = e;
-                final int attemptNumber = attempt;
-                final String failureClass = e.getClass().getSimpleName();
-                SupportabilityMdc.withEventCode(CoreSupportabilityEventCodes.CLICKHOUSE_INSERT_FAILED, () ->
-                        log.warn(
-                                "ClickHouse insert attempt {}/{} failed for topic={} partition={} offset={} failureClass={}",
-                                attemptNumber,
-                                maxRetries,
-                                record.topic(),
-                                record.partition(),
-                                record.offset(),
-                                failureClass
-                        )
-                );
-                if (attempt < maxRetries) {
-                    try {
-                        Thread.sleep(backoffMs * (1L << (attempt - 1)));
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        throw new RuntimeException("Consumer retry interrupted", ie);
-                    }
+            }
+            final int attemptNumber = attempt;
+            final String failureClass = lastException.getClass().getSimpleName();
+            SupportabilityMdc.withEventCode(CoreSupportabilityEventCodes.CLICKHOUSE_INSERT_FAILED, () ->
+                    log.warn(
+                            "ClickHouse insert attempt {}/{} failed for topic={} partition={} offset={} failureClass={}",
+                            attemptNumber,
+                            maxRetries,
+                            record.topic(),
+                            record.partition(),
+                            record.offset(),
+                            failureClass
+                    )
+            );
+            if (attempt < maxRetries) {
+                try {
+                    Thread.sleep(backoffMs * (1L << (attempt - 1)));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("Consumer retry interrupted", ie);
                 }
             }
         }
@@ -139,6 +171,65 @@ public class ClickHouseTelemetryConsumer {
                 "ClickHouse persistence unavailable; stopping offset progression at offset " + record.offset(),
                 lastException
         );
+    }
+
+    private void skipBadFlowRecord(
+            ConsumerRecord<String, String> record,
+            Acknowledgment acknowledgment,
+            Throwable failure
+    ) {
+        logPoisonEvent(record, failure);
+        metrics.recordFlowConsumerPoisonSkipped();
+        if (acknowledgment != null) {
+            acknowledgment.acknowledge();
+        }
+    }
+
+    private void logPoisonEvent(ConsumerRecord<String, String> record, Throwable failure) {
+        String topic = record == null ? "unknown" : record.topic();
+        int partition = record == null ? -1 : record.partition();
+        long offset = record == null ? -1L : record.offset();
+        String failureClass = failure == null ? "UnknownException" : failure.getClass().getSimpleName();
+        int payloadBytes = (record == null || record.value() == null)
+                ? 0
+                : record.value().getBytes(StandardCharsets.UTF_8).length;
+        SupportabilityMdc.withEventCode(CoreSupportabilityEventCodes.TELEMETRY_POISON_EVENT, () ->
+                log.error(
+                        "Poison/malformed telemetry message from Kafka topic={} partition={} offset={} failureClass={} payloadBytes={} code={}",
+                        topic,
+                        partition,
+                        offset,
+                        failureClass,
+                        payloadBytes,
+                        ERR_KAFKA_POISON_EVENT
+                )
+        );
+    }
+
+    private CanonicalFlowRecord parseAndValidateFlowRecord(String payload) throws Exception {
+        if (payload == null || payload.isBlank()) {
+            throw new IllegalArgumentException("flow payload must not be blank");
+        }
+        JsonNode root = objectMapper.readTree(payload);
+        if (root == null || !root.isObject()) {
+            throw new IllegalArgumentException("flow payload is not a JSON object");
+        }
+        CanonicalFlowRecord flow = objectMapper.treeToValue(root, CanonicalFlowRecord.class);
+        ClickHouseClient.validateFlowRecord(flow);
+        return flow;
+    }
+
+    private static Throwable findRejectedCause(Throwable throwable) {
+        Throwable cursor = throwable;
+        int depth = 0;
+        while (cursor != null && depth < 16) {
+            if (cursor instanceof ClickHouseClient.ClickHouseRejectedRecordException) {
+                return cursor;
+            }
+            cursor = cursor.getCause();
+            depth++;
+        }
+        return null;
     }
 
     private Runnable resolveInsert(String payload) throws Exception {
