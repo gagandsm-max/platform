@@ -11,7 +11,10 @@ import {
 } from '../platform/navigation';
 import {
   demoModeEnabled,
+  demoMenuPrimaryDestinations,
   demoMenuWorkspaces,
+  demoPrimaryLabel,
+  demoSearchablePrimaryDestinations,
   demoSearchableWorkspaces,
   demoShellHidesPlaceholderActions,
 } from '../platform/demo-mode';
@@ -76,6 +79,10 @@ export const AppShell: React.FC<AppShellProps> = ({
     () => (demoMode ? demoMenuWorkspaces(access.workspacePermissions) : []),
     [access, demoMode],
   );
+  const demoPrimaryItems = useMemo(
+    () => (demoMode ? demoMenuPrimaryDestinations(access.primaryNavPermissions) : []),
+    [access, demoMode],
+  );
 
   const openPalette = useCallback(() => {
     restoreFocusRef.current = document.activeElement instanceof HTMLElement
@@ -121,7 +128,9 @@ export const AppShell: React.FC<AppShellProps> = ({
     [access, demoMode, query],
   );
   const filteredPrimary = useMemo(
-    () => (demoMode ? [] : searchablePrimaryNav(access, query)),
+    () => (demoMode
+      ? demoSearchablePrimaryDestinations(access.primaryNavPermissions, query)
+      : searchablePrimaryNav(access, query)),
     [access, demoMode, query],
   );
 
@@ -246,7 +255,8 @@ export const AppShell: React.FC<AppShellProps> = ({
           {demoMode ? (
             (Object.keys(GROUP_LABELS) as PrimaryNavGroup[]).map((group) => {
               const groupItems = demoMenuItems.filter((workspace) => workspace.group === group);
-              if (groupItems.length === 0) {
+              const groupPrimary = demoPrimaryItems.filter((destination) => destination.group === group);
+              if (groupItems.length === 0 && groupPrimary.length === 0) {
                 return null;
               }
               return (
@@ -267,6 +277,21 @@ export const AppShell: React.FC<AppShellProps> = ({
                         >
                           <span className="nav-link__icon" aria-hidden="true">{workspace.shortLabel}</span>
                           <span>{workspace.label}</span>
+                        </button>
+                      );
+                    })}
+                    {groupPrimary.map((destination) => {
+                      const isActive = activePrimary?.id === destination.id && !activeWorkspace;
+                      return (
+                        <button
+                          type="button"
+                          key={destination.id}
+                          className={`nav-link ${isActive ? 'nav-link--active' : ''}`}
+                          aria-current={isActive ? 'page' : undefined}
+                          onClick={() => onNavigatePrimary(destination)}
+                        >
+                          <span className="nav-link__icon" aria-hidden="true">{destination.shortLabel}</span>
+                          <span>{demoPrimaryLabel(destination)}</span>
                         </button>
                       );
                     })}
@@ -411,8 +436,8 @@ export const AppShell: React.FC<AppShellProps> = ({
                     >
                       <span className="nav-link__icon" aria-hidden="true">{destination.shortLabel}</span>
                       <span>
-                        <strong>{destination.label}</strong>
-                        <small>Primary · {destination.path}</small>
+                        <strong>{demoMode ? demoPrimaryLabel(destination) : destination.label}</strong>
+                        <small>{demoMode ? 'Govern' : `Primary · ${destination.path}`}</small>
                       </span>
                     </button>
                   ))}

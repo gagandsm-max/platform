@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://platform.invalid/schemas/edge/sensor-enrollment-response.schema.json",
+  "title": "Sensor←Core Enrollment Response v1",
+  "description": "First-slice Sensor enrollment success response. The response returns the assigned Sensor id, the issued certificate, and the CA bundle. It must not contain private-key material. POC / NOT_CERTIFIED.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sensorId", "certificatePem", "caBundlePem"],
+  "properties": {
+    "sensorId": {"$ref": "common-definitions.schema.json#/$defs/sensorId"},
+    "certificatePem": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 16384,
+      "description": "PEM certificate issued for the enrolled Sensor. Bound to the Sensor id."
+    },
+    "caBundlePem": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 65536,
+      "description": "PEM CA bundle the Sensor uses to verify Core. Not a private key."
+    }
+  }
+}

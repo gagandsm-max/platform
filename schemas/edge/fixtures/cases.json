@@ -11,7 +11,9 @@
     "ingressAck": "examples/sensor-agent-ingress-ack.json",
     "hbReq": "examples/sensor-heartbeat-request.json",
     "hbResp": "examples/sensor-heartbeat-response.json",
-    "stdErr": "examples/standard-error.json"
+    "stdErr": "examples/standard-error.json",
+    "enrollReq": "examples/sensor-enrollment-request.json",
+    "enrollResp": "examples/sensor-enrollment-response.json"
   },
   "cases": [
     {"name": "valid-agent-batch", "base": "agentBatch", "schema": "agent-telemetry-batch", "valid": true},
@@ -26,6 +28,14 @@
     {"name": "valid-heartbeat-request", "base": "hbReq", "schema": "sensor-heartbeat-request", "valid": true},
     {"name": "valid-heartbeat-response", "base": "hbResp", "schema": "sensor-heartbeat-response", "valid": true},
     {"name": "valid-standard-error", "base": "stdErr", "schema": "standard-error", "valid": true},
+    {"name": "valid-enrollment-request", "base": "enrollReq", "schema": "sensor-enrollment-request", "valid": true},
+    {"name": "valid-enrollment-request-empty-pool", "base": "enrollReq", "schema": "sensor-enrollment-request", "valid": true, "mutations": [{"op": "set", "path": ["poolId"], "value": ""}]},
+    {"name": "valid-enrollment-response", "base": "enrollResp", "schema": "sensor-enrollment-response", "valid": true},
+    {"name": "enrollment-pool-refused", "base": "enrollReq", "schema": "sensor-enrollment-request", "valid": false, "expectedCodes": ["ENROLLMENT_POOL_REFUSED"], "mutations": [{"op": "set", "path": ["poolId"], "value": "pool-1"}]},
+    {"name": "enrollment-private-key-request-rejected", "base": "enrollReq", "schema": "sensor-enrollment-request", "valid": false, "expectedCodes": ["FORBIDDEN_PRIVATE_KEY"], "mutations": [{"op": "set", "path": ["csrPem"], "value": "-----BEGIN CERTIFICATE REQUEST-----\nZg==\n-----END CERTIFICATE REQUEST-----\n-----BEGIN PRIVATE KEY-----\nZg==\n-----END PRIVATE KEY-----\n"}]},
+    {"name": "enrollment-private-key-response-rejected", "base": "enrollResp", "schema": "sensor-enrollment-response", "valid": false, "expectedCodes": ["UNKNOWN_FIELD"], "mutations": [{"op": "set", "path": ["privateKeyPem"], "value": "-----BEGIN PRIVATE KEY-----\nZg==\n-----END PRIVATE KEY-----\n"}]},
+    {"name": "enrollment-unknown-role-rejected", "base": "enrollReq", "schema": "sensor-enrollment-request", "valid": false, "expectedCodes": ["INVALID_CONTRACT"], "mutations": [{"op": "set", "path": ["role"], "value": "POOL"}]},
+    {"name": "enrollment-missing-csr-rejected", "base": "enrollReq", "schema": "sensor-enrollment-request", "valid": false, "expectedCodes": ["MISSING_REQUIRED_FIELD"], "mutations": [{"op": "delete", "path": ["csrPem"]}]},
     {"name": "valid-uppercase-checksum", "base": "sensorBatch", "schema": "sensor-telemetry-batch", "valid": true, "mutations": [{"op": "set", "path": ["checksum"], "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]},
     {"name": "valid-sensor-unordered-complete-set", "base": "sensorBatch", "schema": "sensor-telemetry-batch", "valid": true, "mutations": [{"op": "set", "path": ["records"], "value": [{"sequence": 2, "observationType": "metric"}, {"sequence": 1, "observationType": "metric"}]}]},
 

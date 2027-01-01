@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://platform.invalid/schemas/edge/sensor-enrollment-request.schema.json",
+  "title": "Sensor→Core Enrollment Request v1",
+  "description": "First-slice Sensor enrollment request for POST /api/v1/sensor/enrollment. The Sensor generates its key locally and submits a certificate request. A non-empty poolId is refused. The token field is the single-use bootstrap authority and must not be logged. POC / NOT_CERTIFIED.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["token", "role", "csrPem"],
+  "properties": {
+    "token": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "Single-use enrollment authority. Core stores only the digest. Do not log this value."
+    },
+    "role": {
+      "type": "string",
+      "enum": ["NETWORK", "INFRASTRUCTURE"]
+    },
+    "siteId": {
+      "$ref": "common-definitions.schema.json#/$defs/siteId",
+      "description": "Optional site UUID. When the stored authority names a site, this value must match."
+    },
+    "poolId": {
+      "type": "string",
+      "maxLength": 128,
+      "description": "First slice refuses a non-empty pool id. The field may be present only so a caller cannot have it ignored."
+    },
+    "csrPem": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8192,
+      "description": "PEM PKCS#10 certificate request proving possession of the Sensor-local key. Private-key PEM is forbidden."
+    }
+  }
+}
