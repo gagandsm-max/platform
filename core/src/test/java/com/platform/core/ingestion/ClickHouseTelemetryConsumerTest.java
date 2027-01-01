@@ -7,6 +7,7 @@ import ch.qos.logback.classic.spi.IThrowableProxy;
 import ch.qos.logback.classic.spi.StackTraceElementProxy;
 import ch.qos.logback.core.read.ListAppender;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.platform.core.ingestion.dto.CanonicalFlowRecord;
 import com.platform.core.ingestion.dto.CanonicalObservation;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -345,5 +346,132 @@ class ClickHouseTelemetryConsumerTest {
         assertDoesNotThrow(context::refresh);
         assertNotNull(context.getBean(ClickHouseTelemetryConsumer.class));
         context.close();
+    }
+
+    @Test
+    void testConsumeFlowSuccessWritesToFlowTableAndPreservesIdentities() throws Exception {
+        String tenantId = "018f0e0a-0000-7000-8000-000000000077";
+        String exporterId = "018f0e0a-0000-7000-8000-000000000088";
+        CanonicalFlowRecord flow = new CanonicalFlowRecord(
+                tenantId, exporterId, 10L, "eth1", "sensor-flow-01", "seq-flow-1", "NETFLOW_V5",
+                Instant.parse("2026-12-31T12:00:00Z"),
+                Instant.parse("2026-12-31T12:00:01Z"),
+                "198.51.100.5", "203.0.113.10", 55000, 443, 6, 1L, 2L,
+                4096L, 4L, 1L, 16,
+                CanonicalFlowRecord.SAMPLING_KNOWN, 10L, "cohort/deterministic/rate:10/engine:0:10",
+                CanonicalFlowRecord.DIRECTION_UNKNOWN,
+                40960L, 40L, 0, 1
+        );
+        ConsumerRecord<String, String> record = new ConsumerRecord<>(
+                "telemetry.flow.v1", 0, 11L, tenantId + ":" + exporterId, objectMapper.writeValueAsString(flow));
+        Acknowledgment ack = mock(Acknowledgment.class);
+
+        consumer.consumeFlow(record, ack);
+
+        @SuppressWarnings("unchecked")
+        org.mockito.ArgumentCaptor<List<CanonicalFlowRecord>> captor = org.mockito.ArgumentCaptor.forClass(List.class);
+        verify(clickHouseClient, times(1)).insertFlowBatch(captor.capture());
+        assertEquals(List.of(flow), captor.getValue());
+        assertEquals(tenantId, captor.getValue().get(0).tenantId());
+        assertEquals(exporterId, captor.getValue().get(0).exporterId());
+        verify(ack, times(1)).acknowledge();
+        assertFalse(metrics.isConsumerDegraded());
+    }
+
+    @Test
+    void testConsumeFlowBadRecordsSkipAndAckWithoutSecretLeak() throws Exception {
+        List<String> badPayloads = List.of(
+                "{not-valid-json-" + SUPER_SECRET_SENTINEL_DO_NOT_LOG,
+                "{\"exporterId\":\"exp-1\",\"sensorId\":\"s1\"}",
+                "{\"tenantId\":\"t1\",\"exporterId\":\"e1\",\"sensorId\":\"s1\",\"sequenceId\":\"seq\",\"protocol\":\"NETFLOW_V5\",\"eventTime\":\"2026-12-31T00:00:00Z\",\"ingestTime\":\"2026-12-31T00:00:01Z\",\"srcIp\":\"198.51.100.1\",\"dstIp\":\"203.0.113.2\",\"srcPort\":70000,\"dstPort\":443,\"proto\":6,\"inIf\":0,\"outIf\":0,\"observedBytes\":10,\"observedPackets\":1,\"flowCount\":1,\"tcpFlags\":0,\"samplingState\":\"UNSAMPLED\",\"samplingRate\":1,\"samplingCohortId\":\"c\",\"direction\":\"UNKNOWN\",\"templateId\":0,\"quality\":1}",
+                "{\"tenantId\":\"t1\",\"exporterId\":\"e1\",\"sensorId\":\"s1\",\"sequenceId\":\"seq\",\"protocol\":\"NETFLOW_V5\",\"eventTime\":\"2026-12-31T00:00:00Z\",\"ingestTime\":\"2026-12-31T00:00:01Z\",\"srcIp\":\"198.51.100.1\",\"dstIp\":\"203.0.113.2\",\"srcPort\":1,\"dstPort\":443,\"proto\":6,\"inIf\":0,\"outIf\":0,\"observedBytes\":10,\"observedPackets\":1,\"flowCount\":1,\"tcpFlags\":0,\"samplingState\":\"UNSAMPLED\",\"samplingRate\":1,\"samplingCohortId\":\"c\",\"direction\":\"UNKNOWN\",\"templateId\":0,\"quality\":1,\"unexpectedField\":123}"
+        );
+        Logger logger = (Logger) LoggerFactory.getLogger(ClickHouseTelemetryConsumer.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        logger.addAppender(appender);
+        Level prev = logger.getLevel();
+        logger.setLevel(Level.TRACE);
+        try {
+            long offset = 200L;
+            for (String payload : badPayloads) {
+                Acknowledgment ack = mock(Acknowledgment.class);
+                ConsumerRecord<String, String> rec = new ConsumerRecord<>(
+                        "telemetry.flow.v1", 0, offset++, "bad-key", payload);
+                assertDoesNotThrow(() -> consumer.consumeFlow(rec, ack));
+                verify(ack, times(1)).acknowledge();
+            }
+            verifyNoInteractions(clickHouseClient);
+            assertEquals(badPayloads.size(), metrics.getConsumerPoisonEvents());
+            assertFalse(metrics.isConsumerDegraded());
+            String logs = appender.list.stream().map(ILoggingEvent::getFormattedMessage).collect(Collectors.joining("\n"));
+            assertFalse(logs.contains(SUPER_SECRET_SENTINEL_DO_NOT_LOG));
+            assertTrue(logs.contains("ERR_KAFKA_POISON_EVENT"));
+        } finally {
+            logger.detachAppender(appender);
+            logger.setLevel(prev);
+            appender.stop();
+        }
+    }
+
+    @Test
+    void testConsumeFlowPermanentClickHouseRejectionSkipsWithoutRetryStall() throws Exception {
+        CanonicalFlowRecord flow = new CanonicalFlowRecord(
+                "t1", "e1", 1L, "default", "s1", "seq-400", "NETFLOW_V5",
+                Instant.now(), Instant.now(), "198.51.100.1", "203.0.113.2",
+                1234, 443, 6, 0L, 0L, 100L, 1L, 1L, 0,
+                CanonicalFlowRecord.SAMPLING_UNSAMPLED, 1L, "cohort/unsampled",
+                CanonicalFlowRecord.DIRECTION_UNKNOWN, null, null, 0, 1
+        );
+        doThrow(new ClickHouseClient.ClickHouseRejectedRecordException("ClickHouse insert failed with status 400"))
+                .when(clickHouseClient).insertFlowBatch(anyList());
+        Acknowledgment ack = mock(Acknowledgment.class);
+        ConsumerRecord<String, String> rec = new ConsumerRecord<>(
+                "telemetry.flow.v1", 0, 300L, "t1:e1", objectMapper.writeValueAsString(flow));
+
+        assertDoesNotThrow(() -> consumer.consumeFlow(rec, ack));
+        verify(clickHouseClient, times(1)).insertFlowBatch(anyList());
+        verify(ack, times(1)).acknowledge();
+        assertEquals(1L, metrics.getConsumerPoisonEvents());
+        assertFalse(metrics.isConsumerDegraded());
+    }
+
+    @Test
+    void testConsumeFlowOutageRetriesAndExhaustionDoesNotAcknowledge() throws Exception {
+        CanonicalFlowRecord flow = new CanonicalFlowRecord(
+                "t1", "e1", 1L, "default", "s1", "seq-outage", "NETFLOW_V5",
+                Instant.now(), Instant.now(), "198.51.100.1", "203.0.113.2",
+                1234, 443, 6, 0L, 0L, 100L, 1L, 1L, 0,
+                CanonicalFlowRecord.SAMPLING_UNSAMPLED, 1L, "cohort/unsampled",
+                CanonicalFlowRecord.DIRECTION_UNKNOWN, null, null, 0, 1
+        );
+        ConsumerRecord<String, String> rec = new ConsumerRecord<>(
+                "telemetry.flow.v1", 0, 400L, "t1:e1", objectMapper.writeValueAsString(flow));
+
+        // 2 transient failures then recovery on 3rd attempt
+        doThrow(new RuntimeException("ClickHouse 503"))
+                .doThrow(new RuntimeException("ClickHouse timeout"))
+                .doNothing()
+                .when(clickHouseClient).insertFlowBatch(anyList());
+        Acknowledgment ackRecover = mock(Acknowledgment.class);
+        assertDoesNotThrow(() -> consumer.consumeFlow(rec, ackRecover));
+        verify(clickHouseClient, times(3)).insertFlowBatch(anyList());
+        verify(ackRecover, times(1)).acknowledge();
+        assertFalse(metrics.isConsumerDegraded());
+
+        // Full exhaustion marks consumer degraded and preserves unacknowledged offset
+        reset(clickHouseClient);
+        doThrow(new RuntimeException("ClickHouse connection refused"))
+                .when(clickHouseClient).insertFlowBatch(anyList());
+        Acknowledgment ackOutage = mock(Acknowledgment.class);
+        RuntimeException ex = assertThrows(RuntimeException.class, () -> consumer.consumeFlow(rec, ackOutage));
+        assertTrue(ex.getMessage().contains("ClickHouse persistence unavailable"));
+        verify(clickHouseClient, times(3)).insertFlowBatch(anyList());
+        verify(ackOutage, never()).acknowledge();
+        assertTrue(metrics.isConsumerDegraded());
+        assertEquals(
+                com.platform.core.logging.CoreSupportabilityEventCodes.TELEMETRY_CLICKHOUSE_UNAVAILABLE,
+                metrics.getConsumerDegradedReason()
+        );
     }
 }
