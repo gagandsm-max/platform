@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://platform.invalid/schemas/edge/sensor-enrollment-response.schema.json",
   "title": "Sensor←Core Enrollment Response v1",
-  "description": "SPECIFIED first-slice Sensor enrollment success response. Not implemented by this contract. The response returns the assigned Sensor id, the issued certificate, and the CA bundle. It must not contain private-key material.",
+  "description": "First-slice Sensor enrollment success response. The response returns the assigned Sensor id, the issued certificate, and the CA bundle. It must not contain private-key material. POC / NOT_CERTIFIED.",
   "type": "object",
   "additionalProperties": false,
   "required": ["sensorId", "certificatePem", "caBundlePem"],

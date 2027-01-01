@@ -1,6 +1,6 @@
 # Sensor enrollment contract, first slice
 
-POC / NOT_CERTIFIED. This document freezes the first-slice HTTPS contract. It does not implement the route, the signer, Sensor startup enrollment, or install issuance. `SPECIFIED != IMPLEMENTED`.
+POC / NOT_CERTIFIED. This document freezes the first-slice HTTPS contract. The Core route and certificate signer are implemented on the stacked enrollment branch. Sensor startup enrollment and install issuance are not implemented. `SPECIFIED != IMPLEMENTED != CERTIFIED`.
 
 Lead decision on issue #391 comment `8278258273`, approving proposal `8278134302`:
 
@@ -10,7 +10,7 @@ Lead decision on issue #391 comment `8278258273`, approving proposal `8278134302
 
 ## Authority
 
-Platform_17 section 9 requires a short-lived single-use enrollment authority and a Sensor-local key with a certificate request. Core never receives the Sensor private key. Platform_12 records that the public enrollment API is not implemented. This contract names the path that later implementation must use. It does not change that implementation-truth statement.
+Platform_17 section 9 requires a short-lived single-use enrollment authority and a Sensor-local key with a certificate request. Core never receives the Sensor private key. The Core route `POST /api/v1/sensor/enrollment` and the deployment CA signer implement this first slice. Production Sensor startup enrollment, install issuance, and poll-assignment delivery remain unimplemented. The result is POC / NOT_CERTIFIED.
 
 Machine schemas:
 
@@ -36,7 +36,7 @@ JSON body, additional properties rejected:
 
 Tenant and deployment come from the consumed authority. The request does not carry a tenant id. Core assigns the Sensor id.
 
-The request body is bounded at 16384 bytes. The route is rate-limited. The numeric rate is an implementation bound for the later Core PR, not a capacity certification.
+The request body is bounded at 16384 bytes. The route is rate-limited. The default implementation bound is 30 requests per minute per remote address. That number is not a capacity certification. Error bodies use the edge standard error shape: string `status` `ERROR`, plus `code` and `message`.
 
 ## Success response
 
@@ -65,12 +65,22 @@ Error bodies stay `{status, code, message}` and stay information-poor. They do n
 
 Authority failures collapse to `ERR_SENSOR_ENROLLMENT_REJECTED`.
 
-## Out of this contract
+## First-slice implementation bounds
 
-- Core signer and the enrollment route implementation
+- The certificate request must be an ECDSA P-256 PKCS#10 request with an empty subject and a valid proof of possession. The request subject is not copied.
+- Core assigns the Sensor id and places that id in the issued certificate subject. Sensor authority remains the certificate fingerprint, not the subject name.
+- The issued certificate is valid for 90 days, or until the CA expires if that is sooner.
+- The deployment CA certificate and private key are read from configured file paths. An empty path, a CA key that does not match the CA certificate, or a CA key readable by group or others fails enrollment closed.
+- Enrollment stores the Sensor with `allowAllTenantEntities` false.
+- A failed enrollment after the authority is consumed rolls back with the same database transaction, so the authority is not left consumed by that failure.
+- If the signer is not configured, the public response is the same information-poor rejection used for an invalid authority.
+
+## Out of this implementation
+
 - Sensor startup enrollment
 - Install issuance of the one-time authority
 - Production poll-assignment delivery
 - Pool membership
+- Certificate rotation, revocation, and final principal-encoding certification
 
 Development bootstrap stays a separate development-only path and is not this contract.
