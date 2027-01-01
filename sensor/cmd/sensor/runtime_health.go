@@ -27,3 +27,15 @@ func (a runtimeHealthAdapter) Snapshot() health.RuntimeHealth {
 	_ = a.rt.RefreshHealth(context.Background())
 	return health.RuntimeHealth{State: string(a.rt.Snapshot().State)}
 }
+
+// flowDropHealthAdapter exposes the unbound flow drop count on Sensor health.
+type flowDropHealthAdapter struct {
+	snapshot func() health.FlowDropStatus
+}
+
+func (a flowDropHealthAdapter) Snapshot() health.FlowDropStatus {
+	if a.snapshot == nil {
+		return health.FlowDropStatus{}
+	}
+	return a.snapshot()
+}
