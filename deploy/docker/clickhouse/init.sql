@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS platform.flow_record_raw (
     template_id UInt16,
     quality UInt8
 ) ENGINE = ReplacingMergeTree()
+PARTITION BY toYYYYMMDD(event_time)
 ORDER BY (tenant_id, exporter_id, observation_domain, event_time, sequence_id, src_ip, dst_ip, src_port, dst_port, proto);
 
 CREATE VIEW IF NOT EXISTS platform.flow_record AS

@@ -180,6 +180,88 @@ class FlowPacketExtractorTest {
         assertEquals("ERR_UNSUPPORTED_RECORD_TYPE", legacyEx.getCode());
     }
 
+    @Test
+    void testNetFlowV5EventTimeHandlesClockSkewWithout49DayShiftAndHandlesRollover() throws Exception {
+        long exportEpochSec = Instant.parse("2027-01-01T00:00:00Z").getEpochSecond();
+
+        // 1ms exporter clock skew where Last (10001) > SysUptime (10000) must not shift 49.7 days back.
+        String skewPacketJson = String.format("""
+                {
+                  "Header": {
+                    "Version": 5,
+                    "Count": 1,
+                    "SysUptime": 10000,
+                    "UnixSecs": %d,
+                    "UnixNsecs": 0,
+                    "FlowSequence": 101,
+                    "SamplingInterval": 0
+                  },
+                  "Records": [
+                    {
+                      "SrcAddr": [198, 51, 100, 10],
+                      "DstAddr": [203, 0, 113, 20],
+                      "DPkts": 1,
+                      "DOctets": 64,
+                      "First": 9990,
+                      "Last": 10001,
+                      "Prot": 6
+                    }
+                  ]
+                }
+                """, exportEpochSec);
+        byte[] skewRaw = signedBatchJson("b-skew", 1L, "NETFLOW_V5_PACKET", "FLOW",
+                flowEnvelope("NETFLOW_V5", exporterEntityId.toString(), tenantId.toString(), skewPacketJson));
+        ValidatedTelemetryBatch skewBatch = validator.validateAndExtractTyped(
+                skewRaw, objectMapper.readValue(skewRaw, TelemetryBatchRequest.class), scope);
+        assertEquals(Instant.ofEpochSecond(exportEpochSec), skewBatch.flows().get(0).eventTime());
+
+        // True uint32 rollover: Last = 2^32 - 296 (4294967000), SysUptime = 5000 -> elapsed = 5296ms.
+        String wrapPacketJson = String.format("""
+                {
+                  "Header": {
+                    "Version": 5,
+                    "Count": 1,
+                    "SysUptime": 5000,
+                    "UnixSecs": %d,
+                    "UnixNsecs": 0,
+                    "FlowSequence": 102,
+                    "SamplingInterval": 0
+                  },
+                  "Records": [
+                    {
+                      "SrcAddr": [198, 51, 100, 10],
+                      "DstAddr": [203, 0, 113, 20],
+                      "DPkts": 1,
+                      "DOctets": 64,
+                      "First": 4294966000,
+                      "Last": 4294967000,
+                      "Prot": 6
+                    }
+                  ]
+                }
+                """, exportEpochSec);
+        byte[] wrapRaw = signedBatchJson("b-wrap", 2L, "NETFLOW_V5_PACKET", "FLOW",
+                flowEnvelope("NETFLOW_V5", exporterEntityId.toString(), tenantId.toString(), wrapPacketJson));
+        ValidatedTelemetryBatch wrapBatch = validator.validateAndExtractTyped(
+                wrapRaw, objectMapper.readValue(wrapRaw, TelemetryBatchRequest.class), scope);
+        assertEquals(Instant.ofEpochSecond(exportEpochSec).minusMillis(5296L), wrapBatch.flows().get(0).eventTime());
+
+        // Out-of-range UnixSecs and non-literal hostname SrcAddr are rejected cleanly with IngestionException (400).
+        String badEpochPacket = "{\"Header\":{\"UnixSecs\":99999999999999999,\"SamplingInterval\":0},\"Records\":[{\"SrcAddr\":[198,51,100,1],\"DstAddr\":[198,51,100,2],\"DOctets\":64,\"DPkts\":1}]}";
+        byte[] badEpochRaw = signedBatchJson("b-epoch", 3L, "NETFLOW_V5_PACKET", "FLOW",
+                flowEnvelope("NETFLOW_V5", exporterEntityId.toString(), tenantId.toString(), badEpochPacket));
+        IngestionException epochEx = assertThrows(IngestionException.class,
+                () -> validator.validateAndExtractTyped(badEpochRaw, objectMapper.readValue(badEpochRaw, TelemetryBatchRequest.class), scope));
+        assertEquals("ERR_INVALID_TIMESTAMP", epochEx.getCode());
+
+        String badHostPacket = "{\"Header\":{\"UnixSecs\":1700000000,\"SamplingInterval\":0},\"Records\":[{\"SrcAddr\":\"not.a.literal.invalid\",\"DstAddr\":\"203.0.113.20\",\"DOctets\":64,\"DPkts\":1}]}";
+        byte[] badHostRaw = signedBatchJson("b-host", 4L, "NETFLOW_V5_PACKET", "FLOW",
+                flowEnvelope("NETFLOW_V5", exporterEntityId.toString(), tenantId.toString(), badHostPacket));
+        IngestionException hostEx = assertThrows(IngestionException.class,
+                () -> validator.validateAndExtractTyped(badHostRaw, objectMapper.readValue(badHostRaw, TelemetryBatchRequest.class), scope));
+        assertEquals("ERR_MALFORMED_RECORD_PAYLOAD", hostEx.getCode());
+    }
+
     private String flowEnvelope(String protocol, String entityId, String claimedTenant, String packetJson) {
         return String.format("""
                 {
