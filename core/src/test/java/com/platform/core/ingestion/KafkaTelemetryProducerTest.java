@@ -2,8 +2,10 @@ package com.platform.core.ingestion;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.core.ingestion.dto.CanonicalCounterObservation;
+import com.platform.core.ingestion.dto.CanonicalFlowRecord;
 import com.platform.core.ingestion.dto.CanonicalObservation;
 import com.platform.core.ingestion.dto.TelemetryObservationBatch;
+import com.platform.core.ingestion.dto.ValidatedTelemetryBatch;
 import java.math.BigInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -209,6 +211,45 @@ class KafkaTelemetryProducerTest {
         producer.publishBatchTransactionally(new TelemetryObservationBatch(List.of(gauge), List.of(counter)));
         assertEquals(2, sends.get());
         verify(kafkaTemplate, times(1)).executeInTransaction(any());
+    }
+
+    @Test
+    void publishesFlowRecordsToFlowTopicInsideTheMetricTransaction() {
+        when(kafkaTemplate.isTransactional()).thenReturn(true);
+        when(kafkaTemplate.executeInTransaction(any())).thenAnswer(invocation -> {
+            KafkaOperations.OperationsCallback<String, String, Object> callback = invocation.getArgument(0);
+            KafkaOperations<String, String> ops = mock(KafkaOperations.class);
+            CompletableFuture<SendResult<String, String>> future = CompletableFuture.completedFuture(mock(SendResult.class));
+            when(ops.send(eq("telemetry.numeric.v1"), eq("seq-g"), anyString())).thenReturn(future);
+            when(ops.send(eq("telemetry.flow.v1"), eq("tenant-1:exporter-1"), anyString())).thenAnswer(send -> {
+                String payload = send.getArgument(2);
+                assertTrue(payload.contains("\"tenantId\":\"tenant-1\""));
+                assertTrue(payload.contains("\"sensorId\":\"sensor-net-01\""));
+                assertFalse(payload.contains("claimed-tenant"));
+                return future;
+            });
+            return callback.doInOperations(ops);
+        });
+
+        CanonicalObservation gauge = new CanonicalObservation(
+                "tenant-1", "entity-1", "cpu", "sensor-net-01", Instant.now(), 1.25, 1, 0, "seq-g", "snmp");
+        CanonicalFlowRecord flow = new CanonicalFlowRecord(
+                "tenant-1", "exporter-1", 1L, "default", "sensor-net-01", "flow-seq-1", "NETFLOW_V5",
+                Instant.parse("2026-12-28T10:00:00Z"), Instant.parse("2026-12-28T10:00:01Z"),
+                "198.51.100.10", "203.0.113.20", 51500, 443, 6, 3, 7, 1500, 10, 1, 24,
+                CanonicalFlowRecord.SAMPLING_UNSAMPLED, 0, "", CanonicalFlowRecord.DIRECTION_UNKNOWN,
+                null, null, 0, 1
+        );
+        producer.publishSensorBatchTransactionally(new ValidatedTelemetryBatch(
+                TelemetryObservationBatch.ofNumeric(List.of(gauge)), List.of(flow)));
+        verify(kafkaTemplate, times(1)).executeInTransaction(any());
+    }
+
+    @Test
+    void emptyAcceptedFlowBatchPublishesNothing() {
+        producer.publishSensorBatchTransactionally(new ValidatedTelemetryBatch(
+                new TelemetryObservationBatch(List.of(), List.of()), List.of()));
+        verify(kafkaTemplate, never()).executeInTransaction(any());
     }
 
     @Test
