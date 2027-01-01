@@ -25,7 +25,18 @@ mode="$(stat -c '%a' "${WORKDIR}/install/secrets/secret.key")"
 test "$mode" = "400" || fail "sealing key mode is ${mode}"
 test -f "${WORKDIR}/install/certs/ca.crt" || fail "CA missing"
 test -f "${WORKDIR}/install/ui/oidc-config.json" || fail "OIDC config missing"
-grep -q 'https://127.0.0.1:443/oidc/callback' "${WORKDIR}/install/ui/oidc-config.json" || fail "loopback redirect missing"
+grep -q 'https://127.0.0.1/oidc/callback' "${WORKDIR}/install/ui/oidc-config.json" || fail "default-port loopback redirect without :443 missing"
+grep -q 'https://127.0.0.1:443' "${WORKDIR}/install/ui/oidc-config.json" && fail "oidc-config.json includes :443 on default port"
+grep -q 'https://127.0.0.1:443' "${WORKDIR}/install/keycloak-realm.json" && fail "keycloak-realm.json includes :443 on default port"
+grep -q 'https://127.0.0.1:443' "${WORKDIR}/install/ui/nginx.conf" && fail "nginx.conf includes :443 on default port"
+python3 - "${WORKDIR}/install/keycloak-realm.json" <<'PY'
+import json, sys
+realm = json.load(open(sys.argv[1], encoding="utf-8"))
+client = realm["clients"][0]
+assert client["webOrigins"] == ["https://127.0.0.1"], client["webOrigins"]
+assert client["redirectUris"] == ["https://127.0.0.1/oidc/callback"], client["redirectUris"]
+assert client["attributes"]["post.logout.redirect.uris"] == "https://127.0.0.1/", client["attributes"]
+PY
 grep -q 'listen 443 ssl' "${WORKDIR}/install/ui/nginx.conf" || fail "HTTPS listener missing"
 grep -q 'listen 80' "${WORKDIR}/install/ui/nginx.conf" && fail "port 80 listener present"
 grep -q 'administrator' "${WORKDIR}/install/keycloak-realm.json" || fail "administrator missing"
@@ -80,8 +91,13 @@ if missing:
     raise SystemExit("administrator grants do not match permission resource bindings: " + ", ".join(missing))
 PY
 grep -q 'prepare_runtime_ownership' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "Keycloak file ownership step missing"
+grep -q 'chown 70:70 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh" "${INSTALL_ROOT}/secrets/keycloak-db.password"' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "PostgreSQL init ownership missing"
+grep -q 'chmod 0500 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh"' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "PostgreSQL init executable mode missing"
 grep -q '@/run/platform/core-java.args' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "Core argument file entrypoint missing"
-grep -q 'trustStore=/certs/core-truststore.p12' "${WORKDIR}/install/core/java.args" || fail "Core trust store argument missing"
+grep -q 'trustStore=/certs/core-truststore.jks' "${WORKDIR}/install/core/java.args" || fail "Core JKS trust store argument missing"
+grep -q 'trustStoreType=JKS' "${WORKDIR}/install/core/java.args" || fail "Core JKS trust store type missing"
+grep -q 'trustStorePassword' "${WORKDIR}/install/core/java.args" && fail "trust store password still in Core java.args"
+grep -q 'core-truststore.jks:/certs/core-truststore.jks:ro' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "Core JKS trust store mount missing"
 grep -q 'trustStorePassword=' "${ROOT_DIR}/deploy/install/compose.install.yaml" && fail "trust store password is on the Core command line"
 grep -q -- '-storepass:env CORE_TRUSTSTORE_PASSWORD' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "keytool does not read the trust store password from the environment"
 grep -q 'storepass "$CORE_TRUSTSTORE_PASSWORD"' "${ROOT_DIR}/scripts/install-one-node.sh" && fail "keytool still takes the trust store password on the command line"
@@ -144,6 +160,25 @@ if PATH="${STUB_BIN}:$PATH" PLATFORM_INSTALL_ROOT="$OTHER_ROOT" PLATFORM_INSTALL
 fi
 grep -q 'already exists' "${WORKDIR}/other.log" || fail "different install root did not fail closed"
 test ! -e "${OTHER_ROOT}/secrets/secret.key" || fail "different install root wrote a new sealing key"
+
+if grep -q 'trustStorePassword=' "${WORKDIR}/install/core/java.args" >/dev/null; then
+  fail "trust store password must not be written to java.args"
+fi
+
+PLATFORM_INSTALL_ROOT="$WORKDIR/install-custom-port" \
+PLATFORM_INSTALL_PREPARE_ONLY=1 \
+PLATFORM_INSTALL_TEST=1 \
+PLATFORM_UI_HOST_PORT=8443 \
+  bash "$SCRIPT" > "${WORKDIR}/custom-port.log"
+grep -q 'https://127.0.0.1:8443/oidc/callback' "${WORKDIR}/install-custom-port/ui/oidc-config.json" || fail "non-default port 8443 missing in oidc-config.json"
+python3 - "${WORKDIR}/install-custom-port/keycloak-realm.json" <<'PY'
+import json, sys
+realm = json.load(open(sys.argv[1], encoding="utf-8"))
+client = realm["clients"][0]
+assert client["webOrigins"] == ["https://127.0.0.1:8443"], client["webOrigins"]
+assert client["redirectUris"] == ["https://127.0.0.1:8443/oidc/callback"], client["redirectUris"]
+assert client["attributes"]["post.logout.redirect.uris"] == "https://127.0.0.1:8443/", client["attributes"]
+PY
 
 if command -v docker >/dev/null 2>&1; then
   set -a

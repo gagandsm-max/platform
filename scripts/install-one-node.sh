@@ -26,6 +26,16 @@ new_uuid() {
   python3 -c 'import uuid; print(uuid.uuid4())'
 }
 
+format_ui_origin() {
+  local host="$1"
+  local port="$2"
+  if [[ "$port" == "443" ]]; then
+    printf 'https://%s' "$host"
+  else
+    printf 'https://%s:%s' "$host" "$port"
+  fi
+}
+
 assert_not_dev_default() {
   local value="$1"
   case "$value" in
@@ -187,7 +197,8 @@ write_configuration() {
   printf '%s\n' "$vk" | write_private "${INSTALL_ROOT}/secrets/valkey.password" 0444
   printf '%s\n' "$keycloak_db" | write_private "${INSTALL_ROOT}/secrets/keycloak-db.password" 0400
 
-  local origin="https://127.0.0.1:${UI_PORT}"
+  local origin
+  origin="$(format_ui_origin "127.0.0.1" "$UI_PORT")"
   cat > "${INSTALL_ROOT}/ui/oidc-config.json" <<EOF
 {
   "issuer": "https://keycloak:8443/realms/platform",
@@ -356,9 +367,8 @@ EOF
   cat > "${INSTALL_ROOT}/core/java.args" <<EOF
 -XX:+UseContainerSupport
 -XX:MaxRAMPercentage=75.0
--Djavax.net.ssl.trustStore=/certs/core-truststore.p12
--Djavax.net.ssl.trustStorePassword=${ts}
--Djavax.net.ssl.trustStoreType=PKCS12
+-Djavax.net.ssl.trustStore=/certs/core-truststore.jks
+-Djavax.net.ssl.trustStoreType=JKS
 EOF
   chmod 0400 "${INSTALL_ROOT}/core/java.args"
 
@@ -382,7 +392,7 @@ EOF
 prepared=1
 admin_subject=${subject_id}
 admin_external_subject=${keycloak_user_id}
-ui_origin=https://127.0.0.1:${UI_PORT}
+ui_origin=${origin}
 EOF
   chmod 0600 "${INSTALL_ROOT}/state"
 }
@@ -397,13 +407,17 @@ prepare_runtime_ownership() {
   chmod 0644 "${INSTALL_ROOT}/certs/keycloak.crt"
   chown 100:101 "${INSTALL_ROOT}/core/java.args"
   chmod 0400 "${INSTALL_ROOT}/core/java.args"
+  # PostgreSQL runs init scripts and reads its bootstrap password as UID 70 (postgres on Alpine).
+  chown 70:70 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh" "${INSTALL_ROOT}/secrets/keycloak-db.password"
+  chmod 0500 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh"
+  chmod 0400 "${INSTALL_ROOT}/secrets/keycloak-db.password"
   # The install root stays mode 0700. The cache container must read its password file.
   chmod 0444 "${INSTALL_ROOT}/secrets/valkey.password"
 }
 
 ensure_pkcs12() {
   local cert_dir="${INSTALL_ROOT}/certs"
-  if [[ -f "${cert_dir}/readers/core/core-keystore.p12" && -f "${cert_dir}/readers/core/core-truststore.p12" ]]; then
+  if [[ -f "${cert_dir}/readers/core/core-keystore.p12" && -f "${cert_dir}/readers/core/core-truststore.p12" && -f "${cert_dir}/readers/core/core-truststore.jks" ]]; then
     return 0
   fi
   # Java trust stores need trusted certificate entries. keytool runs in the Core JRE image.
@@ -411,18 +425,31 @@ ensure_pkcs12() {
   # shellcheck disable=SC1091
   source "${INSTALL_ROOT}/install.env"
   set +a
-  docker run --rm --network none \
-    -v "${cert_dir}:/certs" \
-    -e CORE_TRUSTSTORE_PASSWORD \
-    eclipse-temurin:21-jre-alpine \
-    keytool -importcert -noprompt -alias platform-ca -file /certs/ca.crt \
-      -keystore /certs/readers/core/core-truststore.p12 -storetype PKCS12 \
-      -storepass:env CORE_TRUSTSTORE_PASSWORD
-  openssl pkcs12 -export -name core -inkey "${cert_dir}/core.key" -in "${cert_dir}/core.crt" -certfile "${cert_dir}/ca.crt" \
-    -out "${cert_dir}/readers/core/core-keystore.p12" -passout "env:CORE_KEYSTORE_PASSWORD"
-  chmod 0640 "${cert_dir}/readers/core/core-keystore.p12" "${cert_dir}/readers/core/core-truststore.p12"
+  if [[ ! -f "${cert_dir}/readers/core/core-truststore.p12" ]]; then
+    docker run --rm --network none \
+      -v "${cert_dir}:/certs" \
+      -e CORE_TRUSTSTORE_PASSWORD \
+      eclipse-temurin:21-jre-alpine \
+      keytool -importcert -noprompt -alias platform-ca -file /certs/ca.crt \
+        -keystore /certs/readers/core/core-truststore.p12 -storetype PKCS12 \
+        -storepass:env CORE_TRUSTSTORE_PASSWORD
+  fi
+  if [[ ! -f "${cert_dir}/readers/core/core-truststore.jks" ]]; then
+    docker run --rm --network none \
+      -v "${cert_dir}:/certs" \
+      -e CORE_TRUSTSTORE_PASSWORD \
+      eclipse-temurin:21-jre-alpine \
+      keytool -importcert -noprompt -alias platform-ca -file /certs/ca.crt \
+        -keystore /certs/readers/core/core-truststore.jks -storetype JKS \
+        -storepass:env CORE_TRUSTSTORE_PASSWORD
+  fi
+  if [[ ! -f "${cert_dir}/readers/core/core-keystore.p12" ]]; then
+    openssl pkcs12 -export -name core -inkey "${cert_dir}/core.key" -in "${cert_dir}/core.crt" -certfile "${cert_dir}/ca.crt" \
+      -out "${cert_dir}/readers/core/core-keystore.p12" -passout "env:CORE_KEYSTORE_PASSWORD"
+  fi
+  chmod 0640 "${cert_dir}/readers/core/core-keystore.p12" "${cert_dir}/readers/core/core-truststore.p12" "${cert_dir}/readers/core/core-truststore.jks"
   if [[ "$(id -u)" -eq 0 ]]; then
-    chown 100:101 "${cert_dir}/readers/core/core-keystore.p12" "${cert_dir}/readers/core/core-truststore.p12" \
+    chown 100:101 "${cert_dir}/readers/core/core-keystore.p12" "${cert_dir}/readers/core/core-truststore.p12" "${cert_dir}/readers/core/core-truststore.jks" \
       "${cert_dir}/readers/core/ca.crt" "${cert_dir}/readers/core/sensor-net.crt" "${cert_dir}/readers/core/sensor-infra.crt" \
       "${cert_dir}/readers/sensor-net/sensor-net.key" "${cert_dir}/readers/sensor-infra/sensor-infra.key"
   fi
@@ -455,7 +482,9 @@ start_services() {
     -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
     exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
     < "${INSTALL_ROOT}/admin/directory.sql"
-  log "UI: https://127.0.0.1:${UI_PORT}/"
+  local ui_origin
+  ui_origin="$(format_ui_origin "127.0.0.1" "$UI_PORT")"
+  log "UI: ${ui_origin}/"
   log "Administrator username: administrator"
   log "Administrator password file: ${INSTALL_ROOT}/admin/password"
 }
