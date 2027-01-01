@@ -9,6 +9,10 @@ INSTALL_ROOT="${PLATFORM_INSTALL_ROOT:-/var/lib/platform-install}"
 PREPARE_ONLY="${PLATFORM_INSTALL_PREPARE_ONLY:-0}"
 TEST_MODE="${PLATFORM_INSTALL_TEST:-0}"
 UI_PORT="${PLATFORM_UI_HOST_PORT:-443}"
+UI_HOST=""
+UI_KIND=""
+UI_BIND=""
+UI_ORIGIN=""
 PROJECT="${PLATFORM_INSTALL_PROJECT:-platform-install}"
 
 log() { printf '%s\n' "$*"; }
@@ -75,6 +79,95 @@ refuse_partial() {
   fi
 }
 
+classify_ui_host() {
+  python3 - "$1" <<'PY'
+import ipaddress
+import re
+import sys
+
+host = sys.argv[1]
+if host != host.strip() or not host or any(ch in host for ch in " /:@?#[]\\"):
+    raise SystemExit(2)
+if host in ("127.0.0.1", "localhost"):
+    print("loopback")
+    raise SystemExit(0)
+try:
+    address = ipaddress.IPv4Address(host)
+except ipaddress.AddressValueError:
+    address = None
+if address is not None:
+    if address.is_loopback or address.is_unspecified or address.is_multicast or address.is_link_local or address.is_reserved:
+        raise SystemExit(2)
+    print("ipv4")
+    raise SystemExit(0)
+label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+if (
+    len(host) <= 253
+    and re.fullmatch(label + r"(?:\." + label + r")*", host)
+    and not re.fullmatch(r"[0-9.]+", host)
+):
+    print("dns")
+    raise SystemExit(0)
+raise SystemExit(2)
+PY
+}
+
+ui_bind_for() {
+  case "$1" in
+    loopback) printf '127.0.0.1' ;;
+    ipv4) printf '%s' "$2" ;;
+    dns) printf '0.0.0.0' ;;
+    *) return 1 ;;
+  esac
+}
+
+resolve_ui_host() {
+  local requested="${PLATFORM_INSTALL_UI_HOST:-127.0.0.1}"
+  local kind
+  if ! kind="$(classify_ui_host "$requested")"; then
+    err "UI address or name is not a usable host"
+    exit 1
+  fi
+  UI_HOST="$requested"
+  UI_KIND="$kind"
+  UI_BIND="$(ui_bind_for "$kind" "$requested")"
+  UI_ORIGIN="https://${UI_HOST}:${UI_PORT}"
+}
+
+stored_ui_host() {
+  awk -F= '$1 == "ui_host" { print $2; exit }' "${INSTALL_ROOT}/state"
+}
+
+assert_ui_host_unchanged() {
+  local stored
+  stored="$(stored_ui_host)"
+  if [[ -z "$stored" ]]; then
+    err "install state does not record the UI address; refusing to change certificates"
+    exit 1
+  fi
+  if [[ -n "${PLATFORM_INSTALL_UI_HOST:-}" && "$PLATFORM_INSTALL_UI_HOST" != "$stored" ]]; then
+    err "this install already uses a different UI address; refusing to replace certificates"
+    exit 1
+  fi
+  UI_HOST="$stored"
+  if ! UI_KIND="$(classify_ui_host "$UI_HOST")"; then
+    err "stored UI address is not a usable host"
+    exit 1
+  fi
+  UI_BIND="$(ui_bind_for "$UI_KIND" "$UI_HOST")"
+  UI_ORIGIN="https://${UI_HOST}:${UI_PORT}"
+}
+
+ui_certificate_san() {
+  local san="DNS:localhost,IP:127.0.0.1"
+  if [[ "$UI_KIND" == "dns" && "$UI_HOST" != "localhost" ]]; then
+    san="${san},DNS:${UI_HOST}"
+  elif [[ "$UI_KIND" == "ipv4" && "$UI_HOST" != "127.0.0.1" ]]; then
+    san="${san},IP:${UI_HOST}"
+  fi
+  printf '%s' "$san"
+}
+
 generate_certs() {
   local cert_dir="${INSTALL_ROOT}/certs"
   mkdir -p "${cert_dir}/readers/core" "${cert_dir}/readers/ui" "${cert_dir}/readers/sensor-net" "${cert_dir}/readers/sensor-infra"
@@ -97,7 +190,7 @@ generate_certs() {
   }
 
   issue_cert core "DNS:core,DNS:localhost"
-  issue_cert ui "DNS:localhost,IP:127.0.0.1"
+  issue_cert ui "$(ui_certificate_san)"
   issue_cert keycloak "DNS:keycloak"
   issue_cert sensor-net "DNS:sensor-net"
   issue_cert sensor-infra "DNS:sensor-infra"
@@ -156,7 +249,7 @@ write_configuration() {
   chmod 0700 "${INSTALL_ROOT}" "${INSTALL_ROOT}/admin" "${INSTALL_ROOT}/ui"
   printf '%s\n' "$admin_password" | write_private "${INSTALL_ROOT}/admin/password" 0400
 
-  local origin="https://127.0.0.1:${UI_PORT}"
+  local origin="${UI_ORIGIN}"
   cat > "${INSTALL_ROOT}/ui/oidc-config.json" <<EOF
 {
   "issuer": "https://keycloak:8443/realms/platform",
@@ -170,7 +263,7 @@ write_configuration() {
 }
 EOF
   chmod 0644 "${INSTALL_ROOT}/ui/oidc-config.json"
-  sed "s|__UI_ORIGIN__|${origin}|g" "${REPO_ROOT}/deploy/install/nginx.conf.template" > "${INSTALL_ROOT}/ui/nginx.conf"
+  sed -e "s|__UI_ORIGIN__|${origin}|g" -e "s|__UI_HOST__|${UI_HOST}|g" "${REPO_ROOT}/deploy/install/nginx.conf.template" > "${INSTALL_ROOT}/ui/nginx.conf"
   chmod 0644 "${INSTALL_ROOT}/ui/nginx.conf"
 
   python3 - "${INSTALL_ROOT}/keycloak-realm.json" "$keycloak_user_id" "$admin_password" "$origin" <<'PY'
@@ -291,6 +384,8 @@ COMPOSE_PROJECT_NAME=${PROJECT}
 COMPOSE_PROFILES=dev
 PLATFORM_ENV=production
 PLATFORM_UI_HOST_PORT=${UI_PORT}
+PLATFORM_INSTALL_UI_HOST=${UI_HOST}
+PLATFORM_UI_BIND=${UI_BIND}
 POSTGRES_DB=platform
 POSTGRES_USER=platform_app
 POSTGRES_PASSWORD=${pg}
@@ -323,7 +418,8 @@ EOF
 prepared=1
 admin_subject=${subject_id}
 admin_external_subject=${keycloak_user_id}
-ui_origin=https://127.0.0.1:${UI_PORT}
+ui_host=${UI_HOST}
+ui_origin=${UI_ORIGIN}
 EOF
   chmod 0600 "${INSTALL_ROOT}/state"
 }
@@ -392,17 +488,19 @@ start_services() {
     -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
     exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
     < "${INSTALL_ROOT}/admin/directory.sql"
-  log "UI: https://127.0.0.1:${UI_PORT}/"
+  log "UI: ${UI_ORIGIN}/"
   log "Administrator username: administrator"
   log "Administrator password file: ${INSTALL_ROOT}/admin/password"
 }
 
 main() {
   check_prerequisites
+  resolve_ui_host
   mkdir -p "${INSTALL_ROOT}"
   chmod 0700 "${INSTALL_ROOT}"
   refuse_partial
   if state_complete; then
+    assert_ui_host_unchanged
     log "Existing install state found. Keeping passwords, certificates and the sealing key."
   else
     generate_certs

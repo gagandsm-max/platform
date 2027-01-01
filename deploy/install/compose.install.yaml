@@ -80,7 +80,7 @@ services:
   ui:
     container_name: platform-install-ui
     ports: !override
-      - "127.0.0.1:${PLATFORM_UI_HOST_PORT:-443}:443"
+      - "${PLATFORM_UI_BIND:-127.0.0.1}:${PLATFORM_UI_HOST_PORT:-443}:443"
     volumes:
       - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/ui/platform-dev.crt:/etc/nginx/certs/platform-dev.crt:ro
       - ${PLATFORM_INSTALL_CERT_DIR}/readers/ui/platform-dev.key:/etc/nginx/certs/platform-dev.key:ro

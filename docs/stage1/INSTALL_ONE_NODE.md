@@ -1,6 +1,6 @@
 # One-node install
 
-POC / NOT_CERTIFIED. This is the first install slice for one clean Linux machine with Docker. It is not a certified production installer.
+POC / NOT_CERTIFIED. This install slice is for one clean Linux machine with Docker. It is not a certified production installer.
 
 ## What the script does
 
@@ -8,17 +8,49 @@ POC / NOT_CERTIFIED. This is the first install slice for one clean Linux machine
 
 1. Checks for Linux, OpenSSL and Python. Starting services also requires Docker Compose and root.
 2. Creates an install root, default `/var/lib/platform-install`, with random database, cache and keystore passwords.
-3. Creates certificates once.
+3. Creates certificates once. The UI certificate includes loopback and the address or name chosen for this install.
 4. Creates the sealing key once, outside the containers, and mounts that same file read-only into `core` and `core-standby`.
-5. Writes the UI proxy so the operator UI is served over HTTPS on `https://127.0.0.1:443/`.
+5. Writes the UI proxy so the operator UI is served over HTTPS.
 6. Creates the first administrator, username `administrator`. The password is stored in the install root and is not printed.
 7. Starts the standalone services. It does not start the HA standby.
 
 Development passwords and development defaults are rejected. The installed Core runs with `PLATFORM_ENV=production` and development Sensor bootstrap enrollment turned off.
 
+## Address for browser access
+
+`PLATFORM_INSTALL_UI_HOST` is the address or DNS name operators type in the browser. The default is `127.0.0.1`, and the UI then listens only on loopback.
+
+Set `PLATFORM_INSTALL_UI_HOST` before the first run to a DNS name or an IPv4 address that browsers on the customer network can reach. The script writes that HTTPS origin into the UI certificate, the sign-in redirect, the identity-provider client and the UI proxy. A DNS name publishes only the UI HTTPS port on the host. A chosen IPv4 address publishes that UI port on that address. Database, cache, Core, analytics and identity-provider ports stay unpublished.
+
+The browser must trust the local install certificate authority. Sign-in uses HTTPS on that same origin. The identity provider stays on the internal network and is reached only through the UI proxy.
+
+An unusable address or name stops the script before it writes secrets. A second run keeps the address chosen at the first run. Supplying a different address on a later run stops the script instead of replacing certificates.
+
+IPv6 addresses are not accepted in this slice.
+
 ## Run it again
 
-A second run keeps the existing data volumes, passwords, certificates and sealing key. It does not rotate them. If the install root is only partly written, the script stops instead of replacing those files.
+A second run keeps the existing data volumes, passwords, certificates, sealing key and UI address. It does not rotate them. If the install root is only partly written, the script stops instead of replacing those files.
+
+## Sensor enrollment and polling
+
+The Sensors started by this slice still mount certificates and private keys created on the install host. That is not the enrollment contract. Platform_17 requires the Sensor to generate its key locally and submit a certificate request. Core must never receive the Sensor private key.
+
+Core does not yet offer a customer Sensor enrollment API. `SensorControlService` can enroll a Sensor and bind a certificate, and `SensorEnrollmentAuthorityService` can issue and consume a short-lived single-use authority while storing only the token digest. Those services have no public enrollment route, and Core has no certificate-request signer. The Sensor enrollment client requires an explicit HTTPS endpoint; Platform_17 does not freeze that path. This slice does not invent that route, does not turn development bootstrap enrollment on, and does not ship a fixed or shared enrollment token.
+
+Because development bootstrap stays off, Core does not bind the mounted Sensor certificates. Production Sensor authority then rejects telemetry from those Sensors. Polling data therefore does not reach the UI.
+
+Polling has a second gap. The only Sensor poll-assignment delivery in Core is the lab path, enabled only when lab polling is on and `PLATFORM_ENV=poc-lab`. That path is forbidden for this production install. A later change must add production poll assignment without enabling the lab path.
+
+Smallest safe enrollment change, not implemented here:
+
+1. Freeze one enrollment HTTPS path in the API contract.
+2. Add a Core enrollment orchestrator that consumes one single-use authority per Sensor, accepts only a certificate request, signs it with the deployment certificate authority, enrolls the Sensor, binds the certificate fingerprint, and returns the certificate and authority bundle. The response must not contain a private key.
+3. Have the install create a distinct random authority for each Sensor, store only what the Sensor needs to present once, and never reuse one token across Sensors.
+4. Stop generating Sensor private keys on the install host.
+5. Add a production poll-assignment path that is separate from the lab path.
+
+Until that contract exists, an installed system cannot securely enroll Sensors or show their polling data.
 
 ## Not covered yet
 
@@ -26,10 +58,9 @@ A second run keeps the existing data volumes, passwords, certificates and sealin
 - Upgrade.
 - Native `.deb` and `.rpm` packages.
 - Core HA and standby failover.
-- Production Sensor enrollment. This slice turns development bootstrap enrollment off, so Sensors are not auto-enrolled.
-- Browser sign-in from a host other than loopback. The current UI accepts only a loopback HTTPS redirect.
+- Customer Sensor enrollment and polling data in the UI, as described above.
 - A public certificate authority. The install CA is local.
 - Keycloak transitive licence and CVE review before any release claim.
-- Listening on a non-loopback address.
+- IPv6 UI addresses.
 
-This slice was not executed on a live machine as part of its authoring checks. Those checks prepare configuration only and do not start containers.
+This slice was not executed on a live machine as part of its authoring checks. Those checks prepare configuration only and do not start containers. Live install, browser sign-in from another machine, Sensor enrollment, and polling data in the UI are untested.
