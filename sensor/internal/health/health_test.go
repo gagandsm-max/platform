@@ -728,6 +728,35 @@ func TestAgentDeliveryConcurrentHealthReads(t *testing.T) {
 	}
 }
 
+type fakeFlowDropStatusProvider struct {
+	status FlowDropStatus
+}
+
+func (f *fakeFlowDropStatusProvider) Snapshot() FlowDropStatus { return f.status }
+
+func TestFlowUnboundDropCountIsVisibleAndDoesNotDegrade(t *testing.T) {
+	hs := newTestHealth(t, trustedPack())
+	hs.SetFlowUnboundDrops(&fakeFlowDropStatusProvider{status: FlowDropStatus{
+		UnboundDropped: 4, ReasonCode: "FLOW_INTEGRATION_EXPORTER_UNBOUND",
+	}})
+	rr, body := request(t, hs, "/health")
+	counters, _ := body["counters"].(map[string]any)
+	if rr.Code != http.StatusOK || body["component_state"] != "UP" {
+		t.Fatalf("flow drop count degraded health: %d %v", rr.Code, body)
+	}
+	if counters["flow_unbound_dropped"] != float64(4) || body["flow_unbound_reason_code"] != "FLOW_INTEGRATION_EXPORTER_UNBOUND" {
+		t.Fatalf("flow drop count missing: %v", body)
+	}
+	rr, body = request(t, hs, "/readyz")
+	if rr.Code != http.StatusOK || body["status"] != "UP" || body["ready"] != true {
+		t.Fatalf("flow drop count changed readiness: %d %v", rr.Code, body)
+	}
+	raw := strings.ToUpper(rr.Body.String())
+	if strings.Contains(raw, "DEVICE_DOWN") {
+		t.Fatalf("readyz reported DEVICE_DOWN: %s", rr.Body.String())
+	}
+}
+
 // Simultaneous Agent-delivery block + ICMP/runtime degradation must preserve both
 // dependency surfaces, withhold readiness for runtime only, and recover independently.
 func TestAgentDeliveryAndRuntimeDegradeIndependently(t *testing.T) {

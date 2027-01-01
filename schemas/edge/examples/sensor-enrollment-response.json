@@ -1,0 +1,5 @@
+{
+  "sensorId": "sensor-01",
+  "certificatePem": "-----BEGIN CERTIFICATE-----\nZml4dHVyZS1jZXJ0\n-----END CERTIFICATE-----\n",
+  "caBundlePem": "-----BEGIN CERTIFICATE-----\nZml4dHVyZS1jYQ==\n-----END CERTIFICATE-----\n"
+}
