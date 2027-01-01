@@ -1,6 +1,6 @@
 # Isolated POC-Lab Compose Definition (Isolated Stack Definition — All 12 Digests Pinned)
 #
-# Merged main SHA: 93cef1a2e796affe62cec035bc710431b894a5b0
+# Merged main SHA: 918471f25bd078b905126e999c9a25b73165a0bc
 # Port check (read-only ss -ltun): chosen ports 41432, 41123, 41900, 41379,
 # 41443, 41300 in 41000-41999 were unused (avoiding protected 25432, 28123,
 # 29000, 26379, 28443, 23000 and existing local listener 41281).
@@ -239,8 +239,8 @@ services:
           memory: 64M
 
   core:
-    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
-    image: platform-core:poc-lab@sha256:e8483c4ab03c5be70391fcae7be66852a98743a705e63122aa17abe71f4143bc
+    # Local host image id/RepoDigest rebuilt from main 918471f25bd078b905126e999c9a25b73165a0bc.
+    image: platform-core:poc-lab@sha256:8886bb9e3a474f517cdcd23a51235d6449691dbd6db4c23b05460ced6a4d6b40
     restart: "no"
     privileged: false
     read_only: true
@@ -309,8 +309,8 @@ services:
           memory: 512M
 
   ui:
-    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
-    image: platform-ui:poc-lab@sha256:880aafc7ba3c6ce94d4b5077688962681663c31ba736be56a430f638e2f74e2c
+    # Local host image id/RepoDigest rebuilt from main 918471f25bd078b905126e999c9a25b73165a0bc (VITE_DEMO_MODE=true).
+    image: platform-ui:poc-lab@sha256:cd803daf1c09039f0e91c1aff46638c97bdf0c965952dbeba10dbb1f90d9c64d
     restart: "no"
     privileged: false
     read_only: true
@@ -347,8 +347,8 @@ services:
           memory: 64M
 
   sensor-net:
-    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
-    image: platform-sensor:poc-lab@sha256:62f3f74045ebc09807b16f432b8db34d4492b240c216cfedab16cdf97d32b117
+    # Local host image id/RepoDigest rebuilt from main 918471f25bd078b905126e999c9a25b73165a0bc.
+    image: platform-sensor:poc-lab@sha256:34fae90f5797a79f95524c635261097a79d65156ffddd6f06b1fbe36a3d7ba31
     restart: "no"
     privileged: false
     read_only: true
@@ -411,8 +411,8 @@ services:
           memory: 128M
 
   sensor-infra:
-    # Local host image id/RepoDigest rebuilt from main 36552d6acf3b0a15ead350a5894d1a887067b4a5 (merge commit bdf1c8c99af4a8f486b3f394d39786c08f4d688c).
-    image: platform-sensor:poc-lab@sha256:62f3f74045ebc09807b16f432b8db34d4492b240c216cfedab16cdf97d32b117
+    # Local host image id/RepoDigest rebuilt from main 918471f25bd078b905126e999c9a25b73165a0bc.
+    image: platform-sensor:poc-lab@sha256:34fae90f5797a79f95524c635261097a79d65156ffddd6f06b1fbe36a3d7ba31
     restart: "no"
     privileged: false
     read_only: true
