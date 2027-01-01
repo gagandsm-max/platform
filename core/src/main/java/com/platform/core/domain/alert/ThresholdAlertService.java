@@ -78,7 +78,13 @@ public class ThresholdAlertService {
         if (!store.entityExists(tenantId, entityId)) {
             return;
         }
-        for (ThresholdRule rule : store.rulesForMetric(observation.metricId())) {
+        for (ThresholdRule rule : store.rulesForTenantMetric(tenantId, observation.metricId())) {
+            if (!rule.enabled()) {
+                continue;
+            }
+            if (rule.tenantId() != null && !rule.tenantId().equals(tenantId)) {
+                continue;
+            }
             apply(tenantId, entityId, rule, observation);
         }
     }

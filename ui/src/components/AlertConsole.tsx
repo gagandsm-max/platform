@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { alertTabPlan, loadAlerts, type AlertRow } from '../platform/alert-read';
+import { ThresholdRulesPanel } from './ThresholdRulesPanel';
 import {
   demoAlertEmptyState,
   demoAlertGenerationNotice,
@@ -290,6 +291,9 @@ export const AlertConsole: React.FC<{ readonly activeTab?: string }> = ({ active
               </tbody>
             </table>
           </div>
+          {selectedTenant ? (
+            <ThresholdRulesPanel tenantId={selectedTenant} demoMode={demoMode} />
+          ) : null}
         </>
       ) : null}
     </div>
