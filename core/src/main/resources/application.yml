@@ -84,6 +84,10 @@ platform:
   telemetry:
     consumer:
       enabled: ${PLATFORM_TELEMETRY_CONSUMER_ENABLED:false}
+    flow:
+      consumer:
+        # One Kafka poll is inserted as one ClickHouse batch. Offsets commit only after that batch is accepted.
+        max-batch-size: ${PLATFORM_FLOW_CONSUMER_MAX_BATCH_SIZE:500}
   lab-polling:
     # Isolated lab only. Core refuses to start if enabled outside PLATFORM_ENV=poc-lab.
     enabled: ${PLATFORM_LAB_POLLING_ENABLED:false}
