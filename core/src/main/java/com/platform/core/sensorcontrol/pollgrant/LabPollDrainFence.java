@@ -70,8 +70,12 @@ public class LabPollDrainFence {
 
     public void check(SensorScope scope, TelemetryObservationBatch batch) {
         Set<UUID> entities = new HashSet<>();
-        batch.numericObservations().forEach(o -> addEntity(entities, o.entityId()));
-        batch.counterObservations().forEach(o -> addEntity(entities, o.entityId()));
+        // Flow uploads carry no poll-grant metric entities. An empty metric set,
+        // including a flow-only batch, is outside this fence and passes cleanly.
+        if (batch != null) {
+            batch.numericObservations().forEach(o -> addEntity(entities, o.entityId()));
+            batch.counterObservations().forEach(o -> addEntity(entities, o.entityId()));
+        }
         if (entities.isEmpty()) {
             return;
         }
