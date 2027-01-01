@@ -55,16 +55,16 @@ test('installed config accepts one HTTPS origin and rejects mixed or cleartext e
     issuer: 'https://keycloak:8443/realms/platform',
     audience: 'platform-core-api',
     clientId: 'platform-ui',
-    redirectUri: 'https://ui.example:443/oidc/callback',
-    postLogoutRedirectUri: 'https://ui.example:443/',
-    authorizationEndpoint: 'https://ui.example:443/idp/realms/platform/protocol/openid-connect/auth',
-    tokenEndpoint: 'https://ui.example:443/idp/realms/platform/protocol/openid-connect/token',
-    endSessionEndpoint: 'https://ui.example:443/idp/realms/platform/protocol/openid-connect/logout',
+    redirectUri: 'https://ui.example/oidc/callback',
+    postLogoutRedirectUri: 'https://ui.example/',
+    authorizationEndpoint: 'https://ui.example/idp/realms/platform/protocol/openid-connect/auth',
+    tokenEndpoint: 'https://ui.example/idp/realms/platform/protocol/openid-connect/token',
+    endSessionEndpoint: 'https://ui.example/idp/realms/platform/protocol/openid-connect/logout',
   };
   assert.equal(parseOidcConfig(installed)?.redirectUri, installed.redirectUri);
   assert.equal(parseOidcConfig({
     ...installed,
-    tokenEndpoint: 'https://127.0.0.1:443/idp/realms/platform/protocol/openid-connect/token',
+    tokenEndpoint: 'https://127.0.0.1/idp/realms/platform/protocol/openid-connect/token',
   }), null);
   assert.equal(parseOidcConfig({
     ...installed,
