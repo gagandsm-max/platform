@@ -6,6 +6,7 @@ import com.platform.core.ingestion.dto.CanonicalFlowRecord;
 import org.springframework.http.HttpStatus;
 
 import java.net.InetAddress;
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -21,7 +22,6 @@ import java.util.Set;
 final class FlowPacketExtractor {
 
     static final Set<String> SUPPORTED_FLOW_TYPES = Set.of("NETFLOW_V5_PACKET");
-    private static final long MAX_ROLLOVER_WINDOW_MS = 50L * 24L * 3600L * 1000L;
 
     private FlowPacketExtractor() {
     }
@@ -142,7 +142,16 @@ final class FlowPacketExtractor {
         }
         long unixSecs = header.path("UnixSecs").asLong(0L);
         long unixNsecs = Math.max(0L, Math.min(999_999_999L, header.path("UnixNsecs").asLong(0L)));
-        Instant exportEpoch = unixSecs > 0 ? Instant.ofEpochSecond(unixSecs, unixNsecs) : receivedAt;
+        Instant exportEpoch;
+        try {
+            exportEpoch = unixSecs > 0 ? Instant.ofEpochSecond(unixSecs, unixNsecs) : receivedAt;
+        } catch (DateTimeException e) {
+            throw new IngestionException(
+                    HttpStatus.BAD_REQUEST,
+                    "ERR_INVALID_TIMESTAMP",
+                    "NetFlow v5 header UnixSecs out of range: " + unixSecs
+            );
+        }
         long sysUptimeMs = header.path("SysUptime").asLong(0L) & 0xFFFFFFFFL;
         long flowSeq = header.path("FlowSequence").asLong(0L) & 0xFFFFFFFFL;
         long engineType = header.path("EngineType").asLong(0L) & 0xFFL;
@@ -262,14 +271,12 @@ final class FlowPacketExtractor {
         long refUptime = rec.hasNonNull("Last")
                 ? (rec.path("Last").asLong(0L) & 0xFFFFFFFFL)
                 : (rec.path("First").asLong(0L) & 0xFFFFFFFFL);
-        if (sysUptimeMs >= refUptime) {
-            return exportEpoch.minusMillis(sysUptimeMs - refUptime);
+        // Signed 32-bit wrap difference handles uint32 rollover and small forward exporter skew alike.
+        long signedDeltaMs = (int) (sysUptimeMs - refUptime);
+        if (signedDeltaMs < 0L) {
+            return exportEpoch;
         }
-        long rolloverDiff = ((1L << 32) + sysUptimeMs) - refUptime;
-        if (rolloverDiff >= 0L && rolloverDiff <= MAX_ROLLOVER_WINDOW_MS) {
-            return exportEpoch.minusMillis(rolloverDiff);
-        }
-        return exportEpoch;
+        return exportEpoch.minusMillis(signedDeltaMs);
     }
 
     private static String resolveProtocol(String recordType, String declared) {
@@ -320,11 +327,7 @@ final class FlowPacketExtractor {
                 return null;
             }
             if (text.indexOf('.') >= 0) {
-                try {
-                    return InetAddress.getByName(text).getHostAddress();
-                } catch (Exception e) {
-                    return null;
-                }
+                return parseIpv4Literal(text);
             }
             try {
                 byte[] decoded = Base64.getDecoder().decode(text);
@@ -334,6 +337,31 @@ final class FlowPacketExtractor {
             }
         }
         return null;
+    }
+
+    private static String parseIpv4Literal(String text) {
+        String[] parts = text.split("\\.", -1);
+        if (parts.length != 4) {
+            return null;
+        }
+        byte[] octets = new byte[4];
+        for (int i = 0; i < 4; i++) {
+            String p = parts[i];
+            if (p.isEmpty() || p.length() > 3) {
+                return null;
+            }
+            for (int j = 0; j < p.length(); j++) {
+                if (p.charAt(j) < '0' || p.charAt(j) > '9') {
+                    return null;
+                }
+            }
+            int v = Integer.parseInt(p);
+            if (v > 255) {
+                return null;
+            }
+            octets[i] = (byte) v;
+        }
+        return formatIpRange(octets, 0, 4);
     }
 
     private static String formatIpRange(byte[] buf, int offset, int len) {
