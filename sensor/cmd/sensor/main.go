@@ -78,11 +78,16 @@ func main() {
 	logger := supportability.NewJSONLogger(os.Stdout, levelVar, sensorVersion, serviceInstanceID)
 	slog.SetDefault(logger)
 
-	cfg, err := config.LoadConfig()
+	cfg, err := loadStartupConfig()
 	if err != nil {
+		errCode, reasonClass := safeStartupErrorFields(err)
+		if !strings.Contains(err.Error(), "SENSOR_IDENTITY_") {
+			errCode = "SENSOR_CONFIG_INVALID"
+			reasonClass = "config_load_failed"
+		}
 		logger.Error("Invalid Sensor configuration",
-			"error_code", "SENSOR_CONFIG_INVALID",
-			"safe_context", map[string]any{"reason_class": "config_load_failed"})
+			"error_code", errCode,
+			"safe_context", map[string]any{"reason_class": reasonClass})
 		os.Exit(1)
 	}
 	labCommunityFile, labPollingEnabled, labErr := labPollingFile(cfg, os.Getenv)
@@ -96,6 +101,14 @@ func main() {
 		logger.Error("Invalid Sensor log level",
 			"error_code", "SENSOR_CONFIG_INVALID",
 			"safe_context", map[string]any{"reason_class": "log_level_invalid"})
+		os.Exit(1)
+	}
+
+	if _, err := ensureSensorStartupIdentity(context.Background(), cfg, logger); err != nil {
+		errCode, reasonClass := safeStartupErrorFields(err)
+		logger.Error("Sensor bootstrap enrollment or persisted identity check failed",
+			"error_code", errCode,
+			"safe_context", map[string]any{"reason_class": reasonClass})
 		os.Exit(1)
 	}
 
