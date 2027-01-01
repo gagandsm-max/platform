@@ -1399,6 +1399,8 @@ Region is customer-defined and optional; it is not a fixed geography enum. A Sen
 
 Sensor bootstrap uses a short-lived single-use enrollment authority scoped to tenant/deployment and optional Region/Site/Pool/role constraints. The Sensor generates its keypair locally and submits proof/CSR material; Core never receives reusable Sensor private-key material. Successful enrollment binds Sensor identity/certificate and returns only authorized endpoint/control metadata.
 
+First-slice Sensor enrollment path, approved for the POC contract and still **NOT IMPLEMENTED**: `POST /api/v1/sensor/enrollment`. The path follows the existing `/api/v1/sensor/` Sensor route convention. Request and success schemas are `schemas/edge/sensor-enrollment-request.schema.json` and `schemas/edge/sensor-enrollment-response.schema.json`. The first slice refuses a non-empty pool id. Each Sensor uses one distinct single-use authority. Narrative contract: `docs/stage1/SENSOR_ENROLLMENT_CONTRACT.md`. Specifying the path does not implement the route, the certificate signer, or production Sensor startup enrollment.
+
 Agent bootstrap follows the same local-key/short-lived-authority model and results in an authoritative generation-fenced Agent→Sensor assignment. Normal telemetry remains Agent→assigned Sensor→Core.
 
 Stable Core endpoint contracts may use DNS or IP/VIP only with normal certificate trust/identity verification. APIs/installers must not require disabling hostname/SAN validation. Production Platform-owned Sensor↔Core and Agent↔Sensor control/telemetry contracts have no plaintext compatibility mode under this baseline.

@@ -34,6 +34,8 @@ schemas/edge/
   sensor-heartbeat-response.schema.json
   sensor-control-desired-state.schema.json
   sensor-control-applied-state.schema.json
+  sensor-enrollment-request.schema.json
+  sensor-enrollment-response.schema.json
   standard-error.schema.json
   tools/validate.mjs
   examples/
