@@ -18,6 +18,10 @@ const (
 	RecordTypeNetFlowV9Packet = "NETFLOW_V9_PACKET"
 	RecordTypeIPFIXPacket     = "IPFIX_PACKET"
 	RecordTypeSFlowV5Packet   = "SFLOW_V5_PACKET"
+
+	// MaxCoreSafeEnvelopeBytes caps the encoded flow envelope so its base64-wrapped
+	// JSON record stays strictly under Core's 512 KiB per-record limit (524288 bytes).
+	MaxCoreSafeEnvelopeBytes = 384*1024 - 1024
 )
 
 type SpoolAppender interface {
@@ -29,7 +33,7 @@ type SinkConfig struct {
 	IngressContext   string
 	MaxPacketBytes   int
 	MaxEnvelopeBytes int
-	// Bindings is the sole tenant authority source. An empty registry quarantines
+	// Bindings is the sole tenant authority source. An empty registry drops
 	// unbound exporters instead of inventing tenant scope from UDP peer fields.
 	Bindings *BindingRegistry
 }
@@ -48,20 +52,27 @@ func (c SinkConfig) Validate() error {
 }
 
 type DurableSink struct {
-	cfg          SinkConfig
-	spool        SpoolAppender
-	mu           sync.Mutex
-	degraded     bool
-	lastErr      ErrorCode
-	quarantined  atomic.Uint64
-	acceptedFlow atomic.Uint64
+	cfg              SinkConfig
+	spool            SpoolAppender
+	mu               sync.Mutex
+	degraded         bool
+	lastErr          ErrorCode
+	quarantined      atomic.Uint64
+	unboundDropped   atomic.Uint64
+	ambiguousDropped atomic.Uint64
+	acceptedFlow     atomic.Uint64
+	oversizedDropped atomic.Uint64
 }
 
 type SinkSnapshot struct {
-	Degraded      bool
-	LastErrorCode ErrorCode
-	Quarantined   uint64
-	AcceptedFlow  uint64
+	Degraded         bool
+	LastErrorCode    ErrorCode
+	Quarantined      uint64
+	UnboundDropped   uint64
+	AmbiguousDropped uint64
+	UnboundReason    ErrorCode
+	AcceptedFlow     uint64
+	OversizedDropped uint64
 }
 
 func NewDurableSink(cfg SinkConfig, durable SpoolAppender) (*DurableSink, error) {
@@ -81,10 +92,14 @@ func (s *DurableSink) Snapshot() SinkSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return SinkSnapshot{
-		Degraded:      s.degraded,
-		LastErrorCode: s.lastErr,
-		Quarantined:   s.quarantined.Load(),
-		AcceptedFlow:  s.acceptedFlow.Load(),
+		Degraded:         s.degraded,
+		LastErrorCode:    s.lastErr,
+		Quarantined:      s.quarantined.Load(),
+		UnboundDropped:   s.unboundDropped.Load(),
+		AmbiguousDropped: s.ambiguousDropped.Load(),
+		UnboundReason:    CodeExporterUnbound,
+		AcceptedFlow:     s.acceptedFlow.Load(),
+		OversizedDropped: s.oversizedDropped.Load(),
 	}
 }
 
@@ -141,9 +156,27 @@ func (s *DurableSink) AcceptSFlow(ctx context.Context, obs *protocolflow.SFlowV5
 func (s *DurableSink) acceptResolved(ctx context.Context, protocol, recordType string, recordCount int, createdAt time.Time, lookup BindingLookup, packet any) error {
 	resolution, err := s.cfg.Bindings.Resolve(lookup)
 	if err != nil {
-		return s.quarantine(ctx, protocol, recordType, createdAt, lookup, err)
+		// Unconfigured and conflicting-authority sources are counted and dropped
+		// without writing quarantine envelopes into the shared upload spool,
+		// and a drop must not clear an earlier storage failure.
+		switch CodeOf(err) {
+		case CodeExporterUnbound:
+			return s.dropRejected(ctx, &s.unboundDropped)
+		case CodeExporterAmbiguous:
+			return s.dropRejected(ctx, &s.ambiguousDropped)
+		default:
+			return s.quarantine(ctx, protocol, recordType, createdAt, lookup, err)
+		}
 	}
 	return s.appendNormalized(ctx, protocol, recordType, recordCount, createdAt, resolution, packet)
+}
+
+func (s *DurableSink) dropRejected(ctx context.Context, counter *atomic.Uint64) error {
+	if err := contextError(ctx); err != nil {
+		return err
+	}
+	counter.Add(1)
+	return nil
 }
 
 func (s *DurableSink) quarantine(ctx context.Context, protocol, attemptedType string, createdAt time.Time, lookup BindingLookup, resolveErr error) error {
@@ -181,6 +214,7 @@ func (s *DurableSink) quarantine(ctx context.Context, protocol, attemptedType st
 		return &Error{Code: CodeInternal, Message: "Flow quarantine envelope could not be encoded", Cause: err}
 	}
 	if len(encoded) > s.cfg.MaxEnvelopeBytes {
+		s.oversizedDropped.Add(1)
 		return &Error{Code: CodeResourceLimit, Message: "encoded Flow quarantine envelope exceeds configured bound"}
 	}
 	_, err = s.spool.Append(spool.AppendRequest{
@@ -210,6 +244,7 @@ func (s *DurableSink) appendNormalized(ctx context.Context, protocol, recordType
 		return &Error{Code: CodeInternal, Message: "Flow packet could not be encoded", Cause: err}
 	}
 	if len(wire) > s.cfg.MaxPacketBytes {
+		s.oversizedDropped.Add(1)
 		return &Error{Code: CodeResourceLimit, Message: "normalized Flow packet exceeds configured durable bound"}
 	}
 	if createdAt.IsZero() {
@@ -230,6 +265,7 @@ func (s *DurableSink) appendNormalized(ctx context.Context, protocol, recordType
 		return &Error{Code: CodeInternal, Message: "Flow durable envelope could not be encoded", Cause: err}
 	}
 	if len(encoded) > s.cfg.MaxEnvelopeBytes {
+		s.oversizedDropped.Add(1)
 		return &Error{Code: CodeResourceLimit, Message: "encoded Flow envelope exceeds configured bound"}
 	}
 	if err := contextError(ctx); err != nil {

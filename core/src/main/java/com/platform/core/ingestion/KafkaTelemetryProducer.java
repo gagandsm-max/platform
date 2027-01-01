@@ -2,8 +2,10 @@ package com.platform.core.ingestion;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.core.ingestion.dto.CanonicalCounterObservation;
+import com.platform.core.ingestion.dto.CanonicalFlowRecord;
 import com.platform.core.ingestion.dto.CanonicalObservation;
 import com.platform.core.ingestion.dto.TelemetryObservationBatch;
+import com.platform.core.ingestion.dto.ValidatedTelemetryBatch;
 import com.platform.core.logging.CoreSupportabilityEventCodes;
 import com.platform.core.logging.SupportabilityMdc;
 import org.slf4j.Logger;
@@ -14,6 +16,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -21,6 +24,7 @@ import java.util.concurrent.TimeUnit;
 public class KafkaTelemetryProducer {
     private static final Logger log = LoggerFactory.getLogger(KafkaTelemetryProducer.class);
     public static final String TOPIC_TELEMETRY_NUMERIC = "telemetry.numeric.v1";
+    public static final String TOPIC_TELEMETRY_FLOW = "telemetry.flow.v1";
 
     /** Whole-batch wall-clock deadline compatible with the 60s publisher lease. */
     public static final long BATCH_PUBLICATION_DEADLINE_SECONDS = 20L;
@@ -30,6 +34,7 @@ public class KafkaTelemetryProducer {
     private final IngestionMetrics metrics;
     private final long batchDeadlineSeconds;
     private final String topic;
+    private final String flowTopic;
 
     @Autowired
     public KafkaTelemetryProducer(
@@ -51,6 +56,7 @@ public class KafkaTelemetryProducer {
         this.metrics = metrics;
         this.batchDeadlineSeconds = batchDeadlineSeconds;
         this.topic = TOPIC_TELEMETRY_NUMERIC;
+        this.flowTopic = TOPIC_TELEMETRY_FLOW;
     }
 
     public boolean isTransactionCapable() {
@@ -64,9 +70,21 @@ public class KafkaTelemetryProducer {
      * Whole-batch wall-clock deadline is bounded (default 20s) for publisher-lease compatibility.
      */
     public void publishBatchTransactionally(TelemetryObservationBatch batch) {
+        publishSensorBatchTransactionally(new ValidatedTelemetryBatch(batch, List.of()));
+    }
+
+    /**
+     * Publishes accepted metric observations and canonical flow records in one Kafka
+     * transaction. Flow records go to {@code telemetry.flow.v1}. An empty accepted
+     * batch, including a flow batch whose records were all dropped, publishes nothing.
+     */
+    public void publishSensorBatchTransactionally(ValidatedTelemetryBatch batch) {
         if (batch == null || batch.isEmpty()) {
             return;
         }
+        TelemetryObservationBatch metricsBatch = batch.metrics() == null
+                ? new TelemetryObservationBatch(List.of(), List.of())
+                : batch.metrics();
 
         if (!isTransactionCapable()) {
             metrics.recordKafkaFailure(CoreSupportabilityEventCodes.KAFKA_PUBLICATION_FAILED);
@@ -82,18 +100,27 @@ public class KafkaTelemetryProducer {
         try {
             kafkaTemplate.executeInTransaction(operations -> {
                 try {
-                    for (CanonicalObservation obs : batch.numericObservations()) {
-                        sendOne(operations, obs.sequenceId(), objectMapper.writeValueAsString(obs), deadlineNanos);
+                    for (CanonicalObservation obs : metricsBatch.numericObservations()) {
+                        sendOne(operations, topic, obs.sequenceId(), objectMapper.writeValueAsString(obs), deadlineNanos);
                     }
-                    for (CanonicalCounterObservation obs : batch.counterObservations()) {
-                        sendOne(operations, obs.sequenceId(), objectMapper.writeValueAsString(obs), deadlineNanos);
+                    for (CanonicalCounterObservation obs : metricsBatch.counterObservations()) {
+                        sendOne(operations, topic, obs.sequenceId(), objectMapper.writeValueAsString(obs), deadlineNanos);
+                    }
+                    for (CanonicalFlowRecord flow : batch.flows()) {
+                        sendOne(
+                                operations,
+                                flowTopic,
+                                flow.tenantId() + ":" + flow.exporterId(),
+                                objectMapper.writeValueAsString(flow),
+                                deadlineNanos
+                        );
                     }
                 } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
                     throw new RuntimeException("Failed to serialize telemetry observation for Kafka", e);
                 }
                 return true;
             });
-            metrics.recordKafkaPublish(batch.size(), System.currentTimeMillis() - startTime);
+            metrics.recordKafkaPublish(metricsBatch.size() + batch.flows().size(), System.currentTimeMillis() - startTime);
         } catch (Exception e) {
             long duration = System.currentTimeMillis() - startTime;
             SupportabilityMdc.withEventCode(CoreSupportabilityEventCodes.KAFKA_PUBLICATION_FAILED, () ->
@@ -101,7 +128,7 @@ public class KafkaTelemetryProducer {
                             "Kafka atomic batch publication failed after {}ms for topic={} count={} failureClass={}",
                             duration,
                             topic,
-                            batch.size(),
+                            metricsBatch.size() + batch.flows().size(),
                             e.getClass().getSimpleName()
                     )
             );
@@ -117,6 +144,7 @@ public class KafkaTelemetryProducer {
 
     private void sendOne(
             org.springframework.kafka.core.KafkaOperations<String, String> operations,
+            String destinationTopic,
             String key,
             String payload,
             long deadlineNanos
@@ -127,11 +155,11 @@ public class KafkaTelemetryProducer {
                     + batchDeadlineSeconds + "s");
         }
         try {
-            CompletableFuture<?> future = operations.send(topic, key, payload);
+            CompletableFuture<?> future = operations.send(destinationTopic, key, payload);
             future.get(remainingNanos, TimeUnit.NANOSECONDS);
         } catch (Exception e) {
             throw new RuntimeException(
-                    "Failed to send observation to Kafka topic=" + topic
+                    "Failed to send observation to Kafka topic=" + destinationTopic
                             + " key=" + key
                             + " failureClass=" + e.getClass().getSimpleName(),
                     e

@@ -352,6 +352,15 @@ else
     fail ${TEST_NUM} "${TEST_DESC}" "Unhealthy services remaining: ${UNHEALTHY}"
 fi
 
+echo "Ensuring Kafka topic telemetry.flow.v1"
+if docker exec platform-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --if-not-exists --topic telemetry.flow.v1 --partitions 3 --replication-factor 1 >/dev/null \
+    && docker exec platform-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --describe --topic telemetry.flow.v1 >/dev/null; then
+    echo "Kafka topic telemetry.flow.v1 is present"
+else
+    fail ${TEST_NUM} "${TEST_DESC}" "Kafka topic telemetry.flow.v1 was not created"
+    exit 1
+fi
+
 # ------------------------------------------------------------------------------
 # Test 7: PostgreSQL Bootstrap & Schema Migration Verification
 # ------------------------------------------------------------------------------

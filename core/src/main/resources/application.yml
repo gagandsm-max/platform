@@ -113,6 +113,7 @@ platform:
   ingestion:
     kafka:
       topic: ${TELEMETRY_NUMERIC_TOPIC:telemetry.numeric.v1}
+      flow-topic: ${TELEMETRY_FLOW_TOPIC:telemetry.flow.v1}
   security:
     oidc:
       # Fail-closed resource-server boundary. Leave blank until the deployment IdP issuer is configured.
