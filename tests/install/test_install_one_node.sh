@@ -83,7 +83,18 @@ grep -q 'ui_host=127.0.0.1' "${WORKDIR}/install/state" || fail "default UI host 
 openssl x509 -in "${WORKDIR}/install/certs/ui.crt" -noout -ext subjectAltName | grep -q 'IP Address:127.0.0.1' || fail "default UI certificate is missing loopback"
 grep -q 'PLATFORM_SENSOR_BOOTSTRAP_TOKEN' "${WORKDIR}/install/install.env" && fail "install env contains an enrollment token"
 grep -q 'prepare_runtime_ownership' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "Keycloak file ownership step missing"
-grep -q 'javax.net.ssl.trustStore=/certs/core-truststore.p12' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "Core trust store entrypoint missing"
+grep -q '@/run/platform/core-java.args' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "Core argument file entrypoint missing"
+grep -q 'trustStore=/certs/core-truststore.p12' "${WORKDIR}/install/core/java.args" || fail "Core trust store argument missing"
+grep -q 'trustStorePassword=' "${ROOT_DIR}/deploy/install/compose.install.yaml" && fail "trust store password is on the Core command line"
+grep -q -- '-storepass:env CORE_TRUSTSTORE_PASSWORD' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "keytool does not read the trust store password from the environment"
+grep -q 'storepass "$CORE_TRUSTSTORE_PASSWORD"' "${ROOT_DIR}/scripts/install-one-node.sh" && fail "keytool still takes the trust store password on the command line"
+grep -q 'PLATFORM_INSTALL_ADMIN_PASSWORD_FILE=' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "realm writer does not read the administrator password from a file"
+grep -q 'python3 - "${INSTALL_ROOT}/keycloak-realm.json" "$keycloak_user_id" "$admin_password"' "${ROOT_DIR}/scripts/install-one-node.sh" && fail "administrator password is passed to Python on the command line"
+grep -q 'requirepass' "${ROOT_DIR}/deploy/install/compose.install.yaml" && fail "cache password is on the Valkey command line"
+grep -q 'valkey-cli -a' "${ROOT_DIR}/deploy/install/compose.install.yaml" && fail "cache healthcheck puts the password on the command line"
+grep -q 'KC_DB: postgres' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "Keycloak is not using PostgreSQL"
+grep -q 'KC_DB: dev-file' "${ROOT_DIR}/deploy/install/compose.install.yaml" && fail "Keycloak still uses the development file database"
+grep -q 'CREATE DATABASE keycloak' "${WORKDIR}/install/postgres/create-keycloak-db.sh" || fail "Keycloak database bootstrap missing"
 grep -q 'PLATFORM_INSTALL_SECRET_KEY=' "${WORKDIR}/install/install.env" || fail "secret key path missing"
 grep -q 'core-standby' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "standby key mount missing"
 grep -q '/run/platform/secret.key:ro' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "read-only key mount missing"
@@ -154,6 +165,30 @@ fi
 grep -q 'not a usable host' "${WORKDIR}/bad.log" || fail "invalid UI host did not fail closed"
 test ! -e "${BAD_ROOT}/secrets/secret.key" || fail "invalid UI host wrote a sealing key"
 
+STUB_BIN="${WORKDIR}/stub-bin"
+mkdir -p "$STUB_BIN"
+cat > "${STUB_BIN}/docker" <<'EOF'
+#!/bin/sh
+if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
+  exit 0
+fi
+exit 1
+EOF
+chmod 0755 "${STUB_BIN}/docker"
+LOST_ROOT="${WORKDIR}/lost-root"
+if PATH="${STUB_BIN}:$PATH" PLATFORM_INSTALL_ROOT="$LOST_ROOT" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT" > "${WORKDIR}/lost.log" 2>&1; then
+  fail "a missing install root was accepted while install volumes exist"
+fi
+grep -q 'already exists' "${WORKDIR}/lost.log" || fail "existing install volume did not fail closed"
+test ! -e "${LOST_ROOT}/secrets/secret.key" || fail "lost install root wrote a new sealing key"
+
+OTHER_ROOT="${WORKDIR}/other-root"
+if PATH="${STUB_BIN}:$PATH" PLATFORM_INSTALL_ROOT="$OTHER_ROOT" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT" > "${WORKDIR}/other.log" 2>&1; then
+  fail "a different install root was accepted while install volumes exist"
+fi
+grep -q 'already exists' "${WORKDIR}/other.log" || fail "different install root did not fail closed"
+test ! -e "${OTHER_ROOT}/secrets/secret.key" || fail "different install root wrote a new sealing key"
+
 if command -v docker >/dev/null 2>&1; then
   set -a
   # shellcheck disable=SC1091
@@ -167,14 +202,28 @@ if command -v docker >/dev/null 2>&1; then
   fi
   grep -q 'platform-install-core' "${WORKDIR}/rendered.yaml" || fail "install core name missing"
   grep -q 'host_ip: 127.0.0.1' "${WORKDIR}/rendered.yaml" || fail "default UI publish is not loopback"
-  python3 - "${WORKDIR}/rendered.yaml" <<'PY'
+  python3 - "${WORKDIR}/rendered.yaml" "${WORKDIR}/install/admin/password" "${WORKDIR}/install/install.env" <<'PY'
 import sys
 text = open(sys.argv[1], encoding="utf-8").read()
+admin = open(sys.argv[2], encoding="utf-8").read().strip()
+env = open(sys.argv[3], encoding="utf-8").read().splitlines()
+values = dict(line.split("=", 1) for line in env if "=" in line and not line.startswith("#"))
 for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"26379\"", "published: \"28443\"", "published: \"23000\""):
     if needle in text:
         raise SystemExit("internal service port is published: " + needle)
 if "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: \"false\"" not in text and "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: false" not in text:
     raise SystemExit("rendered install compose does not keep development bootstrap off")
+if "requirepass" in text or "valkey-cli -a" in text or "trustStorePassword=" in text:
+    raise SystemExit("rendered compose still places a secret on a process command line")
+if "KC_DB: postgres" not in text and "KC_DB: \"postgres\"" not in text:
+    raise SystemExit("rendered Keycloak is not using PostgreSQL")
+if "dev-file" in text:
+    raise SystemExit("rendered Keycloak still uses the development file database")
+if "01-init.sql" not in text or "02-keycloak.sh" not in text:
+    raise SystemExit("rendered PostgreSQL is missing the platform or Keycloak bootstrap mount")
+for secret in (admin, values["VALKEY_PASSWORD"], values["CORE_TRUSTSTORE_PASSWORD"], values["KEYCLOAK_DB_PASSWORD"]):
+    if secret and secret in text and ("requirepass" in text or "trustStorePassword=" in text):
+        raise SystemExit("rendered compose exposes a secret on a command")
 PY
   set -a
   # shellcheck disable=SC1091
@@ -190,11 +239,11 @@ if "host_ip: 127.0.0.1" in text:
     raise SystemExit("chosen DNS name still publishes the UI on loopback only")
 if "published: \"443\"" not in text and "published: 443" not in text:
     raise SystemExit("chosen DNS name does not publish the UI HTTPS port")
-for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"26379\"", "published: \"28443\"", "target: 5432", "target: 8443"):
-    if needle in text and "target: 443" not in needle:
-        # Core and databases must stay unpublished. UI target 443 is expected.
-        if needle.startswith("published:"):
-            raise SystemExit("internal service port is published: " + needle)
+for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"26379\"", "published: \"28443\""):
+    if needle in text:
+        raise SystemExit("internal service port is published: " + needle)
+if "requirepass" in text or "trustStorePassword=" in text or "dev-file" in text:
+    raise SystemExit("remote render lost a secret or Keycloak persistence check")
 PY
 fi
 

@@ -168,6 +168,34 @@ ui_certificate_san() {
   printf '%s' "$san"
 }
 
+install_volume_names() {
+  printf '%s\n' \
+    platform_install_pg_data \
+    platform_install_ch_data \
+    platform_install_kafka_data \
+    platform_install_valkey_data \
+    platform_install_sensor_net_spool \
+    platform_install_sensor_infra_spool \
+    platform_install_keycloak_build
+}
+
+refuse_existing_volumes() {
+  local volume
+  if ! command -v docker >/dev/null 2>&1; then
+    if [[ "$PREPARE_ONLY" == "1" ]]; then
+      return 0
+    fi
+    err "required command not found: docker"
+    exit 1
+  fi
+  for volume in $(install_volume_names); do
+    if docker volume inspect "$volume" >/dev/null 2>&1; then
+      err "install data volume ${volume} already exists and this install root is missing or incomplete; refusing to replace passwords or the sealing key"
+      exit 1
+    fi
+  done
+}
+
 generate_certs() {
   local cert_dir="${INSTALL_ROOT}/certs"
   mkdir -p "${cert_dir}/readers/core" "${cert_dir}/readers/ui" "${cert_dir}/readers/sensor-net" "${cert_dir}/readers/sensor-infra"
@@ -232,22 +260,25 @@ create_key_once() {
 }
 
 write_configuration() {
-  local pg ch vk ks ts admin_password subject_id keycloak_user_id
+  local pg ch vk ks ts admin_password keycloak_db subject_id keycloak_user_id
   pg="$(rand_secret)"
   ch="$(rand_secret)"
   vk="$(rand_secret)"
   ks="$(rand_secret)"
   ts="$(rand_secret)"
   admin_password="$(rand_secret)"
+  keycloak_db="$(rand_secret)"
   subject_id="$(new_uuid)"
   keycloak_user_id="$(new_uuid)"
-  for value in "$pg" "$ch" "$vk" "$ks" "$ts" "$admin_password"; do
+  for value in "$pg" "$ch" "$vk" "$ks" "$ts" "$admin_password" "$keycloak_db"; do
     assert_not_dev_default "$value"
   done
 
-  mkdir -p "${INSTALL_ROOT}/admin" "${INSTALL_ROOT}/ui"
-  chmod 0700 "${INSTALL_ROOT}" "${INSTALL_ROOT}/admin" "${INSTALL_ROOT}/ui"
+  mkdir -p "${INSTALL_ROOT}/admin" "${INSTALL_ROOT}/ui" "${INSTALL_ROOT}/secrets" "${INSTALL_ROOT}/core" "${INSTALL_ROOT}/postgres"
+  chmod 0700 "${INSTALL_ROOT}" "${INSTALL_ROOT}/admin" "${INSTALL_ROOT}/ui" "${INSTALL_ROOT}/secrets" "${INSTALL_ROOT}/core" "${INSTALL_ROOT}/postgres"
   printf '%s\n' "$admin_password" | write_private "${INSTALL_ROOT}/admin/password" 0400
+  printf '%s\n' "$vk" | write_private "${INSTALL_ROOT}/secrets/valkey.password" 0444
+  printf '%s\n' "$keycloak_db" | write_private "${INSTALL_ROOT}/secrets/keycloak-db.password" 0400
 
   local origin="${UI_ORIGIN}"
   cat > "${INSTALL_ROOT}/ui/oidc-config.json" <<EOF
@@ -266,9 +297,11 @@ EOF
   sed -e "s|__UI_ORIGIN__|${origin}|g" -e "s|__UI_HOST__|${UI_HOST}|g" "${REPO_ROOT}/deploy/install/nginx.conf.template" > "${INSTALL_ROOT}/ui/nginx.conf"
   chmod 0644 "${INSTALL_ROOT}/ui/nginx.conf"
 
-  python3 - "${INSTALL_ROOT}/keycloak-realm.json" "$keycloak_user_id" "$admin_password" "$origin" <<'PY'
-import json, sys
-path, user_id, password, origin = sys.argv[1:5]
+  PLATFORM_INSTALL_ADMIN_PASSWORD_FILE="${INSTALL_ROOT}/admin/password" \
+  python3 - "${INSTALL_ROOT}/keycloak-realm.json" "$keycloak_user_id" "$origin" <<'PY'
+import json, os, sys
+path, user_id, origin = sys.argv[1:4]
+password = open(os.environ["PLATFORM_INSTALL_ADMIN_PASSWORD_FILE"], encoding="utf-8").read().strip()
 realm = {
   "realm": "platform",
   "enabled": True,
@@ -395,6 +428,7 @@ CLICKHOUSE_PASSWORD=${ch}
 VALKEY_PASSWORD=${vk}
 CORE_KEYSTORE_PASSWORD=${ks}
 CORE_TRUSTSTORE_PASSWORD=${ts}
+KEYCLOAK_DB_PASSWORD=${keycloak_db}
 PLATFORM_PG_DATA_VOLUME=platform_install_pg_data
 PLATFORM_CH_DATA_VOLUME=platform_install_ch_data
 PLATFORM_KAFKA_DATA_VOLUME=platform_install_kafka_data
@@ -406,8 +440,33 @@ PLATFORM_INSTALL_SECRET_KEY=${INSTALL_ROOT}/secrets/secret.key
 PLATFORM_INSTALL_UI_DIR=${INSTALL_ROOT}/ui
 PLATFORM_INSTALL_REALM=${INSTALL_ROOT}/keycloak-realm.json
 PLATFORM_INSTALL_KEYCLOAK_BUILD_VOLUME=platform_install_keycloak_build
+PLATFORM_INSTALL_VALKEY_PASSWORD_FILE=${INSTALL_ROOT}/secrets/valkey.password
+PLATFORM_INSTALL_KEYCLOAK_DB_PASSWORD_FILE=${INSTALL_ROOT}/secrets/keycloak-db.password
+PLATFORM_INSTALL_KEYCLOAK_INIT=${INSTALL_ROOT}/postgres/create-keycloak-db.sh
+PLATFORM_INSTALL_CORE_JAVA_ARGS=${INSTALL_ROOT}/core/java.args
+PLATFORM_INSTALL_VALKEY_START=${REPO_ROOT}/deploy/install/valkey-start.sh
 PLATFORM_SECRET_KEY_FILE=/run/platform/secret.key
 EOF
+
+  cat > "${INSTALL_ROOT}/core/java.args" <<EOF
+-XX:+UseContainerSupport
+-XX:MaxRAMPercentage=75.0
+-Djavax.net.ssl.trustStore=/certs/core-truststore.p12
+-Djavax.net.ssl.trustStorePassword=${ts}
+-Djavax.net.ssl.trustStoreType=PKCS12
+EOF
+  chmod 0400 "${INSTALL_ROOT}/core/java.args"
+
+  cat > "${INSTALL_ROOT}/postgres/create-keycloak-db.sh" <<'EOF'
+#!/bin/sh
+set -eu
+password="$(tr -d '\r\n' < /run/platform/keycloak-db.password)"
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<SQL
+CREATE USER keycloak WITH PASSWORD '${password}';
+CREATE DATABASE keycloak OWNER keycloak;
+SQL
+EOF
+  chmod 0700 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh"
   chmod 0600 "${INSTALL_ROOT}/install.env"
   if grep -E 'platform_dev_|change_in_prod|poc-lab-override-before-up' "${INSTALL_ROOT}/install.env" >/dev/null; then
     err "installed configuration still contains a development default"
@@ -432,6 +491,10 @@ prepare_runtime_ownership() {
   chown 1000:0 "${INSTALL_ROOT}/certs/keycloak.key" "${INSTALL_ROOT}/keycloak-realm.json"
   chmod 0400 "${INSTALL_ROOT}/certs/keycloak.key" "${INSTALL_ROOT}/keycloak-realm.json"
   chmod 0644 "${INSTALL_ROOT}/certs/keycloak.crt"
+  chown 100:101 "${INSTALL_ROOT}/core/java.args"
+  chmod 0400 "${INSTALL_ROOT}/core/java.args"
+  # The install root stays mode 0700. The cache container must read its password file.
+  chmod 0444 "${INSTALL_ROOT}/secrets/valkey.password"
 }
 
 ensure_pkcs12() {
@@ -450,7 +513,7 @@ ensure_pkcs12() {
     eclipse-temurin:21-jre-alpine \
     keytool -importcert -noprompt -alias platform-ca -file /certs/ca.crt \
       -keystore /certs/readers/core/core-truststore.p12 -storetype PKCS12 \
-      -storepass "$CORE_TRUSTSTORE_PASSWORD"
+      -storepass:env CORE_TRUSTSTORE_PASSWORD
   openssl pkcs12 -export -name core -inkey "${cert_dir}/core.key" -in "${cert_dir}/core.crt" -certfile "${cert_dir}/ca.crt" \
     -out "${cert_dir}/readers/core/core-keystore.p12" -passout "env:CORE_KEYSTORE_PASSWORD"
   chmod 0640 "${cert_dir}/readers/core/core-keystore.p12" "${cert_dir}/readers/core/core-truststore.p12"
@@ -496,6 +559,9 @@ start_services() {
 main() {
   check_prerequisites
   resolve_ui_host
+  if ! state_complete; then
+    refuse_existing_volumes
+  fi
   mkdir -p "${INSTALL_ROOT}"
   chmod 0700 "${INSTALL_ROOT}"
   refuse_partial

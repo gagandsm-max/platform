@@ -32,6 +32,10 @@ IPv6 addresses are not accepted in this slice.
 
 A second run keeps the existing data volumes, passwords, certificates, sealing key and UI address. It does not rotate them. If the install root is only partly written, the script stops instead of replacing those files.
 
+If an install data volume already exists and the install root is missing or incomplete, the script stops before it creates new passwords, certificates or a sealing key. A different install root is refused for the same reason.
+
+The administrator password is read from its file when the realm is written. Cache, trust-store and database passwords are not placed on process command lines. Keycloak stores the administrator account in its own PostgreSQL database and user, so a container restart does not restore the installed password after the administrator has changed it.
+
 ## Sensor enrollment and polling
 
 The Sensors started by this slice still mount certificates and private keys created on the install host. That is not the enrollment contract. Platform_17 requires the Sensor to generate its key locally and submit a certificate request. Core must never receive the Sensor private key.
@@ -63,4 +67,4 @@ Until that contract exists, an installed system cannot securely enroll Sensors o
 - Keycloak transitive licence and CVE review before any release claim.
 - IPv6 UI addresses.
 
-This slice was not executed on a live machine as part of its authoring checks. Those checks prepare configuration only and do not start containers. Live install, browser sign-in from another machine, Sensor enrollment, and polling data in the UI are untested.
+This slice was not executed on a live machine as part of its authoring checks. Those checks prepare configuration only and do not start containers. Live install, browser sign-in from another machine, Sensor enrollment, polling data in the UI, and a Keycloak restart after an administrator password change are untested.
