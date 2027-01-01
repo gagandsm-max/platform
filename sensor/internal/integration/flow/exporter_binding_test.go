@@ -271,4 +271,72 @@ type errString string
 
 func (e errString) Error() string { return string(e) }
 
+func TestDurableSinkDropsAndCountsOversizedBoundFlowWithoutPoisoningSpool(t *testing.T) {
+	exporter := netip.MustParseAddr("198.51.100.10")
+	reg, err := NewBindingRegistry(ExporterBinding{
+		ExporterAddr:     exporter,
+		CollectorPort:    uint16Ptr(2055),
+		SensorID:         "sensor-net-01",
+		TenantID:         "018f0e0a-0000-7000-8000-000000000001",
+		ExporterEntityID: "018f0e0a-0000-7000-8000-000000000011",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disk, err := spool.Open(spool.Config{Dir: t.TempDir(), MaxRecordBytes: 1 << 20, Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+
+	// Append a valid polling record before the oversized flow arrives.
+	if _, err := disk.Append(spool.AppendRequest{
+		Class:   spool.ClassMetric,
+		Type:    "SNMP_OBSERVATION",
+		Payload: []byte(`{"metric":"ok"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sink, err := NewDurableSink(SinkConfig{
+		SensorID:         "sensor-net-01",
+		IngressContext:   "flow-udp",
+		Bindings:         reg,
+		MaxPacketBytes:   MaxCoreSafeEnvelopeBytes,
+		MaxEnvelopeBytes: MaxCoreSafeEnvelopeBytes,
+	}, disk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a bound IPFIX packet whose JSON serialization exceeds MaxCoreSafeEnvelopeBytes (>383 KiB).
+	records := make([]protocolflow.IPFIXRawDataRecord, 35000)
+	pkt := &protocolflow.IPFIXRecordPacket{
+		Key: protocolflow.IPFIXTemplateStreamKey{
+			ExporterBinding:     "b-oversized",
+			Source:              netip.AddrPortFrom(exporter, 40000),
+			Collector:           netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), 2055),
+			ObservationDomainID: 1,
+		},
+		ReceivedAt: time.Now().UTC(),
+		DataSets:   []*protocolflow.IPFIXRawDataSet{{TemplateID: 256, Records: records}},
+	}
+	err = sink.AcceptIPFIX(context.Background(), pkt)
+	if CodeOf(err) != CodeResourceLimit {
+		t.Fatalf("expected CodeResourceLimit for oversized flow, got %v", err)
+	}
+	snap := sink.Snapshot()
+	if snap.OversizedDropped != 1 || snap.AcceptedFlow != 0 || snap.Degraded {
+		t.Fatalf("unexpected sink snapshot: %+v", snap)
+	}
+
+	batch, err := disk.ReadBatch(10, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batch.Records) != 1 || batch.Records[0].Class != spool.ClassMetric {
+		t.Fatalf("spool must contain only the polling metric record, got %+v", batch.Records)
+	}
+}
+
 func uint16Ptr(v uint16) *uint16 { return &v }

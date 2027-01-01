@@ -6,6 +6,7 @@ import com.platform.core.ingestion.authority.SensorScope;
 import com.platform.core.ingestion.authority.TestSensorAuthorityResolver;
 import com.platform.core.ingestion.dto.CanonicalObservation;
 import com.platform.core.ingestion.dto.TelemetryObservationBatch;
+import com.platform.core.ingestion.dto.ValidatedTelemetryBatch;
 import com.platform.core.ingestion.dto.TelemetryAckResponse;
 import com.platform.core.ingestion.dto.TelemetryBatchRequest;
 import com.platform.core.ingestion.replay.PublisherClaimResult;
@@ -75,7 +76,7 @@ class SensorIngestionServiceTest {
                 new CanonicalObservation(tenantId.toString(), entityId.toString(), "cpu.util", "sensor-net-01", Instant.now(), 42.0, 1, 0, "105", "snmp")
         ));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
 
         TelemetryAckResponse ack = service.ingestTelemetry(rawBody, req, "b-1", cert);
         assertEquals("ACCEPTED", ack.status());
@@ -93,7 +94,7 @@ class SensorIngestionServiceTest {
                 new CanonicalObservation(tenantId.toString(), entityId.toString(), "cpu.util", "sensor-net-01", Instant.now(), 42.0, 1, 0, "105", "snmp")
         ));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
 
         TelemetryAckResponse ack = service.ingestTelemetry(rawBody, req, "b-1", cert);
 
@@ -102,7 +103,7 @@ class SensorIngestionServiceTest {
         assertEquals(105L, ack.acceptedThroughSequence());
         assertEquals("sensor-net-01", ack.sensorIdentity());
 
-        verify(kafkaProducer, times(1)).publishBatchTransactionally(observations);
+        verify(kafkaProducer, times(1)).publishSensorBatchTransactionally(new ValidatedTelemetryBatch(observations, List.of()));
         verify(watermarkStore, times(1)).reserveBatch(
                 eq(tenantId), eq("sensor-net-01"), eq("epoch-1"), eq(100L), eq(105L), eq("sum-123"), eq("b-1")
         );
@@ -126,7 +127,7 @@ class SensorIngestionServiceTest {
                 new CanonicalObservation(tenantId.toString(), entityId.toString(), "cpu.util", "sensor-net-01",
                         Instant.now(), 42.0, 1, 0, "100", "snmp")));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
         var fence = mock(com.platform.core.sensorcontrol.pollgrant.LabPollDrainFence.class);
         doThrow(new IngestionException(HttpStatus.FORBIDDEN,
                 com.platform.core.sensorcontrol.pollgrant.LabPollDrainFence.ERROR_CODE, "expired"))
@@ -152,7 +153,7 @@ class SensorIngestionServiceTest {
 
         verify(watermarkStore, never()).reserveBatch(
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString());
-        verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+        verify(kafkaProducer, never()).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
     }
 
     @Test
@@ -164,7 +165,7 @@ class SensorIngestionServiceTest {
                 new CanonicalObservation(tenantId.toString(), entityId.toString(), "icmp.packet_loss_pct", "sensor-net-01", Instant.now(), 100.0, 2, 0, "105", "icmp")
         ));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
 
         com.platform.core.domain.alert.ThresholdAlertService alerts =
                 mock(com.platform.core.domain.alert.ThresholdAlertService.class);
@@ -175,7 +176,7 @@ class SensorIngestionServiceTest {
 
         assertEquals("ACCEPTED", ack.status());
         assertEquals(105L, ack.acceptedThroughSequence());
-        verify(kafkaProducer).publishBatchTransactionally(observations);
+        verify(kafkaProducer).publishSensorBatchTransactionally(new ValidatedTelemetryBatch(observations, List.of()));
         verify(watermarkStore).finalizeReservedBatch(
                 eq(tenantId), eq("sensor-net-01"), eq("epoch-1"), eq(100L), eq(105L), eq("sum-123"), eq("b-1"),
                 eq(ownerToken), eq(PUBLISHER_EPOCH));
@@ -192,7 +193,7 @@ class SensorIngestionServiceTest {
                 new CanonicalObservation(tenantId.toString(), entityId.toString(), "cpu.util", "sensor-net-01", Instant.now(), 42.0, 1, 0, "105", "snmp")
         ));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
 
         when(watermarkStore.reserveBatch(
                 tenantId, "sensor-net-01", "epoch-1", 100L, 105L, "sum-123", "b-1"))
@@ -206,7 +207,7 @@ class SensorIngestionServiceTest {
         assertEquals("sensor-net-01", ack.sensorIdentity());
 
         // Exact accepted replay does not claim, republish, or finalize again.
-        verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+        verify(kafkaProducer, never()).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
         verify(watermarkStore, never()).claimPublisherLease(
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString());
         verify(watermarkStore, never()).finalizeReservedBatch(
@@ -223,7 +224,7 @@ class SensorIngestionServiceTest {
                 new CanonicalObservation(tenantId.toString(), entityId.toString(), "cpu.util", "sensor-net-01", Instant.now(), 42.0, 1, 0, "105", "snmp")
         ));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
 
         when(watermarkStore.reserveBatch(
                 tenantId, "sensor-net-01", "epoch-1", 100L, 105L, "sum-DIFFERENT", "b-1"))
@@ -236,7 +237,7 @@ class SensorIngestionServiceTest {
         assertEquals(HttpStatus.CONFLICT, ex.getStatus());
         assertEquals("ERR_IDEMPOTENCY_CONFLICT", ex.getCode());
 
-        verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+        verify(kafkaProducer, never()).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
         verify(watermarkStore, never()).claimPublisherLease(
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString());
     }
@@ -252,7 +253,7 @@ class SensorIngestionServiceTest {
                 new CanonicalObservation(tenantId.toString(), entityId.toString(), "cpu.util", "sensor-net-01", Instant.now(), 42.0, 1, 0, "99", "snmp")
         ));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
 
         when(watermarkStore.reserveBatch(
                 tenantId, "sensor-net-01", "epoch-1", 95L, 99L, "sum-old", "b-old"))
@@ -264,7 +265,7 @@ class SensorIngestionServiceTest {
         assertEquals(HttpStatus.CONFLICT, ex.getStatus());
         assertEquals("ERR_SEQUENCE_REGRESSION", ex.getCode());
 
-        verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+        verify(kafkaProducer, never()).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
     }
 
     @Test
@@ -278,7 +279,7 @@ class SensorIngestionServiceTest {
                 new CanonicalObservation(tenantId.toString(), entityId.toString(), "cpu.util", "sensor-net-01", Instant.now(), 42.0, 1, 0, "125", "snmp")
         ));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
 
         when(watermarkStore.reserveBatch(
                 tenantId, "sensor-net-01", "epoch-1", 120L, 125L, "sum-gap", "b-gap"))
@@ -290,7 +291,7 @@ class SensorIngestionServiceTest {
         assertEquals(HttpStatus.BAD_REQUEST, ex.getStatus());
         assertEquals("ERR_SEQUENCE_GAP", ex.getCode());
 
-        verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+        verify(kafkaProducer, never()).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
     }
 
     @Test
@@ -308,7 +309,7 @@ class SensorIngestionServiceTest {
                         "stream-new:1", "snmp")
         ));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
         when(watermarkStore.reserveBatch(
                 tenantId, "sensor-net-01", "stream-new",
                 1L, 1L, "sum-stream-change", "b-stream-change"))
@@ -321,7 +322,7 @@ class SensorIngestionServiceTest {
 
         assertEquals(HttpStatus.CONFLICT, ex.getStatus());
         assertEquals("ERR_SENSOR_STREAM_CHANGED", ex.getCode());
-        verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+        verify(kafkaProducer, never()).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
         verify(watermarkStore, never()).finalizeReservedBatch(
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString(), any(), anyLong());
     }
@@ -335,7 +336,7 @@ class SensorIngestionServiceTest {
                 new CanonicalObservation(tenantId.toString(), entityId.toString(), "cpu.util", "sensor-net-01", Instant.now(), 42.0, 1, 0, "1", "snmp")
         ));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
         when(watermarkStore.claimPublisherLease(
                 tenantId, "sensor-net-01", "epoch-1", 1L, 1L, "sum-busy", "b-busy"))
                 .thenReturn(PublisherClaimResult.busy());
@@ -344,7 +345,7 @@ class SensorIngestionServiceTest {
                 service.ingestTelemetry(rawBody, req, "b-busy", cert));
         assertEquals(HttpStatus.TOO_MANY_REQUESTS, ex.getStatus());
         assertEquals("ERR_BATCH_PUBLICATION_IN_PROGRESS", ex.getCode());
-        verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+        verify(kafkaProducer, never()).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
         verify(watermarkStore, never()).finalizeReservedBatch(
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString(), any(), anyLong());
     }
@@ -359,10 +360,10 @@ class SensorIngestionServiceTest {
                 new CanonicalObservation(tenantId.toString(), entityId.toString(), "cpu.util", "sensor-net-01", Instant.now(), 42.0, 1, 0, "1", "snmp")
         ));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
 
         doThrow(new IngestionException(HttpStatus.SERVICE_UNAVAILABLE, "ERR_KAFKA_PUBLICATION_FAILED", "Kafka down"))
-                .when(kafkaProducer).publishBatchTransactionally(observations);
+                .when(kafkaProducer).publishSensorBatchTransactionally(new ValidatedTelemetryBatch(observations, List.of()));
 
         IngestionException ex = assertThrows(IngestionException.class, () ->
                 service.ingestTelemetry(rawBody, req, "b-2", cert));
@@ -391,7 +392,7 @@ class SensorIngestionServiceTest {
                 new CanonicalObservation(tenantId.toString(), entityId.toString(), "cpu.util", "sensor-net-01", Instant.now(), 42.0, 1, 0, "105", "snmp")
         ));
         when(validator.resolveAuthority(cert)).thenReturn(testScope);
-        when(validator.validateAndExtract(rawBody, req, testScope)).thenReturn(observations);
+        when(validator.validateAndExtractSensorBatch(rawBody, req, testScope)).thenReturn(new ValidatedTelemetryBatch(observations, List.of()));
 
         when(watermarkStore.reserveBatch(
                 tenantId, "sensor-net-01", "epoch-1", 100L, 105L, "sum-fault", "b-fault"))
@@ -416,7 +417,7 @@ class SensorIngestionServiceTest {
         assertEquals(105L, ack.acceptedThroughSequence());
 
         // Kafka published twice (at-least-once replay with identical deterministic observation IDs)
-        verify(kafkaProducer, times(2)).publishBatchTransactionally(observations);
+        verify(kafkaProducer, times(2)).publishSensorBatchTransactionally(new ValidatedTelemetryBatch(observations, List.of()));
         verify(watermarkStore, times(2)).reserveBatch(
                 eq(tenantId), eq("sensor-net-01"), eq("epoch-1"), eq(100L), eq(105L), eq("sum-fault"), eq("b-fault")
         );
@@ -475,7 +476,7 @@ class SensorIngestionServiceTest {
         assertEquals("ERR_NON_NUMERIC_RECORD", ex.getCode());
 
         // Prove 8: No Kafka publication
-        verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+        verify(kafkaProducer, never()).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
         // Prove 9: invalid source data never reaches durable replay reservation/finalization.
         verify(watermarkStore, never()).reserveBatch(
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString());
@@ -646,7 +647,7 @@ class SensorIngestionServiceTest {
 
     private void assertNoDurableSideEffects() {
         // Zero PG reservation/finalization, zero Kafka publication, zero Core ACK path.
-        verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+        verify(kafkaProducer, never()).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
         verify(watermarkStore, never()).reserveBatch(
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString());
         verify(watermarkStore, never()).claimPublisherLease(
@@ -673,7 +674,7 @@ class SensorIngestionServiceTest {
         TelemetryAckResponse ack = realService.ingestTelemetry(
                 json.getBytes(StandardCharsets.UTF_8), req, "b-snmp-gostyle-svc", cert);
         assertEquals("ACCEPTED", ack.status());
-        verify(kafkaProducer, times(1)).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+        verify(kafkaProducer, times(1)).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
         verify(watermarkStore, times(1)).reserveBatch(
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString());
         verify(watermarkStore, times(1)).finalizeReservedBatch(
@@ -716,9 +717,9 @@ class SensorIngestionServiceTest {
                 build020IcmpRecordJson(1));
         assertEquals("ACCEPTED", ack.status());
         assertEquals(1, ack.acceptedThroughSequence());
-        var captor = org.mockito.ArgumentCaptor.forClass(TelemetryObservationBatch.class);
-        verify(kafkaProducer, times(1)).publishBatchTransactionally(captor.capture());
-        assertEquals(3, captor.getValue().numericObservations().size());
+        var captor = org.mockito.ArgumentCaptor.forClass(ValidatedTelemetryBatch.class);
+        verify(kafkaProducer, times(1)).publishSensorBatchTransactionally(captor.capture());
+        assertEquals(3, captor.getValue().metrics().numericObservations().size());
         verify(watermarkStore, times(1)).finalizeReservedBatch(
                 any(), anyString(), anyString(), anyLong(), anyLong(), anyString(), anyString(), any(), anyLong());
     }
@@ -730,10 +731,10 @@ class SensorIngestionServiceTest {
                 snmpNumericGoStyleRecordJson(1, 12345), build020IcmpRecordJson(2)).status());
         assertEquals("ACCEPTED", ingestIcmpTestBatch(realService, "b-icmp-rev",
                 build020IcmpRecordJson(1), snmpNumericGoStyleRecordJson(2, 67890)).status());
-        var captor = org.mockito.ArgumentCaptor.forClass(TelemetryObservationBatch.class);
-        verify(kafkaProducer, times(2)).publishBatchTransactionally(captor.capture());
-        for (TelemetryObservationBatch batch : captor.getAllValues()) {
-            assertEquals(4, batch.numericObservations().size());
+        var captor = org.mockito.ArgumentCaptor.forClass(ValidatedTelemetryBatch.class);
+        verify(kafkaProducer, times(2)).publishSensorBatchTransactionally(captor.capture());
+        for (ValidatedTelemetryBatch batch : captor.getAllValues()) {
+            assertEquals(4, batch.metrics().numericObservations().size());
         }
     }
 

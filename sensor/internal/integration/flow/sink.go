@@ -18,6 +18,10 @@ const (
 	RecordTypeNetFlowV9Packet = "NETFLOW_V9_PACKET"
 	RecordTypeIPFIXPacket     = "IPFIX_PACKET"
 	RecordTypeSFlowV5Packet   = "SFLOW_V5_PACKET"
+
+	// MaxCoreSafeEnvelopeBytes caps the encoded flow envelope so its base64-wrapped
+	// JSON record stays strictly under Core's 512 KiB per-record limit (524288 bytes).
+	MaxCoreSafeEnvelopeBytes = 384*1024 - 1024
 )
 
 type SpoolAppender interface {
@@ -57,6 +61,7 @@ type DurableSink struct {
 	unboundDropped   atomic.Uint64
 	ambiguousDropped atomic.Uint64
 	acceptedFlow     atomic.Uint64
+	oversizedDropped atomic.Uint64
 }
 
 type SinkSnapshot struct {
@@ -67,6 +72,7 @@ type SinkSnapshot struct {
 	AmbiguousDropped uint64
 	UnboundReason    ErrorCode
 	AcceptedFlow     uint64
+	OversizedDropped uint64
 }
 
 func NewDurableSink(cfg SinkConfig, durable SpoolAppender) (*DurableSink, error) {
@@ -93,6 +99,7 @@ func (s *DurableSink) Snapshot() SinkSnapshot {
 		AmbiguousDropped: s.ambiguousDropped.Load(),
 		UnboundReason:    CodeExporterUnbound,
 		AcceptedFlow:     s.acceptedFlow.Load(),
+		OversizedDropped: s.oversizedDropped.Load(),
 	}
 }
 
@@ -207,6 +214,7 @@ func (s *DurableSink) quarantine(ctx context.Context, protocol, attemptedType st
 		return &Error{Code: CodeInternal, Message: "Flow quarantine envelope could not be encoded", Cause: err}
 	}
 	if len(encoded) > s.cfg.MaxEnvelopeBytes {
+		s.oversizedDropped.Add(1)
 		return &Error{Code: CodeResourceLimit, Message: "encoded Flow quarantine envelope exceeds configured bound"}
 	}
 	_, err = s.spool.Append(spool.AppendRequest{
@@ -236,6 +244,7 @@ func (s *DurableSink) appendNormalized(ctx context.Context, protocol, recordType
 		return &Error{Code: CodeInternal, Message: "Flow packet could not be encoded", Cause: err}
 	}
 	if len(wire) > s.cfg.MaxPacketBytes {
+		s.oversizedDropped.Add(1)
 		return &Error{Code: CodeResourceLimit, Message: "normalized Flow packet exceeds configured durable bound"}
 	}
 	if createdAt.IsZero() {
@@ -256,6 +265,7 @@ func (s *DurableSink) appendNormalized(ctx context.Context, protocol, recordType
 		return &Error{Code: CodeInternal, Message: "Flow durable envelope could not be encoded", Cause: err}
 	}
 	if len(encoded) > s.cfg.MaxEnvelopeBytes {
+		s.oversizedDropped.Add(1)
 		return &Error{Code: CodeResourceLimit, Message: "encoded Flow envelope exceeds configured bound"}
 	}
 	if err := contextError(ctx); err != nil {
