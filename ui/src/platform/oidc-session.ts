@@ -35,7 +35,6 @@ interface MemorySession {
 }
 
 const TX_KEY = 'platform.oidc.login';
-const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 
 let memory: MemorySession | null = null;
 let signedOutReason: 'none' | 'expired' | 'refused' = 'none';
@@ -69,9 +68,11 @@ const httpsUrl = (value: string): URL | null => {
   }
 };
 
-const loopbackHttps = (value: string): boolean => {
-  const url = httpsUrl(value);
-  return url !== null && LOOPBACK_HOSTS.has(url.hostname);
+const sameHttpsOrigin = (values: readonly string[]): boolean => {
+  const urls = values.map(httpsUrl);
+  if (urls.some((url) => url === null)) return false;
+  const origin = urls[0]?.origin;
+  return origin !== undefined && urls.every((url) => url?.origin === origin);
 };
 
 export const parseOidcConfig = (payload: unknown): OidcBrowserConfig | null => {
@@ -93,8 +94,13 @@ export const parseOidcConfig = (payload: unknown): OidcBrowserConfig | null => {
   if (!httpsUrl(issuer) || !httpsUrl(authorizationEndpoint) || !httpsUrl(tokenEndpoint) || !httpsUrl(endSessionEndpoint)) {
     return null;
   }
-  if (!loopbackHttps(redirectUri) || !loopbackHttps(postLogoutRedirectUri)) return null;
-  if (!loopbackHttps(authorizationEndpoint) || !loopbackHttps(tokenEndpoint) || !loopbackHttps(endSessionEndpoint)) {
+  if (!sameHttpsOrigin([
+    redirectUri,
+    postLogoutRedirectUri,
+    authorizationEndpoint,
+    tokenEndpoint,
+    endSessionEndpoint,
+  ])) {
     return null;
   }
   return {
@@ -344,7 +350,11 @@ export const loadOidcConfig = async (fetcher: typeof fetch = fetch): Promise<Oid
   try {
     const response = await fetcher('/oidc-config.json', { method: 'GET', headers: { Accept: 'application/json' } });
     if (!response.ok) return null;
-    return parseOidcConfig(await response.json());
+    const parsed = parseOidcConfig(await response.json());
+    if (!parsed) return null;
+    const pageOrigin = globalThis.location?.origin;
+    if (pageOrigin && new URL(parsed.redirectUri).origin !== pageOrigin) return null;
+    return parsed;
   } catch {
     return null;
   }

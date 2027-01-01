@@ -337,11 +337,22 @@ func ValidateFlowBindings(bindings []FlowBindingConfig) error {
 	if len(bindings) > maxFlowBindings {
 		return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_LIMIT: configured flow bindings exceed maximum %d", maxFlowBindings)
 	}
+	type normalizedBinding struct {
+		exporterAddr netip.Addr
+		exporterPort *uint16
+		collector    netip.Addr
+		collectorPt  *uint16
+		ingress      string
+		tenant       string
+		entity       string
+	}
+	normalized := make([]normalizedBinding, len(bindings))
 	for i, b := range bindings {
 		addr, err := netip.ParseAddr(strings.TrimSpace(b.ExporterAddr))
 		if err != nil || !addr.IsValid() || !addr.Is4() {
 			return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: binding[%d] exporterAddr must be an IPv4 address until dual-stack listener is supported", i)
 		}
+		var collectorAddr netip.Addr
 		if strings.TrimSpace(b.CollectorAddr) != "" {
 			caddr, err := netip.ParseAddr(strings.TrimSpace(b.CollectorAddr))
 			if err != nil || !caddr.IsValid() || !caddr.Is4() || !caddr.IsUnspecified() {
@@ -358,6 +369,31 @@ func ValidateFlowBindings(bindings []FlowBindingConfig) error {
 		entity := strings.TrimSpace(b.ExporterEntityID)
 		if tenant == "" || len(tenant) > 256 || entity == "" || len(entity) > 256 {
 			return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_INVALID: binding[%d] requires non-empty tenantId and exporterEntityId (<=256 chars)", i)
+		}
+		normalized[i] = normalizedBinding{
+			exporterAddr: addr.Unmap(),
+			exporterPort: b.ExporterPort,
+			collector:    collectorAddr,
+			collectorPt:  b.CollectorPort,
+			ingress:      strings.TrimSpace(b.IngressContext),
+			tenant:       tenant,
+			entity:       entity,
+		}
+	}
+	portOverlaps := func(a, b *uint16) bool { return a == nil || b == nil || *a == *b }
+	addrOverlaps := func(a, b netip.Addr) bool { return !a.IsValid() || !b.IsValid() || a == b }
+	strOverlaps := func(a, b string) bool { return a == "" || b == "" || a == b }
+	for i := 0; i < len(normalized); i++ {
+		for j := i + 1; j < len(normalized); j++ {
+			a, b := normalized[i], normalized[j]
+			if a.exporterAddr == b.exporterAddr &&
+				portOverlaps(a.exporterPort, b.exporterPort) &&
+				addrOverlaps(a.collector, b.collector) &&
+				portOverlaps(a.collectorPt, b.collectorPt) &&
+				strOverlaps(a.ingress, b.ingress) &&
+				(a.tenant != b.tenant || a.entity != b.entity) {
+				return fmt.Errorf("SENSOR_CONFIG_FLOW_BINDINGS_AMBIGUOUS: binding[%d] and binding[%d] conflict on tenantId or exporterEntityId", i, j)
+			}
 		}
 	}
 	return nil

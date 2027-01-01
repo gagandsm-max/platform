@@ -8,6 +8,7 @@ import com.platform.core.ingestion.authority.TestSensorAuthorityResolver;
 import com.platform.core.ingestion.dto.CanonicalCounterObservation;
 import com.platform.core.ingestion.dto.CanonicalObservation;
 import com.platform.core.ingestion.dto.TelemetryObservationBatch;
+import com.platform.core.ingestion.dto.ValidatedTelemetryBatch;
 import com.platform.core.ingestion.dto.TelemetryAckResponse;
 import com.platform.core.ingestion.dto.TelemetryBatchRequest;
 import com.platform.core.ingestion.replay.PublisherClaimResult;
@@ -184,7 +185,7 @@ public class TelemetryPipelineIntegrationTest {
             ));
 
             when(validator.resolveAuthority(cert)).thenReturn(scope);
-            when(validator.validateAndExtract(any(), eq(req), eq(scope))).thenReturn(obsList);
+            when(validator.validateAndExtractSensorBatch(any(), eq(req), eq(scope))).thenReturn(new ValidatedTelemetryBatch(obsList, List.of()));
 
             when(watermarkStore.reserveBatch(
                     tenantId, sensorId, "ep-1", 10L, 10L, "chk-10", "b-10"))
@@ -194,7 +195,7 @@ public class TelemetryPipelineIntegrationTest {
 
             assertEquals("ACCEPTED", ack.status());
             assertEquals(10L, ack.acceptedThroughSequence());
-            verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+            verify(kafkaProducer, never()).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
             verify(watermarkStore, never()).finalizeReservedBatch(
                     any(), any(), any(), anyLong(), anyLong(), any(), any(), any(), anyLong());
         }
@@ -210,7 +211,7 @@ public class TelemetryPipelineIntegrationTest {
             ));
 
             when(validator.resolveAuthority(cert)).thenReturn(scope);
-            when(validator.validateAndExtract(any(), eq(req), eq(scope))).thenReturn(obsList);
+            when(validator.validateAndExtractSensorBatch(any(), eq(req), eq(scope))).thenReturn(new ValidatedTelemetryBatch(obsList, List.of()));
 
             when(watermarkStore.reserveBatch(
                     tenantId, sensorId, "ep-1", 10L, 10L, "chk-DIFFERENT", "b-10-tampered"))
@@ -223,7 +224,7 @@ public class TelemetryPipelineIntegrationTest {
 
             assertEquals("ERR_IDEMPOTENCY_CONFLICT", ex.getCode());
             assertEquals(HttpStatus.CONFLICT, ex.getStatus());
-            verify(kafkaProducer, never()).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+            verify(kafkaProducer, never()).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
         }
 
         @Test
@@ -237,7 +238,7 @@ public class TelemetryPipelineIntegrationTest {
             ));
 
             when(validator.resolveAuthority(cert)).thenReturn(scope);
-            when(validator.validateAndExtract(any(), eq(req), eq(scope))).thenReturn(obsList);
+            when(validator.validateAndExtractSensorBatch(any(), eq(req), eq(scope))).thenReturn(new ValidatedTelemetryBatch(obsList, List.of()));
 
             when(watermarkStore.reserveBatch(
                     tenantId, sensorId, "ep-1", 5L, 5L, "chk-5", "b-5"))
@@ -263,7 +264,7 @@ public class TelemetryPipelineIntegrationTest {
             ));
 
             when(validator.resolveAuthority(cert)).thenReturn(scope);
-            when(validator.validateAndExtract(any(), eq(req), eq(scope))).thenReturn(obsList);
+            when(validator.validateAndExtractSensorBatch(any(), eq(req), eq(scope))).thenReturn(new ValidatedTelemetryBatch(obsList, List.of()));
 
             when(watermarkStore.reserveBatch(
                     tenantId, sensorId, "ep-1", 12L, 12L, "chk-12", "b-12"))
@@ -301,7 +302,7 @@ public class TelemetryPipelineIntegrationTest {
             ));
 
             when(validator.resolveAuthority(cert)).thenReturn(scope);
-            when(validator.validateAndExtract(any(), eq(req), eq(scope))).thenReturn(obsList);
+            when(validator.validateAndExtractSensorBatch(any(), eq(req), eq(scope))).thenReturn(new ValidatedTelemetryBatch(obsList, List.of()));
             when(watermarkStore.reserveBatch(
                     tenantId, sensorId, "ep-1", 1L, 1L, "chk-1", "b-1"))
                     .thenReturn(ReplayReservation.reserved(0L));
@@ -309,7 +310,7 @@ public class TelemetryPipelineIntegrationTest {
                     tenantId, sensorId, "ep-1", 1L, 1L, "chk-1", "b-1"))
                     .thenReturn(PublisherClaimResult.claimed(UUID.randomUUID(), 1L));
             doThrow(new IngestionException(HttpStatus.SERVICE_UNAVAILABLE, "ERR_KAFKA_PUBLISH_FAILED", "Broker connection failed"))
-                    .when(kafkaProducer).publishBatchTransactionally(any(TelemetryObservationBatch.class));
+                    .when(kafkaProducer).publishSensorBatchTransactionally(any(ValidatedTelemetryBatch.class));
 
             IngestionException ex = assertThrows(IngestionException.class, () ->
                     service.ingestTelemetry("{}".getBytes(), req, "b-1", cert)

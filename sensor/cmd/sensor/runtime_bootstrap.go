@@ -224,7 +224,7 @@ func newSNMPBootstrap(cfg config.RuntimeConfig, sink observation.Sink, durableSp
 				return nil, errors.Join(fmt.Errorf("FLOW_INTEGRATION_INVALID_CONFIG: durable spool is required for FLOW"), rt.Shutdown(context.Background()))
 			}
 			// Tenant authority comes only from configured exporter bindings
-			// (transport provenance). Empty registry quarantines unbound exporters
+			// (transport provenance). Empty registry drops unbound exporters
 			// until Core assignment-scoped bindings are wired (BUILD-021).
 			flowPort := cfg.FlowUDPPort
 			if flowPort == 0 {
@@ -233,6 +233,10 @@ func newSNMPBootstrap(cfg config.RuntimeConfig, sink observation.Sink, durableSp
 			flowBindings, err := buildFlowBindingRegistry(cfg)
 			if err != nil {
 				return nil, errors.Join(err, rt.Shutdown(context.Background()))
+			}
+			maxFlowEnvelopeBytes := sink.MaxPayloadBytes()
+			if maxFlowEnvelopeBytes > flowintegration.MaxCoreSafeEnvelopeBytes {
+				maxFlowEnvelopeBytes = flowintegration.MaxCoreSafeEnvelopeBytes
 			}
 			flowComponent, err := flowintegration.RegisterUDP(rt, flowintegration.AssemblyConfig{
 				UDP: protocolflow.UDPConfig{
@@ -248,8 +252,8 @@ func newSNMPBootstrap(cfg config.RuntimeConfig, sink observation.Sink, durableSp
 					SensorID:         cfg.SensorID,
 					IngressContext:   "flow-udp",
 					Bindings:         flowBindings,
-					MaxPacketBytes:   sink.MaxPayloadBytes(),
-					MaxEnvelopeBytes: sink.MaxPayloadBytes(),
+					MaxPacketBytes:   maxFlowEnvelopeBytes,
+					MaxEnvelopeBytes: maxFlowEnvelopeBytes,
 				},
 			}, durableSpool)
 			if err != nil {
