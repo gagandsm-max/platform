@@ -234,6 +234,10 @@ func newSNMPBootstrap(cfg config.RuntimeConfig, sink observation.Sink, durableSp
 			if err != nil {
 				return nil, errors.Join(err, rt.Shutdown(context.Background()))
 			}
+			maxFlowEnvelopeBytes := sink.MaxPayloadBytes()
+			if maxFlowEnvelopeBytes > flowintegration.MaxCoreSafeEnvelopeBytes {
+				maxFlowEnvelopeBytes = flowintegration.MaxCoreSafeEnvelopeBytes
+			}
 			flowComponent, err := flowintegration.RegisterUDP(rt, flowintegration.AssemblyConfig{
 				UDP: protocolflow.UDPConfig{
 					BindAddress:      "0.0.0.0",
@@ -248,8 +252,8 @@ func newSNMPBootstrap(cfg config.RuntimeConfig, sink observation.Sink, durableSp
 					SensorID:         cfg.SensorID,
 					IngressContext:   "flow-udp",
 					Bindings:         flowBindings,
-					MaxPacketBytes:   sink.MaxPayloadBytes(),
-					MaxEnvelopeBytes: sink.MaxPayloadBytes(),
+					MaxPacketBytes:   maxFlowEnvelopeBytes,
+					MaxEnvelopeBytes: maxFlowEnvelopeBytes,
 				},
 			}, durableSpool)
 			if err != nil {
