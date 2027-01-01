@@ -80,6 +80,7 @@ bindings = {
     "credential.use": "CREDENTIAL",
     "credential.edit": "CREDENTIAL",
     "alerts.read": "TENANT",
+    "flow.read": "TENANT",
     "ncm.read": "TENANT",
     "ncm.backup": "TENANT",
     "capability_pack.read": "TENANT",
