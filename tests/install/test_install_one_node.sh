@@ -80,7 +80,18 @@ if missing:
     raise SystemExit("administrator grants do not match permission resource bindings: " + ", ".join(missing))
 PY
 grep -q 'prepare_runtime_ownership' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "Keycloak file ownership step missing"
-grep -q 'javax.net.ssl.trustStore=/certs/core-truststore.p12' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "Core trust store entrypoint missing"
+grep -q '@/run/platform/core-java.args' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "Core argument file entrypoint missing"
+grep -q 'trustStore=/certs/core-truststore.p12' "${WORKDIR}/install/core/java.args" || fail "Core trust store argument missing"
+grep -q 'trustStorePassword=' "${ROOT_DIR}/deploy/install/compose.install.yaml" && fail "trust store password is on the Core command line"
+grep -q -- '-storepass:env CORE_TRUSTSTORE_PASSWORD' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "keytool does not read the trust store password from the environment"
+grep -q 'storepass "$CORE_TRUSTSTORE_PASSWORD"' "${ROOT_DIR}/scripts/install-one-node.sh" && fail "keytool still takes the trust store password on the command line"
+grep -q 'PLATFORM_INSTALL_ADMIN_PASSWORD_FILE=' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "realm writer does not read the administrator password from a file"
+grep -q 'python3 - "${INSTALL_ROOT}/keycloak-realm.json" "$keycloak_user_id" "$admin_password"' "${ROOT_DIR}/scripts/install-one-node.sh" && fail "administrator password is passed to Python on the command line"
+grep -q 'requirepass' "${ROOT_DIR}/deploy/install/compose.install.yaml" && fail "cache password is on the Valkey command line"
+grep -q 'valkey-cli -a' "${ROOT_DIR}/deploy/install/compose.install.yaml" && fail "cache healthcheck puts the password on the command line"
+grep -q 'KC_DB: postgres' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "Keycloak is not using PostgreSQL"
+grep -q 'KC_DB: dev-file' "${ROOT_DIR}/deploy/install/compose.install.yaml" && fail "Keycloak still uses the development file database"
+grep -q 'CREATE DATABASE keycloak' "${WORKDIR}/install/postgres/create-keycloak-db.sh" || fail "Keycloak database bootstrap missing"
 grep -q 'PLATFORM_INSTALL_SECRET_KEY=' "${WORKDIR}/install/install.env" || fail "secret key path missing"
 grep -q 'core-standby' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "standby key mount missing"
 grep -q '/run/platform/secret.key:ro' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "read-only key mount missing"
@@ -110,6 +121,30 @@ grep -q 'incomplete' "${WORKDIR}/partial.log" || fail "partial state did not fai
 grep -q 'Backup and restore' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits backup and restore"
 grep -q 'Upgrade' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits upgrade"
 
+STUB_BIN="${WORKDIR}/stub-bin"
+mkdir -p "$STUB_BIN"
+cat > "${STUB_BIN}/docker" <<'EOF'
+#!/bin/sh
+if [ "$1" = "volume" ] && [ "$2" = "inspect" ]; then
+  exit 0
+fi
+exit 1
+EOF
+chmod 0755 "${STUB_BIN}/docker"
+LOST_ROOT="${WORKDIR}/lost-root"
+if PATH="${STUB_BIN}:$PATH" PLATFORM_INSTALL_ROOT="$LOST_ROOT" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT" > "${WORKDIR}/lost.log" 2>&1; then
+  fail "a missing install root was accepted while install volumes exist"
+fi
+grep -q 'already exists' "${WORKDIR}/lost.log" || fail "existing install volume did not fail closed"
+test ! -e "${LOST_ROOT}/secrets/secret.key" || fail "lost install root wrote a new sealing key"
+
+OTHER_ROOT="${WORKDIR}/other-root"
+if PATH="${STUB_BIN}:$PATH" PLATFORM_INSTALL_ROOT="$OTHER_ROOT" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT" > "${WORKDIR}/other.log" 2>&1; then
+  fail "a different install root was accepted while install volumes exist"
+fi
+grep -q 'already exists' "${WORKDIR}/other.log" || fail "different install root did not fail closed"
+test ! -e "${OTHER_ROOT}/secrets/secret.key" || fail "different install root wrote a new sealing key"
+
 if command -v docker >/dev/null 2>&1; then
   set -a
   # shellcheck disable=SC1091
@@ -122,6 +157,25 @@ if command -v docker >/dev/null 2>&1; then
     fail "rendered install compose still contains a development default"
   fi
   grep -q 'platform-install-core' "${WORKDIR}/rendered.yaml" || fail "install core name missing"
+  python3 - "${WORKDIR}/rendered.yaml" "${WORKDIR}/install/admin/password" "${WORKDIR}/install/install.env" <<'PY'
+import sys
+rendered = open(sys.argv[1], encoding="utf-8").read()
+admin = open(sys.argv[2], encoding="utf-8").read().strip()
+env = open(sys.argv[3], encoding="utf-8").read().splitlines()
+values = dict(line.split("=", 1) for line in env if "=" in line and not line.startswith("#"))
+secrets = [admin, values["VALKEY_PASSWORD"], values["CORE_TRUSTSTORE_PASSWORD"], values["KEYCLOAK_DB_PASSWORD"]]
+for secret in secrets:
+    if secret and secret in rendered and "requirepass" in rendered:
+        raise SystemExit("rendered compose exposes a cache password on a command")
+if "requirepass" in rendered or "valkey-cli -a" in rendered or "trustStorePassword=" in rendered:
+    raise SystemExit("rendered compose still places a secret on a process command line")
+if "KC_DB: postgres" not in rendered and "KC_DB: \"postgres\"" not in rendered:
+    raise SystemExit("rendered Keycloak is not using PostgreSQL")
+if "dev-file" in rendered:
+    raise SystemExit("rendered Keycloak still uses the development file database")
+if "01-init.sql" not in rendered or "02-keycloak.sh" not in rendered:
+    raise SystemExit("rendered PostgreSQL is missing the platform or Keycloak bootstrap mount")
+PY
 fi
 
 printf 'PASS: one-node install prepare-only checks\n'
