@@ -1,0 +1,517 @@
+#!/usr/bin/env bash
+# One-node install for a clean Linux machine with Docker.
+# POC / NOT_CERTIFIED. Re-running keeps existing data, passwords, certificates and the sealing key.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+INSTALL_ROOT="${PLATFORM_INSTALL_ROOT:-/var/lib/platform-install}"
+PREPARE_ONLY="${PLATFORM_INSTALL_PREPARE_ONLY:-0}"
+TEST_MODE="${PLATFORM_INSTALL_TEST:-0}"
+UI_PORT="${PLATFORM_UI_HOST_PORT:-443}"
+PROJECT="${PLATFORM_INSTALL_PROJECT:-platform-install}"
+
+log() { printf '%s\n' "$*"; }
+err() { printf 'ERROR: %s\n' "$*" >&2; }
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || { err "required command not found: $1"; exit 1; }
+}
+
+rand_secret() {
+  openssl rand -hex 24
+}
+
+new_uuid() {
+  python3 -c 'import uuid; print(uuid.uuid4())'
+}
+
+format_ui_origin() {
+  local host="$1"
+  local port="$2"
+  if [[ "$port" == "443" ]]; then
+    printf 'https://%s' "$host"
+  else
+    printf 'https://%s:%s' "$host" "$port"
+  fi
+}
+
+assert_not_dev_default() {
+  local value="$1"
+  case "$value" in
+    *platform_dev_*|*change_in_prod*|*poc-lab-override-before-up*)
+      err "refusing a development default in the installed configuration"
+      exit 1
+      ;;
+  esac
+}
+
+write_private() {
+  local path="$1"
+  local mode="$2"
+  umask 077
+  cat > "$path"
+  chmod "$mode" "$path"
+}
+
+check_prerequisites() {
+  if [[ "$(uname -s)" != "Linux" ]]; then
+    err "this install slice supports Linux only"
+    exit 1
+  fi
+  require_cmd openssl
+  require_cmd python3
+  require_cmd install
+  if [[ "$PREPARE_ONLY" != "1" ]]; then
+    require_cmd docker
+    docker compose version >/dev/null
+    if [[ "$(id -u)" -ne 0 && "$TEST_MODE" != "1" ]]; then
+      err "starting the installed services requires root so the sealing key can be owned by the Core user"
+      exit 1
+    fi
+  fi
+}
+
+state_complete() {
+  [[ -f "${INSTALL_ROOT}/state" && -f "${INSTALL_ROOT}/install.env" && -f "${INSTALL_ROOT}/secrets/secret.key" && -f "${INSTALL_ROOT}/certs/ca.crt" && -f "${INSTALL_ROOT}/admin/password" ]]
+}
+
+refuse_partial() {
+  if [[ -e "${INSTALL_ROOT}/secrets/secret.key" || -e "${INSTALL_ROOT}/install.env" || -e "${INSTALL_ROOT}/certs/ca.crt" ]]; then
+    if ! state_complete; then
+      err "install state is incomplete; refusing to replace passwords, certificates or the sealing key"
+      exit 1
+    fi
+  fi
+}
+
+install_volume_names() {
+  printf '%s\n' \
+    platform_install_pg_data \
+    platform_install_ch_data \
+    platform_install_kafka_data \
+    platform_install_valkey_data \
+    platform_install_sensor_net_spool \
+    platform_install_sensor_infra_spool \
+    platform_install_keycloak_build
+}
+
+refuse_existing_volumes() {
+  local volume
+  if ! command -v docker >/dev/null 2>&1; then
+    if [[ "$PREPARE_ONLY" == "1" ]]; then
+      return 0
+    fi
+    err "required command not found: docker"
+    exit 1
+  fi
+  for volume in $(install_volume_names); do
+    if docker volume inspect "$volume" >/dev/null 2>&1; then
+      err "install data volume ${volume} already exists and this install root is missing or incomplete; refusing to replace passwords or the sealing key"
+      exit 1
+    fi
+  done
+}
+
+generate_certs() {
+  local cert_dir="${INSTALL_ROOT}/certs"
+  mkdir -p "${cert_dir}/readers/core" "${cert_dir}/readers/ui" "${cert_dir}/readers/sensor-net" "${cert_dir}/readers/sensor-infra"
+  chmod 0700 "${cert_dir}"
+
+  openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
+    -subj "/CN=platform-install-ca" \
+    -keyout "${cert_dir}/ca.key" -out "${cert_dir}/ca.crt" >/dev/null 2>&1
+
+  issue_cert() {
+    local name="$1"
+    local san="$2"
+    openssl req -newkey rsa:2048 -nodes -sha256 -subj "/CN=${name}" \
+      -keyout "${cert_dir}/${name}.key" -out "${cert_dir}/${name}.csr" >/dev/null 2>&1
+    openssl x509 -req -in "${cert_dir}/${name}.csr" -CA "${cert_dir}/ca.crt" -CAkey "${cert_dir}/ca.key" \
+      -CAcreateserial -days 825 -sha256 -extfile <(printf 'subjectAltName=%s\n' "$san") \
+      -out "${cert_dir}/${name}.crt" >/dev/null 2>&1
+    rm -f "${cert_dir}/${name}.csr"
+    chmod 0600 "${cert_dir}/${name}.key"
+  }
+
+  issue_cert core "DNS:core,DNS:localhost"
+  issue_cert ui "DNS:localhost,IP:127.0.0.1"
+  issue_cert keycloak "DNS:keycloak"
+  issue_cert sensor-net "DNS:sensor-net"
+  issue_cert sensor-infra "DNS:sensor-infra"
+  chmod 0600 "${cert_dir}/ca.key"
+  chmod 0644 "${cert_dir}/ca.crt" "${cert_dir}/core.crt" "${cert_dir}/ui.crt" "${cert_dir}/keycloak.crt" "${cert_dir}/sensor-net.crt" "${cert_dir}/sensor-infra.crt"
+
+  install -m 0644 "${cert_dir}/ca.crt" "${cert_dir}/readers/core/ca.crt"
+  install -m 0644 "${cert_dir}/sensor-net.crt" "${cert_dir}/readers/core/sensor-net.crt"
+  install -m 0644 "${cert_dir}/sensor-infra.crt" "${cert_dir}/readers/core/sensor-infra.crt"
+  install -m 0644 "${cert_dir}/ui.crt" "${cert_dir}/readers/ui/platform-dev.crt"
+  install -m 0600 "${cert_dir}/ui.key" "${cert_dir}/readers/ui/platform-dev.key"
+  install -m 0644 "${cert_dir}/ca.crt" "${cert_dir}/readers/ui/ca.crt"
+  install -m 0644 "${cert_dir}/sensor-net.crt" "${cert_dir}/readers/sensor-net/sensor-net.crt"
+  install -m 0600 "${cert_dir}/sensor-net.key" "${cert_dir}/readers/sensor-net/sensor-net.key"
+  install -m 0644 "${cert_dir}/ca.crt" "${cert_dir}/readers/sensor-net/ca.crt"
+  install -m 0644 "${cert_dir}/sensor-infra.crt" "${cert_dir}/readers/sensor-infra/sensor-infra.crt"
+  install -m 0600 "${cert_dir}/sensor-infra.key" "${cert_dir}/readers/sensor-infra/sensor-infra.key"
+  install -m 0644 "${cert_dir}/ca.crt" "${cert_dir}/readers/sensor-infra/ca.crt"
+}
+
+create_key_once() {
+  local key_dir="${INSTALL_ROOT}/secrets"
+  local key_file="${key_dir}/secret.key"
+  mkdir -p "${key_dir}"
+  chmod 0700 "${key_dir}"
+  if [[ -f "${key_file}" ]]; then
+    return 0
+  fi
+  umask 077
+  openssl rand -base64 32 | tr -d '\r\n' > "${key_file}"
+  printf '\n' >> "${key_file}"
+  chmod 0400 "${key_file}"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chown 100:101 "${key_dir}" "${key_file}"
+  elif [[ "$TEST_MODE" != "1" && "$PREPARE_ONLY" != "1" ]]; then
+    err "sealing key ownership requires root"
+    exit 1
+  fi
+}
+
+write_configuration() {
+  local pg ch vk ks ts admin_password keycloak_db subject_id keycloak_user_id
+  pg="$(rand_secret)"
+  ch="$(rand_secret)"
+  vk="$(rand_secret)"
+  ks="$(rand_secret)"
+  ts="$(rand_secret)"
+  admin_password="$(rand_secret)"
+  keycloak_db="$(rand_secret)"
+  subject_id="$(new_uuid)"
+  keycloak_user_id="$(new_uuid)"
+  for value in "$pg" "$ch" "$vk" "$ks" "$ts" "$admin_password" "$keycloak_db"; do
+    assert_not_dev_default "$value"
+  done
+
+  mkdir -p "${INSTALL_ROOT}/admin" "${INSTALL_ROOT}/ui" "${INSTALL_ROOT}/secrets" "${INSTALL_ROOT}/core" "${INSTALL_ROOT}/postgres"
+  chmod 0700 "${INSTALL_ROOT}" "${INSTALL_ROOT}/admin" "${INSTALL_ROOT}/ui" "${INSTALL_ROOT}/secrets" "${INSTALL_ROOT}/core" "${INSTALL_ROOT}/postgres"
+  printf '%s\n' "$admin_password" | write_private "${INSTALL_ROOT}/admin/password" 0400
+  printf '%s\n' "$vk" | write_private "${INSTALL_ROOT}/secrets/valkey.password" 0444
+  printf '%s\n' "$keycloak_db" | write_private "${INSTALL_ROOT}/secrets/keycloak-db.password" 0400
+
+  local origin
+  origin="$(format_ui_origin "127.0.0.1" "$UI_PORT")"
+  cat > "${INSTALL_ROOT}/ui/oidc-config.json" <<EOF
+{
+  "issuer": "https://keycloak:8443/realms/platform",
+  "audience": "platform-core-api",
+  "clientId": "platform-ui",
+  "redirectUri": "${origin}/oidc/callback",
+  "postLogoutRedirectUri": "${origin}/",
+  "authorizationEndpoint": "${origin}/idp/realms/platform/protocol/openid-connect/auth",
+  "tokenEndpoint": "${origin}/idp/realms/platform/protocol/openid-connect/token",
+  "endSessionEndpoint": "${origin}/idp/realms/platform/protocol/openid-connect/logout"
+}
+EOF
+  chmod 0644 "${INSTALL_ROOT}/ui/oidc-config.json"
+  sed "s|__UI_ORIGIN__|${origin}|g" "${REPO_ROOT}/deploy/install/nginx.conf.template" > "${INSTALL_ROOT}/ui/nginx.conf"
+  chmod 0644 "${INSTALL_ROOT}/ui/nginx.conf"
+
+  PLATFORM_INSTALL_ADMIN_PASSWORD_FILE="${INSTALL_ROOT}/admin/password" \
+  python3 - "${INSTALL_ROOT}/keycloak-realm.json" "$keycloak_user_id" "$origin" <<'PY'
+import json, os, sys
+path, user_id, origin = sys.argv[1:4]
+password = open(os.environ["PLATFORM_INSTALL_ADMIN_PASSWORD_FILE"], encoding="utf-8").read().strip()
+realm = {
+  "realm": "platform",
+  "enabled": True,
+  "registrationAllowed": False,
+  "resetPasswordAllowed": False,
+  "bruteForceProtected": True,
+  "sslRequired": "all",
+  "accessTokenLifespan": 300,
+  "clients": [{
+    "clientId": "platform-ui",
+    "enabled": True,
+    "protocol": "openid-connect",
+    "publicClient": True,
+    "standardFlowEnabled": True,
+    "implicitFlowEnabled": False,
+    "directAccessGrantsEnabled": False,
+    "fullScopeAllowed": False,
+    "redirectUris": [origin + "/oidc/callback"],
+    "webOrigins": [origin],
+    "attributes": {
+      "pkce.code.challenge.method": "S256",
+      "post.logout.redirect.uris": origin + "/"
+    },
+    "protocolMappers": [{
+      "name": "platform-core-api-audience",
+      "protocol": "openid-connect",
+      "protocolMapper": "oidc-audience-mapper",
+      "consentRequired": False,
+      "config": {
+        "included.custom.audience": "platform-core-api",
+        "id.token.claim": "false",
+        "access.token.claim": "true",
+        "introspection.token.claim": "true"
+      }
+    }]
+  }],
+  "users": [{
+    "id": user_id,
+    "username": "administrator",
+    "enabled": True,
+    "credentials": [{"type": "password", "temporary": False, "value": password}]
+  }]
+}
+with open(path, "w", encoding="utf-8") as fh:
+    json.dump(realm, fh)
+    fh.write("\n")
+PY
+  chmod 0600 "${INSTALL_ROOT}/keycloak-realm.json"
+
+  cat > "${INSTALL_ROOT}/admin/directory.sql" <<EOF
+BEGIN;
+INSERT INTO platform.identity_provider_instance
+    (provider_instance_id, provider_type, issuer_uri, audience, status)
+VALUES
+    ('platform-keycloak', 'OIDC', 'https://keycloak:8443/realms/platform', 'platform-core-api', 'ACTIVE')
+ON CONFLICT DO NOTHING;
+INSERT INTO platform.platform_subject (subject_id, status)
+VALUES ('${subject_id}', 'ACTIVE')
+ON CONFLICT DO NOTHING;
+INSERT INTO platform.identity_mapping
+    (provider_type, provider_instance_id, external_subject, subject_id, disabled)
+VALUES
+    ('OIDC', 'platform-keycloak', '${keycloak_user_id}', '${subject_id}', FALSE)
+ON CONFLICT DO NOTHING;
+INSERT INTO platform.subject_tenant_scope (subject_id, tenant_id, status)
+VALUES ('${subject_id}', '018f0e0a-0000-7000-8000-000000000001', 'ACTIVE')
+ON CONFLICT DO NOTHING;
+INSERT INTO platform.permission_grant
+    (grant_id, subject_id, tenant_id, permission, resource_type, scope_kind)
+SELECT gen_random_uuid(), '${subject_id}'::uuid, '018f0e0a-0000-7000-8000-000000000001'::uuid, g.permission, g.resource_type, 'TENANT_WIDE'
+FROM (VALUES
+    ('tenant.read', 'TENANT'),
+    ('tenant.update', 'TENANT'),
+    ('site.read', 'SITE'),
+    ('site.create', 'SITE'),
+    ('site.update', 'SITE'),
+    ('group.read', 'GROUP'),
+    ('group.create', 'GROUP'),
+    ('group.update', 'GROUP'),
+    ('tag.read', 'TAG'),
+    ('tag.create', 'TAG'),
+    ('entity.read', 'ENTITY'),
+    ('entity.create', 'ENTITY'),
+    ('entity.update', 'ENTITY'),
+    ('entity.identifier.read', 'ENTITY'),
+    ('entity.identifier.create', 'ENTITY'),
+    ('entity.identifier.remove', 'ENTITY_IDENTIFIER'),
+    ('entity.group.read', 'ENTITY'),
+    ('entity.group.assign', 'ENTITY'),
+    ('entity.group.remove', 'ENTITY'),
+    ('entity.tag.read', 'ENTITY'),
+    ('entity.tag.assign', 'ENTITY'),
+    ('entity.tag.remove', 'ENTITY'),
+    ('credential.use', 'CREDENTIAL'),
+    ('credential.edit', 'CREDENTIAL'),
+    ('alerts.read', 'TENANT'),
+    ('ncm.read', 'TENANT'),
+    ('ncm.backup', 'TENANT'),
+    ('capability_pack.read', 'TENANT'),
+    ('capability_pack.manage', 'TENANT')
+) AS g(permission, resource_type)
+WHERE NOT EXISTS (
+    SELECT 1 FROM platform.permission_grant existing
+    WHERE existing.subject_id = '${subject_id}'::uuid
+      AND existing.permission = g.permission
+);
+COMMIT;
+EOF
+  chmod 0600 "${INSTALL_ROOT}/admin/directory.sql"
+
+  cat > "${INSTALL_ROOT}/install.env" <<EOF
+COMPOSE_PROJECT_NAME=${PROJECT}
+COMPOSE_PROFILES=dev
+PLATFORM_ENV=production
+PLATFORM_UI_HOST_PORT=${UI_PORT}
+POSTGRES_DB=platform
+POSTGRES_USER=platform_app
+POSTGRES_PASSWORD=${pg}
+CLICKHOUSE_DB=platform
+CLICKHOUSE_USER=platform_app
+CLICKHOUSE_PASSWORD=${ch}
+VALKEY_PASSWORD=${vk}
+CORE_KEYSTORE_PASSWORD=${ks}
+CORE_TRUSTSTORE_PASSWORD=${ts}
+KEYCLOAK_DB_PASSWORD=${keycloak_db}
+PLATFORM_PG_DATA_VOLUME=platform_install_pg_data
+PLATFORM_CH_DATA_VOLUME=platform_install_ch_data
+PLATFORM_KAFKA_DATA_VOLUME=platform_install_kafka_data
+PLATFORM_VALKEY_DATA_VOLUME=platform_install_valkey_data
+PLATFORM_SENSOR_NET_SPOOL_VOLUME=platform_install_sensor_net_spool
+PLATFORM_SENSOR_INFRA_SPOOL_VOLUME=platform_install_sensor_infra_spool
+PLATFORM_INSTALL_CERT_DIR=${INSTALL_ROOT}/certs
+PLATFORM_INSTALL_SECRET_KEY=${INSTALL_ROOT}/secrets/secret.key
+PLATFORM_INSTALL_UI_DIR=${INSTALL_ROOT}/ui
+PLATFORM_INSTALL_REALM=${INSTALL_ROOT}/keycloak-realm.json
+PLATFORM_INSTALL_KEYCLOAK_BUILD_VOLUME=platform_install_keycloak_build
+PLATFORM_INSTALL_VALKEY_PASSWORD_FILE=${INSTALL_ROOT}/secrets/valkey.password
+PLATFORM_INSTALL_KEYCLOAK_DB_PASSWORD_FILE=${INSTALL_ROOT}/secrets/keycloak-db.password
+PLATFORM_INSTALL_KEYCLOAK_INIT=${INSTALL_ROOT}/postgres/create-keycloak-db.sh
+PLATFORM_INSTALL_CORE_JAVA_ARGS=${INSTALL_ROOT}/core/java.args
+PLATFORM_INSTALL_VALKEY_START=${REPO_ROOT}/deploy/install/valkey-start.sh
+PLATFORM_SECRET_KEY_FILE=/run/platform/secret.key
+EOF
+
+  cat > "${INSTALL_ROOT}/core/java.args" <<EOF
+-XX:+UseContainerSupport
+-XX:MaxRAMPercentage=75.0
+-Djavax.net.ssl.trustStore=/certs/core-truststore.jks
+-Djavax.net.ssl.trustStoreType=JKS
+EOF
+  chmod 0400 "${INSTALL_ROOT}/core/java.args"
+
+  cat > "${INSTALL_ROOT}/postgres/create-keycloak-db.sh" <<'EOF'
+#!/bin/sh
+set -eu
+password="$(tr -d '\r\n' < /run/platform/keycloak-db.password)"
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<SQL
+CREATE USER keycloak WITH PASSWORD '${password}';
+CREATE DATABASE keycloak OWNER keycloak;
+SQL
+EOF
+  chmod 0700 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh"
+  chmod 0600 "${INSTALL_ROOT}/install.env"
+  if grep -E 'platform_dev_|change_in_prod|poc-lab-override-before-up' "${INSTALL_ROOT}/install.env" >/dev/null; then
+    err "installed configuration still contains a development default"
+    exit 1
+  fi
+
+  cat > "${INSTALL_ROOT}/state" <<EOF
+prepared=1
+admin_subject=${subject_id}
+admin_external_subject=${keycloak_user_id}
+ui_origin=${origin}
+EOF
+  chmod 0600 "${INSTALL_ROOT}/state"
+}
+
+prepare_runtime_ownership() {
+  if [[ "$(id -u)" -ne 0 ]]; then
+    return 0
+  fi
+  # Keycloak runs as UID 1000 and must read its TLS key and the imported realm.
+  chown 1000:0 "${INSTALL_ROOT}/certs/keycloak.key" "${INSTALL_ROOT}/keycloak-realm.json"
+  chmod 0400 "${INSTALL_ROOT}/certs/keycloak.key" "${INSTALL_ROOT}/keycloak-realm.json"
+  chmod 0644 "${INSTALL_ROOT}/certs/keycloak.crt"
+  chown 100:101 "${INSTALL_ROOT}/core/java.args"
+  chmod 0400 "${INSTALL_ROOT}/core/java.args"
+  # PostgreSQL runs init scripts and reads its bootstrap password as UID 70 (postgres on Alpine).
+  chown 70:70 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh" "${INSTALL_ROOT}/secrets/keycloak-db.password"
+  chmod 0500 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh"
+  chmod 0400 "${INSTALL_ROOT}/secrets/keycloak-db.password"
+  # The install root stays mode 0700. The cache container must read its password file.
+  chmod 0444 "${INSTALL_ROOT}/secrets/valkey.password"
+}
+
+ensure_pkcs12() {
+  local cert_dir="${INSTALL_ROOT}/certs"
+  if [[ -f "${cert_dir}/readers/core/core-keystore.p12" && -f "${cert_dir}/readers/core/core-truststore.p12" && -f "${cert_dir}/readers/core/core-truststore.jks" ]]; then
+    return 0
+  fi
+  # Java trust stores need trusted certificate entries. keytool runs in the Core JRE image.
+  set -a
+  # shellcheck disable=SC1091
+  source "${INSTALL_ROOT}/install.env"
+  set +a
+  if [[ ! -f "${cert_dir}/readers/core/core-truststore.p12" ]]; then
+    docker run --rm --network none \
+      -v "${cert_dir}:/certs" \
+      -e CORE_TRUSTSTORE_PASSWORD \
+      eclipse-temurin:21-jre-alpine \
+      keytool -importcert -noprompt -alias platform-ca -file /certs/ca.crt \
+        -keystore /certs/readers/core/core-truststore.p12 -storetype PKCS12 \
+        -storepass:env CORE_TRUSTSTORE_PASSWORD
+  fi
+  if [[ ! -f "${cert_dir}/readers/core/core-truststore.jks" ]]; then
+    docker run --rm --network none \
+      -v "${cert_dir}:/certs" \
+      -e CORE_TRUSTSTORE_PASSWORD \
+      eclipse-temurin:21-jre-alpine \
+      keytool -importcert -noprompt -alias platform-ca -file /certs/ca.crt \
+        -keystore /certs/readers/core/core-truststore.jks -storetype JKS \
+        -storepass:env CORE_TRUSTSTORE_PASSWORD
+  fi
+  if [[ ! -f "${cert_dir}/readers/core/core-keystore.p12" ]]; then
+    openssl pkcs12 -export -name core -inkey "${cert_dir}/core.key" -in "${cert_dir}/core.crt" -certfile "${cert_dir}/ca.crt" \
+      -out "${cert_dir}/readers/core/core-keystore.p12" -passout "env:CORE_KEYSTORE_PASSWORD"
+  fi
+  chmod 0640 "${cert_dir}/readers/core/core-keystore.p12" "${cert_dir}/readers/core/core-truststore.p12" "${cert_dir}/readers/core/core-truststore.jks"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chown 100:101 "${cert_dir}/readers/core/core-keystore.p12" "${cert_dir}/readers/core/core-truststore.p12" "${cert_dir}/readers/core/core-truststore.jks" \
+      "${cert_dir}/readers/core/ca.crt" "${cert_dir}/readers/core/sensor-net.crt" "${cert_dir}/readers/core/sensor-infra.crt" \
+      "${cert_dir}/readers/sensor-net/sensor-net.key" "${cert_dir}/readers/sensor-infra/sensor-infra.key"
+  fi
+}
+
+start_services() {
+  set -a
+  # shellcheck disable=SC1091
+  source "${INSTALL_ROOT}/install.env"
+  set +a
+  export PLATFORM_INSTALL_CERT_DIR PLATFORM_INSTALL_SECRET_KEY PLATFORM_INSTALL_UI_DIR PLATFORM_INSTALL_REALM
+  docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
+    -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
+    build
+  docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
+    -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
+    up -d
+  local attempt=0
+  until docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
+      -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
+      exec -T core curl -k -f https://127.0.0.1:8443/actuator/health >/dev/null 2>&1; do
+    attempt=$((attempt + 1))
+    if [[ "$attempt" -ge 60 ]]; then
+      err "Core did not become healthy"
+      exit 1
+    fi
+    sleep 5
+  done
+  docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
+    -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
+    exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
+    < "${INSTALL_ROOT}/admin/directory.sql"
+  local ui_origin
+  ui_origin="$(format_ui_origin "127.0.0.1" "$UI_PORT")"
+  log "UI: ${ui_origin}/"
+  log "Administrator username: administrator"
+  log "Administrator password file: ${INSTALL_ROOT}/admin/password"
+}
+
+main() {
+  check_prerequisites
+  if ! state_complete; then
+    refuse_existing_volumes
+  fi
+  mkdir -p "${INSTALL_ROOT}"
+  chmod 0700 "${INSTALL_ROOT}"
+  refuse_partial
+  if state_complete; then
+    log "Existing install state found. Keeping passwords, certificates and the sealing key."
+  else
+    generate_certs
+    create_key_once
+    write_configuration
+    log "Created install configuration under the install root. Secrets were not printed."
+  fi
+  if [[ "$PREPARE_ONLY" == "1" ]]; then
+    log "Prepare-only finished. Services were not started."
+    exit 0
+  fi
+  prepare_runtime_ownership
+  ensure_pkcs12
+  start_services
+}
+
+main "$@"
