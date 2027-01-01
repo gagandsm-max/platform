@@ -90,6 +90,9 @@ missing = [name for name in bindings if found.get(name) != bindings[name]]
 if missing:
     raise SystemExit("administrator grants do not match permission resource bindings: " + ", ".join(missing))
 PY
+grep -q 'ui_host=127.0.0.1' "${WORKDIR}/install/state" || fail "default UI host is not loopback"
+openssl x509 -in "${WORKDIR}/install/certs/ui.crt" -noout -ext subjectAltName | grep -q 'IP Address:127.0.0.1' || fail "default UI certificate is missing loopback"
+grep -q 'PLATFORM_SENSOR_BOOTSTRAP_TOKEN' "${WORKDIR}/install/install.env" && fail "install env contains an enrollment token"
 grep -q 'prepare_runtime_ownership' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "Keycloak file ownership step missing"
 grep -q 'chown 70:70 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh" "${INSTALL_ROOT}/secrets/keycloak-db.password"' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "PostgreSQL init ownership missing"
 grep -q 'chmod 0500 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh"' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "PostgreSQL init executable mode missing"
@@ -136,6 +139,51 @@ grep -q 'incomplete' "${WORKDIR}/partial.log" || fail "partial state did not fai
 
 grep -q 'Backup and restore' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits backup and restore"
 grep -q 'Upgrade' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits upgrade"
+grep -q 'customer Sensor enrollment API' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the enrollment gap"
+grep -q 'PLATFORM_INSTALL_UI_HOST' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the UI address choice"
+grep -q 'PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "false"' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "install overlay turned development bootstrap on"
+
+REMOTE_ROOT="${WORKDIR}/remote"
+PLATFORM_INSTALL_ROOT="$REMOTE_ROOT" \
+PLATFORM_INSTALL_PREPARE_ONLY=1 \
+PLATFORM_INSTALL_TEST=1 \
+PLATFORM_INSTALL_UI_HOST=ui.example \
+PLATFORM_UI_HOST_PORT=443 \
+  bash "$SCRIPT" > "${WORKDIR}/remote.log"
+grep -q 'https://ui.example/oidc/callback' "${REMOTE_ROOT}/ui/oidc-config.json" || fail "chosen UI origin without :443 missing from sign-in config"
+grep -q 'https://ui.example:443' "${REMOTE_ROOT}/ui/oidc-config.json" && fail "remote oidc-config.json includes :443 on default port"
+grep -q 'https://ui.example:443' "${REMOTE_ROOT}/keycloak-realm.json" && fail "remote keycloak-realm.json includes :443 on default port"
+grep -q 'https://ui.example:443' "${REMOTE_ROOT}/ui/nginx.conf" && fail "remote nginx.conf includes :443 on default port"
+grep -q 'server_name ui.example localhost 127.0.0.1' "${REMOTE_ROOT}/ui/nginx.conf" || fail "chosen UI name missing from the proxy"
+grep -q 'PLATFORM_UI_BIND=0.0.0.0' "${REMOTE_ROOT}/install.env" || fail "DNS name did not publish the UI beyond loopback"
+openssl x509 -in "${REMOTE_ROOT}/certs/ui.crt" -noout -ext subjectAltName | grep -q 'DNS:ui.example' || fail "chosen UI name missing from the certificate"
+python3 - "${REMOTE_ROOT}/keycloak-realm.json" <<'PY'
+import json, sys
+realm = json.load(open(sys.argv[1], encoding="utf-8"))
+client = realm["clients"][0]
+assert client["redirectUris"] == ["https://ui.example/oidc/callback"]
+assert client["webOrigins"] == ["https://ui.example"]
+assert client["attributes"]["post.logout.redirect.uris"] == "https://ui.example/"
+PY
+remote_cert="$(sha256sum "${REMOTE_ROOT}/certs/ui.crt" | awk '{print $1}')"
+PLATFORM_INSTALL_ROOT="$REMOTE_ROOT" \
+PLATFORM_INSTALL_PREPARE_ONLY=1 \
+PLATFORM_INSTALL_TEST=1 \
+  bash "$SCRIPT" > "${WORKDIR}/remote-second.log"
+grep -q 'Keeping passwords, certificates and the sealing key' "${WORKDIR}/remote-second.log" || fail "second remote run did not keep existing material"
+test "$(sha256sum "${REMOTE_ROOT}/certs/ui.crt" | awk '{print $1}')" = "$remote_cert" || fail "second remote run replaced the UI certificate"
+grep -q 'https://ui.example/oidc/callback' "${REMOTE_ROOT}/ui/oidc-config.json" || fail "second remote run changed the UI origin"
+if PLATFORM_INSTALL_ROOT="$REMOTE_ROOT" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 PLATFORM_INSTALL_UI_HOST=other.example bash "$SCRIPT" > "${WORKDIR}/remote-mismatch.log" 2>&1; then
+  fail "a different UI address was accepted on a later run"
+fi
+grep -q 'different UI address' "${WORKDIR}/remote-mismatch.log" || fail "address change did not fail closed"
+
+BAD_ROOT="${WORKDIR}/bad"
+if PLATFORM_INSTALL_ROOT="$BAD_ROOT" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 PLATFORM_INSTALL_UI_HOST='https://ui.example' bash "$SCRIPT" > "${WORKDIR}/bad.log" 2>&1; then
+  fail "a URL was accepted as the UI host"
+fi
+grep -q 'not a usable host' "${WORKDIR}/bad.log" || fail "invalid UI host did not fail closed"
+test ! -e "${BAD_ROOT}/secrets/secret.key" || fail "invalid UI host wrote a sealing key"
 
 STUB_BIN="${WORKDIR}/stub-bin"
 mkdir -p "$STUB_BIN"
@@ -192,24 +240,49 @@ if command -v docker >/dev/null 2>&1; then
     fail "rendered install compose still contains a development default"
   fi
   grep -q 'platform-install-core' "${WORKDIR}/rendered.yaml" || fail "install core name missing"
+  grep -q 'host_ip: 127.0.0.1' "${WORKDIR}/rendered.yaml" || fail "default UI publish is not loopback"
   python3 - "${WORKDIR}/rendered.yaml" "${WORKDIR}/install/admin/password" "${WORKDIR}/install/install.env" <<'PY'
 import sys
-rendered = open(sys.argv[1], encoding="utf-8").read()
+text = open(sys.argv[1], encoding="utf-8").read()
 admin = open(sys.argv[2], encoding="utf-8").read().strip()
 env = open(sys.argv[3], encoding="utf-8").read().splitlines()
 values = dict(line.split("=", 1) for line in env if "=" in line and not line.startswith("#"))
-secrets = [admin, values["VALKEY_PASSWORD"], values["CORE_TRUSTSTORE_PASSWORD"], values["KEYCLOAK_DB_PASSWORD"]]
-for secret in secrets:
-    if secret and secret in rendered and "requirepass" in rendered:
-        raise SystemExit("rendered compose exposes a cache password on a command")
-if "requirepass" in rendered or "valkey-cli -a" in rendered or "trustStorePassword=" in rendered:
+for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"26379\"", "published: \"28443\"", "published: \"23000\""):
+    if needle in text:
+        raise SystemExit("internal service port is published: " + needle)
+if "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: \"false\"" not in text and "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: false" not in text:
+    raise SystemExit("rendered install compose does not keep development bootstrap off")
+if "requirepass" in text or "valkey-cli -a" in text or "trustStorePassword=" in text:
     raise SystemExit("rendered compose still places a secret on a process command line")
-if "KC_DB: postgres" not in rendered and "KC_DB: \"postgres\"" not in rendered:
+if "KC_DB: postgres" not in text and "KC_DB: \"postgres\"" not in text:
     raise SystemExit("rendered Keycloak is not using PostgreSQL")
-if "dev-file" in rendered:
+if "dev-file" in text:
     raise SystemExit("rendered Keycloak still uses the development file database")
-if "01-init.sql" not in rendered or "02-keycloak.sh" not in rendered:
+if "01-init.sql" not in text or "02-keycloak.sh" not in text:
     raise SystemExit("rendered PostgreSQL is missing the platform or Keycloak bootstrap mount")
+for secret in (admin, values["VALKEY_PASSWORD"], values["CORE_TRUSTSTORE_PASSWORD"], values["KEYCLOAK_DB_PASSWORD"]):
+    if secret and secret in text and ("requirepass" in text or "trustStorePassword=" in text):
+        raise SystemExit("rendered compose exposes a secret on a command")
+PY
+  set -a
+  # shellcheck disable=SC1091
+  source "${REMOTE_ROOT}/install.env"
+  set +a
+  docker compose -p platform-install-remote-configcheck --env-file "${REMOTE_ROOT}/install.env" \
+    -f "${ROOT_DIR}/compose.yaml" -f "${ROOT_DIR}/deploy/install/compose.install.yaml" config \
+    > "${WORKDIR}/remote-rendered.yaml"
+  python3 - "${WORKDIR}/remote-rendered.yaml" <<'PY'
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+if "host_ip: 127.0.0.1" in text:
+    raise SystemExit("chosen DNS name still publishes the UI on loopback only")
+if "published: \"443\"" not in text and "published: 443" not in text:
+    raise SystemExit("chosen DNS name does not publish the UI HTTPS port")
+for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"26379\"", "published: \"28443\""):
+    if needle in text:
+        raise SystemExit("internal service port is published: " + needle)
+if "requirepass" in text or "trustStorePassword=" in text or "dev-file" in text:
+    raise SystemExit("remote render lost a secret or Keycloak persistence check")
 PY
 fi
 
