@@ -131,6 +131,25 @@ class ThresholdAlertServiceTest {
     }
 
     @Test
+    void disabledAndOtherTenantRulesDoNotEvaluateThisTenant() {
+        UUID tenantARule = UUID.fromString("018f0e12-0000-7000-8000-000000000399");
+        UUID tenantBRule = UUID.fromString("018f0e12-0000-7000-8000-000000000398");
+        store.rules.add(new ThresholdRule(
+                tenantARule, TENANT_A, "Memory high disabled", "system.memory.utilization",
+                "GE", 80, 1, "WARNING", "SKIP", false, NOW, NOW));
+        store.rules.add(new ThresholdRule(
+                tenantBRule, TENANT_B, "Tenant B memory rule", "system.memory.utilization",
+                "GE", 50, 1, "CRITICAL", "SKIP", true, NOW, NOW));
+
+        service.evaluate(List.of(sample(TENANT_A, ENTITY_A, "system.memory.utilization", 95, 1, "mem-a", NOW.minusSeconds(10))));
+        assertTrue(store.openAlerts(TENANT_A).isEmpty());
+
+        service.evaluate(List.of(sample(TENANT_B, ENTITY_B, "system.memory.utilization", 75, 1, "mem-b", NOW.minusSeconds(10))));
+        assertEquals(1, store.openAlerts(TENANT_B).size());
+        assertEquals("Tenant B memory rule", store.openAlerts(TENANT_B).get(0).evidenceRef);
+    }
+
+    @Test
     void concurrentBatchesForOneDeviceAndRuleDoNotDuplicateTheOpenAlert() throws Exception {
         store.serializeEvaluation = true;
         ExecutorService pool = Executors.newFixedThreadPool(2);
@@ -156,6 +175,45 @@ class ThresholdAlertServiceTest {
         }
         service.evaluate(List.of(sample(
                 TENANT_A, ENTITY_A, "icmp.packet_loss_pct", 100, 2, sequence, timestamp)));
+    }
+
+    @Test
+    void batchLoadsEachMetricOnceAndEvaluatesAtMostTheEnabledRuleCap() {
+        store.rules.clear();
+        for (int i = 0; i < ThresholdRuleService.MAX_ENABLED_RULES_PER_METRIC + 3; i++) {
+            store.rules.add(new ThresholdRule(
+                    UUID.randomUUID(),
+                    TENANT_A,
+                    "Memory " + i,
+                    "system.memory.utilization",
+                    "GE",
+                    50.0,
+                    1,
+                    "WARNING",
+                    "SKIP",
+                    true,
+                    NOW,
+                    NOW
+            ));
+        }
+        List<CanonicalObservation> batch = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            batch.add(sample(
+                    TENANT_A,
+                    ENTITY_A,
+                    "system.memory.utilization",
+                    90,
+                    1,
+                    "seq-cap-" + i,
+                    NOW.minusSeconds(50 - i)
+            ));
+        }
+
+        service.evaluate(batch);
+
+        assertEquals(1, store.ruleLoads);
+        assertEquals(1, store.entityChecks);
+        assertEquals(ThresholdRuleService.MAX_ENABLED_RULES_PER_METRIC, store.openAlerts(TENANT_A).size());
     }
 
     @Test
@@ -199,6 +257,8 @@ class ThresholdAlertServiceTest {
         private final List<Alert> alerts = new ArrayList<>();
         private final ReentrantLock evaluationLock = new ReentrantLock();
         private boolean serializeEvaluation;
+        private int ruleLoads;
+        private int entityChecks;
 
         private MemoryStore() {
             super(null);
@@ -221,11 +281,23 @@ class ThresholdAlertServiceTest {
 
         @Override
         public List<ThresholdRule> rulesForMetric(String metricId) {
-            return rules.stream().filter(rule -> rule.metricId().equals(metricId)).toList();
+            return rules.stream()
+                    .filter(rule -> rule.enabled() && rule.tenantId() == null && rule.metricId().equals(metricId))
+                    .toList();
+        }
+
+        @Override
+        public List<ThresholdRule> rulesForTenantMetric(UUID tenantId, String metricId) {
+            ruleLoads++;
+            return rules.stream()
+                    .filter(rule -> rule.enabled() && rule.metricId().equals(metricId))
+                    .filter(rule -> rule.tenantId() == null || rule.tenantId().equals(tenantId))
+                    .toList();
         }
 
         @Override
         public boolean entityExists(UUID tenantId, UUID entityId) {
+            entityChecks++;
             return entities.contains(tenantId + ":" + entityId);
         }
 
