@@ -25,6 +25,9 @@ const (
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "enroll" {
+		os.Exit(runEnroll(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
 	levelVar := new(slog.LevelVar)
 	levelVar.Set(slog.LevelInfo)
 	serviceInstanceID := supportability.NewServiceInstanceID()

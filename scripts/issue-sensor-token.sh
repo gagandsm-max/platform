@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue one single-use remote Sensor enrollment bootstrap token via the installed Core API.
+# Issue single-use enrollment tokens for a remote Sensor (one) or for Linux Agents (--role AGENT).
 # Uses the installed administrator credentials over the local UI HTTPS endpoint with install CA verification.
 set -euo pipefail
 
@@ -8,12 +8,16 @@ ROLE="NETWORK"
 SITE_ID=""
 DEPLOYMENT_ID="default"
 TTL_SECONDS="3600"
+COUNT="1"
+RENEW_AGENT_ID=""
 
 usage() {
   cat <<'EOF'
 Usage: scripts/issue-sensor-token.sh [options]
   --install-root PATH    Install root (default: /var/lib/platform-install)
-  --role ROLE            Sensor role: NETWORK or INFRASTRUCTURE (default: NETWORK)
+  --role ROLE            NETWORK or INFRASTRUCTURE Sensor, or AGENT (default: NETWORK)
+  --count N              AGENT only: number of one-time tokens, 1..500 (default: 1)
+  --renew AGENT_ID       AGENT only: token that replaces that Agent's certificate
   --site-id UUID         Optional tenant site UUID
   --deployment-id NAME   Deployment identifier (default: default)
   --ttl SECONDS          Token TTL in seconds, 1..86400 (default: 3600)
@@ -27,6 +31,8 @@ while [[ $# -gt 0 ]]; do
     --site-id) SITE_ID="$2"; shift 2 ;;
     --deployment-id) DEPLOYMENT_ID="$2"; shift 2 ;;
     --ttl) TTL_SECONDS="$2"; shift 2 ;;
+    --count) COUNT="$2"; shift 2 ;;
+    --renew) RENEW_AGENT_ID="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -43,7 +49,7 @@ for required in "$STATE_FILE" "$CA_FILE" "$PASSWORD_FILE"; do
 done
 
 PLATFORM_ISSUE_PASSWORD_FILE="$PASSWORD_FILE" \
-python3 - "$STATE_FILE" "$CA_FILE" "$ROLE" "$SITE_ID" "$DEPLOYMENT_ID" "$TTL_SECONDS" <<'PY'
+python3 - "$STATE_FILE" "$CA_FILE" "$ROLE" "$SITE_ID" "$DEPLOYMENT_ID" "$TTL_SECONDS" "$COUNT" "$RENEW_AGENT_ID" <<'PY'
 import base64
 import hashlib
 import html
@@ -58,7 +64,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-state_path, ca_path, role, site_id, deployment_id, ttl_raw = sys.argv[1:7]
+state_path, ca_path, role, site_id, deployment_id, ttl_raw, count_raw, renew_agent_id = sys.argv[1:9]
 ttl_seconds = int(ttl_raw)
 state_vals = {}
 with open(state_path, encoding="utf-8") as fh:
@@ -161,6 +167,33 @@ if not tenants:
     raise SystemExit("ERROR: no accessible tenant found")
 tenant_id = tenants[0]["tenantId"]
 
+def post(path, payload):
+    request = urllib.request.Request(
+        f"{ui_origin}/api/v1/tenants/{tenant_id}/{path}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": "Bearer " + access_token, "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, context=ca_ctx, timeout=60) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+if role == "AGENT":
+    agent_payload = {"ttlSeconds": ttl_seconds, "count": int(count_raw)}
+    if site_id:
+        agent_payload["siteId"] = site_id
+    if renew_agent_id:
+        agent_payload["renewAgentId"] = renew_agent_id
+    issued = post("agent-enrollment-authorities", agent_payload)["authorities"]
+    print(json.dumps({
+        "tenantId": tenant_id,
+        "caCertificateFile": ca_path,
+        "coreEndpoint": sensor_origin or None,
+        "tokens": [a["token"] for a in issued],
+        "expiresAt": issued[0]["expiresAt"],
+    }, indent=2))
+    raise SystemExit(0)
+
 issue_payload = {
     "role": role,
     "deploymentId": deployment_id,
@@ -169,17 +202,7 @@ issue_payload = {
 if site_id:
     issue_payload["siteId"] = site_id
 
-issue_req = urllib.request.Request(
-    f"{ui_origin}/api/v1/tenants/{tenant_id}/sensor-enrollment-authorities",
-    data=json.dumps(issue_payload).encode("utf-8"),
-    headers={
-        "Authorization": "Bearer " + access_token,
-        "Content-Type": "application/json",
-    },
-    method="POST",
-)
-with urllib.request.urlopen(issue_req, context=ca_ctx, timeout=10) as resp:
-    issued = json.loads(resp.read().decode("utf-8"))
+issued = post("sensor-enrollment-authorities", issue_payload)
 
 out = {
     "authorityId": issued["authorityId"],

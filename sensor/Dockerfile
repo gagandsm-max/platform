@@ -20,7 +20,7 @@ WORKDIR /app
 RUN apk add --no-cache curl tzdata \
     && addgroup -S platform \
     && adduser -S platform -G platform \
-    && mkdir -p /var/lib/platform/sensor/spool \
+    && mkdir -p /var/lib/platform/sensor/spool /var/lib/platform/sensor/agent-spool \
     && chown -R platform:platform /var/lib/platform/sensor /app
 
 COPY --from=builder /build/bin/platform-sensor /usr/local/bin/platform-sensor
