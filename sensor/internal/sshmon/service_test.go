@@ -38,9 +38,8 @@ Inter-|   Receive                                                |  Transmit
 @@svc
 ssh active
 nginx inactive
-absent.service 
-@@end
-`
+` + "absent.service \n" + // an unknown unit: systemctl prints nothing after the name
+	"@@end\n"
 
 func TestParseReadsEverySection(t *testing.T) {
 	got, err := parse(sample)
