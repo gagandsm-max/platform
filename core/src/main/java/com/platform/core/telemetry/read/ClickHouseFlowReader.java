@@ -107,9 +107,10 @@ public class ClickHouseFlowReader {
             case CONVERSATION -> "src_ip, dst_ip, src_port, dst_port, proto";
             case PORT_PROTOCOL -> "proto, src_port, dst_port";
         };
+        // Qualified so the numeric column is used, not the same-named String alias in the projection.
         String order = query.metric() == FlowQuery.RankMetric.PACKETS
-                ? "sum(observed_packets) DESC"
-                : "sum(observed_bytes) DESC";
+                ? "sum(f.observed_packets) DESC"
+                : "sum(f.observed_bytes) DESC";
         String ties = switch (query.dimension()) {
             case SOURCE -> "src_ip ASC";
             case DESTINATION -> "dst_ip ASC";
@@ -119,10 +120,10 @@ public class ClickHouseFlowReader {
         return """
                 SELECT
                   %s,
-                  toString(sum(observed_bytes)) AS observed_bytes,
-                  toString(sum(observed_packets)) AS observed_packets,
-                  toString(sum(flow_count)) AS flow_count
-                FROM platform.flow_record
+                  toString(sum(f.observed_bytes)) AS observed_bytes,
+                  toString(sum(f.observed_packets)) AS observed_packets,
+                  toString(sum(f.flow_count)) AS flow_count
+                FROM platform.flow_record AS f
                 WHERE tenant_id = {tenant_id:String}
                   AND event_time >= toDateTime64({from_ts:String}, 3, 'UTC')
                   AND event_time < toDateTime64({to_ts:String}, 3, 'UTC')

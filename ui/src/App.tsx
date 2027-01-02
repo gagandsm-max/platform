@@ -25,7 +25,6 @@ import {
   type SessionView,
 } from './platform/oidc-session';
 import {
-  demoLandingPath,
   demoModeEnabled,
   demoSignedInPath,
   demoSignedInStatusNotice,
@@ -172,7 +171,7 @@ export const App: React.FC = () => {
         const result = await completeLogin(config, window.sessionStorage, window.location.search);
         if (cancelled) return;
         const nextPath = result.kind === 'signed-in' && demoModeEnabled()
-          ? demoLandingPath()
+          ? demoSignedInPath(result.returnPath)
           : result.returnPath;
         window.history.replaceState({}, '', nextPath);
         setCurrentPath(nextPath);

@@ -233,6 +233,27 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
+        if (remainder.equals("/threshold-rules")) {
+            if (isGet) {
+                return PlatformPermissions.ALERTS_READ;
+            }
+            if (isPost) {
+                return PlatformPermissions.TENANT_UPDATE;
+            }
+            return null;
+        }
+        if (THRESHOLD_RULE_NAMED.matcher(remainder).matches()) {
+            if (isGet) {
+                return PlatformPermissions.ALERTS_READ;
+            }
+            if (isPut) {
+                return PlatformPermissions.TENANT_UPDATE;
+            }
+            return null;
+        }
+        if (THRESHOLD_RULE_TOGGLE.matcher(remainder).matches()) {
+            return isPost ? PlatformPermissions.TENANT_UPDATE : null;
+        }
         if (remainder.equals("/flows/top-talkers")) {
             // Tenant flow analytics. flow.read does not grant writes, and tenant.read does not grant this route.
             return isGet ? PlatformPermissions.FLOW_READ : null;
@@ -258,6 +279,12 @@ public class AuthorizationRouteMapper {
     );
     private static final Pattern NAMED_PARENT = Pattern.compile(
             "^/(sites|groups|tags|entities)/([0-9a-fA-F-]{36})(?:/.*)?$"
+    );
+    private static final Pattern THRESHOLD_RULE_NAMED = Pattern.compile(
+            "^/threshold-rules/[0-9a-fA-F-]{36}$"
+    );
+    private static final Pattern THRESHOLD_RULE_TOGGLE = Pattern.compile(
+            "^/threshold-rules/[0-9a-fA-F-]{36}/(enable|disable)$"
     );
 
     private static UUID extractResourceId(String remainder, ResourceType resourceType, UUID tenantId) {

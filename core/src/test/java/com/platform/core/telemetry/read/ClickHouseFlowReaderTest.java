@@ -50,9 +50,9 @@ class ClickHouseFlowReaderTest {
                 assertTrue(sql.contains("LIMIT {row_limit:UInt32}"));
                 assertFalse(sql.contains(TENANT.toString()));
                 if (metric == FlowQuery.RankMetric.PACKETS) {
-                    assertTrue(sql.contains("ORDER BY sum(observed_packets) DESC"));
+                    assertTrue(sql.contains("ORDER BY sum(f.observed_packets) DESC"));
                 } else {
-                    assertTrue(sql.contains("ORDER BY sum(observed_bytes) DESC"));
+                    assertTrue(sql.contains("ORDER BY sum(f.observed_bytes) DESC"));
                 }
             }
         }

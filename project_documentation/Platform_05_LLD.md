@@ -3454,14 +3454,14 @@ Ordered catalog authority is `core/src/main/resources/db/migrations/manifest.txt
 Current source exposes these Spring controllers (package paths abbreviated). Presence is not product-feature completeness:
 
 - API: `CapabilityPackController`, `DiscoveryController`, `EntityController`, `EntityManagementEndpointController`, `EntityMetricObservationController`, `GroupController`, `SiteController`, `TagController`, `TenantController`
-- Sensor/machine: `SensorAgentAuthorityController`, `SensorCapabilityPackController`, `SensorControlDesiredStateController`, `SensorIngestionController`, `SensorAgentIngestionController`, `VersionController`
+- Sensor/machine: `SensorAgentAuthorityController`, `SensorCapabilityPackController`, `SensorControlDesiredStateController`, `SensorEnrollmentController`, `SensorIngestionController`, `SensorAgentIngestionController`, `VersionController`
 
 ### 97.5 Enrollment and Agent desired-state maturity
 
 | Capability | Current source truth |
 |---|---|
 | Sensor enrollment service | Internal `SensorControlService.enrollSensor` + credential bind/rotate/revoke; V011 enrollment authority schema |
-| Public/customer Sensor enrollment REST | **Not implemented** as a general customer enrollment API; `DevSensorEnrollmentBootstrap` is development-only (`platform.sensor-control.dev-bootstrap-enrollment=true`) |
+| Public/customer Sensor enrollment REST | First-slice `POST /api/v1/sensor/enrollment` and the deployment CA signer are implemented on the enrollment candidate and remain POC / NOT_CERTIFIED. Production Sensor startup enrollment and install issuance remain not implemented. `DevSensorEnrollmentBootstrap` stays development-only (`platform.sensor-control.dev-bootstrap-enrollment=true`) |
 | Fail-closed ingestion authority | `FailClosedSensorAuthorityResolver` rejects when authoritative Sensor Control/enrollment resolution is unavailable |
 | Sensor desired-state | `GET /api/v1/sensor/control/desired-state` and applied-state ACK implemented (`SensorControlDesiredStateController`, V014); not full production scheduler certification |
 | Capability-pack desired-state | `SensorCapabilityPackController` desired-state/ACK path implemented for pack assignment metadata |

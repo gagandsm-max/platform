@@ -837,7 +837,7 @@ Support evidence includes candidate/Agent/entity IDs, correlation IDs, lifecycle
 | `privateKeyPem` returned as accepted Core enrollment contract | **NO** |
 | Legacy Core response containing private-key material | **REJECTED** |
 
-Public production Core enrollment issuer/API and full Sensor/Agent bootstrap certification remain separately owned.
+The first-slice Core enrollment issuer/API is implemented on the enrollment candidate and remains POC / NOT_CERTIFIED. Production Sensor startup enrollment, install issuance, and full Sensor/Agent bootstrap certification remain separately owned.
 
 Operational self-monitoring includes candidate queue depth/age, review backlog, identity-conflict count, notification generation/delivery lag, dedupe/rate-limit drops, recipient expansion failures and storage/query health for current notification state.
 

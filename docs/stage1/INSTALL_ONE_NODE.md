@@ -36,6 +36,14 @@ If an install data volume already exists and the install root is missing or inco
 
 The administrator password is read from its file when the realm is written. Cache, trust-store and database passwords are not placed on process command lines. Keycloak stores the administrator account in its own PostgreSQL database and user, so a container restart does not restore the installed password after the administrator has changed it.
 
+## Raw flow retention on upgrade
+
+The first start of this version over existing data applies a 7-day retention limit (TTL) to raw flow rows in `platform.flow_record_raw`. **Raw flow rows older than 7 days are deleted.**
+
+To keep older rows, raise `CLICKHOUSE_FLOW_RAW_TTL_DAYS` before that first start. Add a line such as `CLICKHOUSE_FLOW_RAW_TTL_DAYS=30` to `install.env` in the install root. The value is a whole number of days from 1 to 3650. Raising it later does not bring deleted rows back.
+
+The limit counts from the time reported by the exporting device. Core skips and counts flow records dated more than 30 days before, or more than 1 day after, the time they were received.
+
 ## Sensor enrollment and polling
 
 The Sensors started by this slice still mount certificates and private keys created on the install host. That is not the enrollment contract. Platform_17 requires the Sensor to generate its key locally and submit a certificate request. Core must never receive the Sensor private key.
