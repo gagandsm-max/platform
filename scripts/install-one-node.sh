@@ -497,6 +497,25 @@ EOF
   chmod 0600 "${INSTALL_ROOT}/state"
 }
 
+# Private mail relays and webhook targets are refused unless their range is listed.
+# Set PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS on any run to store or change the list.
+store_notify_internal_cidrs() {
+  local cidrs="${PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS:-}"
+  local env_file="${INSTALL_ROOT}/install.env" tmp
+  if [[ -z "$cidrs" ]]; then
+    return 0
+  fi
+  if [[ ! "$cidrs" =~ ^[0-9a-fA-F.:,/]+$ ]]; then
+    err "PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS must be comma-separated IP ranges without spaces"
+    exit 1
+  fi
+  tmp="$(mktemp "${env_file}.XXXXXX")"
+  grep -v '^PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS=' "$env_file" > "$tmp" || true
+  printf 'PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS=%s\n' "$cidrs" >> "$tmp"
+  chmod 0600 "$tmp"
+  mv -f "$tmp" "$env_file"
+}
+
 prepare_runtime_ownership() {
   if [[ "$(id -u)" -ne 0 ]]; then
     return 0
@@ -605,6 +624,7 @@ main() {
     write_configuration
     log "Created install configuration under the install root. Secrets were not printed."
   fi
+  store_notify_internal_cidrs
   if [[ "$PREPARE_ONLY" == "1" ]]; then
     log "Prepare-only finished. Services were not started."
     exit 0

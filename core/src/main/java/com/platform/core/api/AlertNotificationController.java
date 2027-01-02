@@ -47,8 +47,21 @@ public class AlertNotificationController {
             String mailFrom,
             String mailTo,
             Boolean webhookEnabled,
-            String webhookUrl
+            String webhookUrl,
+            String smtpSecurity,
+            String smtpAuth,
+            String oauthTenant,
+            String oauthClientId,
+            String smtpCaCertificate
     ) {
+        /** A request that only uses the STARTTLS switch and a password. */
+        public SaveRequest(Boolean emailEnabled, String smtpHost, Integer smtpPort, Boolean smtpStartTls,
+                           String smtpUsername, String smtpPassword, String mailFrom, String mailTo,
+                           Boolean webhookEnabled, String webhookUrl) {
+            this(emailEnabled, smtpHost, smtpPort, smtpStartTls, smtpUsername, smtpPassword, mailFrom, mailTo,
+                    webhookEnabled, webhookUrl, null, null, null, null, null);
+        }
+
         @Override
         public String toString() {
             return "AlertNotifySaveRequest[login omitted]";
@@ -63,7 +76,8 @@ public class AlertNotificationController {
     @PutMapping
     public SettingsView save(@PathVariable UUID tenantId, @RequestBody SaveRequest request) {
         SaveRequest body = request == null
-                ? new SaveRequest(false, null, null, true, null, null, null, null, false, null)
+                ? new SaveRequest(false, null, null, true, null, null, null, null, false, null,
+                        null, null, null, null, null)
                 : request;
         notifications.configure(tenantId, new Settings(
                 Boolean.TRUE.equals(body.emailEnabled()),
@@ -75,7 +89,12 @@ public class AlertNotificationController {
                 body.mailFrom(),
                 body.mailTo(),
                 Boolean.TRUE.equals(body.webhookEnabled()),
-                body.webhookUrl()
+                body.webhookUrl(),
+                body.smtpSecurity(),
+                body.smtpAuth(),
+                body.oauthTenant(),
+                body.oauthClientId(),
+                body.smtpCaCertificate()
         ));
         SettingsView saved = notifications.readSettings(tenantId);
         recordChange(tenantId, saved, body.smtpPassword() != null && !body.smtpPassword().isBlank());
@@ -104,6 +123,9 @@ public class AlertNotificationController {
         metadata.put("smtp_host", saved.smtpHost() == null ? "" : saved.smtpHost());
         metadata.put("smtp_port", saved.smtpPort() == null ? "" : Integer.toString(saved.smtpPort()));
         metadata.put("smtp_start_tls", Boolean.toString(saved.smtpStartTls()));
+        metadata.put("smtp_security", saved.smtpSecurity());
+        metadata.put("smtp_auth", saved.smtpAuth());
+        metadata.put("smtp_private_ca", Boolean.toString(saved.smtpCaCertificate() != null));
         metadata.put("webhook_enabled", Boolean.toString(saved.webhookEnabled()));
         metadata.put("mail_login_set", Boolean.toString(saved.mailLoginSet()));
         metadata.put("mail_login_changed", Boolean.toString(loginChanged));

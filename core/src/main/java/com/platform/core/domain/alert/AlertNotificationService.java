@@ -60,7 +60,12 @@ public class AlertNotificationService {
             String mailFrom,
             String mailTo,
             boolean webhookEnabled,
-            String webhookUrl
+            String webhookUrl,
+            String smtpSecurity,
+            String smtpAuth,
+            String oauthTenant,
+            String oauthClientId,
+            String smtpCaCertificate
     ) {
         @Override
         public String toString() {
@@ -81,8 +86,21 @@ public class AlertNotificationService {
             String mailFrom,
             String mailTo,
             boolean webhookEnabled,
-            String webhookUrl
+            String webhookUrl,
+            String smtpSecurity,
+            String smtpAuth,
+            String oauthTenant,
+            String oauthClientId,
+            String smtpCaCertificate
     ) {
+        /** Callers that only know the STARTTLS switch. */
+        public Settings(boolean emailEnabled, String smtpHost, Integer smtpPort, boolean smtpStartTls,
+                        String smtpUsername, String smtpPassword, String mailFrom, String mailTo,
+                        boolean webhookEnabled, String webhookUrl) {
+            this(emailEnabled, smtpHost, smtpPort, smtpStartTls, smtpUsername, smtpPassword, mailFrom, mailTo,
+                    webhookEnabled, webhookUrl, null, null, null, null, null);
+        }
+
         @Override
         public String toString() {
             return "AlertNotifySettings[login omitted]";
@@ -109,6 +127,7 @@ public class AlertNotificationService {
     private final Duration drainWaitTimeout;
     private final Set<UUID> inFlightDeliveries = ConcurrentHashMap.newKeySet();
     private final ConcurrentHashMap<UUID, Deque<Instant>> testAttempts = new ConcurrentHashMap<>();
+    private final MailOAuthTokens oauthTokens = new MailOAuthTokens();
 
     @Autowired
     public AlertNotificationService(
@@ -182,7 +201,8 @@ public class AlertNotificationService {
         }
         Config config = store.findConfig(tenantId).orElse(null);
         if (config == null) {
-            return new SettingsView(false, null, null, true, null, false, null, null, false, null);
+            return new SettingsView(false, null, null, true, null, false, null, null, false, null,
+                    "STARTTLS", "PASSWORD", null, null, null);
         }
         boolean loginSet = config.secretNonce() != null
                 && config.secretCiphertext() != null
@@ -197,7 +217,12 @@ public class AlertNotificationService {
                 config.mailFrom(),
                 config.mailTo(),
                 config.webhookEnabled(),
-                config.webhookUrl()
+                config.webhookUrl(),
+                config.smtpSecurity(),
+                config.smtpAuth(),
+                config.oauthTenant(),
+                config.oauthClientId(),
+                config.smtpCaPem()
         );
     }
 
@@ -219,6 +244,8 @@ public class AlertNotificationService {
                 sendTestEmail(config);
                 emailStatus = "sent";
             } catch (RuntimeException ex) {
+                String reason = ex instanceof NotifyDeliveryException delivery ? delivery.code() : "NOTIFY_DELIVERY_FAILED";
+                LOG.warn("Test email failed tenantId={} code={}", tenantId, reason);
                 emailOk = false;
                 emailStatus = "failed";
             }
@@ -269,11 +296,16 @@ public class AlertNotificationService {
     }
 
     private void sendTestEmail(Config config) {
-        String password = null;
+        sendMail(config, "Notification test", "event=TEST\n");
+    }
+
+    private void sendMail(Config config, String subject, String body) {
+        String secret = null;
         byte[] opened = null;
+        SmtpMailSender.Security security = SmtpMailSender.Security.valueOf(config.smtpSecurity());
         try {
             if (config.smtpUsername() != null && !config.smtpUsername().isBlank()) {
-                if (!config.smtpStartTls()) {
+                if (security == SmtpMailSender.Security.NONE) {
                     throw new NotifyDeliveryException("SMTP_TLS_REQUIRED");
                 }
                 if (config.secretNonce() == null || config.secretCiphertext() == null || config.keyId() == null) {
@@ -283,17 +315,27 @@ public class AlertNotificationService {
                         new SecretSealer.Sealed(config.secretNonce(), config.secretCiphertext(), config.keyId()),
                         associatedData(config.tenantId())
                 );
-                password = new String(opened, StandardCharsets.UTF_8);
+                secret = new String(opened, StandardCharsets.UTF_8);
+            }
+            SmtpMailSender.Auth auth = SmtpMailSender.Auth.PASSWORD;
+            if ("MICROSOFT365".equals(config.smtpAuth())) {
+                auth = SmtpMailSender.Auth.XOAUTH2;
+                secret = oauthTokens.microsoft(config.oauthTenant(), config.oauthClientId(), secret);
+            } else if ("GOOGLE".equals(config.smtpAuth())) {
+                auth = SmtpMailSender.Auth.XOAUTH2;
+                secret = oauthTokens.google(config.oauthClientId(), secret, config.smtpUsername());
             }
             mail.send(new SmtpMailSender.Target(
                     config.smtpHost(),
                     config.smtpPort() == null ? 0 : config.smtpPort(),
-                    config.smtpStartTls(),
+                    security,
+                    auth,
                     config.smtpUsername(),
-                    password,
+                    secret,
                     config.mailFrom(),
-                    config.mailTo()
-            ), "Notification test", "event=TEST\n");
+                    config.mailTo(),
+                    config.smtpCaPem()
+            ), subject, body);
         } finally {
             if (opened != null) {
                 Arrays.fill(opened, (byte) 0);
@@ -314,36 +356,70 @@ public class AlertNotificationService {
         String smtpUsername = trimToNull(settings.smtpUsername());
         String mailFrom = trimToNull(settings.mailFrom());
         String mailTo = trimToNull(settings.mailTo());
+        String security = oneOf(settings.smtpSecurity(), smtpStartTls ? "STARTTLS" : "NONE",
+                "NONE", "STARTTLS", "TLS");
+        String auth = oneOf(settings.smtpAuth(), "PASSWORD", "PASSWORD", "MICROSOFT365", "GOOGLE");
+        String oauthTenant = "MICROSOFT365".equals(auth) ? trimToNull(settings.oauthTenant()) : null;
+        String oauthClientId = "MICROSOFT365".equals(auth) ? trimToNull(settings.oauthClientId()) : null;
+        String caPem = trimToNull(settings.smtpCaCertificate());
+        String secret = settings.smtpPassword() == null || settings.smtpPassword().isBlank()
+                ? null : settings.smtpPassword();
+        if (secret != null && secret.getBytes(StandardCharsets.UTF_8).length > 16_384) {
+            throw new DomainException("VALIDATION_FAILED", "Mail login is too long");
+        }
+        if ("GOOGLE".equals(auth)) {
+            if (secret != null) {
+                // Only the private key is kept; the rest of the key file is not secret or not needed.
+                try {
+                    MailOAuthTokens.ServiceAccount account = MailOAuthTokens.parseServiceAccount(secret);
+                    secret = account.privateKeyPem();
+                    oauthClientId = account.clientEmail();
+                } catch (NotifyDeliveryException ex) {
+                    throw new DomainException("VALIDATION_FAILED", "Paste the whole Google service account key file");
+                }
+            } else if (previous != null && "GOOGLE".equals(previous.smtpAuth())) {
+                oauthClientId = previous.oauthClientId();
+            }
+        }
         boolean bindingChanged = previous != null && (
                 !sameHost(previous.smtpHost(), smtpHost)
                         || !Objects.equals(previous.smtpPort(), smtpPort)
                         || !Objects.equals(trimToNull(previous.smtpUsername()), smtpUsername)
-                        || previous.smtpStartTls() != smtpStartTls
+                        || !previous.smtpSecurity().equals(security)
+                        || !previous.smtpAuth().equals(auth)
+                        || !Objects.equals(previous.oauthTenant(), oauthTenant)
+                        || !Objects.equals(previous.oauthClientId(), oauthClientId)
+                        || !Objects.equals(previous.smtpCaPem(), caPem)
         );
         byte[] nonce = previous == null ? null : previous.secretNonce();
         byte[] ciphertext = previous == null ? null : previous.secretCiphertext();
         String keyId = previous == null ? null : previous.keyId();
-        if (settings.smtpPassword() != null && !settings.smtpPassword().isBlank()) {
-            if (settings.smtpPassword().getBytes(StandardCharsets.UTF_8).length > 16_384) {
-                throw new DomainException("VALIDATION_FAILED", "Mail login is too long");
-            }
-            if (smtpUsername != null) {
-                SecretSealer.Sealed sealed = sealer.seal(
-                        settings.smtpPassword().getBytes(StandardCharsets.UTF_8),
-                        associatedData(tenantId)
-                );
-                nonce = sealed.nonce();
-                ciphertext = sealed.ciphertext();
-                keyId = sealed.keyId();
-            } else {
-                nonce = null;
-                ciphertext = null;
-                keyId = null;
-            }
-        } else if (previous == null || bindingChanged || smtpUsername == null) {
+        if (secret != null && smtpUsername != null) {
+            SecretSealer.Sealed sealed = sealer.seal(secret.getBytes(StandardCharsets.UTF_8), associatedData(tenantId));
+            nonce = sealed.nonce();
+            ciphertext = sealed.ciphertext();
+            keyId = sealed.keyId();
+        } else if (secret != null || previous == null || bindingChanged || smtpUsername == null) {
             nonce = null;
             ciphertext = null;
             keyId = null;
+        }
+        if (caPem != null) {
+            try {
+                MailTrust.parse(caPem);
+            } catch (NotifyDeliveryException ex) {
+                throw new DomainException("VALIDATION_FAILED", "The mail server certificate authority is not a valid PEM");
+            }
+        }
+        if (emailEnabled && !"PASSWORD".equals(auth)) {
+            if ("NONE".equals(security) || smtpUsername == null || !safeAddress(smtpUsername)) {
+                throw new DomainException("VALIDATION_FAILED", "OAuth needs TLS and the mailbox address as the login name");
+            }
+            if ("MICROSOFT365".equals(auth) && (oauthTenant == null || oauthClientId == null
+                    || !MailOAuthTokens.MICROSOFT_TENANT.matcher(oauthTenant).matches()
+                    || !MailOAuthTokens.CLIENT_ID.matcher(oauthClientId).matches())) {
+                throw new DomainException("VALIDATION_FAILED", "Microsoft 365 needs the directory ID and application ID");
+            }
         }
         if (emailEnabled) {
             if (smtpHost == null || smtpHost.length() > 255 || hasBreak(smtpHost)
@@ -354,7 +430,7 @@ public class AlertNotificationService {
             if (smtpUsername != null && (smtpUsername.length() > 128 || hasBreak(smtpUsername))) {
                 throw new DomainException("VALIDATION_FAILED", "Mail login name is invalid");
             }
-            if (smtpUsername != null && !smtpStartTls) {
+            if (smtpUsername != null && "NONE".equals(security)) {
                 throw new DomainException("VALIDATION_FAILED", "STARTTLS is required when mail login is set");
             }
             if (smtpUsername != null && (nonce == null || ciphertext == null || keyId == null)) {
@@ -375,7 +451,7 @@ public class AlertNotificationService {
                 emailEnabled,
                 smtpHost,
                 smtpPort,
-                settings.smtpStartTls(),
+                "STARTTLS".equals(security),
                 smtpUsername,
                 nonce,
                 ciphertext,
@@ -383,7 +459,12 @@ public class AlertNotificationService {
                 mailFrom,
                 mailTo,
                 settings.webhookEnabled(),
-                webhookUrl
+                webhookUrl,
+                security,
+                auth,
+                oauthTenant,
+                oauthClientId,
+                caPem
         ), clock.instant());
     }
 
@@ -502,45 +583,16 @@ public class AlertNotificationService {
     }
 
     private void sendEmail(Config config, AlertNotice alert, String eventKind) {
-        String password = null;
-        byte[] opened = null;
-        try {
-            if (config.smtpUsername() != null && !config.smtpUsername().isBlank()) {
-                if (!config.smtpStartTls()) {
-                    throw new NotifyDeliveryException("SMTP_TLS_REQUIRED");
-                }
-                if (config.secretNonce() == null || config.secretCiphertext() == null || config.keyId() == null) {
-                    throw new NotifyDeliveryException("SMTP_CONFIG_INVALID");
-                }
-                opened = sealer.open(
-                        new SecretSealer.Sealed(config.secretNonce(), config.secretCiphertext(), config.keyId()),
-                        associatedData(config.tenantId())
-                );
-                password = new String(opened, StandardCharsets.UTF_8);
-            }
             String subject = "Alert " + eventKind + ": " + safeText(alert.title());
-            String body = "event=" + eventKind
-                    + "\nalertId=" + alert.alertId()
-                    + "\ntenantId=" + alert.tenantId()
-                    + "\nentityId=" + alert.entityId()
-                    + "\nseverity=" + safeText(alert.severity())
-                    + "\ntitle=" + safeText(alert.title())
-                    + "\nstate=" + safeText(alert.lifecycleState())
-                    + "\n";
-            mail.send(new SmtpMailSender.Target(
-                    config.smtpHost(),
-                    config.smtpPort() == null ? 0 : config.smtpPort(),
-                    config.smtpStartTls(),
-                    config.smtpUsername(),
-                    password,
-                    config.mailFrom(),
-                    config.mailTo()
-            ), subject, body);
-        } finally {
-            if (opened != null) {
-                Arrays.fill(opened, (byte) 0);
-            }
-        }
+        String body = "event=" + eventKind
+                + "\nalertId=" + alert.alertId()
+                + "\ntenantId=" + alert.tenantId()
+                + "\nentityId=" + alert.entityId()
+                + "\nseverity=" + safeText(alert.severity())
+                + "\ntitle=" + safeText(alert.title())
+                + "\nstate=" + safeText(alert.lifecycleState())
+                + "\n";
+        sendMail(config, subject, body);
     }
 
     private void recordFailure(Delivery delivery, String errorCode) {
@@ -599,6 +651,19 @@ public class AlertNotificationService {
             return "";
         }
         return value.replace('\r', ' ').replace('\n', ' ');
+    }
+
+    private static String oneOf(String value, String fallback, String... allowed) {
+        String chosen = trimToNull(value);
+        if (chosen == null) {
+            return fallback;
+        }
+        for (String option : allowed) {
+            if (option.equalsIgnoreCase(chosen)) {
+                return option;
+            }
+        }
+        throw new DomainException("VALIDATION_FAILED", "Unsupported mail security or sign-in method");
     }
 
     private static boolean sameHost(String previous, String current) {

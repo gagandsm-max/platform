@@ -27,6 +27,11 @@ const draftFrom = (settings: NotifySettings): NotifySave => ({
   mailTo: settings.mailTo,
   webhookEnabled: settings.webhookEnabled,
   webhookUrl: settings.webhookUrl,
+  smtpSecurity: settings.smtpSecurity,
+  smtpAuth: settings.smtpAuth,
+  oauthTenant: settings.oauthTenant,
+  oauthClientId: settings.oauthClientId,
+  smtpCaCertificate: settings.smtpCaCertificate,
 });
 
 export const AlertNotificationSettings: React.FC = () => {
@@ -188,32 +193,74 @@ export const AlertNotificationSettings: React.FC = () => {
             Port
             <input value={draft.smtpPort} onChange={(event) => update({ smtpPort: event.target.value })} inputMode="numeric" autoComplete="off" />
           </label>
-          <label className="notify-settings__check">
-            <input
-              type="checkbox"
-              checked={draft.smtpStartTls}
-              onChange={(event) => update({ smtpStartTls: event.target.checked })}
-            />
-            Use STARTTLS
+          <label className="notify-settings__field">
+            Connection security
+            <select
+              value={draft.smtpSecurity}
+              onChange={(event) => update({ smtpSecurity: event.target.value as NotifySave['smtpSecurity'] })}
+            >
+              <option value="STARTTLS">STARTTLS (usually port 587)</option>
+              <option value="TLS">TLS from the start (usually port 465)</option>
+              <option value="NONE">None, for an internal relay without a login (usually port 25)</option>
+            </select>
           </label>
+          <label className="notify-settings__field">
+            Sign-in method
+            <select
+              value={draft.smtpAuth}
+              onChange={(event) => update({ smtpAuth: event.target.value as NotifySave['smtpAuth'] })}
+            >
+              <option value="PASSWORD">Password, or no login</option>
+              <option value="MICROSOFT365">Microsoft 365 (OAuth)</option>
+              <option value="GOOGLE">Google Workspace (OAuth)</option>
+            </select>
+          </label>
+          {draft.smtpAuth === 'MICROSOFT365' ? (
+            <>
+              <label className="notify-settings__field">
+                Directory (tenant) ID
+                <input value={draft.oauthTenant} onChange={(event) => update({ oauthTenant: event.target.value })} autoComplete="off" />
+              </label>
+              <label className="notify-settings__field">
+                Application (client) ID
+                <input value={draft.oauthClientId} onChange={(event) => update({ oauthClientId: event.target.value })} autoComplete="off" />
+              </label>
+            </>
+          ) : null}
           <label className="notify-settings__field">
             Mail login name
             <input value={draft.smtpUsername} onChange={(event) => update({ smtpUsername: event.target.value })} autoComplete="off" />
           </label>
-          <label className="notify-settings__field">
-            Mail login
-            <input
-              type="password"
-              value={draft.smtpPassword}
-              onChange={(event) => update({ smtpPassword: event.target.value })}
-              autoComplete="new-password"
-            />
-          </label>
+          {draft.smtpAuth === 'GOOGLE' ? (
+            <label className="notify-settings__field">
+              Service account key file (paste the whole JSON)
+              <textarea
+                rows={4}
+                value={draft.smtpPassword}
+                onChange={(event) => update({ smtpPassword: event.target.value })}
+                autoComplete="off"
+              />
+            </label>
+          ) : (
+            <label className="notify-settings__field">
+              {draft.smtpAuth === 'MICROSOFT365' ? 'Client secret' : 'Mail login'}
+              <input
+                type="password"
+                value={draft.smtpPassword}
+                onChange={(event) => update({ smtpPassword: event.target.value })}
+                autoComplete="new-password"
+              />
+            </label>
+          )}
           <p className="notify-settings__hint">
             {state.settings.mailLoginSet
-              ? 'A mail login is saved. Leave this blank to keep it unless you change the server, port, login name, or STARTTLS. The saved login is never shown.'
+              ? 'A mail login is saved. Leave this blank to keep it unless you change the server, port, login name, security, sign-in method, or certificate. The saved login is never shown.'
               : 'No mail login is saved yet. Any login you save is never shown again.'}
           </p>
+          <label className="notify-settings__field">
+            Private certificate authority (PEM, only if your mail server needs it)
+            <textarea rows={3} value={draft.smtpCaCertificate} onChange={(event) => update({ smtpCaCertificate: event.target.value })} autoComplete="off" />
+          </label>
           <label className="notify-settings__field">
             From address
             <input value={draft.mailFrom} onChange={(event) => update({ mailFrom: event.target.value })} autoComplete="off" />

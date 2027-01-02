@@ -144,6 +144,17 @@ test "$(sha256sum "${WORKDIR}/install/install.env" | awk '{print $1}')" = "$env_
 test "$(sha256sum "${WORKDIR}/install/certs/ca.crt" | awk '{print $1}')" = "$cert_before" || fail "certificate changed"
 test "$(sha256sum "${WORKDIR}/install/admin/password" | awk '{print $1}')" = "$pass_before" || fail "administrator password changed"
 
+for cidrs in 10.20.0.0/16 10.20.0.0/16,192.168.5.25; do
+  PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 \
+    PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS="$cidrs" bash "$SCRIPT" > "${WORKDIR}/cidrs.log"
+  test "$(grep -c '^PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS=' "${WORKDIR}/install/install.env")" = 1 || fail "internal mail range not stored once"
+  grep -q "^PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS=${cidrs}$" "${WORKDIR}/install/install.env" || fail "internal mail range not updated"
+done
+if PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 \
+  PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS='10.0.0.0/8 $(id)' bash "$SCRIPT" > "${WORKDIR}/cidrs-bad.log" 2>&1; then
+  fail "a malformed internal range was accepted"
+fi
+
 rm -f "${WORKDIR}/install/state"
 if PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT" > "${WORKDIR}/partial.log" 2>&1; then
   fail "partial install state was accepted"
