@@ -71,6 +71,31 @@ public class SensorEnrollmentAuthorityService {
             SensorRole role,
             Duration ttl
     ) {
+        return issueInternal(tenantId, deploymentId, siteId, role, ttl, null);
+    }
+
+    /** Issues an authority on behalf of an authenticated user, who is recorded as the audit actor. */
+    @Transactional("transactionManager")
+    public IssuedSensorEnrollmentAuthority issueForUser(
+            UUID actorSubjectId,
+            UUID tenantId,
+            String deploymentId,
+            UUID siteId,
+            SensorRole role,
+            Duration ttl
+    ) {
+        Objects.requireNonNull(actorSubjectId, "actorSubjectId");
+        return issueInternal(tenantId, deploymentId, siteId, role, ttl, actorSubjectId);
+    }
+
+    private IssuedSensorEnrollmentAuthority issueInternal(
+            UUID tenantId,
+            String deploymentId,
+            UUID siteId,
+            SensorRole role,
+            Duration ttl,
+            UUID actorSubjectId
+    ) {
         Objects.requireNonNull(tenantId, "tenantId");
         Objects.requireNonNull(ttl, "ttl");
 
@@ -113,7 +138,7 @@ public class SensorEnrollmentAuthorityService {
                 // Unique conflict — transaction remains usable; retry with fresh entropy/ID.
                 continue;
             }
-            auditIssue(row);
+            auditIssue(row, actorSubjectId);
             return new IssuedSensorEnrollmentAuthority(
                     authorityId, plaintext, tenantId, deployment, siteId, role, now, expiresAt);
         }
@@ -203,7 +228,7 @@ public class SensorEnrollmentAuthorityService {
         auditRevoke(authority);
     }
 
-    private void auditIssue(SensorEnrollmentAuthority authority) {
+    private void auditIssue(SensorEnrollmentAuthority authority, UUID actorSubjectId) {
         Map<String, String> metadata = new LinkedHashMap<>();
         metadata.put("authority_id", authority.authorityId().toString());
         metadata.put("deployment_id", authority.deploymentId());
@@ -214,6 +239,18 @@ public class SensorEnrollmentAuthorityService {
             metadata.put("role", authority.role().name());
         }
         metadata.put("expires_at", authority.expiresAt().toString());
+        if (actorSubjectId != null) {
+            auditEmitter.emitUserEvent(
+                    AuditCategory.SECURITY_ADMINISTRATION,
+                    AuditActions.SENSOR_ENROLLMENT_AUTHORITY_ISSUE,
+                    AuditOutcome.SUCCESS,
+                    actorSubjectId,
+                    authority.tenantId(),
+                    "SENSOR_ENROLLMENT_AUTHORITY_ISSUED",
+                    metadata
+            );
+            return;
+        }
         auditEmitter.emitControlEvent(
                 AuditCategory.SECURITY_ADMINISTRATION,
                 AuditActions.SENSOR_ENROLLMENT_AUTHORITY_ISSUE,

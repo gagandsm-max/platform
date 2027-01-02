@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand"
 	"strings"
 	"sync"
@@ -66,6 +67,7 @@ type Config struct {
 	MaxBackoff           time.Duration
 	JitterFraction       float64
 	IdleInterval         time.Duration
+	Logger               *slog.Logger
 }
 
 type Transport interface {
@@ -110,6 +112,11 @@ type Uploader struct {
 	done        chan struct{}
 	startOnce   sync.Once
 	stopOnce    sync.Once
+
+	// Owned by the loop goroutine.
+	loggedFailure string
+	loggedAt      time.Time
+	suppressed    int
 }
 
 func New(cfg Config, sp Spool, tr Transport) (*Uploader, error) {
@@ -155,6 +162,7 @@ func (u *Uploader) loop(ctx context.Context) {
 			u.setState(StateStopped, "", time.Time{})
 			return
 		}
+		u.logOutcome(err)
 		delay := u.cfg.IdleInterval
 		if err != nil {
 			var te *Error
