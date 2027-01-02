@@ -60,7 +60,7 @@ public class SensorEnrollmentController {
                 throw SensorEnrollmentException.requestInvalid();
             }
             rateLimiter.check(request.getRemoteAddr());
-            JsonNode body = readBody(request);
+            JsonNode body = readBody(request, ALLOWED);
             String token = text(body, "token", true);
             String role = text(body, "role", true);
             String siteId = text(body, "siteId", false);
@@ -81,7 +81,7 @@ public class SensorEnrollmentController {
         }
     }
 
-    private static JsonNode readBody(HttpServletRequest request) throws Exception {
+    static JsonNode readBody(HttpServletRequest request, Set<String> allowed) throws Exception {
         long declared = request.getContentLengthLong();
         if (declared > MAX_BODY_BYTES) {
             throw SensorEnrollmentException.tooLarge();
@@ -101,7 +101,7 @@ public class SensorEnrollmentController {
         }
         Iterator<String> names = root.fieldNames();
         while (names.hasNext()) {
-            if (!ALLOWED.contains(names.next())) {
+            if (!allowed.contains(names.next())) {
                 throw SensorEnrollmentException.requestInvalid();
             }
         }
@@ -123,7 +123,7 @@ public class SensorEnrollmentController {
         return out.toByteArray();
     }
 
-    private static String text(JsonNode body, String field, boolean required) {
+    static String text(JsonNode body, String field, boolean required) {
         JsonNode value = body.get(field);
         if (value == null || value.isNull()) {
             if (required) {

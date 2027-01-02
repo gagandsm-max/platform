@@ -60,6 +60,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 import static org.hamcrest.Matchers.containsString;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -117,6 +118,15 @@ class CoreHttpSecurityWebTest {
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code").value(containsString("AUTH")))
                 .andExpect(jsonPath("$.stackTrace").doesNotExist());
+    }
+
+    @Test
+    void agentEnrollmentDoesNotRequireLoginButOnlyForPost() throws Exception {
+        // No controller in this slice: the point is that the login filters let the request through.
+        mockMvc.perform(post("/api/v1/agent/enrollment").contentType("application/json").content("{}"))
+                .andExpect(result -> assertNotEquals(401, result.getResponse().getStatus()));
+        mockMvc.perform(get("/api/v1/agent/enrollment"))
+                .andExpect(status().isUnauthorized());
     }
 
     @Test
