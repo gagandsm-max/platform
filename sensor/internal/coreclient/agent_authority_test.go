@@ -146,3 +146,25 @@ func TestResolveAgentAuthorityRejectsGenerationZero(t *testing.T) {
 		t.Fatal("expected rejection for generation 0")
 	}
 }
+
+func TestResolveAgentAuthorityForHostSendsHostAndRecordCount(t *testing.T) {
+	pki := makeTestPKI(t)
+	var gotBody map[string]any
+	server := startMTLSServer(t, pki, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "ACCEPTED", "agent_id": "agent-01", "tenant_id": "11111111-1111-1111-1111-111111111111",
+			"sensor_id": "sensor-infra-01", "assignment_generation": 3, "resolved_at": time.Now().UTC().Format(time.RFC3339Nano),
+		})
+	}))
+	client := newTestClient(t, server.URL, pki, 4096)
+	fingerprint := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	if _, err := client.ResolveAgentAuthorityForHost(context.Background(), fingerprint, "host-a", 2); err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if gotBody["host_id"] != "host-a" || gotBody["record_count"] != float64(2) {
+		t.Fatalf("host and record count not sent: %#v", gotBody)
+	}
+}

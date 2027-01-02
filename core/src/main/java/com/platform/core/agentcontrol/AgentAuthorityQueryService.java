@@ -1,6 +1,8 @@
 package com.platform.core.agentcontrol;
 
+import com.platform.core.persistence.EntityIdentifierRepository;
 import com.platform.core.ingestion.IngestionException;
+import com.platform.core.ingestion.agentingress.AgentIngestionValidator;
 import com.platform.core.ingestion.authority.SensorScope;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -33,6 +35,40 @@ public class AgentAuthorityQueryService {
     @Autowired
     public AgentAuthorityQueryService(AgentControlRepository repository, AgentAuthorityMetrics metrics) {
         this(repository, metrics, Clock.systemUTC());
+    }
+
+    private EntityIdentifierRepository identifiers;
+
+    @Autowired
+    void setIdentifiers(EntityIdentifierRepository identifiers) {
+        this.identifiers = identifiers;
+    }
+
+    /**
+     * Refuses, before the Sensor accepts a batch, host evidence that ingestion would never accept. A batch
+     * accepted by the Sensor and then refused by Core stays at the head of the Sensor's shared Agent queue
+     * and stops every other Agent behind it; one refused here stays in that Agent's own queue.
+     * A single-record host conflict is let through: ingestion settles it terminally, with evidence.
+     */
+    public void requireAcceptableHost(AgentAuthorityView agent, String hostId, int recordCount) {
+        if (identifiers == null) {
+            throw new IngestionException(HttpStatus.FORBIDDEN, "ERR_AGENT_AUTHORITY_UNAVAILABLE",
+                    "Host identity cannot be checked");
+        }
+        var binding = repository.findActiveEntityBinding(agent.tenantId(), agent.agentId())
+                .orElseThrow(() -> refused("ERR_AGENT_ENTITY_BINDING_INACTIVE", "Agent has no active server binding"));
+        var identifier = identifiers.findByResolutionKey(agent.tenantId(),
+                        AgentIngestionValidator.AGENT_ENTITY_NAMESPACE, AgentIngestionValidator.AGENT_HOST_ID_TYPE,
+                        hostId)
+                .orElseThrow(() -> refused("ERR_AGENT_ENTITY_IDENTIFIER_UNPROVEN",
+                        "Host ID is not registered for this Agent's server"));
+        if (recordCount != 1 && !binding.entityId().equals(identifier.entityId())) {
+            throw refused("ERR_AGENT_IDENTITY_CONFLICT", "Host ID belongs to another server");
+        }
+    }
+
+    private static IngestionException refused(String code, String message) {
+        return new IngestionException(HttpStatus.FORBIDDEN, code, message);
     }
 
     /** Test-visible constructor for fixed-clock authority window checks. */

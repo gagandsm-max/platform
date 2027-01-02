@@ -238,6 +238,9 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
+        if (remainder.equals("/agent-enrollment-authorities")) {
+            return isPost ? PlatformPermissions.TENANT_UPDATE : null;
+        }
         if (remainder.equals("/sensor-enrollment-authorities")) {
             return isPost ? PlatformPermissions.TENANT_UPDATE : null;
         }
