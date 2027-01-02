@@ -770,6 +770,58 @@ ensure_pkcs12() {
   fi
 }
 
+# Installs made before the Sensor route block keep their old proxy file. Add only that block.
+stage_proxy_sensor_block() {
+  local conf="${INSTALL_ROOT}/ui/nginx.conf"
+  local staged="${conf}.staged"
+  rm -f "$staged"
+  if [[ ! -f "$conf" ]]; then
+    err "the UI proxy configuration is missing from the install root"
+    exit 1
+  fi
+  if ! python3 - "${REPO_ROOT}/deploy/install/nginx.conf.template" "$conf" "$staged" <<'PY'
+import re, sys
+
+template_path, conf_path, staged_path = sys.argv[1:4]
+block = re.compile(r"(?:[ \t]*#[^\n]*\n)*[ \t]*location[ \t]+\^~[ \t]+/api/v1/sensor/[ \t]*\{[ \t\n]*return[ \t]+404;[ \t\n]*\}\n")
+anchor = re.compile(r"^[ \t]*location[ \t]+/api/[ \t]*\{", re.M)
+with open(template_path, encoding="utf-8", newline="") as fh:
+    template = fh.read()
+with open(conf_path, encoding="utf-8", newline="") as fh:
+    conf = fh.read()
+wanted = block.search(template)
+if not wanted:
+    sys.exit("ERROR: the UI proxy template has no Sensor route block")
+active = re.sub(r"#[^\n]*", "", conf)
+if block.search(active):
+    sys.exit(0)
+if re.search(r"location[^{]*/api/v1/sensor", active) or len(anchor.findall(active)) != 1:
+    sys.exit("ERROR: the installed UI proxy configuration was changed by hand; add 'location ^~ /api/v1/sensor/ { return 404; }' to it")
+at = anchor.search(conf).start()
+with open(staged_path, "w", encoding="utf-8", newline="") as fh:
+    fh.write(conf[:at] + wanted.group(0) + "\n" + conf[at:])
+PY
+  then
+    rm -f "$staged"
+    exit 1
+  fi
+  if [[ -f "$staged" ]]; then
+    chmod 0644 "$staged"
+  fi
+}
+
+# Swap in the staged file. The marker survives a crash until the proxy container has been replaced.
+apply_proxy_sensor_block() {
+  local conf="${INSTALL_ROOT}/ui/nginx.conf"
+  if [[ ! -f "${conf}.staged" ]]; then
+    return 0
+  fi
+  cp -p "$conf" "${conf}.before-sensor-block"
+  : > "${conf}.reload-pending"
+  mv -f "${conf}.staged" "$conf"
+  log "Added the Sensor route block to the UI proxy configuration."
+}
+
 start_services() {
   set -a
   # shellcheck disable=SC1091
@@ -783,9 +835,27 @@ start_services() {
   docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
     "${compose_files[@]}" \
     build
+  local proxy_conf="${INSTALL_ROOT}/ui/nginx.conf"
+  if [[ -f "${proxy_conf}.staged" ]]; then
+    if ! docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
+        -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
+        run --rm --no-deps -T -v "${proxy_conf}.staged:/etc/nginx/nginx.conf:ro" ui nginx -t; then
+      rm -f "${proxy_conf}.staged"
+      err "the updated UI proxy configuration failed validation; the installed one was kept"
+      exit 1
+    fi
+    apply_proxy_sensor_block
+  fi
   docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
     "${compose_files[@]}" \
     up -d
+  if [[ -f "${proxy_conf}.reload-pending" ]]; then
+    # A single-file bind mount keeps the replaced file until the container is created again.
+    docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
+      -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
+      up -d --no-deps --force-recreate ui
+    rm -f "${proxy_conf}.reload-pending"
+  fi
   local attempt=0
   until docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
       "${compose_files[@]}" \
@@ -824,6 +894,7 @@ main() {
     assert_ui_host_unchanged
     assert_sensor_host_unchanged
     log "Existing install state found. Keeping passwords, certificates and the sealing key."
+    stage_proxy_sensor_block
   else
     generate_certs
     create_key_once
@@ -832,6 +903,7 @@ main() {
   fi
   ensure_remote_sensor_material
   if [[ "$PREPARE_ONLY" == "1" ]]; then
+    apply_proxy_sensor_block
     log "Prepare-only finished. Services were not started."
     exit 0
   fi
