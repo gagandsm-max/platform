@@ -469,6 +469,21 @@ public class AlertNotificationService {
     }
 
     @Transactional("transactionManager")
+    /** A notification about an incident that has no alert behind it. */
+    public void enqueueIncident(UUID tenantId, UUID incidentId, String eventKind) {
+        Config config = store.findConfig(tenantId).orElse(null);
+        if (config == null) {
+            return;
+        }
+        Instant now = clock.instant();
+        if (config.emailEnabled()) {
+            store.enqueueIncident(UUID.randomUUID(), tenantId, incidentId, eventKind, "EMAIL", now);
+        }
+        if (config.webhookEnabled()) {
+            store.enqueueIncident(UUID.randomUUID(), tenantId, incidentId, eventKind, "WEBHOOK", now);
+        }
+    }
+
     public void enqueue(UUID tenantId, UUID alertId, String eventKind) {
         if (tenantId == null || alertId == null || eventKind == null) {
             return;
@@ -587,7 +602,7 @@ public class AlertNotificationService {
         String body = "event=" + eventKind
                 + "\nalertId=" + alert.alertId()
                 + "\ntenantId=" + alert.tenantId()
-                + "\nentityId=" + alert.entityId()
+                + "\nentityId=" + Objects.toString(alert.entityId(), "")
                 + "\nseverity=" + safeText(alert.severity())
                 + "\ntitle=" + safeText(alert.title())
                 + "\nstate=" + safeText(alert.lifecycleState())
@@ -614,7 +629,7 @@ public class AlertNotificationService {
                 + "\"event\":\"" + json(eventKind) + "\","
                 + "\"alertId\":\"" + alert.alertId() + "\","
                 + "\"tenantId\":\"" + alert.tenantId() + "\","
-                + "\"entityId\":\"" + alert.entityId() + "\","
+                + "\"entityId\":\"" + Objects.toString(alert.entityId(), "") + "\","
                 + "\"severity\":\"" + json(alert.severity()) + "\","
                 + "\"title\":\"" + json(alert.title()) + "\","
                 + "\"state\":\"" + json(alert.lifecycleState()) + "\""

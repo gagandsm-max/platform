@@ -232,6 +232,24 @@ public class AlertNotifyRepository {
         );
     }
 
+    public void enqueueIncident(UUID deliveryId, UUID tenantId, UUID incidentId, String eventKind, String channel,
+                                Instant now) {
+        jdbc.update(
+                """
+                INSERT INTO platform.alert_notify_delivery (
+                    delivery_id, tenant_id, incident_id, event_kind, channel, status, attempts,
+                    next_attempt_at, last_error_code, created_at, updated_at
+                ) VALUES (
+                    :deliveryId, :tenantId, :incidentId, :eventKind, :channel, 'PENDING', 0,
+                    :now, NULL, :now, :now
+                )
+                ON CONFLICT DO NOTHING
+                """,
+                new MapSqlParameterSource("deliveryId", deliveryId).addValue("tenantId", tenantId)
+                        .addValue("incidentId", incidentId).addValue("eventKind", eventKind)
+                        .addValue("channel", channel).addValue("now", Timestamp.from(now)));
+    }
+
     public void failExhausted(Instant now, int maxAttempts) {
         failExhausted(now, maxAttempts, List.of());
     }
@@ -291,7 +309,7 @@ public class AlertNotifyRepository {
                      LIMIT :limit
                      FOR UPDATE SKIP LOCKED
                  )
-                RETURNING delivery_id, tenant_id, alert_id, event_kind, channel, status, attempts
+                RETURNING delivery_id, tenant_id, COALESCE(alert_id, incident_id) AS alert_id, event_kind, channel, status, attempts
                 """;
         MapSqlParameterSource params = new MapSqlParameterSource()
                 .addValue("now", Timestamp.from(now))
@@ -355,6 +373,12 @@ public class AlertNotifyRepository {
                 SELECT alert_id, tenant_id, entity_id, severity, evidence_ref, lifecycle_state
                   FROM platform.alert_current
                  WHERE tenant_id = :tenantId AND alert_id = :alertId
+                UNION ALL
+                SELECT incident_id, tenant_id, NULL::uuid, 'CRITICAL',
+                       'Sensor ' || sensor_id || ' stopped reporting: ' || unmonitored_devices
+                           || ' devices not monitored', state
+                  FROM platform.incident
+                 WHERE tenant_id = :tenantId AND incident_id = :alertId AND sensor_id IS NOT NULL
                 """,
                 new MapSqlParameterSource()
                         .addValue("tenantId", tenantId)

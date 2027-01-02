@@ -32,3 +32,4 @@ V031__alert_mail_security.sql|Mail connection security, OAuth sign-in and option
 V034__alert_instances.sql|Per-instance threshold evaluation with disk and service alerts
 V035__entity_dependency.sql|Operator-entered device dependencies
 V036__incident_correlation.sql|Incidents grouped from reachability alerts
+V037__sensor_silence.sql|Silent Sensor incidents

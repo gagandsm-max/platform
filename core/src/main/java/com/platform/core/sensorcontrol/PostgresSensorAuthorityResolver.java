@@ -26,6 +26,7 @@ public class PostgresSensorAuthorityResolver implements SensorAuthorityResolver 
     private final SensorControlRepository repository;
     private final SensorAuthorityMetrics metrics;
     private final Clock clock;
+    private java.util.function.Consumer<SensorPrincipal> contact = principal -> { };
 
     public PostgresSensorAuthorityResolver(SensorControlRepository repository, SensorAuthorityMetrics metrics) {
         this(repository, metrics, Clock.systemUTC());
@@ -39,6 +40,11 @@ public class PostgresSensorAuthorityResolver implements SensorAuthorityResolver 
         this.repository = Objects.requireNonNull(repository, "repository");
         this.metrics = Objects.requireNonNull(metrics, "metrics");
         this.clock = Objects.requireNonNull(clock, "clock");
+    }
+
+    /** Called for each request a Sensor makes outside a held-share transaction. */
+    void onContact(java.util.function.Consumer<SensorPrincipal> listener) {
+        this.contact = Objects.requireNonNull(listener, "listener");
     }
 
     @Override
@@ -174,6 +180,9 @@ public class PostgresSensorAuthorityResolver implements SensorAuthorityResolver 
         );
 
         metrics.recordResolved();
+        if (!holdShare) {
+            contact.accept(principal);
+        }
         return new ResolvedSensorAuthority(scope, credential.credentialId(), credential.fingerprintSha256());
     }
 
