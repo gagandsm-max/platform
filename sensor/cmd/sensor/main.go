@@ -24,6 +24,7 @@ import (
 	sensorruntime "platform/sensor/internal/runtime"
 	"platform/sensor/internal/scheduler"
 	"platform/sensor/internal/spool"
+	"platform/sensor/internal/sshmon"
 	"platform/sensor/internal/supportability"
 	"platform/sensor/internal/uploader"
 )
@@ -253,6 +254,8 @@ func main() {
 	discoveryService.Start(ctx)
 	ncmService := ncm.NewService(client, cfg.PollInterval, logger)
 	ncmService.Start(ctx)
+	sshMonitorService := sshmon.NewService(client, cfg.PollInterval, logger)
+	sshMonitorService.Start(ctx)
 
 	var packSyncer *packsync.Syncer
 	packDir, packDirErr := packsync.ResolveCapabilityPackDir(cfg.CapabilityPackDir, rt.SpoolPath)
@@ -432,6 +435,7 @@ func main() {
 	}
 	discoveryService.Stop()
 	ncmService.Stop()
+	sshMonitorService.Stop()
 	if packSyncer != nil {
 		packCtx, packCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer packCancel()

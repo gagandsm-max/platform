@@ -366,7 +366,7 @@ class ClickHouseTelemetryConsumerTest {
                 "telemetry.flow.v1", 0, 11L, tenantId + ":" + exporterId, objectMapper.writeValueAsString(flow));
         Acknowledgment ack = mock(Acknowledgment.class);
 
-        consumer.consumeFlow(record, ack);
+        consumer.consumeFlow(List.of(record), ack);
 
         @SuppressWarnings("unchecked")
         org.mockito.ArgumentCaptor<List<CanonicalFlowRecord>> captor = org.mockito.ArgumentCaptor.forClass(List.class);
@@ -398,7 +398,7 @@ class ClickHouseTelemetryConsumerTest {
                 Acknowledgment ack = mock(Acknowledgment.class);
                 ConsumerRecord<String, String> rec = new ConsumerRecord<>(
                         "telemetry.flow.v1", 0, offset++, "bad-key", payload);
-                assertDoesNotThrow(() -> consumer.consumeFlow(rec, ack));
+                assertDoesNotThrow(() -> consumer.consumeFlow(List.of(rec), ack));
                 verify(ack, times(1)).acknowledge();
             }
             verifyNoInteractions(clickHouseClient);
@@ -429,7 +429,7 @@ class ClickHouseTelemetryConsumerTest {
         ConsumerRecord<String, String> rec = new ConsumerRecord<>(
                 "telemetry.flow.v1", 0, 300L, "t1:e1", objectMapper.writeValueAsString(flow));
 
-        assertDoesNotThrow(() -> consumer.consumeFlow(rec, ack));
+        assertDoesNotThrow(() -> consumer.consumeFlow(List.of(rec), ack));
         verify(clickHouseClient, times(1)).insertFlowBatch(anyList());
         verify(ack, times(1)).acknowledge();
         assertEquals(1L, metrics.getConsumerPoisonEvents());
@@ -454,7 +454,7 @@ class ClickHouseTelemetryConsumerTest {
                 .doNothing()
                 .when(clickHouseClient).insertFlowBatch(anyList());
         Acknowledgment ackRecover = mock(Acknowledgment.class);
-        assertDoesNotThrow(() -> consumer.consumeFlow(rec, ackRecover));
+        assertDoesNotThrow(() -> consumer.consumeFlow(List.of(rec), ackRecover));
         verify(clickHouseClient, times(3)).insertFlowBatch(anyList());
         verify(ackRecover, times(1)).acknowledge();
         assertFalse(metrics.isConsumerDegraded());
@@ -464,7 +464,7 @@ class ClickHouseTelemetryConsumerTest {
         doThrow(new RuntimeException("ClickHouse connection refused"))
                 .when(clickHouseClient).insertFlowBatch(anyList());
         Acknowledgment ackOutage = mock(Acknowledgment.class);
-        RuntimeException ex = assertThrows(RuntimeException.class, () -> consumer.consumeFlow(rec, ackOutage));
+        RuntimeException ex = assertThrows(RuntimeException.class, () -> consumer.consumeFlow(List.of(rec), ackOutage));
         assertTrue(ex.getMessage().contains("ClickHouse persistence unavailable"));
         verify(clickHouseClient, times(3)).insertFlowBatch(anyList());
         verify(ackOutage, never()).acknowledge();
@@ -473,5 +473,96 @@ class ClickHouseTelemetryConsumerTest {
                 com.platform.core.logging.CoreSupportabilityEventCodes.TELEMETRY_CLICKHOUSE_UNAVAILABLE,
                 metrics.getConsumerDegradedReason()
         );
+    }
+
+    @Test
+    void testConsumeFlowBatchInsertsOnceAndAcknowledgesOnlyAfterBatchAccepted() throws Exception {
+        CanonicalFlowRecord first = sampleFlow("t1", "e1", "seq-batch-1");
+        CanonicalFlowRecord second = sampleFlow("t1", "e1", "seq-batch-2");
+        Acknowledgment ack = mock(Acknowledgment.class);
+
+        consumer.consumeFlow(List.of(
+                flowRecord(first, 501L),
+                flowRecord(second, 502L)
+        ), ack);
+
+        @SuppressWarnings("unchecked")
+        org.mockito.ArgumentCaptor<List<CanonicalFlowRecord>> captor = org.mockito.ArgumentCaptor.forClass(List.class);
+        verify(clickHouseClient, times(1)).insertFlowBatch(captor.capture());
+        assertEquals(List.of(first, second), captor.getValue());
+        verify(ack, times(1)).acknowledge();
+        assertFalse(metrics.isConsumerDegraded());
+    }
+
+    @Test
+    void testConsumeFlowBatchDoesNotAcknowledgeWhenInsertFails() throws Exception {
+        CanonicalFlowRecord first = sampleFlow("t1", "e1", "seq-batch-fail-1");
+        CanonicalFlowRecord second = sampleFlow("t1", "e1", "seq-batch-fail-2");
+        doThrow(new RuntimeException("ClickHouse connection refused"))
+                .when(clickHouseClient).insertFlowBatch(anyList());
+        Acknowledgment ack = mock(Acknowledgment.class);
+
+        RuntimeException ex = assertThrows(RuntimeException.class, () -> consumer.consumeFlow(List.of(
+                flowRecord(first, 601L),
+                flowRecord(second, 602L)
+        ), ack));
+        assertTrue(ex.getMessage().contains("ClickHouse persistence unavailable"));
+        verify(clickHouseClient, times(3)).insertFlowBatch(anyList());
+        verify(ack, never()).acknowledge();
+        assertTrue(metrics.isConsumerDegraded());
+    }
+
+    @Test
+    void testConsumeFlowBatchSkipsPoisonAndInsertsValidRowsBeforeAck() throws Exception {
+        CanonicalFlowRecord valid = sampleFlow("t1", "e1", "seq-batch-valid");
+        Acknowledgment ack = mock(Acknowledgment.class);
+        ConsumerRecord<String, String> poison = new ConsumerRecord<>(
+                "telemetry.flow.v1", 0, 701L, "bad-key", "{not-json");
+
+        consumer.consumeFlow(List.of(poison, flowRecord(valid, 702L)), ack);
+
+        @SuppressWarnings("unchecked")
+        org.mockito.ArgumentCaptor<List<CanonicalFlowRecord>> captor = org.mockito.ArgumentCaptor.forClass(List.class);
+        verify(clickHouseClient, times(1)).insertFlowBatch(captor.capture());
+        assertEquals(List.of(valid), captor.getValue());
+        verify(ack, times(1)).acknowledge();
+        assertEquals(1L, metrics.getConsumerPoisonEvents());
+    }
+
+    @Test
+    void testConsumeFlowBatchPermanentRejectionIsolatesRejectedRow() throws Exception {
+        CanonicalFlowRecord good = sampleFlow("t1", "e1", "seq-batch-good");
+        CanonicalFlowRecord bad = sampleFlow("t1", "e1", "seq-batch-bad");
+        doThrow(new ClickHouseClient.ClickHouseRejectedRecordException("ClickHouse insert failed with status 400"))
+                .doNothing()
+                .doThrow(new ClickHouseClient.ClickHouseRejectedRecordException("ClickHouse insert failed with status 400"))
+                .when(clickHouseClient).insertFlowBatch(anyList());
+        Acknowledgment ack = mock(Acknowledgment.class);
+
+        assertDoesNotThrow(() -> consumer.consumeFlow(List.of(
+                flowRecord(good, 801L),
+                flowRecord(bad, 802L)
+        ), ack));
+
+        verify(clickHouseClient, times(3)).insertFlowBatch(anyList());
+        verify(ack, times(1)).acknowledge();
+        assertEquals(1L, metrics.getConsumerPoisonEvents());
+        assertFalse(metrics.isConsumerDegraded());
+    }
+
+    private CanonicalFlowRecord sampleFlow(String tenantId, String exporterId, String sequenceId) {
+        return new CanonicalFlowRecord(
+                tenantId, exporterId, 1L, "default", "s1", sequenceId, "NETFLOW_V5",
+                Instant.parse("2026-12-31T12:00:00Z"), Instant.parse("2026-12-31T12:00:01Z"),
+                "198.51.100.1", "203.0.113.2", 1234, 443, 6, 0L, 0L, 100L, 1L, 1L, 0,
+                CanonicalFlowRecord.SAMPLING_UNSAMPLED, 1L, "cohort/unsampled",
+                CanonicalFlowRecord.DIRECTION_UNKNOWN, null, null, 0, 1
+        );
+    }
+
+    private ConsumerRecord<String, String> flowRecord(CanonicalFlowRecord flow, long offset) throws Exception {
+        return new ConsumerRecord<>(
+                "telemetry.flow.v1", 0, offset, flow.tenantId() + ":" + flow.exporterId(),
+                objectMapper.writeValueAsString(flow));
     }
 }
