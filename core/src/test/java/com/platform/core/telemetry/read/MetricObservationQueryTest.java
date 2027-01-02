@@ -294,5 +294,13 @@ class MetricObservationQueryTest {
                 1
         );
         assertTrue(query.selector().metricId().endsWith("." + AllowedMetricSelector.MAX_SNMP_INSTANCE));
+
+        MetricObservationQuery v1In = MetricObservationQuery.parse(
+                TENANT, ENTITY, ".1.3.6.1.2.1.2.2.1.10.1", "NUMERIC",
+                Instant.parse("2026-10-16T00:00:00Z"),
+                Instant.parse("2026-10-16T01:00:00Z"),
+                1
+        );
+        assertEquals(".1.3.6.1.2.1.2.2.1.10.1", v1In.selector().metricId());
     }
 }
