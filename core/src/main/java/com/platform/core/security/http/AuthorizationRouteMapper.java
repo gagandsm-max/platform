@@ -275,7 +275,7 @@ public class AuthorizationRouteMapper {
         if (remainder.equals("/sensor-enrollment-authorities")) {
             return isPost ? PlatformPermissions.TENANT_UPDATE : null;
         }
-        if (remainder.startsWith("/alerts")) {
+        if (remainder.startsWith("/alerts") || remainder.equals("/incidents") || remainder.startsWith("/incidents/")) {
             if (isGet) {
                 return PlatformPermissions.ALERTS_READ;
             }
