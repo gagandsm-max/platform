@@ -118,7 +118,8 @@ CREATE TABLE IF NOT EXISTS platform.flow_record_raw (
     quality UInt8
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY toYYYYMMDD(event_time)
-ORDER BY (tenant_id, exporter_id, observation_domain, event_time, sequence_id, src_ip, dst_ip, src_port, dst_port, proto);
+ORDER BY (tenant_id, exporter_id, observation_domain, event_time, sequence_id, src_ip, dst_ip, src_port, dst_port, proto)
+TTL toDateTime(event_time) + INTERVAL 7 DAY;
 
 CREATE VIEW IF NOT EXISTS platform.flow_record AS
 SELECT
