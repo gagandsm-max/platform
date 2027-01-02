@@ -38,7 +38,7 @@ func dataRow() wire {
 	return append(row, 6).u32(1500, 3)
 }
 
-// Each case is a real datagram sent over UDP; the assertion is on the envelope Core receives.
+// The listener is on all addresses, as installed. Each case is a real datagram sent over UDP; the assertion is on the envelope Core receives.
 func TestDecodedFlowsReachTheSpool(t *testing.T) {
 	template := wire{}.u16(256, uint16(len(templateFields)/2)).u16(templateFields...)
 	row := append(dataRow(), 0, 0, 0) // set padded to 4 bytes
@@ -79,7 +79,7 @@ func TestDecodedFlowsReachTheSpool(t *testing.T) {
 	port := probe.LocalAddr().(*net.UDPAddr).Port
 	_ = probe.Close()
 	component, err := NewUDPComponent(AssemblyConfig{
-		UDP: protocolflow.UDPConfig{BindAddress: "127.0.0.1", Port: port, SensorID: "sensor"},
+		UDP: protocolflow.UDPConfig{BindAddress: "0.0.0.0", Port: port, SensorID: "sensor"},
 		Sink: SinkConfig{SensorID: "sensor", IngressContext: "flow-udp", Bindings: bindings,
 			MaxPacketBytes: 1 << 18, MaxEnvelopeBytes: 1 << 18},
 	}, disk)

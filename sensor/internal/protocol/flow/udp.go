@@ -309,7 +309,7 @@ func (r *UDPReceiver) handleV9(ctx context.Context, payload []byte, local, peer 
 	if !ok {
 		return ErrV9StreamConfig
 	}
-	dst, ok := udpAddrPort(local)
+	dst, ok := collectorAddrPort(local)
 	if !ok {
 		return ErrV9StreamConfig
 	}
@@ -370,7 +370,7 @@ func (r *UDPReceiver) handleIPFIX(ctx context.Context, payload []byte, local, pe
 	if !ok {
 		return ErrIPFIXTemplateConfig
 	}
-	dst, ok := udpAddrPort(local)
+	dst, ok := collectorAddrPort(local)
 	if !ok {
 		return ErrIPFIXTemplateConfig
 	}
@@ -447,7 +447,7 @@ func (r *UDPReceiver) handleSFlow(ctx context.Context, payload []byte, local, pe
 	if !ok {
 		return ErrSFlowV5StreamScope
 	}
-	dst, ok := udpAddrPort(local)
+	dst, ok := collectorAddrPort(local)
 	if !ok {
 		return ErrSFlowV5StreamScope
 	}
@@ -491,6 +491,16 @@ func (r *UDPReceiver) handleSFlow(ctx context.Context, payload []byte, local, pe
 	}
 	r.sinkSuccess.Add(1)
 	return nil
+}
+
+// collectorAddrPort names this listener in stream keys. A listener on all addresses reports an
+// unspecified local address, which the keys refuse, so loopback stands for "this Sensor".
+func collectorAddrPort(local *net.UDPAddr) (netip.AddrPort, bool) {
+	ap, ok := udpAddrPort(local)
+	if ok && ap.Addr().IsUnspecified() {
+		ap = netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), ap.Port())
+	}
+	return ap, ok
 }
 
 func udpAddrPort(a *net.UDPAddr) (netip.AddrPort, bool) {
