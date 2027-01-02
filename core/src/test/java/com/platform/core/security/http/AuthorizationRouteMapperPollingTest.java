@@ -36,7 +36,7 @@ class AuthorizationRouteMapperPollingTest {
             new Route("POST", "/snmp-credentials", PlatformPermissions.CREDENTIAL_EDIT, ResourceType.CREDENTIAL),
             new Route("DELETE", "/snmp-credentials/" + CRED_A, PlatformPermissions.CREDENTIAL_EDIT, ResourceType.CREDENTIAL),
             new Route("GET", "/sensors", PlatformPermissions.TENANT_READ, ResourceType.TENANT),
-            new Route("GET", "/poll-devices", PlatformPermissions.TENANT_READ, ResourceType.TENANT),
+            new Route("GET", "/poll-devices", PlatformPermissions.ENTITY_READ, ResourceType.ENTITY),
             new Route("POST", "/poll-devices", PlatformPermissions.ENTITY_CREATE, ResourceType.ENTITY),
             new Route("PUT", "/poll-devices/" + ENTITY_A, PlatformPermissions.ENTITY_UPDATE, ResourceType.ENTITY),
             new Route("POST", "/poll-devices/" + ENTITY_A + "/disable", PlatformPermissions.ENTITY_UPDATE, ResourceType.ENTITY),
@@ -68,6 +68,15 @@ class AuthorizationRouteMapperPollingTest {
         assertFalse(mapper.evaluate(scoped, "PUT", BASE + "/poll-devices/" + ENTITY_OTHER).orElseThrow().allowed());
         assertTrue(mapper.evaluate(scoped, "POST", BASE + "/poll-devices/" + ENTITY_A + "/disable").orElseThrow().allowed());
         assertFalse(mapper.evaluate(scoped, "POST", BASE + "/poll-devices/" + ENTITY_OTHER + "/disable").orElseThrow().allowed());
+    }
+
+    @Test
+    void credentialScopedGrantDeletesOnlyThatProfile() {
+        PrincipalContext scoped = new PrincipalContext("user-scoped", AuthenticationState.AUTHENTICATED,
+                Set.of(TENANT_A), Set.of(new PermissionGrant(TENANT_A, PlatformPermissions.CREDENTIAL_EDIT,
+                        new ResourceScope(ResourceType.CREDENTIAL, ResourceScope.Kind.NAMED_RESOURCES, Set.of(CRED_A)))));
+        assertTrue(mapper.evaluate(scoped, "DELETE", BASE + "/snmp-credentials/" + CRED_A).orElseThrow().allowed());
+        assertFalse(mapper.evaluate(scoped, "DELETE", BASE + "/snmp-credentials/" + ENTITY_A).orElseThrow().allowed());
     }
 
     private AuthorizationDecision evaluate(UUID grantedTenant, Route route, Permission permission, ResourceType type) {
