@@ -56,6 +56,20 @@ Smallest safe enrollment change, not implemented here:
 
 Until that contract exists, an installed system cannot securely enroll Sensors or show their polling data.
 
+## Remote Sensor path (opt-in)
+
+By default the one-node install publishes only the UI HTTPS port (`443`) and keeps Core's dedicated Sensor connector off and unpublished.
+
+To allow a Sensor running on another machine to enroll and connect directly to Core over TLS/mTLS:
+
+1. Set `PLATFORM_INSTALL_SENSOR_HOST` to the IPv4 address or DNS name reachable by remote Sensors (and optionally `PLATFORM_SENSOR_HOST_PORT`, default `9443`) before running `scripts/install-one-node.sh`. This enables Core's second HTTPS connector (`9443`), adds that address to Core's server certificate SANs, configures Core's Sensor enrollment CA (`sensor-ca.crt` / `sensor-ca.key`, readable only by Core) and trust store, and publishes only the Sensor connector port (`9443`). Requests arriving on the Sensor connector are limited strictly to `/api/v1/sensor/**` and `/api/v1/telemetry`; UI/business APIs return `404` on that port, while the UI proxy continues returning `404` for `/api/v1/sensor/`.
+2. Issue one single-use short-lived bootstrap token per remote Sensor using `sudo ./scripts/issue-sensor-token.sh --role NETWORK` (or `--role INFRASTRUCTURE`).
+3. Copy to the remote Sensor machine only:
+   - the Core server trust CA public certificate (`/var/lib/platform-install/certs/ca.crt`, never `ca.key` or `sensor-ca.key`),
+   - the Sensor endpoint URL (`https://<SENSOR_HOST>:<SENSOR_PORT>`),
+   - the matching role (`PLATFORM_SENSOR_ROLE`), and
+   - the one-time `PLATFORM_SENSOR_BOOTSTRAP_TOKEN` (consumed on first startup; remove after enrollment completes).
+
 ## Not covered yet
 
 - Backup and restore.

@@ -13,6 +13,11 @@ UI_HOST=""
 UI_KIND=""
 UI_BIND=""
 UI_ORIGIN=""
+SENSOR_PORT="${PLATFORM_SENSOR_HOST_PORT:-9443}"
+SENSOR_HOST=""
+SENSOR_KIND=""
+SENSOR_BIND="127.0.0.1"
+SENSOR_ORIGIN=""
 PROJECT="${PLATFORM_INSTALL_PROJECT:-platform-install}"
 
 log() { printf '%s\n' "$*"; }
@@ -178,6 +183,73 @@ ui_certificate_san() {
   printf '%s' "$san"
 }
 
+validate_sensor_port() {
+  if [[ ! "$SENSOR_PORT" =~ ^[0-9]+$ ]] || (( SENSOR_PORT < 1 || SENSOR_PORT > 65535 )) || [[ "$SENSOR_PORT" == "$UI_PORT" ]]; then
+    err "remote Sensor port must be 1-65535 and distinct from the UI port"
+    exit 1
+  fi
+}
+
+resolve_sensor_host() {
+  local requested="${PLATFORM_INSTALL_SENSOR_HOST:-}"
+  if [[ -z "$requested" ]]; then
+    SENSOR_HOST=""
+    SENSOR_KIND=""
+    SENSOR_BIND="127.0.0.1"
+    SENSOR_ORIGIN=""
+    return 0
+  fi
+  validate_sensor_port
+  local kind
+  if ! kind="$(classify_ui_host "$requested")"; then
+    err "remote Sensor address or name is not a usable host"
+    exit 1
+  fi
+  SENSOR_HOST="$requested"
+  SENSOR_KIND="$kind"
+  SENSOR_BIND="$(ui_bind_for "$kind" "$requested")"
+  SENSOR_ORIGIN="https://${SENSOR_HOST}:${SENSOR_PORT}"
+}
+
+stored_sensor_host() {
+  awk -F= '$1 == "sensor_host" { print $2; exit }' "${INSTALL_ROOT}/state"
+}
+
+assert_sensor_host_unchanged() {
+  local stored
+  stored="$(stored_sensor_host)"
+  if [[ -n "${PLATFORM_INSTALL_SENSOR_HOST:-}" && "$PLATFORM_INSTALL_SENSOR_HOST" != "$stored" ]]; then
+    err "this install already uses a different remote Sensor configuration; refusing to replace certificates"
+    exit 1
+  fi
+  SENSOR_HOST="$stored"
+  if [[ -z "$SENSOR_HOST" ]]; then
+    SENSOR_KIND=""
+    SENSOR_BIND="127.0.0.1"
+    SENSOR_ORIGIN=""
+    return 0
+  fi
+  validate_sensor_port
+  if ! SENSOR_KIND="$(classify_ui_host "$SENSOR_HOST")"; then
+    err "stored remote Sensor address is not a usable host"
+    exit 1
+  fi
+  SENSOR_BIND="$(ui_bind_for "$SENSOR_KIND" "$SENSOR_HOST")"
+  SENSOR_ORIGIN="https://${SENSOR_HOST}:${SENSOR_PORT}"
+}
+
+core_certificate_san() {
+  local san="DNS:core,DNS:localhost"
+  if [[ "$SENSOR_KIND" == "dns" && "$SENSOR_HOST" != "localhost" ]]; then
+    san="${san},DNS:${SENSOR_HOST}"
+  elif [[ "$SENSOR_KIND" == "ipv4" ]]; then
+    san="${san},IP:${SENSOR_HOST}"
+  elif [[ "$SENSOR_HOST" == "127.0.0.1" ]]; then
+    san="${san},IP:127.0.0.1"
+  fi
+  printf '%s' "$san"
+}
+
 install_volume_names() {
   printf '%s\n' \
     platform_install_pg_data \
@@ -214,6 +286,9 @@ generate_certs() {
   openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
     -subj "/CN=platform-install-ca" \
     -keyout "${cert_dir}/ca.key" -out "${cert_dir}/ca.crt" >/dev/null 2>&1
+  openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
+    -subj "/CN=platform-sensor-enrollment-ca" \
+    -keyout "${cert_dir}/sensor-ca.key" -out "${cert_dir}/sensor-ca.crt" >/dev/null 2>&1
 
   issue_cert() {
     local name="$1"
@@ -227,15 +302,17 @@ generate_certs() {
     chmod 0600 "${cert_dir}/${name}.key"
   }
 
-  issue_cert core "DNS:core,DNS:localhost"
+  issue_cert core "$(core_certificate_san)"
   issue_cert ui "$(ui_certificate_san)"
   issue_cert keycloak "DNS:keycloak"
   issue_cert sensor-net "DNS:sensor-net"
   issue_cert sensor-infra "DNS:sensor-infra"
-  chmod 0600 "${cert_dir}/ca.key"
-  chmod 0644 "${cert_dir}/ca.crt" "${cert_dir}/core.crt" "${cert_dir}/ui.crt" "${cert_dir}/keycloak.crt" "${cert_dir}/sensor-net.crt" "${cert_dir}/sensor-infra.crt"
+  chmod 0600 "${cert_dir}/ca.key" "${cert_dir}/sensor-ca.key"
+  chmod 0644 "${cert_dir}/ca.crt" "${cert_dir}/sensor-ca.crt" "${cert_dir}/core.crt" "${cert_dir}/ui.crt" "${cert_dir}/keycloak.crt" "${cert_dir}/sensor-net.crt" "${cert_dir}/sensor-infra.crt"
 
   install -m 0644 "${cert_dir}/ca.crt" "${cert_dir}/readers/core/ca.crt"
+  install -m 0644 "${cert_dir}/sensor-ca.crt" "${cert_dir}/readers/core/sensor-ca.crt"
+  install -m 0400 "${cert_dir}/sensor-ca.key" "${cert_dir}/readers/core/sensor-ca.key"
   install -m 0644 "${cert_dir}/sensor-net.crt" "${cert_dir}/readers/core/sensor-net.crt"
   install -m 0644 "${cert_dir}/sensor-infra.crt" "${cert_dir}/readers/core/sensor-infra.crt"
   install -m 0644 "${cert_dir}/ui.crt" "${cert_dir}/readers/ui/platform-dev.crt"
@@ -429,6 +506,10 @@ PLATFORM_ENV=production
 PLATFORM_UI_HOST_PORT=${UI_PORT}
 PLATFORM_INSTALL_UI_HOST=${UI_HOST}
 PLATFORM_UI_BIND=${UI_BIND}
+PLATFORM_SENSOR_CONNECTOR_ENABLED=$([[ -n "$SENSOR_HOST" ]] && printf 'true' || printf 'false')
+PLATFORM_SENSOR_CONNECTOR_PORT=9443
+PLATFORM_SENSOR_BIND=${SENSOR_BIND}
+PLATFORM_SENSOR_HOST_PORT=${SENSOR_PORT}
 POSTGRES_DB=platform
 POSTGRES_USER=platform_app
 POSTGRES_PASSWORD=${pg}
@@ -488,6 +569,8 @@ admin_subject=${subject_id}
 admin_external_subject=${keycloak_user_id}
 ui_host=${UI_HOST}
 ui_origin=${UI_ORIGIN}
+sensor_host=${SENSOR_HOST}
+sensor_origin=${SENSOR_ORIGIN}
 EOF
   chmod 0600 "${INSTALL_ROOT}/state"
 }
@@ -500,8 +583,9 @@ prepare_runtime_ownership() {
   chown 1000:0 "${INSTALL_ROOT}/certs/keycloak.key" "${INSTALL_ROOT}/keycloak-realm.json"
   chmod 0400 "${INSTALL_ROOT}/certs/keycloak.key" "${INSTALL_ROOT}/keycloak-realm.json"
   chmod 0644 "${INSTALL_ROOT}/certs/keycloak.crt"
-  chown 100:101 "${INSTALL_ROOT}/core/java.args"
-  chmod 0400 "${INSTALL_ROOT}/core/java.args"
+  chown 100:101 "${INSTALL_ROOT}/core/java.args" "${INSTALL_ROOT}/certs/readers/core/sensor-ca.key"
+  chmod 0400 "${INSTALL_ROOT}/core/java.args" "${INSTALL_ROOT}/certs/readers/core/sensor-ca.key"
+  chmod 0644 "${INSTALL_ROOT}/certs/readers/core/sensor-ca.crt"
   # PostgreSQL runs init scripts and reads its bootstrap password as UID 70 (postgres on Alpine).
   chown 70:70 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh" "${INSTALL_ROOT}/secrets/keycloak-db.password"
   chmod 0500 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh"
@@ -528,6 +612,13 @@ ensure_pkcs12() {
       keytool -importcert -noprompt -alias platform-ca -file /certs/ca.crt \
         -keystore /certs/readers/core/core-truststore.p12 -storetype PKCS12 \
         -storepass:env CORE_TRUSTSTORE_PASSWORD
+    docker run --rm --network none \
+      -v "${cert_dir}:/certs" \
+      -e CORE_TRUSTSTORE_PASSWORD \
+      eclipse-temurin:21-jre-alpine \
+      keytool -importcert -noprompt -alias platform-sensor-ca -file /certs/sensor-ca.crt \
+        -keystore /certs/readers/core/core-truststore.p12 -storetype PKCS12 \
+        -storepass:env CORE_TRUSTSTORE_PASSWORD
   fi
   if [[ ! -f "${cert_dir}/readers/core/core-truststore.jks" ]]; then
     docker run --rm --network none \
@@ -535,6 +626,13 @@ ensure_pkcs12() {
       -e CORE_TRUSTSTORE_PASSWORD \
       eclipse-temurin:21-jre-alpine \
       keytool -importcert -noprompt -alias platform-ca -file /certs/ca.crt \
+        -keystore /certs/readers/core/core-truststore.jks -storetype JKS \
+        -storepass:env CORE_TRUSTSTORE_PASSWORD
+    docker run --rm --network none \
+      -v "${cert_dir}:/certs" \
+      -e CORE_TRUSTSTORE_PASSWORD \
+      eclipse-temurin:21-jre-alpine \
+      keytool -importcert -noprompt -alias platform-sensor-ca -file /certs/sensor-ca.crt \
         -keystore /certs/readers/core/core-truststore.jks -storetype JKS \
         -storepass:env CORE_TRUSTSTORE_PASSWORD
   fi
@@ -545,7 +643,8 @@ ensure_pkcs12() {
   chmod 0640 "${cert_dir}/readers/core/core-keystore.p12" "${cert_dir}/readers/core/core-truststore.p12" "${cert_dir}/readers/core/core-truststore.jks"
   if [[ "$(id -u)" -eq 0 ]]; then
     chown 100:101 "${cert_dir}/readers/core/core-keystore.p12" "${cert_dir}/readers/core/core-truststore.p12" "${cert_dir}/readers/core/core-truststore.jks" \
-      "${cert_dir}/readers/core/ca.crt" "${cert_dir}/readers/core/sensor-net.crt" "${cert_dir}/readers/core/sensor-infra.crt" \
+      "${cert_dir}/readers/core/ca.crt" "${cert_dir}/readers/core/sensor-ca.crt" "${cert_dir}/readers/core/sensor-ca.key" \
+      "${cert_dir}/readers/core/sensor-net.crt" "${cert_dir}/readers/core/sensor-infra.crt" \
       "${cert_dir}/readers/sensor-net/sensor-net.key" "${cert_dir}/readers/sensor-infra/sensor-infra.key"
   fi
 }
@@ -556,15 +655,19 @@ start_services() {
   source "${INSTALL_ROOT}/install.env"
   set +a
   export PLATFORM_INSTALL_CERT_DIR PLATFORM_INSTALL_SECRET_KEY PLATFORM_INSTALL_UI_DIR PLATFORM_INSTALL_REALM
+  local compose_files=(-f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml")
+  if [[ -n "$SENSOR_HOST" ]]; then
+    compose_files+=(-f "${REPO_ROOT}/deploy/install/compose.remote-sensor.yaml")
+  fi
   docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
-    -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
+    "${compose_files[@]}" \
     build
   docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
-    -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
+    "${compose_files[@]}" \
     up -d
   local attempt=0
   until docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
-      -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
+      "${compose_files[@]}" \
       exec -T core curl -k -f https://127.0.0.1:8443/actuator/health >/dev/null 2>&1; do
     attempt=$((attempt + 1))
     if [[ "$attempt" -ge 60 ]]; then
@@ -574,10 +677,13 @@ start_services() {
     sleep 5
   done
   docker compose -p "$PROJECT" --env-file "${INSTALL_ROOT}/install.env" \
-    -f "${REPO_ROOT}/compose.yaml" -f "${REPO_ROOT}/deploy/install/compose.install.yaml" \
+    "${compose_files[@]}" \
     exec -T postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' \
     < "${INSTALL_ROOT}/admin/directory.sql"
   log "UI: ${UI_ORIGIN}/"
+  if [[ -n "$SENSOR_ORIGIN" ]]; then
+    log "Remote Sensor endpoint: ${SENSOR_ORIGIN}"
+  fi
   log "Administrator username: administrator"
   log "Administrator password file: ${INSTALL_ROOT}/admin/password"
 }
@@ -585,6 +691,7 @@ start_services() {
 main() {
   check_prerequisites
   resolve_ui_host
+  resolve_sensor_host
   if ! state_complete; then
     refuse_existing_volumes
   fi
@@ -593,6 +700,7 @@ main() {
   refuse_partial
   if state_complete; then
     assert_ui_host_unchanged
+    assert_sensor_host_unchanged
     log "Existing install state found. Keeping passwords, certificates and the sealing key."
   else
     generate_certs

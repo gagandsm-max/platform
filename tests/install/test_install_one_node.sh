@@ -92,7 +92,15 @@ if missing:
 PY
 grep -q 'ui_host=127.0.0.1' "${WORKDIR}/install/state" || fail "default UI host is not loopback"
 openssl x509 -in "${WORKDIR}/install/certs/ui.crt" -noout -ext subjectAltName | grep -q 'IP Address:127.0.0.1' || fail "default UI certificate is missing loopback"
-grep -q 'PLATFORM_SENSOR_BOOTSTRAP_TOKEN' "${WORKDIR}/install/install.env" && fail "install env contains an enrollment token"
+if grep -q 'PLATFORM_SENSOR_BOOTSTRAP_TOKEN' "${WORKDIR}/install/install.env"; then
+  fail "install env contains an enrollment token"
+fi
+grep -q 'PLATFORM_SENSOR_CONNECTOR_ENABLED=false' "${WORKDIR}/install/install.env" || fail "default install unexpectedly enabled remote sensor connector"
+test -f "${WORKDIR}/install/certs/readers/core/sensor-ca.crt" || fail "Core sensor signer CA cert missing"
+test -f "${WORKDIR}/install/certs/readers/core/sensor-ca.key" || fail "Core sensor signer CA key missing"
+for forbidden in ui sensor-net sensor-infra; do
+  test ! -e "${WORKDIR}/install/certs/readers/${forbidden}/sensor-ca.key" || fail "sensor signer CA key exposed to ${forbidden}"
+done
 grep -q 'prepare_runtime_ownership' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "Keycloak file ownership step missing"
 grep -q 'chown 70:70 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh" "${INSTALL_ROOT}/secrets/keycloak-db.password"' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "PostgreSQL init ownership missing"
 grep -q 'chmod 0500 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh"' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "PostgreSQL init executable mode missing"
@@ -247,9 +255,13 @@ text = open(sys.argv[1], encoding="utf-8").read()
 admin = open(sys.argv[2], encoding="utf-8").read().strip()
 env = open(sys.argv[3], encoding="utf-8").read().splitlines()
 values = dict(line.split("=", 1) for line in env if "=" in line and not line.startswith("#"))
-for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"26379\"", "published: \"28443\"", "published: \"23000\""):
+for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"26379\"", "published: \"28443\"", "published: \"23000\"", "published: \"9443\""):
     if needle in text:
         raise SystemExit("internal service port is published: " + needle)
+if "PLATFORM_SENSOR_ENROLLMENT_CA_PRIVATE_KEY_PATH: /certs/sensor-ca.key" not in text:
+    raise SystemExit("rendered Core is missing sensor enrollment signer private key path")
+if "PLATFORM_SENSOR_CONNECTOR_ENABLED: \"false\"" not in text and "PLATFORM_SENSOR_CONNECTOR_ENABLED: false" not in text:
+    raise SystemExit("rendered install compose enabled remote sensor connector by default")
 if "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: \"false\"" not in text and "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: false" not in text:
     raise SystemExit("rendered install compose does not keep development bootstrap off")
 if "requirepass" in text or "valkey-cli -a" in text or "trustStorePassword=" in text:
@@ -287,3 +299,38 @@ PY
 fi
 
 printf 'PASS: one-node install prepare-only checks\n'
+
+SENSOR_ROOT="${WORKDIR}/remote-sensor"
+PLATFORM_INSTALL_ROOT="$SENSOR_ROOT" \
+PLATFORM_INSTALL_PREPARE_ONLY=1 \
+PLATFORM_INSTALL_TEST=1 \
+PLATFORM_INSTALL_UI_HOST=ui.example \
+PLATFORM_INSTALL_SENSOR_HOST=sensors.example \
+PLATFORM_SENSOR_HOST_PORT=9443 \
+  bash "$SCRIPT" > "${WORKDIR}/remote-sensor.log"
+grep -q 'PLATFORM_SENSOR_CONNECTOR_ENABLED=true' "${SENSOR_ROOT}/install.env" || fail "remote sensor connector not enabled"
+grep -q 'PLATFORM_SENSOR_BIND=0.0.0.0' "${SENSOR_ROOT}/install.env" || fail "DNS remote sensor host did not bind 0.0.0.0"
+grep -q 'sensor_host=sensors.example' "${SENSOR_ROOT}/state" || fail "sensor_host missing from install state"
+grep -q 'sensor_origin=https://sensors.example:9443' "${SENSOR_ROOT}/state" || fail "sensor_origin missing from install state"
+openssl x509 -in "${SENSOR_ROOT}/certs/core.crt" -noout -ext subjectAltName | grep -q 'DNS:sensors.example' || fail "Core certificate is missing remote sensor SAN"
+if PLATFORM_INSTALL_ROOT="$SENSOR_ROOT" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 PLATFORM_INSTALL_SENSOR_HOST=other.example bash "$SCRIPT" > "${WORKDIR}/remote-sensor-mismatch.log" 2>&1; then
+  fail "different remote sensor host was accepted on rerun"
+fi
+grep -q 'different remote Sensor configuration' "${WORKDIR}/remote-sensor-mismatch.log" || fail "remote sensor host change did not fail closed"
+if command -v docker >/dev/null 2>&1; then
+  set -a
+  # shellcheck disable=SC1091
+  source "${SENSOR_ROOT}/install.env"
+  set +a
+  docker compose -p platform-install-sensor-configcheck --env-file "${SENSOR_ROOT}/install.env" \
+    -f "${ROOT_DIR}/compose.yaml" -f "${ROOT_DIR}/deploy/install/compose.install.yaml" -f "${ROOT_DIR}/deploy/install/compose.remote-sensor.yaml" config \
+    > "${WORKDIR}/remote-sensor-rendered.yaml"
+  python3 - "${WORKDIR}/remote-sensor-rendered.yaml" <<'PY'
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+if "published: \"9443\"" not in text and "published: 9443" not in text:
+    raise SystemExit("remote sensor overlay did not publish port 9443 on Core")
+if "PLATFORM_SENSOR_CONNECTOR_ENABLED: \"true\"" not in text and "PLATFORM_SENSOR_CONNECTOR_ENABLED: true" not in text:
+    raise SystemExit("rendered remote sensor compose did not enable connector")
+PY
+fi

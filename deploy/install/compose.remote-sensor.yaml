@@ -1,0 +1,6 @@
+# Opt-in overlay to publish Core's dedicated Sensor HTTPS connector for remote Sensors.
+# Included only when PLATFORM_INSTALL_SENSOR_HOST is set.
+services:
+  core:
+    ports: !override
+      - "${PLATFORM_SENSOR_BIND:-127.0.0.1}:${PLATFORM_SENSOR_HOST_PORT:-9443}:9443"
