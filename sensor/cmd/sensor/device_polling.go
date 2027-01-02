@@ -102,19 +102,8 @@ func validateDevicePollAssignment(supports func(string) bool, a coreclient.PollA
 				return errors.New("polling IPv6 address is invalid")
 			}
 		case "FQDN":
-			if ip != nil || len(a.Address) > 253 || !strings.Contains(a.Address, ".") {
+			if !isValidPollFQDN(a.Address, ip) {
 				return errors.New("polling FQDN is invalid")
-			}
-			for _, label := range strings.Split(a.Address, ".") {
-				if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
-					return errors.New("polling FQDN is invalid")
-				}
-				for _, ch := range label {
-					if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
-						(ch >= '0' && ch <= '9') || ch == '-') {
-						return errors.New("polling FQDN is invalid")
-					}
-				}
 			}
 		default:
 			return errors.New("polling address type is invalid")
@@ -135,16 +124,38 @@ func validateDevicePollAssignment(supports func(string) bool, a coreclient.PollA
 			if ip == nil || ip.To4() != nil || !strings.Contains(a.Address, ":") {
 				return errors.New("ICMP polling address is invalid")
 			}
+		case "FQDN":
+			if !isValidPollFQDN(a.Address, ip) {
+				return errors.New("ICMP polling FQDN is invalid")
+			}
 		default:
-			return errors.New("ICMP polling requires IPV4 or IPV6 address")
+			return errors.New("ICMP polling requires IPV4, IPV6, or FQDN address")
 		}
-		if isProhibitedPollIP(ip) {
+		if ip != nil && isProhibitedPollIP(ip) {
 			return errors.New("ICMP polling target address is prohibited")
 		}
 	default:
 		return errors.New("polling assignment protocol is unsupported")
 	}
 	return nil
+}
+
+func isValidPollFQDN(host string, parsed net.IP) bool {
+	if parsed != nil || len(host) > 253 || !strings.Contains(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, ch := range label {
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+				(ch >= '0' && ch <= '9') || ch == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isProhibitedPollIP(ip net.IP) bool {
@@ -156,6 +167,13 @@ func mapSNMPCredentials(c *coreclient.PollSNMPCredentials) (protocolsnmp.Version
 		return "", protocolsnmp.Credentials{}, errors.New("missing SNMP credentials")
 	}
 	switch c.Version {
+	case "v1":
+		if string(c.Community) == "" {
+			return "", protocolsnmp.Credentials{}, errors.New("SNMPv1 community is empty")
+		}
+		return protocolsnmp.Version1, protocolsnmp.Credentials{
+			Community: &protocolsnmp.CommunityCredentials{Community: c.Community},
+		}, nil
 	case "v2c":
 		if string(c.Community) == "" {
 			return "", protocolsnmp.Credentials{}, errors.New("SNMPv2c community is empty")
@@ -388,11 +406,11 @@ func (p *devicePoller) tick(ctx context.Context, now time.Time) {
 			continue
 		}
 		state.next = now.Add(time.Duration(a.IntervalSeconds) * time.Second)
-		p.submitOne(state, key, now)
+		p.submitOne(ctx, state, key, now)
 	}
 }
 
-func (p *devicePoller) submitOne(state *devicePollState, key scheduler.AssignmentKey, now time.Time) {
+func (p *devicePoller) submitOne(ctx context.Context, state *devicePollState, key scheduler.AssignmentKey, now time.Time) {
 	a := state.assignment
 	leaseDuration := labPollLease
 	if half := time.Duration(a.IntervalSeconds) * time.Second / 2; half > 5*time.Second && half < leaseDuration {
@@ -452,9 +470,14 @@ func (p *devicePoller) submitOne(state *devicePollState, key scheduler.Assignmen
 			CorrelationID: jobID,
 		})
 	case "ICMP":
-		ipVersion := 4
-		if a.AddressType == "IPV6" {
-			ipVersion = 6
+		icmpTarget, ipVersion, resolveErr := resolveICMPTarget(ctx, a)
+		if resolveErr != nil {
+			if p.logger != nil {
+				p.logger.Warn("ICMP target resolution failed",
+					"error_code", "SENSOR_DEVICE_POLL_TARGET_UNRESOLVED",
+					"grant_id", a.GrantID)
+			}
+			return
 		}
 		samples := labICMPSamples
 		sampleTimeout := labICMPTimeout
@@ -472,7 +495,7 @@ func (p *devicePoller) submitOne(state *devicePollState, key scheduler.Assignmen
 		jobKind = protocolicmp.JobKind
 		payload, err = json.Marshal(labICMPPayload{
 			SchemaVersion:          1,
-			Target:                 a.Address,
+			Target:                 icmpTarget,
 			IPVersion:              ipVersion,
 			Samples:                samples,
 			TimeoutMillis:          sampleTimeout.Milliseconds(),
@@ -516,6 +539,35 @@ func (p *devicePoller) submitOne(state *devicePollState, key scheduler.Assignmen
 		p.logger.Info("Device polling job submitted",
 			"event_code", "SENSOR_DEVICE_POLL_SUBMITTED",
 			"grant_id", a.GrantID, "entity_id", a.EntityID, "correlation_id", jobID)
+	}
+}
+
+func resolveICMPTarget(ctx context.Context, a coreclient.PollAssignment) (string, int, error) {
+	switch a.AddressType {
+	case "IPV4":
+		return a.Address, 4, nil
+	case "IPV6":
+		return a.Address, 6, nil
+	case "FQDN":
+		lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, a.Address)
+		if err != nil {
+			return "", 0, err
+		}
+		for _, addr := range addrs {
+			if ip4 := addr.IP.To4(); ip4 != nil && !isProhibitedPollIP(ip4) {
+				return ip4.String(), 4, nil
+			}
+		}
+		for _, addr := range addrs {
+			if addr.IP != nil && addr.IP.To4() == nil && !isProhibitedPollIP(addr.IP) {
+				return addr.IP.String(), 6, nil
+			}
+		}
+		return "", 0, errors.New("FQDN did not resolve to a permitted ICMP IP address")
+	default:
+		return "", 0, errors.New("unsupported ICMP address type")
 	}
 }
 

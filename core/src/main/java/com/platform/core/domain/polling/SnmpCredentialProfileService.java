@@ -80,7 +80,7 @@ public class SnmpCredentialProfileService {
                     rs.getString("display_name"),
                     rs.getString("profile_type"),
                     rs.getString("auth_kind"),
-                    "SNMP_V2C".equals(rs.getString("profile_type")) ? "" : rs.getString("username"),
+                    isCommunityProfile(rs.getString("profile_type")) ? "" : rs.getString("username"),
                     rs.getString("auth_protocol"),
                     rs.getString("priv_protocol"),
                     rs.getBytes("secret_ciphertext") != null,
@@ -117,7 +117,7 @@ public class SnmpCredentialProfileService {
                        auth_protocol, priv_protocol, secret_ciphertext, created_by, created_at
                   FROM platform.credential_profile
                  WHERE tenant_id = :tenantId
-                   AND profile_type IN ('SNMP_V2C', 'SNMP_V3')
+                   AND profile_type IN ('SNMP_V1', 'SNMP_V2C', 'SNMP_V3')
                  ORDER BY display_name, created_at DESC
                  LIMIT :limit
                 """,
@@ -138,8 +138,8 @@ public class SnmpCredentialProfileService {
             String privSecret
     ) {
         String name = requiredText(displayName, "displayName", MAX_NAME_LEN);
-        if (!"SNMP_V2C".equals(profileType) && !"SNMP_V3".equals(profileType)) {
-            throw new DomainException("VALIDATION_FAILED", "profileType must be SNMP_V2C or SNMP_V3");
+        if (!"SNMP_V1".equals(profileType) && !"SNMP_V2C".equals(profileType) && !"SNMP_V3".equals(profileType)) {
+            throw new DomainException("VALIDATION_FAILED", "profileType must be SNMP_V1, SNMP_V2C, or SNMP_V3");
         }
 
         UUID profileId = UuidV7.generate();
@@ -153,13 +153,13 @@ public class SnmpCredentialProfileService {
         SecretSealer.Sealed sealedPrimary;
         SecretSealer.Sealed sealedPriv = null;
 
-        if ("SNMP_V2C".equals(profileType)) {
+        if (isCommunityProfile(profileType)) {
             resolvedAuthKind = "COMMUNITY";
             if (authKind != null && !authKind.isBlank() && !"COMMUNITY".equals(authKind)) {
-                throw new DomainException("VALIDATION_FAILED", "SNMP_V2C requires authKind COMMUNITY");
+                throw new DomainException("VALIDATION_FAILED", profileType + " requires authKind COMMUNITY");
             }
             String community = requireSecret(secret, "secret");
-            dbUsername = "snmpv2c";
+            dbUsername = "SNMP_V1".equals(profileType) ? "snmpv1" : "snmpv2c";
             sealedPrimary = sealer.seal(
                     community.getBytes(StandardCharsets.UTF_8),
                     secretAssociatedData(tenantId, profileId));
@@ -241,7 +241,7 @@ public class SnmpCredentialProfileService {
                 name,
                 profileType,
                 resolvedAuthKind,
-                "SNMP_V2C".equals(profileType) ? "" : dbUsername,
+                isCommunityProfile(profileType) ? "" : dbUsername,
                 resolvedAuthAlg,
                 resolvedPrivAlg,
                 true,
@@ -256,7 +256,7 @@ public class SnmpCredentialProfileService {
                     DELETE FROM platform.credential_profile
                      WHERE tenant_id = :tenantId
                        AND profile_id = :profileId
-                       AND profile_type IN ('SNMP_V2C', 'SNMP_V3')
+                       AND profile_type IN ('SNMP_V1', 'SNMP_V2C', 'SNMP_V3')
                     """,
                     new MapSqlParameterSource("tenantId", tenantId).addValue("profileId", profileId));
             if (deleted == 0) {
@@ -281,7 +281,7 @@ public class SnmpCredentialProfileService {
                 SELECT 1 FROM platform.credential_profile
                  WHERE tenant_id = :tenantId
                    AND profile_id = :profileId
-                   AND profile_type IN ('SNMP_V2C', 'SNMP_V3')
+                   AND profile_type IN ('SNMP_V1', 'SNMP_V2C', 'SNMP_V3')
                 """,
                 new MapSqlParameterSource("tenantId", tenantId).addValue("profileId", profileId),
                 Integer.class);
@@ -300,7 +300,7 @@ public class SnmpCredentialProfileService {
                   FROM platform.credential_profile
                  WHERE tenant_id = :tenantId
                    AND profile_id = :profileId
-                   AND profile_type IN ('SNMP_V2C', 'SNMP_V3')
+                   AND profile_type IN ('SNMP_V1', 'SNMP_V2C', 'SNMP_V3')
                 """,
                 new MapSqlParameterSource("tenantId", tenantId).addValue("profileId", profileId),
                 (rs, n) -> {
@@ -312,10 +312,10 @@ public class SnmpCredentialProfileService {
                                     rs.getBytes("secret_ciphertext"),
                                     rs.getString("key_id")),
                             secretAssociatedData(tenantId, profileId));
-                    if ("SNMP_V2C".equals(type)) {
+                    if (isCommunityProfile(type)) {
                         return new UnsealedSnmpCredential(
                                 profileId,
-                                "v2c",
+                                "SNMP_V1".equals(type) ? "v1" : "v2c",
                                 new String(primaryPlain, StandardCharsets.UTF_8),
                                 null,
                                 null,
@@ -354,6 +354,10 @@ public class SnmpCredentialProfileService {
                             rs.getString("priv_protocol"),
                             privPass);
                 }).stream().findFirst();
+    }
+
+    private static boolean isCommunityProfile(String profileType) {
+        return "SNMP_V1".equals(profileType) || "SNMP_V2C".equals(profileType);
     }
 
     private static String requiredText(String value, String field, int max) {

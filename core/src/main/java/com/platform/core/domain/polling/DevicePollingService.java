@@ -92,7 +92,9 @@ public class DevicePollingService {
             String credentialDisplayName,
             String credentialType,
             boolean enabled,
+            boolean icmpEnabled,
             UUID activeGrantId,
+            UUID activeIcmpGrantId,
             Long assignmentGeneration,
             Instant updatedAt
     ) {
@@ -108,7 +110,8 @@ public class DevicePollingService {
             Integer snmpPort,
             Integer intervalSeconds,
             UUID credentialProfileId,
-            Boolean enabled
+            Boolean enabled,
+            Boolean icmpEnabled
     ) {
     }
 
@@ -258,6 +261,9 @@ public class DevicePollingService {
                 throw new DomainException("VALIDATION_FAILED", "credentialProfileId is required for SNMP polling");
             }
             boolean enabled = validated.enabled() != null ? validated.enabled() : currentConfig.enabled();
+            boolean icmpEnabled = "ICMP".equals(protocol)
+                    ? true
+                    : (validated.icmpEnabled() != null ? validated.icmpEnabled() : currentConfig.icmpEnabled());
 
             ValidatedCommand merged = new ValidatedCommand(
                     existing.displayName(),
@@ -268,7 +274,8 @@ public class DevicePollingService {
                     port,
                     interval,
                     credId,
-                    enabled);
+                    enabled,
+                    icmpEnabled);
             upsertConfigAndGrant(tenantId, entityId, endpointId, merged, actor);
             return requireSummary(tenantId, entityId);
         });
@@ -290,7 +297,8 @@ public class DevicePollingService {
                     currentConfig.snmpPort(),
                     currentConfig.intervalSeconds(),
                     currentConfig.credentialProfileId(),
-                    enabled);
+                    enabled,
+                    currentConfig.icmpEnabled());
             upsertConfigAndGrant(tenantId, entityId, currentConfig.endpointId(), cmd, actor);
             return requireSummary(tenantId, entityId);
         });
@@ -314,6 +322,7 @@ public class DevicePollingService {
                    AND cfg.endpoint_id = g.endpoint_id
                    AND cfg.sensor_id = g.sensor_id
                    AND cfg.enabled = TRUE
+                   AND (g.protocol = 'SNMP' OR cfg.icmp_enabled = TRUE)
                   JOIN platform.sensor s
                     ON s.tenant_id = g.tenant_id AND s.sensor_id = g.sensor_id
                   JOIN platform.entity e
@@ -424,11 +433,11 @@ public class DevicePollingService {
         jdbc.update("""
                 INSERT INTO platform.poll_device_config (
                     tenant_id, entity_id, endpoint_id, sensor_id, protocol,
-                    snmp_port, interval_seconds, credential_profile_id, enabled,
+                    snmp_port, interval_seconds, credential_profile_id, icmp_enabled, enabled,
                     updated_by, updated_at
                 ) VALUES (
                     :tenant, :entity, :endpoint, :sensor, :protocol,
-                    :port, :interval, :credId, :enabled,
+                    :port, :interval, :credId, :icmpEnabled, :enabled,
                     :actor, :updatedAt
                 )
                 ON CONFLICT (tenant_id, entity_id) DO UPDATE SET
@@ -438,6 +447,7 @@ public class DevicePollingService {
                     snmp_port = EXCLUDED.snmp_port,
                     interval_seconds = EXCLUDED.interval_seconds,
                     credential_profile_id = EXCLUDED.credential_profile_id,
+                    icmp_enabled = EXCLUDED.icmp_enabled,
                     enabled = EXCLUDED.enabled,
                     updated_by = EXCLUDED.updated_by,
                     updated_at = EXCLUDED.updated_at
@@ -450,6 +460,7 @@ public class DevicePollingService {
                         .addValue("port", cmd.snmpPort())
                         .addValue("interval", cmd.intervalSeconds())
                         .addValue("credId", cmd.credentialProfileId())
+                        .addValue("icmpEnabled", cmd.icmpEnabled())
                         .addValue("enabled", cmd.enabled())
                         .addValue("actor", actor)
                         .addValue("updatedAt", Timestamp.from(now)));
@@ -462,8 +473,10 @@ public class DevicePollingService {
             return;
         }
 
+        boolean issueCompanionIcmp = "SNMP".equals(cmd.protocol()) && Boolean.TRUE.equals(cmd.icmpEnabled());
+        int grantsToIssue = issueCompanionIcmp ? 2 : 1;
         long activeForTarget = countActiveForSensor(tenantId, cmd.sensorId());
-        if (activeForTarget >= MAX_ASSIGNMENTS_PER_SENSOR) {
+        if (activeForTarget + grantsToIssue > MAX_ASSIGNMENTS_PER_SENSOR) {
             throw new DomainException("RESOURCE_CONFLICT", "Sensor polling assignment limit reached");
         }
 
@@ -487,7 +500,7 @@ public class DevicePollingService {
                 new MapSqlParameterSource("tenant", tenantId),
                 Long.class);
         long generation = (maxGen == null ? 0 : maxGen) + 1;
-        if (generation > MAX_SAFE_GENERATION) {
+        if (generation + grantsToIssue - 1 > MAX_SAFE_GENERATION) {
             throw new DomainException("ERR_CONTROL_GENERATION_EXHAUSTED", "Polling generation exhausted");
         }
 
@@ -511,6 +524,22 @@ public class DevicePollingService {
                 now.minusSeconds(5),
                 now.plus(GRANT_DURATION),
                 actor));
+
+        if (issueCompanionIcmp) {
+            issuer.issue(new SensorPollGrantIssuer.IssueRequest(
+                    tenantId,
+                    cmd.sensorId(),
+                    entityId,
+                    endpointId,
+                    SensorPollGrant.Protocol.ICMP,
+                    generation + 1,
+                    generation + 1,
+                    ICMP_PLAN_ID,
+                    PLAN_VERSION,
+                    now.minusSeconds(5),
+                    now.plus(GRANT_DURATION),
+                    actor));
+        }
 
         if (addedScope > 0) {
             afterCommit(() -> audit.emitControlEvent(
@@ -557,8 +586,10 @@ public class DevicePollingService {
                        cfg.endpoint_id, ep.address_type, ep.address,
                        cfg.sensor_id, cfg.protocol, cfg.snmp_port, cfg.interval_seconds,
                        cfg.credential_profile_id, cp.display_name AS cred_display_name,
-                       cp.profile_type AS cred_type, cfg.enabled,
-                       g.grant_id, g.assignment_generation, cfg.updated_at
+                       cp.profile_type AS cred_type, cfg.enabled, cfg.icmp_enabled,
+                       g.grant_id, g_icmp.grant_id AS icmp_grant_id,
+                       COALESCE(g_icmp.assignment_generation, g.assignment_generation) AS assignment_generation,
+                       cfg.updated_at
                   FROM platform.poll_device_config cfg
                   JOIN platform.entity e
                     ON e.tenant_id = cfg.tenant_id AND e.entity_id = cfg.entity_id
@@ -571,11 +602,23 @@ public class DevicePollingService {
                         FROM platform.sensor_poll_grant spg
                        WHERE spg.tenant_id = cfg.tenant_id
                          AND spg.entity_id = cfg.entity_id
+                         AND spg.protocol = cfg.protocol
                          AND spg.status = 'ISSUED'
                          AND spg.profile_plan_version = :planVersion
                        ORDER BY spg.assignment_generation DESC
                        LIMIT 1
                   ) g ON TRUE
+                  LEFT JOIN LATERAL (
+                      SELECT grant_id, assignment_generation
+                        FROM platform.sensor_poll_grant spg
+                       WHERE spg.tenant_id = cfg.tenant_id
+                         AND spg.entity_id = cfg.entity_id
+                         AND spg.protocol = 'ICMP'
+                         AND spg.status = 'ISSUED'
+                         AND spg.profile_plan_version = :planVersion
+                       ORDER BY spg.assignment_generation DESC
+                       LIMIT 1
+                  ) g_icmp ON TRUE
                  WHERE cfg.tenant_id = :tenant
                 """ + filterClause + " ORDER BY e.display_name, cfg.entity_id",
                 params,
@@ -595,7 +638,9 @@ public class DevicePollingService {
                         rs.getString("cred_display_name"),
                         rs.getString("cred_type"),
                         rs.getBoolean("enabled"),
+                        rs.getBoolean("icmp_enabled"),
                         rs.getObject("grant_id", UUID.class),
+                        rs.getObject("icmp_grant_id", UUID.class),
                         rs.getObject("assignment_generation", Long.class),
                         rs.getTimestamp("updated_at").toInstant()));
     }
@@ -608,7 +653,8 @@ public class DevicePollingService {
 
     private Optional<PollConfigRow> findConfig(UUID tenantId, UUID entityId) {
         return jdbc.query("""
-                SELECT endpoint_id, sensor_id, protocol, snmp_port, interval_seconds, credential_profile_id, enabled
+                SELECT endpoint_id, sensor_id, protocol, snmp_port, interval_seconds,
+                       credential_profile_id, icmp_enabled, enabled
                   FROM platform.poll_device_config
                  WHERE tenant_id = :tenant AND entity_id = :entity
                 """,
@@ -620,6 +666,7 @@ public class DevicePollingService {
                         rs.getInt("snmp_port"),
                         rs.getInt("interval_seconds"),
                         rs.getObject("credential_profile_id", UUID.class),
+                        rs.getBoolean("icmp_enabled"),
                         rs.getBoolean("enabled"))).stream().findFirst();
     }
 
@@ -740,6 +787,12 @@ public class DevicePollingService {
             throw new DomainException("VALIDATION_FAILED", "credentialProfileId is required for SNMP polling");
         }
         Boolean enabled = cmd.enabled() != null ? cmd.enabled() : (create ? Boolean.TRUE : null);
+        Boolean icmpEnabled = "ICMP".equals(protocol)
+                ? Boolean.TRUE
+                : (cmd.icmpEnabled() != null ? cmd.icmpEnabled() : (create ? Boolean.TRUE : null));
+        if ("ICMP".equals(protocol) && Boolean.FALSE.equals(cmd.icmpEnabled())) {
+            throw new DomainException("VALIDATION_FAILED", "icmpEnabled cannot be false for ICMP devices");
+        }
         return new ValidatedCommand(
                 displayName,
                 entityType,
@@ -749,7 +802,8 @@ public class DevicePollingService {
                 port,
                 interval,
                 cmd.credentialProfileId(),
-                enabled);
+                enabled,
+                icmpEnabled);
     }
 
     private static ManagementEndpointAddressValidator.NormalizedAddress validateAddress(
@@ -822,7 +876,8 @@ public class DevicePollingService {
             Integer snmpPort,
             Integer intervalSeconds,
             UUID credentialProfileId,
-            Boolean enabled
+            Boolean enabled,
+            Boolean icmpEnabled
     ) {
     }
 
@@ -833,6 +888,7 @@ public class DevicePollingService {
             int snmpPort,
             int intervalSeconds,
             UUID credentialProfileId,
+            boolean icmpEnabled,
             boolean enabled
     ) {
     }

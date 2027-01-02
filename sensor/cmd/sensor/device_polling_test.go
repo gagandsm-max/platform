@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"platform/sensor/internal/coreclient"
+	protocolicmp "platform/sensor/internal/protocol/icmp"
 	protocolsnmp "platform/sensor/internal/protocol/snmp"
 	sensorruntime "platform/sensor/internal/runtime"
 	"platform/sensor/internal/scheduler"
@@ -174,5 +176,140 @@ func TestDevicePollerRejectsLoopbackTarget(t *testing.T) {
 	)
 	if err == nil {
 		t.Fatal("expected loopback target to be rejected")
+	}
+}
+
+func TestDevicePollerSNMPv1AndCompanionICMP(t *testing.T) {
+	t.Parallel()
+
+	tenantID := "018f0e0a-0000-7000-8000-0000000000a1"
+	entityID := "018f0e0a-0000-7000-8000-0000000000e2"
+	endpointID := "018f0e0a-0000-7000-8000-0000000000f2"
+	snmpGrantID := "018f0e0a-0000-7000-8000-000000000092"
+	icmpGrantID := "018f0e0a-0000-7000-8000-000000000093"
+
+	now := time.Now().UTC()
+	if err := validateDevicePollAssignment(
+		func(proto string) bool { return proto == "ICMP" },
+		coreclient.PollAssignment{
+			GrantID:           icmpGrantID,
+			SensorID:          "sensor-net-1",
+			EntityID:          entityID,
+			EndpointID:        endpointID,
+			Protocol:          "ICMP",
+			AddressType:       "FQDN",
+			Address:           "sim-router.lab",
+			AssignmentVersion: 1,
+			IntervalSeconds:   30,
+			WindowStart:       now.Add(-time.Minute),
+			WindowEnd:         now.Add(time.Hour),
+		},
+	); err != nil {
+		t.Fatalf("expected valid FQDN ICMP companion assignment, got: %v", err)
+	}
+
+	if _, _, err := mapSNMPCredentials(&coreclient.PollSNMPCredentials{Version: "v1", Community: ""}); err == nil {
+		t.Fatal("expected empty SNMPv1 community to be rejected")
+	}
+
+	rt := &fakeDevicePollRuntime{}
+	snmpAssignment := coreclient.PollAssignment{
+		GrantID:           snmpGrantID,
+		SensorID:          "sensor-net-1",
+		EntityID:          entityID,
+		EndpointID:        endpointID,
+		Protocol:          "SNMP",
+		AddressType:       "IPV4",
+		Address:           "192.0.2.21",
+		Port:              1161,
+		AssignmentVersion: 1,
+		IntervalSeconds:   30,
+		OIDs:              append([]string(nil), labPollOIDs...),
+		WindowStart:       now.Add(-time.Minute),
+		WindowEnd:         now.Add(time.Hour),
+		SNMPCredentials: &coreclient.PollSNMPCredentials{
+			Version:   "v1",
+			Community: protocolsnmp.Secret("v1-community"),
+		},
+	}
+	icmpAssignment := coreclient.PollAssignment{
+		GrantID:           icmpGrantID,
+		SensorID:          "sensor-net-1",
+		EntityID:          entityID,
+		EndpointID:        endpointID,
+		Protocol:          "ICMP",
+		AddressType:       "IPV4",
+		Address:           "192.0.2.21",
+		AssignmentVersion: 2,
+		IntervalSeconds:   30,
+		WindowStart:       now.Add(-time.Minute),
+		WindowEnd:         now.Add(time.Hour),
+	}
+
+	current := &coreclient.PollAssignments{
+		SchemaVersion: 1,
+		TenantID:      tenantID,
+		SensorID:      "sensor-net-1",
+		Assignments:   []coreclient.PollAssignment{snmpAssignment, icmpAssignment},
+	}
+
+	poller := &devicePoller{
+		sensorID:     "sensor-net-1",
+		capabilities: []sensorruntime.Capability{sensorruntime.CapabilitySNMP, sensorruntime.CapabilityICMP},
+		maxPayload:   64 * 1024,
+		fetch: func(context.Context) (*coreclient.PollAssignments, error) {
+			return current, nil
+		},
+		submit:      rt,
+		retire:      rt,
+		logger:      discardTestLogger(),
+		assignments: make(map[scheduler.AssignmentKey]*devicePollState),
+	}
+
+	poller.tick(context.Background(), now)
+	if len(rt.jobs) != 2 {
+		t.Fatalf("expected 2 jobs (SNMPv1 + ICMP), got %d", len(rt.jobs))
+	}
+	var sawSNMP, sawICMP bool
+	for _, job := range rt.jobs {
+		switch job.Kind {
+		case protocolsnmp.SchedulerJobKind:
+			req, err := protocolsnmp.DecodeSchedulerPayload(job.Payload, 64*1024)
+			if err != nil {
+				t.Fatalf("decode SNMPv1 payload: %v", err)
+			}
+			if req.Version != protocolsnmp.Version1 || req.Credentials.Community == nil || req.Credentials.Community.Community != "v1-community" {
+				t.Fatalf("unexpected SNMPv1 request: %+v", req)
+			}
+			sawSNMP = true
+		case protocolicmp.JobKind:
+			var icmpReq labICMPPayload
+			if err := json.Unmarshal(job.Payload, &icmpReq); err != nil {
+				t.Fatalf("decode ICMP payload: %v", err)
+			}
+			if icmpReq.Target != "192.0.2.21" || icmpReq.IPVersion != 4 {
+				t.Fatalf("unexpected ICMP request: %+v", icmpReq)
+			}
+			sawICMP = true
+		}
+	}
+	if !sawSNMP || !sawICMP {
+		t.Fatalf("expected both SNMP and ICMP jobs, got snmp=%v icmp=%v", sawSNMP, sawICMP)
+	}
+
+	// Disabling companion ICMP retires only the ICMP key while SNMPv1 continues polling.
+	current = &coreclient.PollAssignments{
+		SchemaVersion: 1,
+		TenantID:      tenantID,
+		SensorID:      "sensor-net-1",
+		Assignments:   []coreclient.PollAssignment{snmpAssignment},
+	}
+	poller.tick(context.Background(), now.Add(devicePollRefresh+time.Second))
+	if len(rt.retired) != 1 || rt.retired[0] != scheduler.AssignmentKey("device-poll:icmp:"+entityID) {
+		t.Fatalf("expected only ICMP key retired, got %+v", rt.retired)
+	}
+	poller.tick(context.Background(), now.Add(30*time.Second))
+	if len(rt.jobs) != 3 {
+		t.Fatalf("expected continued SNMPv1 poll submission after ICMP disable, got %d jobs", len(rt.jobs))
 	}
 }
