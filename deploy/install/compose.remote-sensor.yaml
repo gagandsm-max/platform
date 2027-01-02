@@ -9,6 +9,7 @@ services:
       PLATFORM_SENSOR_ENROLLMENT_CA_CERTIFICATE_PATH: /certs/sensor-ca.crt
       PLATFORM_SENSOR_ENROLLMENT_CA_PRIVATE_KEY_PATH: /certs/sensor-ca.key
       PLATFORM_SENSOR_ENROLLMENT_CA_BUNDLE_PATH: /certs/sensor-ca.crt
+      PLATFORM_AGENT_ENROLLMENT_SENSOR_URL: ${PLATFORM_SENSOR_AGENT_URL:?PLATFORM_SENSOR_AGENT_URL is required}
       PLATFORM_SENSOR_CONNECTOR_ENABLED: "true"
       PLATFORM_SENSOR_CONNECTOR_PORT: "9443"
       PLATFORM_SENSOR_CONNECTOR_KEYSTORE_PATH: file:/certs/sensor-connector-keystore.p12
@@ -18,3 +19,23 @@ services:
       - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-ca.key:/certs/sensor-ca.key:ro
       - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-connector-keystore.p12:/certs/sensor-connector-keystore.p12:ro
       - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-connector-truststore.p12:/certs/sensor-connector-truststore.p12:ro
+  # Linux Agents on other hosts send to the infrastructure Sensor over mTLS.
+  sensor-infra:
+    ports:
+      - "${PLATFORM_SENSOR_BIND:-127.0.0.1}:${PLATFORM_SENSOR_AGENT_PORT:-9444}:8443"
+    environment:
+      SENSOR_AGENT_RECEIVER_ENABLED: "true"
+      SENSOR_AGENT_RECEIVER_LISTEN_ADDR: ":8443"
+      SENSOR_AGENT_SERVER_CERT_FILE: /certs/sensor-agent.crt
+      SENSOR_AGENT_SERVER_KEY_FILE: /certs/sensor-agent.key
+      SENSOR_AGENT_CLIENT_CA_FILE: /certs/sensor-ca.crt
+      SENSOR_AGENT_SPOOL_DIR: /var/lib/platform/sensor/agent-spool
+    volumes:
+      - platform_sensor_agent_spool:/var/lib/platform/sensor/agent-spool
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/sensor-infra/sensor-agent.crt:/certs/sensor-agent.crt:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/sensor-infra/sensor-agent.key:/certs/sensor-agent.key:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/sensor-infra/sensor-ca.crt:/certs/sensor-ca.crt:ro
+
+volumes:
+  platform_sensor_agent_spool:
+    name: platform_install_sensor_agent_spool

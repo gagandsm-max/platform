@@ -110,3 +110,25 @@ test('denied interface inventory remains a failure', async () => {
   assert.equal(result.ok, false);
   assert.equal(result.kind, 'not-found');
 });
+
+test('interface inventory accepts SNMPv1 32-bit octets metrics as NUMERIC', () => {
+  const v1Payload = {
+    ...inventory(),
+    items: [
+      {
+        source: 'SNMP',
+        ifIndex: 1,
+        interfaceName: null,
+        lastObservedAt: '2026-12-28T09:30:00Z',
+        metrics: [
+          { metricId: '.1.3.6.1.2.1.2.2.1.8.1', valueKind: 'NUMERIC' },
+          { metricId: '.1.3.6.1.2.1.2.2.1.10.1', valueKind: 'NUMERIC' },
+          { metricId: '.1.3.6.1.2.1.2.2.1.16.1', valueKind: 'NUMERIC' },
+        ],
+      },
+    ],
+  };
+  const parsed = parseInterfaceInventory(v1Payload, tenantId, entityId);
+  assert.ok(parsed);
+  assert.equal(parsed.items[0].metrics.length, 3);
+});

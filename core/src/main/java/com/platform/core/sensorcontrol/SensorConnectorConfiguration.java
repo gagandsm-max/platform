@@ -124,7 +124,8 @@ public class SensorConnectorConfiguration {
         if (rawUri.contains("//")) {
             return false;
         }
-        return rawUri.equals("/api/v1/telemetry") || rawUri.startsWith("/api/v1/sensor/");
+        return rawUri.equals("/api/v1/telemetry") || rawUri.equals("/api/v1/agent/enrollment")
+                || rawUri.startsWith("/api/v1/sensor/");
     }
 
     public static final class SensorConnectorScopeFilter extends OncePerRequestFilter {

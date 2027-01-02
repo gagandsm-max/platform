@@ -49,6 +49,9 @@ public final class AllowedMetricSelector {
     private static final List<SnmpOidFamily> SNMP_FAMILIES = List.of(
             // IF-MIB ifOperStatus
             new SnmpOidFamily(".1.3.6.1.2.1.2.2.1.8", MetricValueKind.NUMERIC),
+            // IF-MIB 32-bit ifInOctets / ifOutOctets (SNMPv1 and legacy SNMPv2c)
+            new SnmpOidFamily(".1.3.6.1.2.1.2.2.1.10", MetricValueKind.NUMERIC),
+            new SnmpOidFamily(".1.3.6.1.2.1.2.2.1.16", MetricValueKind.NUMERIC),
             // IF-MIB ifHCInOctets
             new SnmpOidFamily(".1.3.6.1.2.1.31.1.1.1.6", MetricValueKind.COUNTER64),
             // IF-MIB ifHCOutOctets

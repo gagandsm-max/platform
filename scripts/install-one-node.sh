@@ -14,6 +14,7 @@ UI_KIND=""
 UI_BIND=""
 UI_ORIGIN=""
 SENSOR_PORT="${PLATFORM_SENSOR_HOST_PORT:-9443}"
+AGENT_PORT="${PLATFORM_SENSOR_AGENT_PORT:-9444}"
 SENSOR_HOST=""
 SENSOR_KIND=""
 SENSOR_BIND="127.0.0.1"
@@ -194,6 +195,18 @@ validate_sensor_port() {
   fi
 }
 
+validate_agent_port() {
+  local ui_port="$UI_PORT"
+  if [[ -f "${INSTALL_ROOT}/install.env" ]]; then
+    ui_port="$(stored_value "${INSTALL_ROOT}/install.env" PLATFORM_UI_HOST_PORT)"
+  fi
+  if [[ ! "$AGENT_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( AGENT_PORT > 65535 )) \
+      || [[ "$AGENT_PORT" == "$ui_port" || "$AGENT_PORT" == "$SENSOR_PORT" ]]; then
+    err "Agent port must be 1-65535 and distinct from the UI and remote Sensor ports"
+    exit 1
+  fi
+}
+
 stored_value() {
   awk -v key="$2" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }' "$1"
 }
@@ -207,6 +220,7 @@ set_sensor_host() {
     return 0
   fi
   validate_sensor_port
+  validate_agent_port
   if ! SENSOR_KIND="$(classify_ui_host "$SENSOR_HOST")"; then
     err "remote Sensor address or name is not a usable host"
     exit 1
@@ -230,6 +244,11 @@ assert_sensor_host_unchanged() {
   if [[ -n "${PLATFORM_INSTALL_SENSOR_HOST:-}" && "$PLATFORM_INSTALL_SENSOR_HOST" != "$stored" ]]; then
     err "this install already uses a different remote Sensor configuration; refusing to replace certificates"
     exit 1
+  fi
+  local stored_agent_port
+  stored_agent_port="$(stored_value "${INSTALL_ROOT}/install.env" PLATFORM_SENSOR_AGENT_PORT)"
+  if [[ -z "${PLATFORM_SENSOR_AGENT_PORT:-}" && -n "$stored_agent_port" ]]; then
+    AGENT_PORT="$stored_agent_port"
   fi
   stored_port="$(stored_value "${INSTALL_ROOT}/install.env" PLATFORM_SENSOR_HOST_PORT)"
   if [[ -z "${PLATFORM_SENSOR_HOST_PORT:-}" && -n "$stored_port" ]]; then
@@ -309,13 +328,30 @@ ensure_remote_sensor_material() {
     mv -f "${staging}/sensor-connector.key" "${cert_dir}/sensor-connector.key"
     mv -f "${staging}/sensor-connector.crt" "${cert_dir}/sensor-connector.crt"
   fi
+
+  # The server certificate Agents see on the infrastructure Sensor, for the same address.
+  local sensor_readers="${cert_dir}/readers/sensor-infra"
+  if [[ ! -f "${sensor_readers}/sensor-agent.crt" ]]; then
+    mkdir -p "$sensor_readers"
+    ( umask 077
+      openssl req -newkey rsa:2048 -nodes -sha256 -subj "/CN=sensor-agent" \
+        -keyout "${staging}/sensor-agent.key" -out "${staging}/sensor-agent.csr" >/dev/null 2>&1 )
+    openssl x509 -req -in "${staging}/sensor-agent.csr" -CA "${cert_dir}/ca.crt" -CAkey "${cert_dir}/ca.key" \
+      -set_serial "0x$(openssl rand -hex 16)" -days 825 -sha256 \
+      -extfile <(printf 'subjectAltName=%s\nextendedKeyUsage=serverAuth\n' "$(sensor_connector_san)") \
+      -out "${staging}/sensor-agent.crt" >/dev/null 2>&1
+    install -m 0400 "${staging}/sensor-agent.key" "${sensor_readers}/sensor-agent.key"
+    install -m 0644 "${staging}/sensor-agent.crt" "${sensor_readers}/sensor-agent.crt"
+  fi
+  [[ -f "${sensor_readers}/sensor-ca.crt" ]] || install -m 0644 "${cert_dir}/sensor-ca.crt" "${sensor_readers}/sensor-ca.crt"
   rm -rf "$staging"
 
   [[ -f "${readers}/sensor-ca.crt" ]] || install -m 0644 "${cert_dir}/sensor-ca.crt" "${readers}/sensor-ca.crt"
   [[ -f "${readers}/sensor-ca.key" ]] || install -m 0400 "${cert_dir}/sensor-ca.key" "${readers}/sensor-ca.key"
 
   set_stored_values "${INSTALL_ROOT}/install.env" \
-    "PLATFORM_SENSOR_BIND=${SENSOR_BIND}" "PLATFORM_SENSOR_HOST_PORT=${SENSOR_PORT}"
+    "PLATFORM_SENSOR_BIND=${SENSOR_BIND}" "PLATFORM_SENSOR_HOST_PORT=${SENSOR_PORT}" \
+    "PLATFORM_SENSOR_AGENT_PORT=${AGENT_PORT}" "PLATFORM_SENSOR_AGENT_URL=https://${SENSOR_HOST}:${AGENT_PORT}"
   set_stored_values "${INSTALL_ROOT}/state" \
     "sensor_host=${SENSOR_HOST}" "sensor_origin=${SENSOR_ORIGIN}"
 }
@@ -351,7 +387,8 @@ ensure_remote_sensor_stores() {
   chmod 0640 "${readers}/sensor-connector-keystore.p12" "${readers}/sensor-connector-truststore.p12"
   if [[ "$(id -u)" -eq 0 ]]; then
     chown 100:101 "${readers}/sensor-ca.crt" "${readers}/sensor-ca.key" \
-      "${readers}/sensor-connector-keystore.p12" "${readers}/sensor-connector-truststore.p12"
+      "${readers}/sensor-connector-keystore.p12" "${readers}/sensor-connector-truststore.p12" \
+      "${cert_dir}/readers/sensor-infra/sensor-agent.key"
   fi
 }
 
@@ -363,6 +400,7 @@ install_volume_names() {
     platform_install_valkey_data \
     platform_install_sensor_net_spool \
     platform_install_sensor_infra_spool \
+    platform_install_sensor_agent_spool \
     platform_install_keycloak_build
 }
 
@@ -881,6 +919,7 @@ start_services() {
   log "UI: ${UI_ORIGIN}/"
   if [[ -n "$SENSOR_ORIGIN" ]]; then
     log "Remote Sensor endpoint: ${SENSOR_ORIGIN}"
+    log "Agent telemetry endpoint: https://${SENSOR_HOST}:${AGENT_PORT}"
   fi
   log "Administrator username: administrator"
   log "Administrator password file: ${INSTALL_ROOT}/admin/password"

@@ -216,6 +216,13 @@ grep -q 'CLICKHOUSE_FLOW_RAW_TTL_DAYS' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE
 grep -q 'Upgrade' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits upgrade"
 grep -q 'customer Sensor enrollment API' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the enrollment gap"
 grep -q 'PLATFORM_INSTALL_UI_HOST' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the UI address choice"
+# Device polling capacity; keep in step with sensor/cmd/sensor/device_polling_capacity_test.go.
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS: \"194\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH: \"196\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS: \"1100\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS: \"390\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_POOLS_JSON: '{\"NETWORK_POLL\":{\"workers\":192,\"queueDepth\":192},\"STREAMING\":{\"workers\":2,\"queueDepth\":4}}'" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_TRANSPORT_MAX_RESPONSE_BYTES: \"8388608\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
 grep -q 'PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "false"' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "install overlay turned development bootstrap on"
 test "$(grep -c 'PLATFORM_SENSOR_CONTROL_REGISTER_INSTALLED_SENSORS: "true"' "${ROOT_DIR}/deploy/install/compose.install.yaml")" = 2 || fail "install overlay does not register the bundled Sensors on both Core services"
 
@@ -393,6 +400,9 @@ test -f "${SENSOR_ROOT}/certs/readers/core/sensor-ca.key" || fail "Core sensor s
 for forbidden in ui sensor-net sensor-infra; do
   test ! -e "${SENSOR_ROOT}/certs/readers/${forbidden}/sensor-ca.key" || fail "sensor signer CA key exposed to ${forbidden}"
 done
+grep -q 'PLATFORM_SENSOR_AGENT_URL=https://sensors.example:9444' "${SENSOR_ROOT}/install.env" || fail "Agent telemetry address missing"
+openssl verify -purpose sslserver -CAfile "${SENSOR_ROOT}/certs/ca.crt" "${SENSOR_ROOT}/certs/readers/sensor-infra/sensor-agent.crt" >/dev/null || fail "Agent listener certificate is not a server certificate of the install CA"
+openssl x509 -in "${SENSOR_ROOT}/certs/readers/sensor-infra/sensor-agent.crt" -noout -ext subjectAltName | grep -q 'DNS:sensors.example' || fail "Agent listener certificate is missing the Sensor host"
 if PLATFORM_INSTALL_ROOT="$SENSOR_ROOT" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 PLATFORM_INSTALL_SENSOR_HOST=other.example bash "$SCRIPT" > "${WORKDIR}/remote-sensor-mismatch.log" 2>&1; then
   fail "different remote sensor host was accepted on rerun"
 fi
@@ -455,7 +465,7 @@ fi
 : > "$STUB_DOCKER_LOG"
 full_run "${WORKDIR}/old-enable.log" PLATFORM_INSTALL_SENSOR_HOST=10.20.30.40 PLATFORM_SENSOR_HOST_PORT=19443
 (cd "$OLD_ROOT" && sha256sum -c --quiet "${WORKDIR}/old.sums") || fail "enabling remote Sensors changed existing material"
-grep -Ev '^PLATFORM_SENSOR_(BIND|HOST_PORT)=' "${OLD_ROOT}/install.env" | cmp -s - "${WORKDIR}/old.env" || fail "enabling remote Sensors changed existing settings"
+grep -Ev '^PLATFORM_SENSOR_(BIND|HOST_PORT|AGENT_PORT|AGENT_URL)=' "${OLD_ROOT}/install.env" | cmp -s - "${WORKDIR}/old.env" || fail "enabling remote Sensors changed existing settings"
 grep -v '^sensor_' "${OLD_ROOT}/state" | cmp -s - "${WORKDIR}/old.state" || fail "enabling remote Sensors changed existing state"
 grep -q 'sensor_origin=https://10.20.30.40:19443' "${OLD_ROOT}/state" || fail "enabled Sensor origin missing"
 grep -q 'compose.remote-sensor.yaml up -d' "$STUB_DOCKER_LOG" || fail "remote Sensor overlay was not started"
@@ -487,6 +497,10 @@ if "PLATFORM_SENSOR_CONNECTOR_ENABLED: \"true\"" not in text and "PLATFORM_SENSO
     raise SystemExit("rendered remote sensor compose did not enable connector")
 for needle in ("PLATFORM_SENSOR_ENROLLMENT_CA_PRIVATE_KEY_PATH: /certs/sensor-ca.key",
                "file:/certs/sensor-connector-keystore.p12", "file:/certs/sensor-connector-truststore.p12"):
+    if needle not in text:
+        raise SystemExit("rendered remote sensor compose is missing " + needle)
+for needle in ("SENSOR_AGENT_RECEIVER_ENABLED", "platform_install_sensor_agent_spool",
+               "PLATFORM_AGENT_ENROLLMENT_SENSOR_URL: https://sensors.example:9444"):
     if needle not in text:
         raise SystemExit("rendered remote sensor compose is missing " + needle)
 PY
