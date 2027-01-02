@@ -162,8 +162,10 @@ class FlowBatchResilienceTest {
         server.start();
         ClickHouseClient real = new ClickHouseClient("127.0.0.1", server.getAddress().getPort(), "u", "p", MAPPER, metrics);
         List<CanonicalFlowRecord> rows = List.of(flow("t1", "a", NOW, NOW));
-        code.set(252);
+        code.set(6);
         assertThrows(ClickHouseClient.ClickHouseRejectedRecordException.class, () -> real.insertFlowBatch(rows));
+        code.set(252);
+        assertEquals(RuntimeException.class, assertThrows(RuntimeException.class, () -> real.insertFlowBatch(rows)).getClass());
         code.set(241);
         assertEquals(RuntimeException.class, assertThrows(RuntimeException.class, () -> real.insertFlowBatch(rows)).getClass());
         code.set(1001);
@@ -171,5 +173,41 @@ class FlowBatchResilienceTest {
         code.set(49);
         assertThrows(ClickHouseClient.ClickHouseUnclassifiedFlowException.class, () -> real.insertFlowBatch(rows));
         assertTrue(real.flowTableAcceptsInserts());
+    }
+
+    @Test
+    void tooManyPartsIsRetriedAndNeverSkippedOrAcknowledged() throws Exception {
+        AtomicInteger status = new AtomicInteger(500);
+        AtomicInteger attempts = new AtomicInteger();
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", ex -> {
+            boolean empty = ex.getRequestBody().readAllBytes().length == 0;
+            if (!empty && status.get() != 200) {
+                attempts.incrementAndGet();
+                ex.getResponseHeaders().add("X-ClickHouse-Exception-Code", "252");
+            }
+            ex.sendResponseHeaders(empty ? 200 : status.get(), -1);
+            ex.close();
+        });
+        server.start();
+        ClickHouseClient real = new ClickHouseClient("127.0.0.1", server.getAddress().getPort(), "u", "p", MAPPER, metrics);
+        ClickHouseTelemetryConsumer live = new ClickHouseTelemetryConsumer(real, MAPPER, metrics, 3, 1);
+        ConsumerRecord<String, String> one = record(flow("t1", "a", NOW, NOW), 0, NOW);
+        List<ConsumerRecord<String, String>> two = List.of(one, record(flow("t2", "b", NOW, NOW), 1, NOW));
+        for (int http : new int[] {500, 503, 400, 422}) {
+            status.set(http);
+            for (List<ConsumerRecord<String, String>> batch : List.of(List.of(one), two)) {
+                attempts.set(0);
+                RuntimeException e = assertThrows(RuntimeException.class, () -> live.consumeFlow(batch, ack));
+                assertTrue(e.getCause().getMessage().endsWith("code 252"), e.getCause().getMessage());
+                assertEquals(3, attempts.get());
+            }
+        }
+        assertEquals(0L, metrics.getConsumerPoisonEvents());
+        verify(ack, never()).acknowledge();
+
+        status.set(200);
+        live.consumeFlow(two, ack);
+        verify(ack).acknowledge();
     }
 }

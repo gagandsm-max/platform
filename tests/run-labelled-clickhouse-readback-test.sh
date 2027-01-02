@@ -108,7 +108,8 @@ import xml.etree.ElementTree as ET
 required = {
     "com.platform.core.ingestion.FlowBatchClickHouseIT": {
         "batchOverHundredEventDaysIsStored",
-        "partitionLimitCodeIsPermanentAndBadClocksAreSkipped",
+        "partitionLimitCodeIsRetryableAndBadClocksAreSkipped",
+        "tooManyPartsHoldsOffsetUntilClickHouseRecovers",
     },
 }
 for suite_name, methods in required.items():

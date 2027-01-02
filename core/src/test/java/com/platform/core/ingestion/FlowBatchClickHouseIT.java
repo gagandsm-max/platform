@@ -64,14 +64,14 @@ class FlowBatchClickHouseIT {
 
     @Test
     @Timeout(value = 60, unit = TimeUnit.SECONDS)
-    void partitionLimitCodeIsPermanentAndBadClocksAreSkipped() throws Exception {
+    void partitionLimitCodeIsRetryableAndBadClocksAreSkipped() throws Exception {
         List<CanonicalFlowRecord> rows = new ArrayList<>();
         for (int i = 0; i < 101; i++) {
             Instant t = now.plus(Duration.ofDays(i));
             rows.add(flow(tenantA, "s" + i, t, t));
         }
-        RuntimeException e = assertThrows(ClickHouseClient.ClickHouseRejectedRecordException.class,
-                () -> client.insertFlowBatch(rows));
+        RuntimeException e = assertThrows(RuntimeException.class, () -> client.insertFlowBatch(rows));
+        assertEquals(RuntimeException.class, e.getClass());
         assertTrue(e.getMessage().endsWith("code 252"), e.getMessage());
         assertTrue(client.flowTableAcceptsInserts());
 
@@ -85,11 +85,47 @@ class FlowBatchClickHouseIT {
         assertEquals("1", count(tenantB));
     }
 
+    @Test
+    @Timeout(value = 60, unit = TimeUnit.SECONDS)
+    void tooManyPartsHoldsOffsetUntilClickHouseRecovers() throws Exception {
+        String table = "platform.flow_record_raw";
+        List<ConsumerRecord<String, String>> batch = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            batch.add(record(flow(tenantB, "held-" + i, now, now), i, now));
+        }
+        query("SYSTEM STOP MERGES " + table);
+        try {
+            for (int i = 0; i < 4; i++) {
+                client.insertFlowBatch(List.of(flow(tenantA, "fill-" + i, now, now)));
+            }
+            query("ALTER TABLE " + table + " MODIFY SETTING parts_to_delay_insert = 2, parts_to_throw_insert = 3");
+            for (List<ConsumerRecord<String, String>> poll : List.of(batch, batch.subList(0, 1))) {
+                RuntimeException e = assertThrows(RuntimeException.class, () -> consumer.consumeFlow(poll, ack));
+                assertTrue(e.getCause().getMessage().endsWith("code 252"), e.getCause().getMessage());
+            }
+            verify(ack, never()).acknowledge();
+            assertEquals(0L, metrics.getConsumerPoisonEvents());
+            assertEquals("0", count(tenantB));
+        } finally {
+            try {
+                query("ALTER TABLE " + table + " RESET SETTING parts_to_delay_insert, parts_to_throw_insert");
+            } finally {
+                query("SYSTEM START MERGES " + table);
+            }
+        }
+        consumer.consumeFlow(batch, ack);
+        verify(ack).acknowledge();
+        assertEquals("20", count(tenantB));
+    }
+
     private String count(String tenant) throws Exception {
+        return query("SELECT count() FROM platform.flow_record WHERE tenant_id = '" + tenant + "'");
+    }
+
+    private String query(String sql) throws Exception {
         HttpResponse<String> r = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(baseUrl))
                 .header("Authorization", auth)
-                .POST(HttpRequest.BodyPublishers.ofString(
-                        "SELECT count() FROM platform.flow_record WHERE tenant_id = '" + tenant + "'"))
+                .POST(HttpRequest.BodyPublishers.ofString(sql))
                 .build(), HttpResponse.BodyHandlers.ofString());
         assertEquals(200, r.statusCode(), r.body());
         return r.body().trim();
