@@ -254,6 +254,16 @@ if command -v docker >/dev/null 2>&1; then
     fail "rendered install compose still contains a development default"
   fi
   grep -q 'platform-install-core' "${WORKDIR}/rendered.yaml" || fail "install core name missing"
+  docker compose -p platform-install --env-file "${WORKDIR}/install/install.env" \
+    -f "${ROOT_DIR}/compose.yaml" -f "${ROOT_DIR}/deploy/install/compose.install.yaml" config --format json \
+    | python3 -c '
+import collections, json, sys
+services = json.load(sys.stdin)["services"].values()
+built = collections.Counter(s["image"] for s in services if s.get("build") and s.get("image"))
+twice = sorted(image for image, count in built.items() if count > 1)
+if twice:
+    raise SystemExit("more than one service builds the same image: " + ", ".join(twice))
+' || fail "install builds one image tag more than once"
   grep -q 'host_ip: 127.0.0.1' "${WORKDIR}/rendered.yaml" || fail "default UI publish is not loopback"
   python3 - "${WORKDIR}/rendered.yaml" "${WORKDIR}/install/admin/password" "${WORKDIR}/install/install.env" <<'PY'
 import sys
