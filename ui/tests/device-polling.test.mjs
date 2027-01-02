@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 
 import {
   chosenUpstreams,
+  upstreamChoices,
   setDeviceUpstreams,
   createPollDevice,
   createSnmpCredential,
@@ -241,4 +242,14 @@ test('saving upstreams refuses identifiers that are not UUIDs', async () => {
   const result = await setDeviceUpstreams(CRED, CRED, ['../x'], async () => { called = true; });
   assert.equal(result.ok, false);
   assert.equal(called, false);
+});
+
+test('an upstream list stays short, keeps the current choice and can be searched', () => {
+  const devices = Array.from({ length: 700 }, (_, i) => ({ entityId: `d${i}`, displayName: `switch-${i}` }));
+  const all = upstreamChoices(devices, 'd0', ['d699', 'd2'], 0, '');
+  assert.equal(all.length, 50);
+  assert.equal(all[0], 'd699');
+  assert.ok(!all.includes('d0') && !all.includes('d2'));
+  assert.deepEqual(upstreamChoices(devices, 'd0', ['d699'], 0, 'SWITCH-65'), ['d699', 'd65', 'd650', 'd651', 'd652', 'd653', 'd654', 'd655', 'd656', 'd657', 'd658', 'd659']);
+  assert.deepEqual(upstreamChoices(devices, 'd0', [], 0, 'no such'), []);
 });

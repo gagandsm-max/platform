@@ -175,10 +175,23 @@ export const DevicePollingPanel: React.FC<{
     setBusy(false);
     if (!result.ok) {
       setErrorMsg(result.message);
-      return;
+      return false;
     }
     setNotice(`Saved what "${device.displayName}" depends on.`);
-    refreshAll();
+    // Changed in place: reloading would rebuild the whole table.
+    setState((current) =>
+      current.kind !== 'ready' || current.dependencies === null
+        ? current
+        : {
+            ...current,
+            dependencies: [
+              ...current.dependencies.filter((link) => link.entityId !== device.entityId),
+              ...upstreams.map((upstreamEntityId) => ({ entityId: device.entityId, upstreamEntityId })),
+            ],
+          },
+    );
+    onUpdated?.();
+    return true;
   };
 
   const handleToggleDevice = async (device: PollDeviceRecord) => {
@@ -216,6 +229,12 @@ export const DevicePollingPanel: React.FC<{
         </button>
       </section>
     );
+  }
+
+  const deviceNames = new Map(state.devices.map((d) => [d.entityId, d.displayName]));
+  const upstreamsByDevice = new Map<string, string[]>();
+  for (const link of state.dependencies ?? []) {
+    upstreamsByDevice.set(link.entityId, [...(upstreamsByDevice.get(link.entityId) ?? []), link.upstreamEntityId]);
   }
 
   return (
@@ -631,11 +650,10 @@ export const DevicePollingPanel: React.FC<{
                       <UpstreamPicker
                         device={device}
                         devices={state.devices}
-                        upstreams={state.dependencies
-                          .filter((link) => link.entityId === device.entityId)
-                          .map((link) => link.upstreamEntityId)}
+                        names={deviceNames}
+                        upstreams={upstreamsByDevice.get(device.entityId) ?? []}
                         disabled={busy}
-                        onChange={(next) => void handleUpstreams(device, next)}
+                        onSave={(next) => handleUpstreams(device, next)}
                       />
                     )}
                   </td>

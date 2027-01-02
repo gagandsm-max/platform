@@ -449,3 +449,28 @@ export const chosenUpstreams = (current: readonly string[], slot: 0 | 1, chosen:
   next[slot] = chosen;
   return [...new Set(next.filter((id) => id !== ''))];
 };
+
+/** Most devices one upstream list offers at once; searching narrows to the rest. */
+export const UPSTREAM_CHOICE_LIMIT = 50;
+
+/** Ids offered for one slot: the current choice first, then matches that are not the device or the other slot. */
+export const upstreamChoices = (
+  devices: readonly PollDeviceRecord[],
+  entityId: string,
+  draft: readonly string[],
+  slot: 0 | 1,
+  search: string,
+): readonly string[] => {
+  const chosen = draft[slot];
+  const other = draft[slot === 0 ? 1 : 0];
+  const wanted = search.trim().toLowerCase();
+  const ids: string[] = chosen ? [chosen] : [];
+  for (const device of devices) {
+    if (ids.length >= UPSTREAM_CHOICE_LIMIT) break;
+    const id = device.entityId;
+    if (id !== entityId && id !== chosen && id !== other && device.displayName.toLowerCase().includes(wanted)) {
+      ids.push(id);
+    }
+  }
+  return ids;
+};
