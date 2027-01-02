@@ -9,6 +9,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
+import java.util.Objects;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -253,6 +255,21 @@ public class ThresholdAlertRepository {
                         .addValue("evaluatedAt", Timestamp.from(evaluatedAt)),
                 (rs, rowNum) -> rs.getObject("alert_id", UUID.class)
         );
+    }
+
+    /**
+     * Forgets the evaluation state of one entity's instances of a metric that will not be measured again,
+     * except those in {@code kept}, and returns the alerts they had open.
+     */
+    public List<UUID> dropState(UUID tenantId, UUID entityId, String metricId, Collection<String> kept) {
+        String except = kept.isEmpty() ? "" : " AND s.instance NOT IN (:kept)";
+        return jdbc.query("DELETE FROM platform.threshold_eval_state s USING platform.threshold_rule r "
+                        + "WHERE r.rule_id = s.rule_id AND r.metric_id = :metric "
+                        + "AND s.tenant_id = :tenantId AND s.entity_id = :entityId" + except
+                        + " RETURNING s.open_alert_id",
+                new MapSqlParameterSource("tenantId", tenantId).addValue("entityId", entityId)
+                        .addValue("metric", metricId).addValue("kept", kept),
+                (rs, n) -> rs.getObject(1, UUID.class)).stream().filter(Objects::nonNull).toList();
     }
 
     public boolean entityExists(UUID tenantId, UUID entityId) {
