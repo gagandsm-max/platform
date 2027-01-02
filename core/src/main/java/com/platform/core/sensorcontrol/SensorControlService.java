@@ -32,6 +32,27 @@ public class SensorControlService {
         this.auditEmitter = Objects.requireNonNull(auditEmitter, "auditEmitter");
     }
 
+    /**
+     * Enrolls a Sensor and binds its certificate in one transaction, only when the Sensor ID is unknown.
+     * An existing Sensor is never changed, so a disabled, revoked or rotated identity stays as it is.
+     *
+     * @return true when this call registered the Sensor
+     */
+    @Transactional("transactionManager")
+    public boolean registerSensorIfAbsent(
+            String sensorId,
+            UUID tenantId,
+            SensorRole role,
+            X509Certificate certificate
+    ) {
+        if (repository.findPrincipalById(requireSensorId(sensorId)).isPresent()) {
+            return false;
+        }
+        enrollSensor(sensorId, tenantId, null, role, false);
+        bindCertificate(sensorId, certificate);
+        return true;
+    }
+
     @Transactional("transactionManager")
     public SensorPrincipal enrollSensor(
             String sensorId,
