@@ -14,6 +14,14 @@ import java.util.UUID;
 @Repository
 public class AlertNotifyRepository {
 
+    /**
+     * Rules, aliased {@code r}, whose alert means the device does not answer at all. A latency or
+     * partial-loss alert comes from a device that still answers, so it neither causes nor holds anything.
+     */
+    public static final String NOT_RESPONDING_RULE =
+            "(r.metric_id = 'icmp.packet_loss_pct' AND r.operator IN ('GE', 'EQ') AND r.limit_value = 100)";
+
+
     public record Config(
             UUID tenantId,
             boolean emailEnabled,
@@ -181,10 +189,37 @@ public class AlertNotifyRepository {
                 INSERT INTO platform.alert_notify_delivery (
                     delivery_id, tenant_id, alert_id, event_kind, channel, status, attempts,
                     next_attempt_at, last_error_code, created_at, updated_at
-                ) VALUES (
-                    :deliveryId, :tenantId, :alertId, :eventKind, :channel, 'PENDING', 0,
-                    :now, NULL, :now, :now
                 )
+                -- A "not responding" alert of a device with an upstream waits about two upstream polls, at most
+                -- 120 s, so correlation can hold it back. Its clear follows it: never sooner, never alone.
+                SELECT :deliveryId, :tenantId, :alertId, :eventKind, :channel,
+                       CASE WHEN opened.status = 'SUPPRESSED' THEN 'SUPPRESSED' ELSE 'PENDING' END, 0,
+                       CASE
+                           WHEN :eventKind = 'CLEAR' AND opened.status = 'PENDING' AND opened.next_attempt_at >= :now
+                               THEN opened.next_attempt_at + INTERVAL '1 second'
+                           WHEN :eventKind = 'OPEN' THEN CAST(:now AS timestamptz)
+                               + make_interval(secs => COALESCE(held.seconds, 0))
+                           ELSE :now
+                       END,
+                       NULL, :now, :now
+                  FROM (SELECT 1) AS one
+                  LEFT JOIN platform.alert_notify_delivery opened
+                    ON opened.tenant_id = :tenantId AND opened.alert_id = :alertId
+                   AND opened.channel = :channel AND opened.event_kind = 'OPEN'
+                  LEFT JOIN LATERAL (
+                        -- LEAST ignores NULL, so a device without an upstream needs the CASE.
+                        SELECT CASE WHEN COUNT(*) > 0
+                                    THEN LEAST(120, MAX(2 * COALESCE(p.interval_seconds, 30))) END AS seconds
+                          FROM platform.alert_current a
+                          JOIN platform.threshold_rule r
+                            ON r.rule_id = a.policy_id AND """ + NOT_RESPONDING_RULE + """
+
+                          JOIN platform.entity_dependency d
+                            ON d.tenant_id = a.tenant_id AND d.entity_id = a.entity_id AND d.valid_to IS NULL
+                          LEFT JOIN platform.poll_device_config p
+                            ON p.tenant_id = d.tenant_id AND p.entity_id = d.upstream_entity_id
+                         WHERE a.tenant_id = :tenantId AND a.alert_id = :alertId
+                  ) held ON TRUE
                 ON CONFLICT (tenant_id, alert_id, event_kind, channel) DO NOTHING
                 """,
                 new MapSqlParameterSource()

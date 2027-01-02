@@ -74,6 +74,9 @@ class AuthorizationRouteMapperNcmTest {
                         ResourceType.ENTITY))) {
             assertTrue(evaluate(route, route.permission(), route.type()).allowed(), route.path());
         }
+        Route incident = route("GET", "/incidents", PlatformPermissions.ALERTS_READ, ResourceType.TENANT);
+        assertTrue(evaluate(incident, incident.permission(), incident.type()).allowed());
+        assertFalse(evaluate(incident, PlatformPermissions.ENTITY_READ, ResourceType.ENTITY).allowed());
         Route change = route("PUT", "/entities/" + ENTITY + "/upstream", PlatformPermissions.ENTITY_UPDATE,
                 ResourceType.ENTITY);
         assertFalse(evaluate(change, PlatformPermissions.ENTITY_READ, ResourceType.ENTITY).allowed());
