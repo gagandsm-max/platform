@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -224,6 +225,28 @@ func (w *Worker) DeliverOnce(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
+	// Core refuses a record without observations and never settles it, which would hold every
+	// Agent's records on the Sensor. Send what precedes it; clear it when it reaches the head.
+	if unsendable := leadingErrorOnly(records); unsendable > 0 {
+		head := records[:unsendable]
+		if err := w.q.CommitAccepted(head, head[unsendable-1].Sequence); err != nil {
+			w.recordQueueFailure(client.Classify(err), queueFailureCode(err))
+			return false, err
+		}
+		w.logger.Warn("Collector errors without observations were not sent",
+			"event_code", "AGENT_DELIVERY_ERROR_ONLY_DISCARDED",
+			"result", "DROPPED",
+			"safe_context", map[string]any{"record_count": unsendable},
+		)
+		return true, nil
+	}
+	for i := 1; i < len(records); i++ {
+		if errorOnly(records[i].Payload) {
+			records = records[:i]
+			break
+		}
+	}
+
 	streamID := ""
 	cutover := uint64(0)
 	if lq, ok := w.q.(lineageQueue); ok {
@@ -383,6 +406,24 @@ func (w *Worker) DeliverOnce(ctx context.Context) (bool, error) {
 		"safe_context", ackSafe,
 	)
 	return true, nil
+}
+
+func leadingErrorOnly(records []queue.Record) int {
+	count := 0
+	for count < len(records) && errorOnly(records[count].Payload) {
+		count++
+	}
+	return count
+}
+
+// errorOnly matches only the Agent's own shape: an empty observation list with collector errors.
+func errorOnly(payload []byte) bool {
+	var batch struct {
+		Observations []json.RawMessage `json:"observations"`
+		Errors       []json.RawMessage `json:"errors"`
+	}
+	return json.Unmarshal(payload, &batch) == nil &&
+		batch.Observations != nil && len(batch.Observations) == 0 && len(batch.Errors) > 0
 }
 
 func validateAck(records []queue.Record, expectedAgentID, expectedBatchID, expectedCorrID string, ack client.Ack) error {
