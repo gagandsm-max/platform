@@ -39,6 +39,13 @@ assert client["attributes"]["post.logout.redirect.uris"] == "https://127.0.0.1/"
 PY
 grep -q 'listen 443 ssl' "${WORKDIR}/install/ui/nginx.conf" || fail "HTTPS listener missing"
 grep -q 'listen 80' "${WORKDIR}/install/ui/nginx.conf" && fail "port 80 listener present"
+python3 - "${WORKDIR}/install/ui/nginx.conf" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+match = re.search(r"location\s+\^~\s+/api/v1/sensor/\s*\{\s*return\s+404;\s*\}", text)
+if not match:
+    raise SystemExit("installed nginx.conf does not block /api/v1/sensor/ with 404")
+PY
 grep -q 'administrator' "${WORKDIR}/install/keycloak-realm.json" || fail "administrator missing"
 python3 - "${WORKDIR}/install/keycloak-realm.json" "${WORKDIR}/install/admin/password" <<'PY'
 import json, sys
