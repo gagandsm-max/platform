@@ -93,6 +93,9 @@ services:
 
   ui:
     container_name: platform-install-ui
+    build:
+      args:
+        VITE_DEMO_MODE: ${VITE_DEMO_MODE:-true}
     ports: !override
       - "${PLATFORM_UI_BIND:-127.0.0.1}:${PLATFORM_UI_HOST_PORT:-443}:443"
     volumes:

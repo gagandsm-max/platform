@@ -20,6 +20,7 @@ PLATFORM_UI_HOST_PORT=443 \
 grep -q 'Prepare-only finished' "${WORKDIR}/first.log" || fail "prepare-only did not finish"
 grep -E 'platform_dev_|change_in_prod|poc-lab-override-before-up' "${WORKDIR}/install/install.env" && fail "development default present"
 grep -q 'PLATFORM_ENV=production' "${WORKDIR}/install/install.env" || fail "production env missing"
+grep -q '^VITE_DEMO_MODE=true$' "${WORKDIR}/install/install.env" || fail "installed UI demo mode flag missing"
 test -f "${WORKDIR}/install/secrets/secret.key" || fail "sealing key missing"
 mode="$(stat -c '%a' "${WORKDIR}/install/secrets/secret.key")"
 test "$mode" = "400" || fail "sealing key mode is ${mode}"
@@ -53,6 +54,11 @@ realm = json.load(open(sys.argv[1], encoding="utf-8"))
 password = open(sys.argv[2], encoding="utf-8").read().strip()
 users = realm["users"]
 assert users[0]["username"] == "administrator"
+assert users[0]["enabled"] is True
+assert users[0]["emailVerified"] is True
+assert users[0]["firstName"] == "Platform"
+assert users[0]["lastName"] == "Administrator"
+assert users[0]["email"] == "administrator@example.invalid"
 assert users[0]["credentials"][0]["value"] == password
 assert "platform_dev_" not in password
 assert len(password) >= 24
@@ -259,6 +265,8 @@ for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"263
         raise SystemExit("internal service port is published: " + needle)
 if "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: \"false\"" not in text and "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: false" not in text:
     raise SystemExit("rendered install compose does not keep development bootstrap off")
+if "VITE_DEMO_MODE: \"true\"" not in text and "VITE_DEMO_MODE: true" not in text:
+    raise SystemExit("rendered install UI build does not enable VITE_DEMO_MODE")
 if "requirepass" in text or "valkey-cli -a" in text or "trustStorePassword=" in text:
     raise SystemExit("rendered compose still places a secret on a process command line")
 if "KC_DB: postgres" not in text and "KC_DB: \"postgres\"" not in text:
