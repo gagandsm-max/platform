@@ -34,14 +34,17 @@ public class SensorEnrollmentRateLimiter {
     public void check(String source) {
         String key = source == null || source.isBlank() ? "unknown" : source;
         long now = Instant.now().getEpochSecond();
-        evict(now);
+        Window existingWindow = windows.get(key);
+        if (existingWindow == null) {
+            evict(now);
+        }
         Window window = windows.compute(key, (ignored, existing) -> {
             if (existing == null || now - existing.startedAt >= WINDOW_SECONDS) {
                 return new Window(now);
             }
             return existing;
         });
-        if (window == null || windows.size() > MAX_TRACKED_SOURCES) {
+        if (window == null) {
             throw SensorEnrollmentException.rateLimited();
         }
         if (window.count.incrementAndGet() > limitPerMinute) {
