@@ -36,6 +36,18 @@ new_uuid() {
   python3 -c 'import uuid; print(uuid.uuid4())'
 }
 
+# ClickHouse needs more than its 1.5 GB default once a few hundred devices report.
+clickhouse_memory_limit() {
+  local kib
+  kib="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)"
+  kib="${kib:-0}"
+  if (( kib >= 15000000 )); then echo 4096m
+  elif (( kib >= 11000000 )); then echo 3072m
+  elif (( kib >= 7000000 )); then echo 2048m
+  else echo 1536m
+  fi
+}
+
 format_ui_origin() {
   local host="$1"
   local port="$2"
@@ -674,6 +686,7 @@ PLATFORM_INSTALL_VALKEY_PASSWORD_FILE=${INSTALL_ROOT}/secrets/valkey.password
 PLATFORM_INSTALL_KEYCLOAK_DB_PASSWORD_FILE=${INSTALL_ROOT}/secrets/keycloak-db.password
 PLATFORM_INSTALL_KEYCLOAK_INIT=${INSTALL_ROOT}/postgres/create-keycloak-db.sh
 PLATFORM_INSTALL_CORE_JAVA_ARGS=${INSTALL_ROOT}/core/java.args
+PLATFORM_CLICKHOUSE_MEMORY_LIMIT=${PLATFORM_CLICKHOUSE_MEMORY_LIMIT:-$(clickhouse_memory_limit)}
 PLATFORM_INSTALL_VALKEY_START=${REPO_ROOT}/deploy/install/valkey-start.sh
 PLATFORM_SECRET_KEY_FILE=/run/platform/secret.key
 EOF

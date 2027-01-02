@@ -117,6 +117,8 @@ type Uploader struct {
 	loggedFailure string
 	loggedAt      time.Time
 	suppressed    int
+	// backlog is set and read only by the Run goroutine.
+	backlog bool
 }
 
 func New(cfg Config, sp Spool, tr Transport) (*Uploader, error) {
@@ -164,6 +166,10 @@ func (u *Uploader) loop(ctx context.Context) {
 		}
 		u.logOutcome(err)
 		delay := u.cfg.IdleInterval
+		// A full batch means more is waiting: send it now rather than one batch per interval.
+		if err == nil && u.backlog {
+			delay = 0
+		}
 		if err != nil {
 			var te *Error
 			if errors.As(err, &te) && te.transient {
@@ -184,6 +190,7 @@ func (u *Uploader) RunOnce(ctx context.Context) (bool, error) {
 	if err := ctxErr(ctx); err != nil {
 		return false, err
 	}
+	u.backlog = false
 	batch, err := u.spool.ReadOrReserveOutboundBatch(u.cfg.MaxBatchRecords, u.cfg.MaxBatchPayloadBytes)
 	if err != nil {
 		u.setState(StateDegraded, CodeSpool, time.Time{})
@@ -226,6 +233,8 @@ func (u *Uploader) RunOnce(ctx context.Context) (bool, error) {
 				u.acked = *ack.AcceptedThroughSequence
 				u.nextAttempt = time.Time{}
 				u.mu.Unlock()
+				u.backlog = len(batch.Records) >= u.cfg.MaxBatchRecords ||
+					batch.PayloadBytes >= u.cfg.MaxBatchPayloadBytes/2
 				return true, nil
 			}
 		}
