@@ -94,12 +94,12 @@ services:
       retries: 5
       start_period: 15s
     cpus: 2.0
-    mem_limit: 1536m
+    mem_limit: ${PLATFORM_CLICKHOUSE_MEMORY_LIMIT:-1536m}
     deploy:
       resources:
         limits:
           cpus: '2.0'
-          memory: 1536M
+          memory: ${PLATFORM_CLICKHOUSE_MEMORY_LIMIT:-1536m}
     logging: *platform-logging
 
   # ----------------------------------------------------------------------------

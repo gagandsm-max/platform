@@ -48,6 +48,10 @@ To keep older rows, raise `CLICKHOUSE_FLOW_RAW_TTL_DAYS` before that first start
 
 The limit counts from the time reported by the exporting device. Core skips and counts flow records dated more than 30 days before, or more than 1 day after, the time they were received.
 
+## ClickHouse memory
+
+The script sets the ClickHouse container limit from host memory: 4 GB from about 16 GB of RAM, 3 GB from 12 GB, 2 GB from 8 GB, otherwise 1.5 GB. To choose another value, set `PLATFORM_CLICKHOUSE_MEMORY_LIMIT` (for example `6144m`) when running the script.
+
 ## Sensor enrollment and polling
 
 The Sensors started by this slice still mount certificates and private keys created on the install host. That is not the enrollment contract. Platform_17 requires the Sensor to generate its key locally and submit a certificate request. Core must never receive the Sensor private key.

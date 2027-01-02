@@ -335,3 +335,23 @@ func TestUploaderAckStatusExactAccepted(t *testing.T) {
 		t.Fatalf("Equal-fold ACCEPTED must be rejected: err=%v acks=%v", err, sp.acks)
 	}
 }
+
+func TestAFullBatchIsFollowedByTheNextWithoutWaiting(t *testing.T) {
+	records := make([]spool.Record, cfg().MaxBatchRecords)
+	for i := range records {
+		records[i] = rec(uint64(i + 1))
+	}
+	last := uint64(len(records))
+	sp := &fakeSpool{batch: spool.Batch{FirstSequence: 1, LastSequence: last, Records: records, PayloadBytes: len(records)}}
+	tr := &fakeTransport{fn: func(int, coreclient.Batch) (coreclient.UploadAck, error) {
+		return coreclient.UploadAck{Status: "ACCEPTED", SensorIdentity: "s1", AcceptedThroughSequence: &last}, nil
+	}}
+	u, _ := New(cfg(), sp, tr)
+	ctx, cancel := context.WithCancel(context.Background())
+	var waited time.Duration = -1
+	u.wait = func(_ context.Context, d time.Duration) error { waited = d; cancel(); return context.Canceled }
+	u.loop(ctx)
+	if waited != 0 {
+		t.Fatalf("waited %v before the next batch", waited)
+	}
+}
