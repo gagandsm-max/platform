@@ -241,37 +241,45 @@ class DevicePollingIntegrationTest {
                         1161,
                         30,
                         v3.profileId(),
-                        true));
+                        true,
+                        null));
         assertEquals("sensor-net-1", created.sensorId());
         assertEquals(1161, created.snmpPort());
         assertEquals(30, created.intervalSeconds());
+        assertTrue(created.icmpEnabled());
         assertNotNull(created.activeGrantId());
+        assertNotNull(created.activeIcmpGrantId());
         assertTrue(created.enabled());
 
         // In-use credential cannot be deleted while referenced.
         mvc.perform(delete("/api/v1/tenants/{t}/snmp-credentials/{id}", tenantA.tenantId(), v3.profileId()))
                 .andExpect(status().isConflict());
 
-        // mTLS Sensor 1 receives unsealed SNMPv3 credentials with no-store.
+        // mTLS Sensor 1 receives both SNMP (with unsealed SNMPv3 credentials) and companion ICMP assignment.
         sensorMvc.perform(get("/api/v1/sensor/control/poll-assignments")
                         .requestAttr("jakarta.servlet.request.X509Certificate", fakeCert("sensor-net-1")))
                 .andExpect(status().isOk())
                 .andExpect(header().string("Cache-Control", containsString("no-store")))
-                .andExpect(jsonPath("$.assignments.length()").value(1))
+                .andExpect(jsonPath("$.assignments.length()").value(2))
+                .andExpect(jsonPath("$.assignments[0].protocol").value("SNMP"))
                 .andExpect(jsonPath("$.assignments[0].address").value("192.0.2.10"))
                 .andExpect(jsonPath("$.assignments[0].port").value(1161))
                 .andExpect(jsonPath("$.assignments[0].intervalSeconds").value(30))
                 .andExpect(jsonPath("$.assignments[0].snmpCredentials.version").value("v3"))
                 .andExpect(jsonPath("$.assignments[0].snmpCredentials.securityLevel").value("authPriv"))
                 .andExpect(jsonPath("$.assignments[0].snmpCredentials.authPassword").value(V3_AUTH_MARKER))
-                .andExpect(jsonPath("$.assignments[0].snmpCredentials.privPassword").value(V3_PRIV_MARKER));
+                .andExpect(jsonPath("$.assignments[0].snmpCredentials.privPassword").value(V3_PRIV_MARKER))
+                .andExpect(jsonPath("$.assignments[1].protocol").value("ICMP"))
+                .andExpect(jsonPath("$.assignments[1].address").value("192.0.2.10"))
+                .andExpect(jsonPath("$.assignments[1].port").value(0))
+                .andExpect(jsonPath("$.assignments[1].intervalSeconds").value(30));
 
         // Cross-tenant Sensor receives 204.
         sensorMvc.perform(get("/api/v1/sensor/control/poll-assignments")
                         .requestAttr("jakarta.servlet.request.X509Certificate", fakeCert("sensor-net-b")))
                 .andExpect(status().isNoContent());
 
-        // Edit device interval, address, and reassign to sensor-net-2.
+        // Edit device interval, address, and reassign to sensor-net-2 (preserves icmpEnabled=true).
         PollDeviceSummary edited = polling.editDevice(
                 tenantA.tenantId(),
                 created.entityId(),
@@ -285,21 +293,38 @@ class DevicePollingIntegrationTest {
                         161,
                         60,
                         v3.profileId(),
-                        true));
+                        true,
+                        null));
         assertEquals("sensor-net-2", edited.sensorId());
         assertEquals("192.0.2.11", edited.address());
         assertEquals(60, edited.intervalSeconds());
+        assertTrue(edited.icmpEnabled());
         assertTrue(edited.assignmentGeneration() > created.assignmentGeneration());
 
-        // Sensor 1 now gets 204; Sensor 2 gets the updated assignment.
+        // Sensor 1 now gets 204; Sensor 2 gets both SNMP and companion ICMP assignments.
         sensorMvc.perform(get("/api/v1/sensor/control/poll-assignments")
                         .requestAttr("jakarta.servlet.request.X509Certificate", fakeCert("sensor-net-1")))
                 .andExpect(status().isNoContent());
         sensorMvc.perform(get("/api/v1/sensor/control/poll-assignments")
                         .requestAttr("jakarta.servlet.request.X509Certificate", fakeCert("sensor-net-2")))
                 .andExpect(status().isOk())
+                .andExpect(jsonPath("$.assignments.length()").value(2))
                 .andExpect(jsonPath("$.assignments[0].address").value("192.0.2.11"))
-                .andExpect(jsonPath("$.assignments[0].intervalSeconds").value(60));
+                .andExpect(jsonPath("$.assignments[0].intervalSeconds").value(60))
+                .andExpect(jsonPath("$.assignments[1].protocol").value("ICMP"));
+
+        // Explicitly disabling companion ICMP supersedes both prior grants and leaves only SNMP.
+        PollDeviceSummary snmpOnly = polling.editDevice(
+                tenantA.tenantId(),
+                created.entityId(),
+                new UpsertPollDeviceCommand(
+                        null, null, null, null, null, null, null, null, null, null, false));
+        assertFalse(snmpOnly.icmpEnabled());
+        sensorMvc.perform(get("/api/v1/sensor/control/poll-assignments")
+                        .requestAttr("jakarta.servlet.request.X509Certificate", fakeCert("sensor-net-2")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.assignments.length()").value(1))
+                .andExpect(jsonPath("$.assignments[0].protocol").value("SNMP"));
 
         // Disable device -> revokes grant, Sensor 2 gets 204.
         PollDeviceSummary disabled = polling.setEnabled(tenantA.tenantId(), created.entityId(), false);
@@ -329,8 +354,63 @@ class DevicePollingIntegrationTest {
                         161,
                         30,
                         v3.profileId(),
+                        true,
                         true)));
         assertEquals("CREDENTIAL_PROFILE_NOT_FOUND", crossTenantEx.getCode());
+    }
+
+    @Test
+    void snmpV1CredentialAndDefaultCompanionIcmpCheckWorkEndToEnd() throws Exception {
+        String v1Create = mvc.perform(post("/api/v1/tenants/{t}/snmp-credentials", tenantA.tenantId())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {
+                                  "displayName": "legacy-v1",
+                                  "profileType": "SNMP_V1",
+                                  "authKind": "COMMUNITY",
+                                  "secret": "%s"
+                                }
+                                """.formatted(COMMUNITY_MARKER)))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.profileType").value("SNMP_V1"))
+                .andExpect(jsonPath("$.secretConfigured").value(true))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        assertFalse(v1Create.contains(COMMUNITY_MARKER));
+        assertTrue(ncm.listProfiles(tenantA.tenantId()).isEmpty());
+
+        UUID v1CredId = credentials.list(tenantA.tenantId()).stream()
+                .filter(c -> "legacy-v1".equals(c.displayName()))
+                .findFirst()
+                .orElseThrow()
+                .profileId();
+
+        PollDeviceSummary v1Device = polling.createDevice(
+                tenantA.tenantId(),
+                new UpsertPollDeviceCommand(
+                        "legacy-sw-v1",
+                        "SWITCH",
+                        "192.0.2.50",
+                        "IPV4",
+                        "sensor-net-1",
+                        "SNMP",
+                        161,
+                        20,
+                        v1CredId,
+                        true,
+                        null));
+        assertTrue(v1Device.icmpEnabled());
+
+        sensorMvc.perform(get("/api/v1/sensor/control/poll-assignments")
+                        .requestAttr("jakarta.servlet.request.X509Certificate", fakeCert("sensor-net-1")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.assignments.length()").value(2))
+                .andExpect(jsonPath("$.assignments[0].protocol").value("SNMP"))
+                .andExpect(jsonPath("$.assignments[0].snmpCredentials.version").value("v1"))
+                .andExpect(jsonPath("$.assignments[0].snmpCredentials.community").value(COMMUNITY_MARKER))
+                .andExpect(jsonPath("$.assignments[1].protocol").value("ICMP"))
+                .andExpect(jsonPath("$.assignments[1].address").value("192.0.2.50"));
     }
 
     private void insertSensor(UUID tenantId, String sensorId) {
