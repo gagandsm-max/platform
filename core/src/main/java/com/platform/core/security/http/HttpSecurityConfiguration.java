@@ -143,7 +143,9 @@ public class HttpSecurityConfiguration {
     private static RequestMatcher sensorMatchers() {
         return new OrRequestMatcher(
                 new AntPathRequestMatcher("/api/v1/sensor/**"),
-                new AntPathRequestMatcher("/api/v1/telemetry")
+                new AntPathRequestMatcher("/api/v1/telemetry"),
+                // One-time token is the credential; the Agent has no certificate or user login yet.
+                new AntPathRequestMatcher("/api/v1/agent/enrollment", "POST")
         );
     }
 
