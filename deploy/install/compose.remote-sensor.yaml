@@ -1,0 +1,20 @@
+# Opt-in overlay to publish Core's dedicated Sensor HTTPS connector for remote Sensors.
+# Included only when a remote Sensor host is configured for the install.
+# The connector has its own key store and trust store, so the stores of the main Core connector stay unchanged.
+services:
+  core:
+    ports: !override
+      - "${PLATFORM_SENSOR_BIND:-127.0.0.1}:${PLATFORM_SENSOR_HOST_PORT:-9443}:9443"
+    environment:
+      PLATFORM_SENSOR_ENROLLMENT_CA_CERTIFICATE_PATH: /certs/sensor-ca.crt
+      PLATFORM_SENSOR_ENROLLMENT_CA_PRIVATE_KEY_PATH: /certs/sensor-ca.key
+      PLATFORM_SENSOR_ENROLLMENT_CA_BUNDLE_PATH: /certs/sensor-ca.crt
+      PLATFORM_SENSOR_CONNECTOR_ENABLED: "true"
+      PLATFORM_SENSOR_CONNECTOR_PORT: "9443"
+      PLATFORM_SENSOR_CONNECTOR_KEYSTORE_PATH: file:/certs/sensor-connector-keystore.p12
+      PLATFORM_SENSOR_CONNECTOR_TRUSTSTORE_PATH: file:/certs/sensor-connector-truststore.p12
+    volumes:
+      - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/core/sensor-ca.crt:/certs/sensor-ca.crt:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-ca.key:/certs/sensor-ca.key:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-connector-keystore.p12:/certs/sensor-connector-keystore.p12:ro
+      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-connector-truststore.p12:/certs/sensor-connector-truststore.p12:ro
