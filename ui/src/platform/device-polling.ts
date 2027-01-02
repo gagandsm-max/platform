@@ -221,6 +221,25 @@ export const validatePollDeviceDraft = (
   };
 };
 
+/** Only an active network-capable Sensor runs device polling. */
+export const defaultPollSensorId = (sensors: readonly TenantSensorRecord[]): string =>
+  sensors.find((s) => s.status === 'ACTIVE' && (s.role === 'NETWORK' || s.role === 'COMBINED'))?.sensorId ?? '';
+
+export const pollDeviceStatus = (device: PollDeviceRecord): string => {
+  if (!device.enabled) return 'Disabled';
+  const missing = !device.activeGrantId || (device.protocol === 'SNMP' && device.icmpEnabled && !device.activeIcmpGrantId);
+  return missing ? 'Enabled, not polling (no active assignment)' : 'Enabled';
+};
+
+/** A secret typed for one SNMP version is never carried over to another. */
+export const withSnmpProfileType = (draft: SnmpCredentialDraft, profileType: SnmpProfileType): SnmpCredentialDraft => ({
+  ...draft,
+  profileType,
+  authKind: profileType === 'SNMP_V3' ? 'V3_AUTH_PRIV' : 'COMMUNITY',
+  secret: '',
+  privSecret: '',
+});
+
 const authHeaders = (json: boolean = false): Record<string, string> => {
   const headers: Record<string, string> = {};
   const token = currentAccessToken();
@@ -365,9 +384,11 @@ export const updatePollDevice = (
   }
   const validated = validatePollDeviceDraft(draft);
   if (!validated.ok) return Promise.resolve({ ok: false, message: (validated as { readonly message: string }).message });
+  // Omitting `enabled` keeps the stored state, so an edit never resumes a paused device.
+  const { enabled: _enabled, ...changes } = validated.value;
   return fetchJson(
     `/api/v1/tenants/${tenantId}/poll-devices/${entityId}`,
-    { method: 'PUT', headers: authHeaders(true), body: JSON.stringify(validated.value) },
+    { method: 'PUT', headers: authHeaders(true), body: JSON.stringify(changes) },
     'Unable to update device polling settings.',
     fetchFn,
   );

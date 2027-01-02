@@ -5,10 +5,14 @@ import { readFileSync } from 'node:fs';
 import {
   createPollDevice,
   createSnmpCredential,
+  defaultPollSensorId,
   draftFromPollDevice,
   emptyPollDeviceDraft,
   emptySnmpCredentialDraft,
+  pollDeviceStatus,
   setPollDeviceEnabled,
+  updatePollDevice,
+  withSnmpProfileType,
   validatePollDeviceDraft,
   validateSnmpCredentialDraft,
 } from '../.test-dist/platform/device-polling.js';
@@ -130,6 +134,7 @@ test('poll device validation enforces interval, port, SNMP credential, and Senso
   );
   assert.equal(created.ok, true);
   assert.match(calls[0].url, /\/poll-devices$/);
+  assert.equal(JSON.parse(calls[0].init.body).enabled, true);
 
   const toggled = await setPollDeviceEnabled(TENANT, ENTITY, false, fakeFetch);
   assert.equal(toggled.ok, true);
@@ -161,4 +166,63 @@ test('DevicePollingPanel avoids forbidden Core or internal placeholder copy', ()
   assert.doesNotMatch(source, /\bCore\b/);
   assert.doesNotMatch(source, /UI-009/);
   assert.match(source, /type="password"/);
+});
+
+const paused = {
+  entityId: ENTITY,
+  tenantId: TENANT,
+  displayName: 'r1',
+  entityType: 'NETWORK_DEVICE',
+  address: '192.0.2.10',
+  sensorId: 'sensor-net-1',
+  protocol: 'SNMP',
+  snmpPort: 161,
+  intervalSeconds: 30,
+  icmpEnabled: true,
+  credentialProfileId: CRED,
+  enabled: false,
+  activeGrantId: null,
+  activeIcmpGrantId: null,
+};
+
+test('editing a disabled device does not re-enable it', async () => {
+  let sent;
+  const result = await updatePollDevice(
+    TENANT,
+    ENTITY,
+    { ...draftFromPollDevice(paused), displayName: 'renamed' },
+    async (_url, init) => {
+      sent = { method: init.method, body: JSON.parse(init.body) };
+      return new Response(JSON.stringify(paused), { status: 200 });
+    },
+  );
+  assert.equal(result.ok, true);
+  assert.equal(sent.method, 'PUT');
+  assert.equal(sent.body.displayName, 'renamed');
+  assert.equal(Object.hasOwn(sent.body, 'enabled'), false);
+});
+
+test('new devices default to an active network Sensor', () => {
+  const infra = { sensorId: 'sensor-infra-01', role: 'INFRASTRUCTURE', status: 'ACTIVE' };
+  const off = { sensorId: 'sensor-net-00', role: 'NETWORK', status: 'DISABLED' };
+  const net = { sensorId: 'sensor-net-01', role: 'NETWORK', status: 'ACTIVE' };
+  assert.equal(defaultPollSensorId([infra, off, net]), 'sensor-net-01');
+  assert.equal(defaultPollSensorId([infra, off]), '');
+});
+
+test('status distinguishes an enabled device without an active assignment', () => {
+  assert.equal(pollDeviceStatus(paused), 'Disabled');
+  assert.match(pollDeviceStatus({ ...paused, enabled: true }), /not polling/);
+  assert.match(pollDeviceStatus({ ...paused, enabled: true, activeGrantId: CRED }), /not polling/);
+  assert.equal(pollDeviceStatus({ ...paused, enabled: true, activeGrantId: CRED, activeIcmpGrantId: CRED }), 'Enabled');
+});
+
+test('switching SNMP version discards typed secrets', () => {
+  const next = withSnmpProfileType(
+    { ...emptySnmpCredentialDraft(), profileType: 'SNMP_V3', authKind: 'V3_AUTH_PRIV', secret: 'a', privSecret: 'b' },
+    'SNMP_V2C',
+  );
+  assert.equal(next.authKind, 'COMMUNITY');
+  assert.equal(next.secret, '');
+  assert.equal(next.privSecret, '');
 });

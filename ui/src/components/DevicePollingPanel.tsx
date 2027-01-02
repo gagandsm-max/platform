@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   createPollDevice,
   createSnmpCredential,
+  defaultPollSensorId,
   deleteSnmpCredential,
   draftFromPollDevice,
   emptyPollDeviceDraft,
@@ -9,8 +10,10 @@ import {
   loadPollDevices,
   loadSnmpCredentials,
   loadTenantSensors,
+  pollDeviceStatus,
   setPollDeviceEnabled,
   updatePollDevice,
+  withSnmpProfileType,
   type PollDeviceDraft,
   type PollDeviceRecord,
   type PollProtocol,
@@ -31,6 +34,8 @@ type PanelState =
       readonly credentials: readonly SnmpCredentialRecord[];
       readonly sensors: readonly TenantSensorRecord[];
       readonly devices: readonly PollDeviceRecord[];
+      readonly credentialsError: string | null;
+      readonly sensorsError: string | null;
     };
 
 export const DevicePollingPanel: React.FC<{
@@ -58,23 +63,17 @@ export const DevicePollingPanel: React.FC<{
         loadPollDevices(tenantId, controller.signal),
       ]);
       if (controller.signal.aborted) return;
-      if (!creds.ok) {
-        setState({ kind: 'failed', message: creds.message });
-        return;
-      }
-      if (!sensors.ok) {
-        setState({ kind: 'failed', message: sensors.message });
-        return;
-      }
       if (!devices.ok) {
         setState({ kind: 'failed', message: devices.message });
         return;
       }
       setState({
         kind: 'ready',
-        credentials: creds.value,
-        sensors: sensors.value,
+        credentials: creds.ok ? creds.value : [],
+        sensors: sensors.ok ? sensors.value : [],
         devices: devices.value,
+        credentialsError: creds.ok ? null : creds.message,
+        sensorsError: sensors.ok ? null : sensors.message,
       });
     };
     void run().catch(() => {
@@ -92,10 +91,9 @@ export const DevicePollingPanel: React.FC<{
 
   const openAddDevice = () => {
     if (state.kind !== 'ready') return;
-    const activeSensor = state.sensors.find((s) => s.status === 'ACTIVE')?.sensorId ?? state.sensors[0]?.sensorId ?? '';
-    const firstCred = state.credentials[0]?.profileId ?? '';
     setEditingEntityId(null);
-    setDeviceDraft(emptyPollDeviceDraft(activeSensor, firstCred));
+    const draft = emptyPollDeviceDraft(defaultPollSensorId(state.sensors));
+    setDeviceDraft(state.credentialsError ? { ...draft, protocol: 'ICMP' } : draft);
     setDeviceOpen(true);
     setErrorMsg(null);
     setNotice(null);
@@ -127,6 +125,7 @@ export const DevicePollingPanel: React.FC<{
   };
 
   const handleDeleteCredential = async (cred: SnmpCredentialRecord) => {
+    if (!window.confirm(`Delete SNMP credential profile "${cred.displayName}"? This cannot be undone.`)) return;
     setBusy(true);
     setErrorMsg(null);
     setNotice(null);
@@ -191,6 +190,9 @@ export const DevicePollingPanel: React.FC<{
     return (
       <section className="threshold-rules" aria-label="Device polling configuration">
         <p role="alert">{state.message}</p>
+        <button type="button" onClick={() => setReloadKey((k) => k + 1)}>
+          Retry
+        </button>
       </section>
     );
   }
@@ -206,23 +208,38 @@ export const DevicePollingPanel: React.FC<{
           </p>
         </div>
         <div className="threshold-rules__actions">
-          <button
-            type="button"
-            onClick={() => {
-              setCredOpen((prev) => !prev);
-              setErrorMsg(null);
-            }}
-          >
-            {credOpen ? 'Close credential form' : 'Add SNMP credential'}
-          </button>
-          <button type="button" onClick={openAddDevice}>
-            Add device
-          </button>
+          {state.credentialsError ? null : (
+            <button
+              type="button"
+              onClick={() => {
+                setCredOpen((prev) => !prev);
+                setCredDraft(emptySnmpCredentialDraft());
+                setErrorMsg(null);
+              }}
+            >
+              {credOpen ? 'Close credential form' : 'Add SNMP credential'}
+            </button>
+          )}
+          {state.sensorsError ? null : (
+            <button type="button" onClick={openAddDevice}>
+              Add device
+            </button>
+          )}
         </div>
       </div>
 
       {notice ? <p role="status">{notice}</p> : null}
       {errorMsg ? <p role="alert">{errorMsg}</p> : null}
+      {state.credentialsError || state.sensorsError ? (
+        <div>
+          <p role="alert">
+            {[state.credentialsError, state.sensorsError].filter(Boolean).join(' ')} Some actions are unavailable.
+          </p>
+          <button type="button" onClick={() => setReloadKey((k) => k + 1)}>
+            Retry
+          </button>
+        </div>
+      ) : null}
 
       {credOpen ? (
         <form className="threshold-rules__form" onSubmit={submitCredential}>
@@ -242,17 +259,7 @@ export const DevicePollingPanel: React.FC<{
               SNMP version
               <select
                 value={credDraft.profileType}
-                onChange={(e) => {
-                  const profileType = e.target.value as SnmpProfileType;
-                  setCredDraft({
-                    ...credDraft,
-                    profileType,
-                    authKind:
-                      profileType === 'SNMP_V1' || profileType === 'SNMP_V2C'
-                        ? 'COMMUNITY'
-                        : 'V3_AUTH_PRIV',
-                  });
-                }}
+                onChange={(e) => setCredDraft(withSnmpProfileType(credDraft, e.target.value as SnmpProfileType))}
               >
                 <option value="SNMP_V2C">SNMPv2c (Community)</option>
                 <option value="SNMP_V1">SNMPv1 (Community)</option>
@@ -360,7 +367,10 @@ export const DevicePollingPanel: React.FC<{
             <button type="submit" disabled={busy}>
               Save credential
             </button>
-            <button type="button" onClick={() => setCredOpen(false)} disabled={busy}>
+            <button type="button" onClick={() => {
+                setCredDraft(emptySnmpCredentialDraft());
+                setCredOpen(false);
+              }} disabled={busy}>
               Cancel
             </button>
           </div>
@@ -514,6 +524,7 @@ export const DevicePollingPanel: React.FC<{
         </form>
       ) : null}
 
+      {state.credentialsError ? null : (
       <div className="health-overview__table-scroll" role="region" tabIndex={0} aria-label="SNMP credentials">
         <table className="health-overview__table">
           <caption>Configured SNMP credentials ({state.credentials.length})</caption>
@@ -545,6 +556,7 @@ export const DevicePollingPanel: React.FC<{
                     <button
                       type="button"
                       disabled={busy}
+                      aria-label={`Delete credential ${cred.displayName}`}
                       onClick={() => void handleDeleteCredential(cred)}
                     >
                       Delete
@@ -556,6 +568,7 @@ export const DevicePollingPanel: React.FC<{
           </tbody>
         </table>
       </div>
+      )}
 
       <div className="health-overview__table-scroll" role="region" tabIndex={0} aria-label="Polled devices">
         <table className="health-overview__table">
@@ -589,15 +602,23 @@ export const DevicePollingPanel: React.FC<{
                   <td>{device.intervalSeconds}s</td>
                   <td>{device.sensorId}</td>
                   <td>{device.credentialDisplayName ?? 'None'}</td>
-                  <td>{device.enabled ? 'Enabled' : 'Disabled'}</td>
+                  <td>{pollDeviceStatus(device)}</td>
                   <td>
                     <div className="threshold-rules__actions">
-                      <button type="button" disabled={busy} onClick={() => openEditDevice(device)}>
-                        Edit
-                      </button>
+                      {state.sensorsError || (state.credentialsError && device.protocol === 'SNMP') ? null : (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          aria-label={`Edit ${device.displayName}`}
+                          onClick={() => openEditDevice(device)}
+                        >
+                          Edit
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={busy}
+                        aria-label={`${device.enabled ? 'Disable' : 'Enable'} ${device.displayName}`}
                         onClick={() => void handleToggleDevice(device)}
                       >
                         {device.enabled ? 'Disable' : 'Enable'}
