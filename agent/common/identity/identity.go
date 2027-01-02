@@ -199,6 +199,22 @@ func LoadOrGenerate(stateDir, configuredID, tenantID string) (*AgentIdentity, er
 	return newIdent, nil
 }
 
+// HostID is the host ID the Agent will report from this state directory. Enrollment registers it with
+// Core before the Agent first runs.
+func HostID(stateDir string) string {
+	if data, err := os.ReadFile(filepath.Join(stateDir, identityFileName)); err == nil {
+		var existing AgentIdentity
+		if json.Unmarshal(data, &existing) == nil && strings.TrimSpace(existing.HostID) != "" {
+			return strings.TrimSpace(existing.HostID)
+		}
+	}
+	hostname, err := os.Hostname()
+	if err != nil || strings.TrimSpace(hostname) == "" {
+		hostname = "unknown-host"
+	}
+	return detectHostID(strings.TrimSpace(hostname))
+}
+
 func detectHostID(hostname string) string {
 	// 1. Try reading Linux machine-id
 	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
