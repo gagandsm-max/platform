@@ -82,6 +82,7 @@ type schedulerPayload struct {
 	Operation              Operation          `json:"operation"`
 	OIDs                   []string           `json:"oids"`
 	HostResourceOIDs       []string           `json:"hostResourceOids,omitempty"`
+	InterfaceColumns       []string           `json:"interfaceColumns,omitempty"`
 	TimeoutMilliseconds    int64              `json:"timeoutMilliseconds"`
 	ExecutionTimeoutMillis int64              `json:"executionTimeoutMilliseconds"`
 	Retry                  retryPayload       `json:"retry"`
@@ -184,6 +185,7 @@ func DecodeSchedulerPayload(payload []byte, maxBytes int) (Request, error) {
 		Credentials:      credentials,
 		OIDs:             append([]string(nil), wire.OIDs...),
 		HostResourceOIDs: append([]string(nil), wire.HostResourceOIDs...),
+		InterfaceColumns: append([]string(nil), wire.InterfaceColumns...),
 		Operation:        wire.Operation,
 		Timeout:          timeout,
 		ExecutionTimeout: executionTimeout,
@@ -223,6 +225,7 @@ func EncodeSchedulerPayload(request Request) ([]byte, error) {
 		Operation:              request.Operation,
 		OIDs:                   append([]string(nil), request.OIDs...),
 		HostResourceOIDs:       append([]string(nil), request.HostResourceOIDs...),
+		InterfaceColumns:       append([]string(nil), request.InterfaceColumns...),
 		TimeoutMilliseconds:    request.Timeout.Milliseconds(),
 		ExecutionTimeoutMillis: request.ExecutionTimeout.Milliseconds(),
 		Retry: retryPayload{
