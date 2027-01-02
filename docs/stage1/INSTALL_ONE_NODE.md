@@ -48,6 +48,10 @@ To keep older rows, raise `CLICKHOUSE_FLOW_RAW_TTL_DAYS` before that first start
 
 The limit counts from the time reported by the exporting device. Core skips and counts flow records dated more than 30 days before, or more than 1 day after, the time they were received.
 
+## Flow read permission on re-run
+
+Re-running the installer over an install made before Top Talkers existed adds the tenant-wide `flow.read` permission for the installed administrator. It applies only while that administrator and its tenant membership are active. A `flow.read` grant that was revoked stays revoked. No other user or permission changes.
+
 ## Sensor enrollment and polling
 
 The Sensors started by this slice still mount certificates and private keys created on the install host. That is not the enrollment contract. Platform_17 requires the Sensor to generate its key locally and submit a certificate request. Core must never receive the Sensor private key.

@@ -47,7 +47,8 @@ FROM (VALUES
     ('018f0e12-0000-7000-8000-000000000209', 'ncm.backup', 'TENANT'),
     ('018f0e12-0000-7000-8000-000000000210', 'ncm.read', 'TENANT'),
     ('018f0e12-0000-7000-8000-000000000211', 'alerts.read', 'TENANT'),
-    ('018f0e12-0000-7000-8000-000000000212', 'tenant.update', 'TENANT')
+    ('018f0e12-0000-7000-8000-000000000212', 'tenant.update', 'TENANT'),
+    ('018f0e12-0000-7000-8000-000000000213', 'flow.read', 'TENANT')
 ) AS g(grant_id, permission, resource_type)
 ON CONFLICT DO NOTHING;
 

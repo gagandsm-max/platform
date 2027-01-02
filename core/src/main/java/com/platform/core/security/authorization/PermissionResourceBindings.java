@@ -40,6 +40,7 @@ public final class PermissionResourceBindings {
             Map.entry(PlatformPermissions.CAPABILITY_PACK_READ, ResourceType.TENANT),
             Map.entry(PlatformPermissions.CAPABILITY_PACK_MANAGE, ResourceType.TENANT),
             Map.entry(PlatformPermissions.ALERTS_READ, ResourceType.TENANT),
+            Map.entry(PlatformPermissions.FLOW_READ, ResourceType.TENANT),
             // NCM v1 is tenant-wide: jobs, diffs and changes span entities.
             Map.entry(PlatformPermissions.NCM_READ, ResourceType.TENANT),
             Map.entry(PlatformPermissions.NCM_BACKUP, ResourceType.TENANT)
