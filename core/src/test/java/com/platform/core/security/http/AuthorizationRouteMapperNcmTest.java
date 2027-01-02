@@ -41,6 +41,9 @@ class AuthorizationRouteMapperNcmTest {
             route("GET", "/ncm/changes", PlatformPermissions.NCM_READ, ResourceType.TENANT),
             route("GET", "/ncm/diffs", PlatformPermissions.NCM_READ, ResourceType.TENANT),
             route("GET", "/credential-profiles", PlatformPermissions.CREDENTIAL_USE, ResourceType.CREDENTIAL),
+            route("GET", "/ssh-monitors", PlatformPermissions.CREDENTIAL_USE, ResourceType.CREDENTIAL),
+            route("PUT", "/entities/" + ENTITY + "/ssh-monitor", PlatformPermissions.CREDENTIAL_EDIT,
+                    ResourceType.CREDENTIAL),
             route("POST", "/credential-profiles", PlatformPermissions.CREDENTIAL_EDIT, ResourceType.CREDENTIAL));
 
     private static Route route(String method, String path, Permission permission, ResourceType type) {

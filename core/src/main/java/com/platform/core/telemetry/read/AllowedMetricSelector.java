@@ -21,6 +21,8 @@ public final class AllowedMetricSelector {
     public static final String AGENT_DISK_WRITE_BYTES = "system.disk.write.bytes";
     public static final String AGENT_THERMAL_ZONE_TEMP_C = "system.thermal.zone.temp_c";
     public static final String AGENT_FILESYSTEM_UTILIZATION = "system.filesystem.utilization";
+    /** 1 when a watched service is active, otherwise 0. Collected by agentless SSH monitoring. */
+    public static final String SERVICE_STATE = "system.service.state";
 
     /** SNMP ifIndex / instance arc: positive Integer32 upper bound. */
     public static final long MAX_SNMP_INSTANCE = 2_147_483_647L;
@@ -37,6 +39,7 @@ public final class AllowedMetricSelector {
             new AgentMetricBinding(AGENT_MEMORY_UTILIZATION, MetricValueKind.NUMERIC),
             new AgentMetricBinding(AGENT_FILESYSTEM_UTILIZATION, MetricValueKind.NUMERIC),
             new AgentMetricBinding(AGENT_THERMAL_ZONE_TEMP_C, MetricValueKind.NUMERIC),
+            new AgentMetricBinding(SERVICE_STATE, MetricValueKind.NUMERIC),
             new AgentMetricBinding(AGENT_NETWORK_RX_BYTES, MetricValueKind.COUNTER64),
             new AgentMetricBinding(AGENT_NETWORK_TX_BYTES, MetricValueKind.COUNTER64),
             new AgentMetricBinding(AGENT_DISK_READ_BYTES, MetricValueKind.COUNTER64),
