@@ -336,6 +336,22 @@ func main() {
 			defer close(labPollingDone)
 			poller.run(ctx)
 		}()
+	} else if bootstrap.Runtime != nil && bootstrap.Scheduler != nil && hasPollCapability(cfg.Runtime.EnabledCapabilities) {
+		poller := &devicePoller{
+			sensorID:     rt.SensorID,
+			capabilities: append([]sensorruntime.Capability(nil), cfg.Runtime.EnabledCapabilities...),
+			maxPayload:   rt.Scheduler.MaxPayloadBytes,
+			fetch:        client.FetchPollAssignments,
+			submit:       bootstrap.Runtime,
+			retire:       bootstrap.Scheduler,
+			logger:       logger,
+			assignments:  make(map[scheduler.AssignmentKey]*devicePollState),
+		}
+		logger.Info("Device polling loop enabled", "sensor_id", rt.SensorID)
+		go func() {
+			defer close(labPollingDone)
+			poller.run(ctx)
+		}()
 	} else {
 		close(labPollingDone)
 	}
