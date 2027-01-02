@@ -144,6 +144,34 @@ test "$(sha256sum "${WORKDIR}/install/install.env" | awk '{print $1}')" = "$env_
 test "$(sha256sum "${WORKDIR}/install/certs/ca.crt" | awk '{print $1}')" = "$cert_before" || fail "certificate changed"
 test "$(sha256sum "${WORKDIR}/install/admin/password" | awk '{print $1}')" = "$pass_before" || fail "administrator password changed"
 
+# A proxy file written before the Sensor route block gains only that block on a re-run.
+PROXY_CONF="${WORKDIR}/install/ui/nginx.conf"
+rerun_prepare() { PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT"; }
+cp "$PROXY_CONF" "${WORKDIR}/proxy.new"
+python3 - "$PROXY_CONF" "${WORKDIR}/proxy.old" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+old = re.sub(r"(?:[ \t]*#[^\n]*\n)*[ \t]*location \^~ /api/v1/sensor/ \{[^}]*\}\n\n", "", text)
+assert old != text
+open(sys.argv[2], "w", encoding="utf-8").write(old + "# kept operator comment\n")
+PY
+cp "${WORKDIR}/proxy.old" "$PROXY_CONF"
+rerun_prepare > "${WORKDIR}/proxy-rerun.log"
+{ cat "${WORKDIR}/proxy.new"; printf '# kept operator comment\n'; } | cmp -s - "$PROXY_CONF" || fail "re-run did not add exactly the Sensor route block"
+cmp -s "${WORKDIR}/proxy.old" "${PROXY_CONF}.before-sensor-block" || fail "previous proxy configuration was not kept"
+test -f "${PROXY_CONF}.reload-pending" || fail "proxy reload was not recorded"
+test "$(stat -c '%a' "$PROXY_CONF")" = "644" || fail "proxy configuration mode changed"
+cp "$PROXY_CONF" "${WORKDIR}/proxy.patched"
+rerun_prepare > "${WORKDIR}/proxy-again.log"
+cmp -s "${WORKDIR}/proxy.patched" "$PROXY_CONF" || fail "second re-run changed the proxy configuration"
+sed 's|location /api/ {|location /api/v1/sensor/ {|' "${WORKDIR}/proxy.old" > "$PROXY_CONF"
+cp "$PROXY_CONF" "${WORKDIR}/proxy.custom"
+if rerun_prepare > "${WORKDIR}/proxy-custom.log" 2>&1; then
+  fail "an unrecognised proxy configuration was accepted"
+fi
+cmp -s "${WORKDIR}/proxy.custom" "$PROXY_CONF" || fail "an unrecognised proxy configuration was modified"
+cp "${WORKDIR}/proxy.new" "$PROXY_CONF"
+
 rm -f "${WORKDIR}/install/state"
 if PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT" > "${WORKDIR}/partial.log" 2>&1; then
   fail "partial install state was accepted"
@@ -155,6 +183,7 @@ grep -q 'Upgrade' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide o
 grep -q 'customer Sensor enrollment API' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the enrollment gap"
 grep -q 'PLATFORM_INSTALL_UI_HOST' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the UI address choice"
 grep -q 'PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "false"' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "install overlay turned development bootstrap on"
+test "$(grep -c 'PLATFORM_SENSOR_CONTROL_REGISTER_INSTALLED_SENSORS: "true"' "${ROOT_DIR}/deploy/install/compose.install.yaml")" = 2 || fail "install overlay does not register the bundled Sensors on both Core services"
 
 REMOTE_ROOT="${WORKDIR}/remote"
 PLATFORM_INSTALL_ROOT="$REMOTE_ROOT" \
@@ -253,6 +282,16 @@ if command -v docker >/dev/null 2>&1; then
     fail "rendered install compose still contains a development default"
   fi
   grep -q 'platform-install-core' "${WORKDIR}/rendered.yaml" || fail "install core name missing"
+  docker compose -p platform-install --env-file "${WORKDIR}/install/install.env" \
+    -f "${ROOT_DIR}/compose.yaml" -f "${ROOT_DIR}/deploy/install/compose.install.yaml" config --format json \
+    | python3 -c '
+import collections, json, sys
+services = json.load(sys.stdin)["services"].values()
+built = collections.Counter(s["image"] for s in services if s.get("build") and s.get("image"))
+twice = sorted(image for image, count in built.items() if count > 1)
+if twice:
+    raise SystemExit("more than one service builds the same image: " + ", ".join(twice))
+' || fail "install builds one image tag more than once"
   grep -q 'host_ip: 127.0.0.1' "${WORKDIR}/rendered.yaml" || fail "default UI publish is not loopback"
   python3 - "${WORKDIR}/rendered.yaml" "${WORKDIR}/install/admin/password" "${WORKDIR}/install/install.env" <<'PY'
 import sys

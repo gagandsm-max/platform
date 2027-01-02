@@ -36,13 +36,17 @@ If an install data volume already exists and the install root is missing or inco
 
 The administrator password is read from its file when the realm is written. Cache, trust-store and database passwords are not placed on process command lines. Keycloak stores the administrator account in its own PostgreSQL database and user, so a container restart does not restore the installed password after the administrator has changed it.
 
+If the installed UI proxy configuration predates the block on `/api/v1/sensor/`, a later run adds only that block. It checks the result with `nginx -t` before replacing the file, keeps the previous file as `ui/nginx.conf.before-sensor-block` and recreates the UI container. If the check fails, or the file was edited so that the block cannot be placed safely, the run stops and the installed file is kept.
+
+A later run does not change the Keycloak realm. On an install made before the administrator profile was filled in, Keycloak asks for an email address, first name and last name at the next browser sign-in. Enter them once and submit. Do this in a browser before using any script that signs in as the administrator, because such a script stops at that prompt.
+
 ## Sensor enrollment and polling
 
 The Sensors started by this slice still mount certificates and private keys created on the install host. That is not the enrollment contract. Platform_17 requires the Sensor to generate its key locally and submit a certificate request. Core must never receive the Sensor private key.
 
 Core does not yet offer a customer Sensor enrollment API. `SensorControlService` can enroll a Sensor and bind a certificate, and `SensorEnrollmentAuthorityService` can issue and consume a short-lived single-use authority while storing only the token digest. Those services have no public enrollment route, and Core has no certificate-request signer. The Sensor enrollment client requires an explicit HTTPS endpoint; Platform_17 does not freeze that path. This slice does not invent that route, does not turn development bootstrap enrollment on, and does not ship a fixed or shared enrollment token.
 
-Because development bootstrap stays off, Core does not bind the mounted Sensor certificates. Production Sensor authority then rejects telemetry from those Sensors. Polling data therefore does not reach the UI.
+Core registers the two bundled Sensors (`sensor-net-01` and `sensor-infra-01`) when it starts, from the public certificates the installer mounts into it. It only adds a Sensor that is missing: a disabled, revoked or rotated Sensor is left as the operator set it. An existing install gets the registration on the next installer run. Registration gives a Sensor no device scope. Development bootstrap enrollment stays off, and remote Sensors still need the enrollment path above.
 
 Polling has a second gap. The only Sensor poll-assignment delivery in Core is the lab path, enabled only when lab polling is on and `PLATFORM_ENV=poc-lab`. That path is forbidden for this production install. A later change must add production poll assignment without enabling the lab path.
 
@@ -54,7 +58,7 @@ Smallest safe enrollment change, not implemented here:
 4. Stop generating Sensor private keys on the install host.
 5. Add a production poll-assignment path that is separate from the lab path.
 
-Until that contract exists, an installed system cannot securely enroll Sensors or show their polling data.
+Until that contract exists, an installed system cannot securely enroll further Sensors or show polling data.
 
 ## Not covered yet
 
