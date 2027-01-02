@@ -26,6 +26,7 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -153,6 +154,60 @@ class AlertNotificationIntegrationTest {
         if (keyFile != null) {
             Files.deleteIfExists(keyFile);
         }
+    }
+
+    @Test
+    void everyAlertKindOpensClearsAndIsDeliveredSeparatelyForEachDiskAndService() {
+        notifications.configure(tenantA, settings(true, true, "https://hooks.example.test/alert"));
+        Instant start = Instant.now().minusSeconds(100);
+        record Case(String metric, String label, String instance, double bad, double good) { }
+        List<Case> cases = List.of(
+                new Case("icmp.packet_loss_pct", null, null, 100, 0),
+                new Case("system.cpu.utilization", null, null, 95, 10),
+                new Case("system.filesystem.utilization", "mount", "/var", 97, 20),
+                new Case("system.filesystem.utilization", "mount", "/home", 91, 20),
+                new Case("system.service.state", "service", "nginx", 0, 1));
+        for (int sample = 0; sample < 2; sample++) {
+            for (int i = 0; i < cases.size(); i++) {
+                Case c = cases.get(i);
+                alerts.evaluate(List.of(reading(c.metric(), c.label(), c.instance(), c.bad(),
+                        "bad-" + i + "-" + sample, start.plusSeconds(sample))));
+            }
+        }
+        for (int i = 0; i < 4; i++) {
+            notifications.drainDue();
+        }
+        assertEquals(cases.size(), mailCalls.get());
+        assertEquals(cases.size(), webhookCalls.get());
+
+        // Recovery of one disk leaves the other disk's alert open.
+        alerts.evaluate(List.of(reading("system.filesystem.utilization", "mount", "/var", 20, "good-var",
+                start.plusSeconds(10))));
+        assertEquals(cases.size() - 1, openAlertCount(tenantA));
+        for (int i = 0; i < cases.size(); i++) {
+            Case c = cases.get(i);
+            alerts.evaluate(List.of(reading(c.metric(), c.label(), c.instance(), c.good(), "good-" + i,
+                    start.plusSeconds(20))));
+        }
+        for (int i = 0; i < 4; i++) {
+            notifications.drainDue();
+        }
+        assertEquals(0, openAlertCount(tenantA));
+        assertEquals(2 * cases.size(), mailCalls.get());
+        assertEquals(2 * cases.size(), webhookCalls.get());
+        assertEquals(cases.size(), webhookBodies.stream().filter(b -> b.contains("\"event\":\"CLEAR\"")).count());
+    }
+
+    private int openAlertCount(UUID tenant) {
+        return pg.jdbc().queryForObject("SELECT COUNT(*) FROM platform.alert_current "
+                + "WHERE tenant_id = ? AND lifecycle_state <> 'CLOSED'", Integer.class, tenant);
+    }
+
+    private CanonicalObservation reading(String metric, String label, String instance, double value,
+                                         String sequence, Instant at) {
+        return new CanonicalObservation(tenantA.toString(), entityA.toString(), metric, "sensor-a", at, value, 1, 0,
+                sequence, "test", null, null, null, null, null, null, null, null,
+                label == null ? Map.of() : Map.of(label, instance));
     }
 
     @Test

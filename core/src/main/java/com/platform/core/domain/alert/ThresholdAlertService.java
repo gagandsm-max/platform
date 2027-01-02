@@ -9,10 +9,12 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -31,6 +33,7 @@ public class ThresholdAlertService {
 
     static final Duration MAX_SAMPLE_AGE = Duration.ofSeconds(300);
     static final int QUALITY_UNKNOWN = 0;
+    private static final List<String> INSTANCE_LABELS = List.of("mount", "service", "zone", "instance");
 
     private final ThresholdAlertRepository store;
     private final Clock clock;
@@ -65,6 +68,16 @@ public class ThresholdAlertService {
         Map<String, List<ThresholdRule>> rulesByMetric = new HashMap<>();
         for (CanonicalObservation observation : ordered) {
             evaluateOne(observation, evaluatedAt, entitySeen, rulesByMetric);
+        }
+    }
+
+    /** Closes, and reports as cleared, the alerts of instances that are no longer watched. */
+    @Transactional("transactionManager")
+    public void retire(UUID tenantId, UUID entityId, String metricId, Collection<String> kept) {
+        Instant now = clock.instant();
+        for (UUID alertId : store.dropState(tenantId, entityId, metricId, kept)) {
+            store.closeAlert(tenantId, alertId, now);
+            notify(tenantId, alertId, "CLEAR");
         }
     }
 
@@ -154,11 +167,12 @@ public class ThresholdAlertService {
     }
 
     private void apply(UUID tenantId, UUID entityId, ThresholdRule rule, CanonicalObservation observation) {
-        EvalState previous = store.lockState(tenantId, entityId, rule.ruleId());
+        String instance = instanceOf(observation);
+        EvalState previous = store.lockState(tenantId, entityId, rule.ruleId(), instance);
         try {
-            applyLocked(tenantId, entityId, rule, observation, previous);
+            applyLocked(tenantId, entityId, rule, observation, instance, previous);
         } finally {
-            store.unlockState(tenantId, entityId, rule.ruleId());
+            store.unlockState(tenantId, entityId, rule.ruleId(), instance);
         }
     }
 
@@ -167,6 +181,7 @@ public class ThresholdAlertService {
             UUID entityId,
             ThresholdRule rule,
             CanonicalObservation observation,
+            String instance,
             EvalState previous
     ) {
         if (alreadyApplied(previous, observation)) {
@@ -175,7 +190,7 @@ public class ThresholdAlertService {
         boolean breach = rule.breaches(observation.value());
         int nextCount = breach ? previous.consecutiveCount() + 1 : 0;
         UUID openAlertId = previous.openAlertId();
-        String alertKey = alertKey(rule.ruleId(), entityId);
+        String alertKey = alertKey(rule.ruleId(), entityId, instance);
         if (openAlertId == null) {
             openAlertId = store.findOpenAlert(tenantId, alertKey).orElse(null);
         }
@@ -190,7 +205,7 @@ public class ThresholdAlertService {
                         rule.ruleId(),
                         rule.severity(),
                         observation.timestamp(),
-                        rule.title()
+                        instance.isEmpty() ? rule.title() : bounded(rule.title() + " (" + instance + ")", 256)
                 );
                 notify(tenantId, openAlertId, "OPEN");
             } else {
@@ -205,6 +220,7 @@ public class ThresholdAlertService {
                 tenantId,
                 entityId,
                 rule.ruleId(),
+                instance,
                 new EvalState(nextCount, observation.timestamp(), observation.sequenceId(), openAlertId)
         );
     }
@@ -216,8 +232,29 @@ public class ThresholdAlertService {
         return previous.lastSampleAt() != null && !observation.timestamp().isAfter(previous.lastSampleAt());
     }
 
-    static String alertKey(UUID ruleId, UUID entityId) {
-        return "threshold:" + ruleId + ":" + entityId;
+    /** Which disk, service, sensor or platform object a reading is about; empty for a whole device. */
+    static String instanceOf(CanonicalObservation observation) {
+        Map<String, String> labels = observation.labels();
+        if (labels != null) {
+            for (String key : INSTANCE_LABELS) {
+                String value = labels.get(key);
+                if (value != null && !value.isBlank()) {
+                    return bounded(value, 200);
+                }
+            }
+        }
+        return "";
+    }
+
+    static String alertKey(UUID ruleId, UUID entityId, String instance) {
+        String key = "threshold:" + ruleId + ":" + entityId;
+        // The instance may be a long path, so its digest is used.
+        return instance.isEmpty() ? key
+                : key + ":" + UUID.nameUUIDFromBytes(instance.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static String bounded(String text, int length) {
+        return text.length() <= length ? text : text.substring(0, length);
     }
 
     private void notify(UUID tenantId, UUID alertId, String eventKind) {

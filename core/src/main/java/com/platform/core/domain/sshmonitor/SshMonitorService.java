@@ -1,6 +1,7 @@
 package com.platform.core.domain.sshmonitor;
 
 import com.platform.core.domain.DomainException;
+import com.platform.core.domain.alert.ThresholdAlertService;
 import com.platform.core.domain.inventory.EntityManagementEndpoint;
 import com.platform.core.domain.inventory.EntityManagementEndpointService;
 import com.platform.core.domain.ncm.NcmService;
@@ -18,6 +19,7 @@ import com.platform.core.security.audit.AuditOutcome;
 import com.platform.core.security.http.SecurityAuditEmitter;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -74,6 +76,13 @@ public class SshMonitorService {
     private final SecretSealer sealer;
     private final KafkaTelemetryProducer telemetry;
     private final SecurityAuditEmitter audit;
+
+    private ThresholdAlertService thresholdAlerts;
+
+    @Autowired(required = false)
+    void setThresholdAlerts(ThresholdAlertService thresholdAlerts) {
+        this.thresholdAlerts = thresholdAlerts;
+    }
 
     public SshMonitorService(NamedParameterJdbcTemplate jdbc, NcmRepository credentials,
                              EntityManagementEndpointService endpoints, SecretSealer sealer,
@@ -180,6 +189,15 @@ public class SshMonitorService {
                 .addValue("services", String.join(",", services))
                 .addValue("enabled", settings.enabled() == null || settings.enabled())
                 .addValue("actor", actor).addValue("now", Timestamp.from(now())));
+        if (thresholdAlerts != null) {
+            boolean enabled = settings.enabled() == null || settings.enabled();
+            thresholdAlerts.retire(tenantId, entityId, "system.service.state", enabled ? services : List.of());
+            if (!enabled) {
+                for (String metric : GAUGES.keySet()) {
+                    thresholdAlerts.retire(tenantId, entityId, metric, List.of());
+                }
+            }
+        }
         auditConfigured(tenantId, actor, Map.of(
                 "entity_id", entityId.toString(), "sensor_id", settings.sensorId(),
                 "credential_profile_id", settings.credentialProfileId().toString(),
@@ -301,7 +319,11 @@ public class SshMonitorService {
             return;
         }
         if (error == null) {
-            telemetry.publishBatchTransactionally(observations(scope, result));
+            TelemetryObservationBatch batch = observations(scope, result);
+            telemetry.publishBatchTransactionally(batch);
+            if (thresholdAlerts != null) {
+                thresholdAlerts.evaluate(batch.numericObservations());
+            }
         }
         finish(tenantId, result.entityId(), error, now());
     }

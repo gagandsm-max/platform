@@ -14,6 +14,9 @@ export type MetricPresetId =
   | 'icmp.rtt_avg_micros'
   | 'system.cpu.utilization'
   | 'system.memory.utilization'
+  | 'system.filesystem.utilization'
+  | 'system.service.state'
+  | 'system.thermal.zone.temp_c'
   | 'snmp.interface.oper_status';
 
 export interface MetricPreset {
@@ -57,6 +60,30 @@ export const THRESHOLD_METRIC_PRESETS: readonly MetricPreset[] = [
     max: 100,
     needsIfIndex: false,
     unitHint: '0 to 100 %',
+  },
+  {
+    id: 'system.filesystem.utilization',
+    label: 'Disk usage (%), each disk',
+    min: 0,
+    max: 100,
+    needsIfIndex: false,
+    unitHint: '0 to 100 %',
+  },
+  {
+    id: 'system.service.state',
+    label: 'Watched service state, each service',
+    min: 0,
+    max: 1,
+    needsIfIndex: false,
+    unitHint: '1 = running, 0 = not running',
+  },
+  {
+    id: 'system.thermal.zone.temp_c',
+    label: 'Temperature (C), each sensor',
+    min: -50,
+    max: 200,
+    needsIfIndex: false,
+    unitHint: '-50 to 200 C',
   },
   {
     id: 'snmp.interface.oper_status',
