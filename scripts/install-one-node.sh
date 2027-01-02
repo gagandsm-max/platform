@@ -659,6 +659,11 @@ start_services() {
 
 main() {
   check_prerequisites
+  if [[ -f "${INSTALL_ROOT%/}-lifecycle/upgrade.json" && -z "${PLATFORM_LIFECYCLE_RUN:-}" ]] \
+      && grep -Eq '"status": "(IN_PROGRESS|ROLLING_BACK|ROLLBACK_FAILED)"' "${INSTALL_ROOT%/}-lifecycle/upgrade.json"; then
+    err "an upgrade did not finish; run scripts/install-one-node-lifecycle.py rollback"
+    exit 1
+  fi
   resolve_ui_host
   if ! state_complete; then
     refuse_existing_volumes

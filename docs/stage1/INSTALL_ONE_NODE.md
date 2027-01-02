@@ -60,10 +60,12 @@ Smallest safe enrollment change, not implemented here:
 
 Until that contract exists, an installed system cannot securely enroll further Sensors or show polling data.
 
+## Backup and restore, and upgrade
+
+`scripts/install-one-node-lifecycle.py` takes encrypted backups, restores them onto a clean host, and upgrades an install with rollback. Upgrade with that tool from a separate checkout of the new version. See `INSTALL_ONE_NODE_BACKUP_UPGRADE.md`.
+
 ## Not covered yet
 
-- Backup and restore.
-- Upgrade.
 - Native `.deb` and `.rpm` packages.
 - Core HA and standby failover.
 - Customer Sensor enrollment and polling data in the UI, as described above.
