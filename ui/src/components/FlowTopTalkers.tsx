@@ -1,16 +1,23 @@
 import React, { useEffect, useState } from 'react';
 import {
   FLOW_DEFAULT_LIMIT,
+  FLOW_DIMENSION_LABEL,
   FLOW_EMPTY_STATE,
+  flowBytes,
+  flowCount,
   flowFailureMessage,
+  flowProtocolLabel,
   flowTabPlan,
+  flowTime,
   flowWindow,
   loadTopTalkers,
+  type FlowDimension,
   type FlowMetric,
+  type FlowTalkerPage,
   type FlowTalkerRow,
   type FlowWindowHours,
 } from '../platform/flow-read';
-import { demoModeEnabled } from '../platform/demo-mode';
+import { demoFailureText, demoModeEnabled, demoTenantTruncationNotice } from '../platform/demo-mode';
 import {
   loadTenants,
   tenantOptionLabel,
@@ -18,255 +25,258 @@ import {
   type TenantChoice,
 } from '../platform/entity-read';
 
-type TalkerState =
+export type TalkerState =
   | { readonly kind: 'loading' }
-  | {
-      readonly kind: 'failed';
-      readonly failure: ReadFailureKind;
-      readonly message: string;
-      readonly tenants: readonly TenantChoice[];
-      readonly tenantId: string;
-    }
-  | {
-      readonly kind: 'unavailable-tab';
-      readonly message: string;
-      readonly tenants: readonly TenantChoice[];
-      readonly tenantId: string;
-    }
+  | { readonly kind: 'no-tenant' }
+  | { readonly kind: 'failed'; readonly failure: ReadFailureKind; readonly message: string }
   | {
       readonly kind: 'ready';
-      readonly tenants: readonly TenantChoice[];
-      readonly tenantId: string;
-      readonly rows: readonly FlowTalkerRow[];
-      readonly truncated: boolean;
-      readonly from: string;
-      readonly to: string;
-      readonly dimension: string;
-      readonly metric: string;
-      readonly tenantReadEmpty: boolean;
+      readonly dimension: FlowDimension;
+      readonly metric: FlowMetric;
+      readonly page: FlowTalkerPage;
     };
 
-const cell = (value: string | number | null): string => (value === null ? '—' : String(value));
+interface Column {
+  readonly label: string;
+  readonly value: (row: FlowTalkerRow) => string;
+}
+
+const source: Column = { label: 'Source', value: (row) => row.srcIp ?? '—' };
+const destination: Column = { label: 'Destination', value: (row) => row.dstIp ?? '—' };
+const sourcePort: Column = { label: 'Source port', value: (row) => String(row.srcPort ?? '—') };
+const destinationPort: Column = { label: 'Destination port', value: (row) => String(row.dstPort ?? '—') };
+const protocol: Column = {
+  label: 'Protocol',
+  value: (row) => (row.proto === null ? '—' : flowProtocolLabel(row.proto)),
+};
+
+const COLUMNS: Readonly<Record<FlowDimension, readonly Column[]>> = {
+  source: [source],
+  destination: [destination],
+  conversation: [source, sourcePort, destination, destinationPort, protocol],
+  port_protocol: [protocol, sourcePort, destinationPort],
+};
+
+export const FlowTalkersResult: React.FC<{
+  readonly state: TalkerState;
+  readonly demoMode: boolean;
+  readonly onRetry: () => void;
+}> = ({ state, demoMode, onRetry }) => {
+  if (state.kind === 'loading') {
+    return (
+      <p className="device-list__status" role="status">
+        {demoMode ? 'Loading top talkers...' : 'Reading authorized Top Talkers from Core.'}
+      </p>
+    );
+  }
+  if (state.kind === 'no-tenant') {
+    return (
+      <p className="device-list__status" role="status">
+        {demoMode
+          ? 'No tenants available for this account.'
+          : 'Core returned no authorized tenants. No Top Talkers query was requested.'}
+      </p>
+    );
+  }
+  if (state.kind === 'failed') {
+    return (
+      <div role="alert">
+        <p>{demoFailureText(state.message, state.failure, 'top talkers', demoMode)}</p>
+        <p>
+          {demoMode
+            ? 'Traffic data is unavailable. This does not mean there was no traffic.'
+            : 'No flow rows are shown. This is not an empty traffic window.'}
+        </p>
+        {state.failure === 'unauthorized' ? null : (
+          <button type="button" className="button button--secondary" onClick={onRetry}>
+            Try again
+          </button>
+        )}
+      </div>
+    );
+  }
+
+  const { dimension, metric, page } = state;
+  const range = `${flowTime(page.from)} to ${flowTime(page.to)}`;
+  if (page.items.length === 0) {
+    return (
+      <div className="health-overview__empty-rows" role="status" data-flow-empty="true">
+        {demoMode
+          ? `No flow data for ${range}. Flow collection may be off, or no traffic was recorded in this window.`
+          : `${FLOW_EMPTY_STATE} Window: ${range}.`}
+      </div>
+    );
+  }
+
+  const columns = COLUMNS[dimension];
+  return (
+    <>
+      {page.truncated ? (
+        <p className="device-list__status" role="status">
+          {`Showing the top ${page.items.length}. More traffic exists beyond this list.`}
+        </p>
+      ) : null}
+      <div className="health-overview__table-scroll" role="region" tabIndex={0} aria-label="Top talkers">
+        <table className="health-overview__table">
+          <caption>{`${FLOW_DIMENSION_LABEL[dimension]} by ${metric}, ${range}`}</caption>
+          <thead>
+            <tr>
+              <th scope="col">#</th>
+              {columns.map((column) => (
+                <th key={column.label} scope="col">
+                  {column.label}
+                </th>
+              ))}
+              <th scope="col" className="flow-talkers__number">Bytes</th>
+              <th scope="col" className="flow-talkers__number">Packets</th>
+              <th scope="col" className="flow-talkers__number">Flows</th>
+            </tr>
+          </thead>
+          <tbody>
+            {page.items.map((row, index) => (
+              <tr key={row.key}>
+                <td>{index + 1}</td>
+                {columns.map((column) => (
+                  <td key={column.label}>{column.value(row)}</td>
+                ))}
+                <td className="flow-talkers__number" title={`${flowCount(row.observedBytes)} bytes`}>
+                  {flowBytes(row.observedBytes)}
+                </td>
+                <td className="flow-talkers__number">{flowCount(row.observedPackets)}</td>
+                <td className="flow-talkers__number">{flowCount(row.flowCount)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+};
 
 export const FlowTopTalkers: React.FC<{ readonly activeTab?: string }> = ({ activeTab = 'Sources' }) => {
   const demoMode = demoModeEnabled();
-  const [tenantId, setTenantId] = useState('');
+  const [chosenTenant, setChosenTenant] = useState('');
+  const [tenants, setTenants] = useState<readonly TenantChoice[]>([]);
+  const [tenantsTruncated, setTenantsTruncated] = useState(false);
   const [windowHours, setWindowHours] = useState<FlowWindowHours>(1);
   const [metric, setMetric] = useState<FlowMetric>('bytes');
-  const [state, setState] = useState<TalkerState>({ kind: 'loading' });
+  const [reload, setReload] = useState(0);
   const tabPlan = flowTabPlan(activeTab);
+  const dimension = tabPlan.kind === 'query' ? tabPlan.dimension : null;
+  const requestKey = [chosenTenant, windowHours, metric, reload, dimension].join('|');
+  const [loaded, setLoaded] = useState<{ readonly key: string; readonly state: TalkerState }>({
+    key: '',
+    state: { kind: 'loading' },
+  });
 
   useEffect(() => {
+    if (dimension === null) return undefined;
     const controller = new AbortController();
-    setState({ kind: 'loading' });
+    setLoaded({ key: '', state: { kind: 'loading' } });
+    const settle = (state: TalkerState) => {
+      if (!controller.signal.aborted) setLoaded({ key: requestKey, state });
+    };
+    const fail = (failure: ReadFailureKind) =>
+      settle({ kind: 'failed', failure, message: flowFailureMessage(failure) });
 
     const run = async () => {
-      if (tabPlan.kind === 'unavailable') {
-        setState({
-          kind: 'unavailable-tab',
-          message: tabPlan.message,
-          tenants: [],
-          tenantId: '',
-        });
-        return;
-      }
-      const tenants = await loadTenants(controller.signal);
+      const list = await loadTenants(controller.signal);
       if (controller.signal.aborted) return;
-      if (!tenants.ok) {
-        setState({
-          kind: 'failed',
-          failure: tenants.kind,
-          message: flowFailureMessage(tenants.kind),
-          tenants: [],
-          tenantId: '',
-        });
+      if (!list.ok) {
+        setTenants([]);
+        setTenantsTruncated(false);
+        fail(list.kind);
         return;
       }
-      const selected = tenants.value.items.some((tenant) => tenant.tenantId === tenantId)
-        ? tenantId
-        : tenants.value.items[0]?.tenantId ?? '';
-      if (selected !== tenantId) setTenantId(selected);
-      if (tenants.value.items.length === 0) {
-        setState({
-          kind: 'ready',
-          tenants: [],
-          tenantId: '',
-          rows: [],
-          truncated: false,
-          from: '',
-          to: '',
-          dimension: tabPlan.kind === 'query' ? tabPlan.dimension : 'source',
-          metric,
-          tenantReadEmpty: true,
-        });
+      setTenants(list.value.items);
+      setTenantsTruncated(list.value.hasMore);
+      const selected = list.value.items.some((tenant) => tenant.tenantId === chosenTenant)
+        ? chosenTenant
+        : list.value.items[0]?.tenantId;
+      if (!selected) {
+        settle({ kind: 'no-tenant' });
         return;
       }
-      const window = flowWindow(windowHours);
       const talkers = await loadTopTalkers(
         selected,
-        {
-          from: window.from,
-          to: window.to,
-          dimension: tabPlan.kind === 'query' ? tabPlan.dimension : 'source',
-          metric,
-          limit: FLOW_DEFAULT_LIMIT,
-        },
+        { ...flowWindow(windowHours), dimension, metric, limit: FLOW_DEFAULT_LIMIT },
         controller.signal,
       );
-      if (controller.signal.aborted) return;
       if (!talkers.ok) {
-        setState({
-          kind: 'failed',
-          failure: talkers.kind,
-          message: talkers.message,
-          tenants: tenants.value.items,
-          tenantId: selected,
-        });
+        fail(talkers.kind);
         return;
       }
-      setState({
-        kind: 'ready',
-        tenants: tenants.value.items,
-        tenantId: selected,
-        rows: talkers.value.items,
-        truncated: talkers.value.truncated,
-        from: talkers.value.from,
-        to: talkers.value.to,
-        dimension: talkers.value.dimension,
-        metric: talkers.value.metric,
-        tenantReadEmpty: false,
-      });
+      settle({ kind: 'ready', dimension, metric, page: talkers.value });
     };
 
-    void run().catch(() => {
-      if (controller.signal.aborted) return;
-      setState({
-        kind: 'failed',
-        failure: 'unavailable',
-        message: 'The Top Talkers list could not be read from Core. No flow rows are shown.',
-        tenants: [],
-        tenantId: '',
-      });
-    });
+    void run().catch(() => fail('unavailable'));
     return () => controller.abort();
-  }, [tenantId, windowHours, metric, activeTab, tabPlan.kind, tabPlan.kind === 'query' ? tabPlan.dimension : tabPlan.message]);
+  }, [chosenTenant, windowHours, metric, dimension, requestKey]);
 
-  const tenants = state.kind === 'loading' ? [] : state.tenants;
-  const selectedTenant = state.kind === 'loading' ? tenantId : state.tenantId;
+  if (tabPlan.kind === 'unavailable') {
+    return (
+      <div className="device-list" data-flow-talkers-state="unavailable-tab">
+        <p className="device-list__status" role="status">
+          {`${tabPlan.message} No flow rows are shown.`}
+        </p>
+      </div>
+    );
+  }
+
+  // Rows from an earlier tenant, tab or filter are never shown under the new selection.
+  const state: TalkerState = loaded.key === requestKey ? loaded.state : { kind: 'loading' };
+  const refresh = () => setReload((count) => count + 1);
+  const selectedTenant = tenants.some((tenant) => tenant.tenantId === chosenTenant)
+    ? chosenTenant
+    : tenants[0]?.tenantId ?? '';
 
   return (
-    <div className="device-list" data-flow-talkers-state={state.kind === 'failed' ? state.failure : state.kind}>
-      <p className="device-list__status" role="status">
+    <div
+      className="device-list"
+      data-flow-talkers-state={state.kind === 'failed' ? state.failure : state.kind}
+    >
+      <p className="device-list__status">
         {demoMode
-          ? 'Top Talkers reads observed flow counters from Core. Demo mode does not invent traffic numbers.'
+          ? 'Top talkers from recorded flow data. Counts are as observed and are not scaled up for sampling.'
           : 'Top Talkers reads observed bytes and packets from Core. Estimated totals are not shown.'}
+        {activeTab === 'Overview' ? ' The Overview tab shows top sources.' : ''}
       </p>
-      {tenants.length > 1 ? (
-        <label className="device-list__tenant">
-          Tenant
-          <select value={selectedTenant} onChange={(event) => setTenantId(event.target.value)}>
-            {tenants.map((tenant) => (
-              <option key={tenant.tenantId} value={tenant.tenantId}>
-                {tenantOptionLabel(tenants, tenant)}
-              </option>
-            ))}
+      <div className="flow-talkers__controls">
+        {tenants.length > 1 ? (
+          <label className="notify-settings__field">
+            Tenant
+            <select value={selectedTenant} onChange={(event) => setChosenTenant(event.target.value)}>
+              {tenants.map((tenant) => (
+                <option key={tenant.tenantId} value={tenant.tenantId}>
+                  {tenantOptionLabel(tenants, tenant)}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+        <label className="notify-settings__field">
+          Window
+          <select
+            value={String(windowHours)}
+            onChange={(event) => setWindowHours(event.target.value === '24' ? 24 : 1)}
+          >
+            <option value="1">Last hour</option>
+            <option value="24">Last 24 hours</option>
           </select>
         </label>
-      ) : null}
-      <label className="device-list__tenant">
-        Time window
-        <select
-          value={String(windowHours)}
-          onChange={(event) => setWindowHours(event.target.value === '24' ? 24 : 1)}
-        >
-          <option value="1">Last 1 hour</option>
-          <option value="24">Last 24 hours</option>
-        </select>
-      </label>
-      <label className="device-list__tenant">
-        Rank by
-        <select value={metric} onChange={(event) => setMetric(event.target.value === 'packets' ? 'packets' : 'bytes')}>
-          <option value="bytes">Observed bytes</option>
-          <option value="packets">Observed packets</option>
-        </select>
-      </label>
-      {state.kind === 'loading' ? (
-        <p className="device-list__status" role="status">
-          {demoMode ? 'Loading Top Talkers...' : 'Reading authorized Top Talkers from Core.'}
-        </p>
-      ) : null}
-      {state.kind === 'failed' ? (
-        <div role="alert">
-          <p>{state.message}</p>
-          <p>No flow rows are shown. This is not an empty traffic window.</p>
-        </div>
-      ) : null}
-      {state.kind === 'unavailable-tab' ? (
-        <p className="device-list__status" role="status">
-          {state.message} No flow rows are shown.
-        </p>
-      ) : null}
-      {state.kind === 'ready' && state.tenantReadEmpty ? (
-        <p className="device-list__status" role="status">
-          Core returned no authorized tenants. No Top Talkers query was requested.
-        </p>
-      ) : null}
-      {state.kind === 'ready' && !state.tenantReadEmpty ? (
-        <>
-          <p className="device-list__status" role="status">
-            Rows are observed counters from {state.from} to {state.to}, ranked by {state.metric}.
-            Dimension {state.dimension}.
-            {activeTab === 'Overview' ? ' The Overview tab shows top sources until a separate overview contract exists.' : ''}
-            Estimated totals are not included.
-            {state.truncated ? ' The result is bounded; more talkers may exist beyond this page.' : ''}
-          </p>
-          <div className="health-overview__table-scroll" role="region" tabIndex={0} aria-label="Top Talkers">
-            <table className="health-overview__table">
-              <caption>
-                Observed Top Talkers returned by Core for the selected tenant. {state.rows.length} rows.
-              </caption>
-              <thead>
-                <tr>
-                  <th scope="col">Talker</th>
-                  <th scope="col">Source</th>
-                  <th scope="col">Destination</th>
-                  <th scope="col">Source port</th>
-                  <th scope="col">Destination port</th>
-                  <th scope="col">Protocol</th>
-                  <th scope="col">Observed bytes</th>
-                  <th scope="col">Observed packets</th>
-                  <th scope="col">Flows</th>
-                </tr>
-              </thead>
-              <tbody>
-                {state.rows.length === 0 ? (
-                  <tr>
-                    <td colSpan={9}>
-                      <div className="health-overview__empty-rows" role="status">
-                        {FLOW_EMPTY_STATE}
-                      </div>
-                    </td>
-                  </tr>
-                ) : (
-                  state.rows.map((row) => (
-                    <tr key={row.key}>
-                      <td>{row.key}</td>
-                      <td>{cell(row.srcIp)}</td>
-                      <td>{cell(row.dstIp)}</td>
-                      <td>{cell(row.srcPort)}</td>
-                      <td>{cell(row.dstPort)}</td>
-                      <td>{cell(row.proto)}</td>
-                      <td>{row.observedBytes}</td>
-                      <td>{row.observedPackets}</td>
-                      <td>{row.flowCount}</td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </>
-      ) : null}
+        <label className="notify-settings__field">
+          Rank by
+          <select value={metric} onChange={(event) => setMetric(event.target.value === 'packets' ? 'packets' : 'bytes')}>
+            <option value="bytes">Bytes</option>
+            <option value="packets">Packets</option>
+          </select>
+        </label>
+        <button type="button" className="button button--secondary" onClick={refresh} disabled={state.kind === 'loading'}>
+          Refresh
+        </button>
+      </div>
+      {tenantsTruncated ? <p role="status">{demoTenantTruncationNotice(demoMode)}</p> : null}
+      <FlowTalkersResult state={state} demoMode={demoMode} onRetry={refresh} />
     </div>
   );
 };

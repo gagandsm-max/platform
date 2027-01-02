@@ -1326,3 +1326,22 @@ kbd {
   display: flex;
   gap: 0.5rem;
 }
+
+.flow-talkers__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+  margin: 0 0 1rem;
+}
+
+.flow-talkers__controls .notify-settings__field {
+  min-width: 10rem;
+}
+
+.health-overview__table th.flow-talkers__number,
+.health-overview__table td.flow-talkers__number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}

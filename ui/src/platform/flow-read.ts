@@ -70,13 +70,13 @@ const readString = (value: unknown): string | null =>
   typeof value === 'string' && value.trim() !== '' ? value : null;
 
 const readNullableString = (value: unknown): string | null | undefined => {
-  if (value === null) return null;
+  if (value == null) return null;
   if (typeof value === 'string' && value.trim() !== '') return value;
   return undefined;
 };
 
 const readNullablePort = (value: unknown): number | null | undefined => {
-  if (value === null) return null;
+  if (value == null) return null;
   if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 65535) return value;
   return undefined;
 };
@@ -86,7 +86,7 @@ const readCounter = (value: unknown): string | null =>
 
 /**
  * Workspace tabs map only to dimensions the Top Talkers API accepts.
- * Sites, interfaces, ASN, traffic matrix and overview stay unavailable.
+ * Overview shows top sources. Sites, interfaces, ASN and traffic matrix stay unavailable.
  */
 export const flowTabPlan = (tab: string): FlowTabPlan => {
   if (tab === '' || tab === 'Sources' || tab === 'Overview') {
@@ -152,6 +152,7 @@ export const parseFlowTalkerPage = (payload: unknown, tenantId: string): FlowTal
   const counterClass = readString(payload.counterClass);
   if (!responseTenant || responseTenant !== tenantId) return null;
   if (!from || !to || !dimension || !metric) return null;
+  if (Number.isNaN(Date.parse(from)) || Number.isNaN(Date.parse(to))) return null;
   if (sourceView !== FLOW_SOURCE_VIEW || counterClass !== FLOW_COUNTER_CLASS) return null;
   if (typeof payload.limit !== 'number' || typeof payload.truncated !== 'boolean') return null;
   const items: FlowTalkerRow[] = [];
@@ -203,6 +204,57 @@ export const loadTopTalkers = async (
     return { ok: false, kind, message: flowFailureMessage(kind) };
   }
   const page = parseFlowTalkerPage(result.ok === true ? result.value : null, tenantId);
-  if (!page) return { ok: false, kind: 'invalid', message: flowFailureMessage('invalid') };
+  if (
+    !page ||
+    page.dimension.toLowerCase() !== query.dimension ||
+    page.metric.toLowerCase() !== query.metric ||
+    page.items.length > query.limit ||
+    !page.items.every((row) => flowRowMatches(row, query.dimension))
+  ) {
+    return { ok: false, kind: 'invalid', message: flowFailureMessage('invalid') };
+  }
   return { ok: true, value: page };
 };
+
+const flowRowMatches = (row: FlowTalkerRow, dimension: FlowDimension): boolean => {
+  const ports = row.srcPort !== null && row.dstPort !== null && row.proto !== null;
+  switch (dimension) {
+    case 'source':
+      return row.srcIp !== null;
+    case 'destination':
+      return row.dstIp !== null;
+    case 'conversation':
+      return row.srcIp !== null && row.dstIp !== null && ports;
+    case 'port_protocol':
+      return ports;
+  }
+};
+
+export const FLOW_DIMENSION_LABEL: Readonly<Record<FlowDimension, string>> = {
+  source: 'Top sources',
+  destination: 'Top destinations',
+  conversation: 'Top conversations',
+  port_protocol: 'Top protocols and ports',
+};
+
+const PROTOCOLS: Readonly<Record<number, string>> = { 1: 'ICMP', 6: 'TCP', 17: 'UDP', 47: 'GRE', 50: 'ESP', 58: 'ICMPv6', 132: 'SCTP' };
+
+export const flowProtocolLabel = (proto: number): string => PROTOCOLS[proto] ?? `IP protocol ${proto}`;
+
+/** Exact digit grouping; counters never pass through a floating-point number. */
+export const flowCount = (counter: string): string => counter.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+/** Readable size for display. The exact counter stays available beside it. */
+export const flowBytes = (counter: string): string => {
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB', 'EiB'];
+  let value = Number(counter);
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${counter} B` : `${value.toFixed(1)} ${units[unit]}`;
+};
+
+export const flowTime = (iso: string): string =>
+  `${new Date(iso).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
