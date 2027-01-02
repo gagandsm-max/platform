@@ -17,9 +17,19 @@ const TENANT = '018f0e0a-0000-7000-8000-0000000000a1';
 const ENTITY = '018f0e0a-0000-7000-8000-0000000000e1';
 const CRED = '018f0e0a-0000-7000-8000-0000000000c1';
 
-test('SNMP credential validation enforces write-only secrets for v2c and v3', () => {
+test('SNMP credential validation enforces write-only secrets for v1, v2c, and v3', () => {
   const missingV2c = validateSnmpCredentialDraft(emptySnmpCredentialDraft());
   assert.equal(missingV2c.ok, false);
+
+  const validV1 = validateSnmpCredentialDraft({
+    ...emptySnmpCredentialDraft(),
+    displayName: 'legacy-ro',
+    profileType: 'SNMP_V1',
+    secret: 'v1-community-marker',
+  });
+  assert.equal(validV1.ok, true);
+  assert.equal(validV1.value.profileType, 'SNMP_V1');
+  assert.equal(validV1.value.authKind, 'COMMUNITY');
 
   const validV2c = validateSnmpCredentialDraft({
     ...emptySnmpCredentialDraft(),
@@ -60,6 +70,23 @@ test('poll device validation enforces interval, port, SNMP credential, and Senso
   });
   assert.equal(missingCred.ok, false);
 
+  const defaultSnmp = validatePollDeviceDraft({
+    ...emptyPollDeviceDraft('sensor-net-1', CRED),
+    displayName: 'r1',
+    address: '192.0.2.10',
+  });
+  assert.equal(defaultSnmp.ok, true);
+  assert.equal(defaultSnmp.value.icmpEnabled, true);
+
+  const snmpWithoutIcmp = validatePollDeviceDraft({
+    ...emptyPollDeviceDraft('sensor-net-1', CRED),
+    displayName: 'r1',
+    address: '192.0.2.10',
+    icmpEnabled: false,
+  });
+  assert.equal(snmpWithoutIcmp.ok, true);
+  assert.equal(snmpWithoutIcmp.value.icmpEnabled, false);
+
   const calls = [];
   const fakeFetch = async (url, init) => {
     calls.push({ url, init });
@@ -76,11 +103,13 @@ test('poll device validation enforces interval, port, SNMP credential, and Senso
         protocol: 'SNMP',
         snmpPort: 1161,
         intervalSeconds: 30,
+        icmpEnabled: false,
         credentialProfileId: CRED,
         credentialDisplayName: 'edge-ro',
         credentialType: 'SNMP_V2C',
         enabled: false,
         activeGrantId: null,
+        activeIcmpGrantId: null,
         assignmentGeneration: 1,
         updatedAt: '2027-01-02T00:00:00Z',
       }),
@@ -121,6 +150,7 @@ test('poll device validation enforces interval, port, SNMP credential, and Senso
   const roundTrip = draftFromPollDevice(created.value);
   assert.equal(roundTrip.snmpPort, '1161');
   assert.equal(roundTrip.sensorId, 'sensor-net-1');
+  assert.equal(roundTrip.icmpEnabled, false);
 });
 
 test('DevicePollingPanel avoids forbidden Core or internal placeholder copy', () => {

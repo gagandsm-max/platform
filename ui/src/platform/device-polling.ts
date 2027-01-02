@@ -6,7 +6,7 @@
 import { isUuid } from './entity-read.js';
 import { currentAccessToken } from './oidc-session.js';
 
-export type SnmpProfileType = 'SNMP_V2C' | 'SNMP_V3';
+export type SnmpProfileType = 'SNMP_V1' | 'SNMP_V2C' | 'SNMP_V3';
 export type SnmpAuthKind = 'COMMUNITY' | 'V3_NO_AUTH_NO_PRIV' | 'V3_AUTH_NO_PRIV' | 'V3_AUTH_PRIV';
 export type SnmpAuthProtocol = 'SHA256' | 'SHA512' | 'SHA1' | 'MD5';
 export type SnmpPrivProtocol = 'AES128' | 'AES256' | 'DES';
@@ -45,11 +45,13 @@ export interface PollDeviceRecord {
   readonly protocol: PollProtocol;
   readonly snmpPort: number;
   readonly intervalSeconds: number;
+  readonly icmpEnabled: boolean;
   readonly credentialProfileId: string | null;
   readonly credentialDisplayName: string | null;
   readonly credentialType: string | null;
   readonly enabled: boolean;
   readonly activeGrantId: string | null;
+  readonly activeIcmpGrantId: string | null;
   readonly assignmentGeneration: number | null;
   readonly updatedAt: string;
 }
@@ -73,6 +75,7 @@ export interface PollDeviceDraft {
   readonly protocol: PollProtocol;
   readonly snmpPort: string;
   readonly intervalSeconds: string;
+  readonly icmpEnabled: boolean;
   readonly credentialProfileId: string;
 }
 
@@ -105,6 +108,7 @@ export const emptyPollDeviceDraft = (
   protocol: 'SNMP',
   snmpPort: '161',
   intervalSeconds: '30',
+  icmpEnabled: true,
   credentialProfileId,
 });
 
@@ -116,6 +120,7 @@ export const draftFromPollDevice = (device: PollDeviceRecord): PollDeviceDraft =
   protocol: device.protocol,
   snmpPort: String(device.snmpPort),
   intervalSeconds: String(device.intervalSeconds),
+  icmpEnabled: device.icmpEnabled ?? true,
   credentialProfileId: device.credentialProfileId ?? '',
 });
 
@@ -126,15 +131,18 @@ export const validateSnmpCredentialDraft = (
   if (displayName.length === 0 || displayName.length > 128) {
     return { ok: false, message: 'Enter a credential profile name (1 to 128 characters).' };
   }
-  if (draft.profileType === 'SNMP_V2C') {
+  if (draft.profileType === 'SNMP_V1' || draft.profileType === 'SNMP_V2C') {
     if (draft.secret.length === 0 || draft.secret.length > 1024) {
-      return { ok: false, message: 'Enter an SNMPv2c community string.' };
+      return {
+        ok: false,
+        message: `Enter an ${draft.profileType === 'SNMP_V1' ? 'SNMPv1' : 'SNMPv2c'} community string.`,
+      };
     }
     return {
       ok: true,
       value: {
         displayName,
-        profileType: 'SNMP_V2C',
+        profileType: draft.profileType,
         authKind: 'COMMUNITY',
         secret: draft.secret,
       },
@@ -206,6 +214,7 @@ export const validatePollDeviceDraft = (
       protocol: draft.protocol,
       snmpPort,
       intervalSeconds: interval,
+      icmpEnabled: draft.protocol === 'ICMP' ? true : draft.icmpEnabled,
       credentialProfileId: draft.protocol === 'SNMP' ? draft.credentialProfileId : null,
       enabled: true,
     },

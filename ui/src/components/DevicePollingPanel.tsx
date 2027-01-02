@@ -247,17 +247,21 @@ export const DevicePollingPanel: React.FC<{
                   setCredDraft({
                     ...credDraft,
                     profileType,
-                    authKind: profileType === 'SNMP_V2C' ? 'COMMUNITY' : 'V3_AUTH_PRIV',
+                    authKind:
+                      profileType === 'SNMP_V1' || profileType === 'SNMP_V2C'
+                        ? 'COMMUNITY'
+                        : 'V3_AUTH_PRIV',
                   });
                 }}
               >
                 <option value="SNMP_V2C">SNMPv2c (Community)</option>
+                <option value="SNMP_V1">SNMPv1 (Community)</option>
                 <option value="SNMP_V3">SNMPv3 (USM)</option>
               </select>
             </label>
           </div>
 
-          {credDraft.profileType === 'SNMP_V2C' ? (
+          {credDraft.profileType === 'SNMP_V1' || credDraft.profileType === 'SNMP_V2C' ? (
             <label>
               Community string (write-only)
               <input
@@ -477,6 +481,21 @@ export const DevicePollingPanel: React.FC<{
             ) : null}
           </div>
 
+          {deviceDraft.protocol === 'SNMP' ? (
+            <div className="threshold-rules__row">
+              <label className="threshold-rules__checkbox">
+                <input
+                  type="checkbox"
+                  checked={deviceDraft.icmpEnabled}
+                  onChange={(e) =>
+                    setDeviceDraft({ ...deviceDraft, icmpEnabled: e.target.checked })
+                  }
+                />
+                Include ICMP ping reachability check (on by default)
+              </label>
+            </div>
+          ) : null}
+
           <div className="threshold-rules__actions">
             <button type="submit" disabled={busy}>
               {editingEntityId ? 'Save changes' : 'Add & start polling'}
@@ -566,7 +585,7 @@ export const DevicePollingPanel: React.FC<{
                     {device.address}
                     {device.protocol === 'SNMP' ? `:${device.snmpPort}` : ''}
                   </td>
-                  <td>{device.protocol}</td>
+                  <td>{device.protocol === 'SNMP' && device.icmpEnabled ? 'SNMP + ICMP' : device.protocol}</td>
                   <td>{device.intervalSeconds}s</td>
                   <td>{device.sensorId}</td>
                   <td>{device.credentialDisplayName ?? 'None'}</td>
