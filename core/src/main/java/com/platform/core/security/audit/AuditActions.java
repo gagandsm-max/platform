@@ -26,6 +26,8 @@ public final class AuditActions {
 
     /** Agent Control Authority — credential lifecycle (no secrets). */
     public static final AuditAction AGENT_ENROLL = new AuditAction("agent.enroll");
+    public static final AuditAction AGENT_ENROLLMENT_AUTHORITY_ISSUE =
+            new AuditAction("agent.enrollment_authority.issue");
     public static final AuditAction AGENT_CREDENTIAL_BIND = new AuditAction("agent.credential.bind");
     public static final AuditAction AGENT_CREDENTIAL_ROTATE = new AuditAction("agent.credential.rotate");
     public static final AuditAction AGENT_CREDENTIAL_REVOKE = new AuditAction("agent.credential.revoke");

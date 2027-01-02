@@ -47,6 +47,19 @@ class AuthorizationRouteMapperSensorAuthorityTest {
         assertDenied(crossTenant, "POST", route);
     }
 
+    @Test
+    void agentAuthoritiesNeedTenantUpdateOfThatTenant() {
+        String route = "/api/v1/tenants/" + TENANT + "/agent-enrollment-authorities";
+        PrincipalContext admin = principal(TENANT, new PermissionGrant(
+                TENANT, PlatformPermissions.TENANT_UPDATE, ResourceScope.tenantWide(ResourceType.TENANT)));
+        assertAllowed(admin, "POST", route);
+        assertDenied(admin, "GET", route);
+        assertDenied(principal(TENANT, new PermissionGrant(TENANT, PlatformPermissions.TENANT_READ,
+                ResourceScope.tenantWide(ResourceType.TENANT))), "POST", route);
+        assertDenied(principal(OTHER, new PermissionGrant(OTHER, PlatformPermissions.TENANT_UPDATE,
+                ResourceScope.tenantWide(ResourceType.TENANT))), "POST", route);
+    }
+
     private void assertAllowed(PrincipalContext principal, String method, String path) {
         Optional<AuthorizationDecision> decision = mapper.evaluate(principal, method, path);
         assertTrue(decision.isPresent());
