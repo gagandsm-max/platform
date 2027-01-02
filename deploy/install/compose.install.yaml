@@ -131,6 +131,9 @@ services:
 
   sensor-infra:
     container_name: platform-install-sensor-infra
+    # Same image as sensor-net. Building one tag twice in parallel fails with "already exists"
+    # on Docker's containerd image store, so only sensor-net builds it here.
+    build: !reset null
     environment:
       PLATFORM_ENV: production
     volumes:
