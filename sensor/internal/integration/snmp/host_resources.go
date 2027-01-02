@@ -56,17 +56,23 @@ func (e *Executor) collectHostResourceObservations(ctx context.Context, job sche
 		maxWalkEntries = defaultHostResourceMaxWalkEntries
 	}
 
+	resultBytes := min(65536, e.cfg.MaxSNMPResultBytes)
+	if baseReq.Limits.MaxResultBytes > 0 {
+		resultBytes = min(resultBytes, baseReq.Limits.MaxResultBytes)
+	}
+	walk := walkLimits{operation: protocolsnmp.OperationWalk, repetitions: 1, entries: maxWalkEntries, resultBytes: resultBytes}
+
 	var collected []observationWire
 	if processorRoot != "" {
-		if obs, ok := e.walkHostResourceColumn(ctx, job, baseReq, processorRoot, maxWalkEntries); ok {
+		if obs, ok := e.walkColumn(ctx, job, baseReq, processorRoot, walk); ok {
 			collected = append(collected, obs...)
 		}
 	}
 
 	if storageTypeRoot != "" && storageSizeRoot != "" && storageUsedRoot != "" {
-		if typeObs, ok := e.walkHostResourceColumn(ctx, job, baseReq, storageTypeRoot, maxWalkEntries); ok {
-			if sizeObs, ok := e.walkHostResourceColumn(ctx, job, baseReq, storageSizeRoot, maxWalkEntries); ok {
-				if usedObs, ok := e.walkHostResourceColumn(ctx, job, baseReq, storageUsedRoot, maxWalkEntries); ok {
+		if typeObs, ok := e.walkColumn(ctx, job, baseReq, storageTypeRoot, walk); ok {
+			if sizeObs, ok := e.walkColumn(ctx, job, baseReq, storageSizeRoot, walk); ok {
+				if usedObs, ok := e.walkColumn(ctx, job, baseReq, storageUsedRoot, walk); ok {
 					collected = append(collected, typeObs...)
 					collected = append(collected, sizeObs...)
 					collected = append(collected, usedObs...)
@@ -78,12 +84,19 @@ func (e *Executor) collectHostResourceObservations(ctx context.Context, job sche
 	return collected
 }
 
-func (e *Executor) walkHostResourceColumn(
+type walkLimits struct {
+	operation   protocolsnmp.Operation
+	repetitions uint32
+	entries     int
+	resultBytes int
+}
+
+func (e *Executor) walkColumn(
 	ctx context.Context,
 	job scheduler.Job,
 	baseReq protocolsnmp.Request,
 	rootOID string,
-	maxWalkEntries int,
+	limits walkLimits,
 ) ([]observationWire, bool) {
 	budget := baseReq.Timeout
 	if budget <= 0 {
@@ -103,27 +116,20 @@ func (e *Executor) walkHostResourceColumn(
 		return nil, false
 	}
 
-	maxResultBytes := 65536
-	if e.cfg.MaxSNMPResultBytes < maxResultBytes {
-		maxResultBytes = e.cfg.MaxSNMPResultBytes
-	}
-	if baseReq.Limits.MaxResultBytes > 0 && baseReq.Limits.MaxResultBytes < maxResultBytes {
-		maxResultBytes = baseReq.Limits.MaxResultBytes
-	}
-
 	walkReq := baseReq
 	walkReq.OIDs = []string{rootOID}
 	walkReq.HostResourceOIDs = nil
-	walkReq.Operation = protocolsnmp.OperationWalk
+	walkReq.InterfaceColumns = nil
+	walkReq.Operation = limits.operation
 	walkReq.Timeout = budget
 	walkReq.ExecutionTimeout = budget
 	walkReq.Retry = protocolsnmp.RetryPolicy{MaxAttempts: 1}
 	walkReq.Limits = protocolsnmp.Limits{
 		MaxOIDs:            1,
-		MaxWalkEntries:     maxWalkEntries,
-		MaxBulkRepetitions: 1,
-		MaxResults:         maxWalkEntries,
-		MaxResultBytes:     maxResultBytes,
+		MaxWalkEntries:     limits.entries,
+		MaxBulkRepetitions: limits.repetitions,
+		MaxResults:         limits.entries,
+		MaxResultBytes:     limits.resultBytes,
 	}
 
 	payload, err := protocolsnmp.EncodeSchedulerPayload(walkReq)
@@ -143,7 +149,7 @@ func (e *Executor) walkHostResourceColumn(
 		return nil, false
 	}
 	decoded, err := decodeResult(res.Payload, e.cfg.MaxSNMPResultBytes)
-	if err != nil || len(decoded.Observations) > maxWalkEntries {
+	if err != nil || len(decoded.Observations) > limits.entries {
 		return nil, false
 	}
 	return decoded.Observations, true

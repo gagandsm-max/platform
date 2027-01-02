@@ -618,6 +618,7 @@ func (p *devicePoller) submitOne(ctx context.Context, state *devicePollState, ke
 			Credentials:      creds,
 			OIDs:             append([]string(nil), oids...),
 			HostResourceOIDs: append([]string(nil), labHostResourceOIDs...),
+			InterfaceColumns: interfaceColumns(oids),
 			Operation:        protocolsnmp.OperationGet,
 			Timeout:          requestTimeout,
 			ExecutionTimeout: timeout,
@@ -743,4 +744,13 @@ func (p *devicePoller) run(ctx context.Context) {
 			p.tick(ctx, time.Now())
 		}
 	}
+}
+
+// interfaceColumns turns the plan's first-interface objects into the columns to read for all of them.
+func interfaceColumns(oids []string) []string {
+	columns := make([]string, len(oids))
+	for i, oid := range oids {
+		columns[i] = strings.TrimSuffix(oid, ".1")
+	}
+	return columns
 }

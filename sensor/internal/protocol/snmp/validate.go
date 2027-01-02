@@ -85,6 +85,14 @@ func ValidateRequest(req Request) error {
 			return err
 		}
 	}
+	if len(req.InterfaceColumns) > 16 {
+		return newError(CodeResourceLimit, "interface column count exceeds configured maximum", nil, false)
+	}
+	for _, oid := range req.InterfaceColumns {
+		if _, err := CanonicalOID(oid); err != nil {
+			return err
+		}
+	}
 	if err := validateCredentials(req.Version, req.Credentials); err != nil {
 		return err
 	}

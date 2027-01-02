@@ -80,6 +80,8 @@ type Request struct {
 	Credentials      Credentials
 	OIDs             []string
 	HostResourceOIDs []string
+	// InterfaceColumns are IF-MIB columns read for every interface.
+	InterfaceColumns []string
 	Operation        Operation
 	Timeout          time.Duration
 	ExecutionTimeout time.Duration
