@@ -1326,3 +1326,39 @@ kbd {
   display: flex;
   gap: 0.5rem;
 }
+
+.ssh-monitor__facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.4rem 1rem;
+  margin: 0;
+}
+
+.ssh-monitor__facts dt {
+  color: var(--text-muted);
+}
+
+.ssh-monitor__facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.ssh-monitor__key {
+  display: block;
+  font-size: 0.75rem;
+  overflow-wrap: anywhere;
+  min-width: 12rem;
+}
+
+.ssh-monitor__inline {
+  align-self: end;
+}
+
+.ssh-monitor__secret {
+  padding: 0.45rem 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  -webkit-text-security: disc;
+}
