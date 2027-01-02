@@ -14,6 +14,14 @@ import java.util.UUID;
 @Repository
 public class AlertNotifyRepository {
 
+    /**
+     * Rules, aliased {@code r}, whose alert means the device does not answer at all. A latency or
+     * partial-loss alert comes from a device that still answers, so it neither causes nor holds anything.
+     */
+    public static final String NOT_RESPONDING_RULE =
+            "(r.metric_id = 'icmp.packet_loss_pct' AND r.operator IN ('GE', 'EQ') AND r.limit_value = 100)";
+
+
     public record Config(
             UUID tenantId,
             boolean emailEnabled,
@@ -204,7 +212,8 @@ public class AlertNotifyRepository {
                                     THEN LEAST(120, MAX(2 * COALESCE(p.interval_seconds, 30))) END AS seconds
                           FROM platform.alert_current a
                           JOIN platform.threshold_rule r
-                            ON r.rule_id = a.policy_id AND r.metric_id LIKE 'icmp.%'
+                            ON r.rule_id = a.policy_id AND """ + NOT_RESPONDING_RULE + """
+
                           JOIN platform.entity_dependency d
                             ON d.tenant_id = a.tenant_id AND d.entity_id = a.entity_id AND d.valid_to IS NULL
                           LEFT JOIN platform.poll_device_config p

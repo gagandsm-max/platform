@@ -43,7 +43,7 @@ final class Correlation {
         Set<UUID> awaiting = new HashSet<>();
         Map<UUID, Set<UUID>> roots = new HashMap<>();
         for (UUID device : new TreeSet<>(down.keySet())) {
-            Set<UUID> found = roots(device, upstreams, down, roots);
+            Set<UUID> found = roots(device, upstreams, down, roots, new HashSet<>());
             if (found.equals(Set.of(device))) {
                 for (UUID upstream : upstreams.getOrDefault(device, Set.of())) {
                     Instant recovered = recoveredAt.get(upstream);
@@ -71,17 +71,19 @@ final class Correlation {
     }
 
     private static Set<UUID> roots(UUID device, Map<UUID, Set<UUID>> upstreams, Map<UUID, Down> down,
-                                   Map<UUID, Set<UUID>> known) {
+                                   Map<UUID, Set<UUID>> known, Set<UUID> path) {
         Set<UUID> cached = known.get(device);
         if (cached != null) {
             return cached;
         }
         Set<UUID> above = upstreams.getOrDefault(device, Set.of());
         Set<UUID> result = new HashSet<>();
-        if (above.isEmpty() || !down.keySet().containsAll(above)) {
+        // The API refuses loops; one written straight to the database must not recurse for ever.
+        if (above.isEmpty() || !down.keySet().containsAll(above) || !path.add(device)) {
             result.add(device);
         } else {
-            above.forEach(upstream -> result.addAll(roots(upstream, upstreams, down, known)));
+            above.forEach(upstream -> result.addAll(roots(upstream, upstreams, down, known, path)));
+            path.remove(device);
         }
         known.put(device, result);
         return result;

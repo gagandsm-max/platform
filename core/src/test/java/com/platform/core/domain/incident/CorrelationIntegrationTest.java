@@ -296,4 +296,55 @@ class CorrelationIntegrationTest {
         assertEquals(List.of(), incidents.latest(tenant));
         assertEquals(List.of(), incidents.latest(other));
     }
+
+    @Test
+    void aSlowUpstreamThatStillAnswersCausesAndHoldsNothing() {
+        UUID latency = UUID.randomUUID();
+        pg.jdbc().update("INSERT INTO platform.threshold_rule (rule_id, title, metric_id, operator, limit_value, "
+                + "consecutive_samples, severity, unknown_behavior) VALUES (?, 'Slow', 'icmp.rtt_avg_micros', "
+                + "'GT', 1000, 2, 'WARNING', 'SKIP')", latency);
+        UUID core = device("core");
+        UUID leaf = device("leaf", core);
+        alerts.insertAlert(UUID.randomUUID(), tenant, "rtt:" + core, core, latency, "WARNING", now, "Slow");
+        UUID leafDown = down(leaf);
+        correlate(now);
+        assertEquals(List.of(), incidents.latest(tenant));
+        assertEquals("PENDING", status(leafDown, "OPEN"));
+        assertEquals(60, waitSeconds(leafDown), "the leaf itself is still held for its upstream");
+    }
+
+    @Test
+    void aChildWaitsForItsOwnReadingWhileOnlyTheMiddleHasReturned() {
+        UUID root = device("root");
+        UUID middle = device("middle", root);
+        UUID child = device("child", middle);
+        UUID rootDown = down(root);
+        UUID middleDown = down(middle);
+        UUID childDown = down(child);
+        correlate(now);
+
+        up(middleDown, now.plusSeconds(30));
+        alerts.touchAlert(tenant, rootDown, now.plusSeconds(30));
+        correlate(now.plusSeconds(31));
+        assertEquals("SUPPRESSED", status(childDown, "OPEN"), "not measured since the middle returned");
+
+        alerts.touchAlert(tenant, childDown, now.plusSeconds(45));
+        correlate(now.plusSeconds(46));
+        assertEquals("PENDING", status(childDown, "OPEN"));
+    }
+
+    @Test
+    void aHeldMessageIsSentOnceTheRootsReadingIsTooOld() {
+        UUID core = device("core");
+        UUID leaf = device("leaf", core);
+        down(core);
+        UUID leafDown = down(leaf);
+        correlate(now);
+        assertEquals("SUPPRESSED", status(leafDown, "OPEN"));
+        alerts.touchAlert(tenant, leafDown, now.plusSeconds(600));
+        correlate(now.plusSeconds(601));
+        assertEquals("PENDING", status(leafDown, "OPEN"));
+        assertEquals("INCONCLUSIVE", only().cause());
+        assertEquals(2, current(only()), "still grouped");
+    }
 }
