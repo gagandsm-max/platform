@@ -5,20 +5,26 @@ import com.platform.core.security.http.UnauthorizedAccessException;
 import com.platform.core.sensorcontrol.enrollment.AgentEnrollmentService;
 import com.platform.core.sensorcontrol.enrollment.SensorEnrollmentException;
 import com.platform.core.sensorcontrol.enrollment.SensorEnrollmentRateLimiter;
+import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -31,18 +37,20 @@ public class AgentEnrollmentController {
     private static final Logger log = LoggerFactory.getLogger(AgentEnrollmentController.class);
     private static final int DEFAULT_TTL_SECONDS = 3600;
 
+    private static final Set<String> FIELDS = Set.of("token", "csrPem", "hostId", "hostName", "osName", "osVersion");
+
     private final AgentEnrollmentService enrollment;
     private final SensorEnrollmentRateLimiter rateLimiter;
+    private final String trustedProxyHost;
 
-    public AgentEnrollmentController(AgentEnrollmentService enrollment, SensorEnrollmentRateLimiter rateLimiter) {
+    public AgentEnrollmentController(AgentEnrollmentService enrollment, SensorEnrollmentRateLimiter rateLimiter,
+                                     @Value("${platform.enrollment.trusted-proxy-host:ui}") String trustedProxyHost) {
         this.enrollment = enrollment;
         this.rateLimiter = rateLimiter;
+        this.trustedProxyHost = trustedProxyHost;
     }
 
     public record IssueRequest(UUID siteId, String renewAgentId, Integer count, Integer ttlSeconds) {
-    }
-
-    public record EnrollRequest(String token, String csrPem, String hostId, String hostName, String osName, String osVersion) {
     }
 
     @PostMapping("/api/v1/tenants/{tenantId}/agent-enrollment-authorities")
@@ -63,21 +71,53 @@ public class AgentEnrollmentController {
         }
     }
 
-    @PostMapping("/api/v1/agent/enrollment")
-    public ResponseEntity<Object> enroll(HttpServletRequest request, @RequestBody EnrollRequest body) {
+    /** HTTPS, the caller's rate and the size limit are checked before the body is read as JSON. */
+    @PostMapping(value = "/api/v1/agent/enrollment", consumes = MediaType.APPLICATION_JSON_VALUE)
+    public ResponseEntity<Object> enroll(HttpServletRequest request) {
         try {
             if (!request.isSecure()) {
                 return error(400, "VALIDATION_FAILED", "HTTPS is required");
             }
-            rateLimiter.check(request.getRemoteAddr());
+            rateLimiter.check(source(request));
+            JsonNode body = SensorEnrollmentController.readBody(request, FIELDS);
             return ResponseEntity.ok().header("Cache-Control", "no-store").body(enrollment.enroll(
-                    body.token(), body.csrPem(), body.hostId(), body.hostName(), body.osName(), body.osVersion()));
+                    text(body, "token"), text(body, "csrPem"), text(body, "hostId"), text(body, "hostName"),
+                    text(body, "osName"), text(body, "osVersion")));
         } catch (AgentEnrollmentService.Refused e) {
             log.info("Agent enrollment refused code={}", e.code());
             return error(e.httpStatus(), e.code(), e.getMessage());
         } catch (SensorEnrollmentException e) {
             return error(e.httpStatus(), e.code(), e.getMessage());
+        } catch (Exception e) {
+            log.warn("Agent enrollment failed");
+            return error(500, "INTERNAL_ERROR", "Enrollment failed");
         }
+    }
+
+    private static String text(JsonNode body, String field) {
+        return SensorEnrollmentController.text(body, field, false);
+    }
+
+    /**
+     * Who is calling, for the rate limit. Through the UI proxy every caller has the proxy's address, so
+     * the address the proxy saw is used, and only when the connection really comes from that proxy.
+     */
+    String source(HttpServletRequest request) {
+        String peer = request.getRemoteAddr();
+        String forwarded = request.getHeader("X-Real-IP");
+        if (forwarded == null || forwarded.isBlank() || forwarded.length() > 45 || trustedProxyHost.isBlank()) {
+            return peer;
+        }
+        try {
+            for (InetAddress proxy : InetAddress.getAllByName(trustedProxyHost)) {
+                if (proxy.getHostAddress().equals(peer)) {
+                    return forwarded;
+                }
+            }
+        } catch (UnknownHostException e) {
+            return peer;
+        }
+        return peer;
     }
 
     private static UUID requireActor() {
