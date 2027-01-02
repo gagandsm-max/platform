@@ -11,17 +11,25 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * Extracts canonical NetFlow v5 flow tuples from Sensor {@code ClassFlow} records.
+ * Extracts canonical flow tuples from Sensor {@code ClassFlow} records. NetFlow v5 arrives as the packet;
+ * NetFlow v9, IPFIX and sFlow v5 arrive already decoded by the Sensor.
  * Enforces SensorScope tenant/exporter authorization, preserves transport ingress context
  * and per-record flow timing, keeps reserved sampling modes unknown, and deduplicates
  * repeated NetFlow v5 datagrams using protocol-level exporter sequence identity.
  */
 final class FlowPacketExtractor {
 
-    static final Set<String> SUPPORTED_FLOW_TYPES = Set.of("NETFLOW_V5_PACKET");
+    static final Set<String> SUPPORTED_FLOW_TYPES = Set.copyOf(protocols().keySet());
+    private static final int MAX_DECODED_FLOWS = 4096;
+
+    private static Map<String, String> protocols() {
+        return Map.of("NETFLOW_V5_PACKET", "NETFLOW_V5", "NETFLOW_V9_PACKET", "NETFLOW_V9",
+                "IPFIX_PACKET", "IPFIX", "SFLOW_V5_PACKET", "SFLOW_V5");
+    }
 
     private FlowPacketExtractor() {
     }
@@ -97,21 +105,26 @@ final class FlowPacketExtractor {
         }
 
         Instant receivedAt = parseRequiredTimestamp(envelopeNode.path("receivedAt").asText(""), batchSequence);
+        String protocol = resolveProtocol(recordType, envelopeNode.path("protocol").asText(""));
+        if (!protocol.equals(protocols().get(recordType))) {
+            throw new IngestionException(
+                    HttpStatus.BAD_REQUEST,
+                    "ERR_UNSUPPORTED_RECORD_TYPE",
+                    "Unsupported flow protocol: " + protocol
+            );
+        }
+        if (!"NETFLOW_V5".equals(protocol)) {
+            // A packet may hold only templates or counters, which is no flow and no error.
+            return extractDecoded(envelopeNode, protocol, authoritativeTenantId, exporterId,
+                    authoritativeSensorId, batchSequence, receivedAt);
+        }
+
         JsonNode packet = envelopeNode.path("packet");
         if (!packet.isObject()) {
             throw new IngestionException(
                     HttpStatus.BAD_REQUEST,
                     "ERR_MALFORMED_RECORD_PAYLOAD",
                     "Flow record sequence " + batchSequence + " missing packet object"
-            );
-        }
-
-        String protocol = resolveProtocol(recordType, envelopeNode.path("protocol").asText(""));
-        if (!"NETFLOW_V5".equals(protocol)) {
-            throw new IngestionException(
-                    HttpStatus.BAD_REQUEST,
-                    "ERR_UNSUPPORTED_RECORD_TYPE",
-                    "Unsupported flow protocol: " + protocol
             );
         }
 
@@ -125,6 +138,78 @@ final class FlowPacketExtractor {
             );
         }
         return extracted;
+    }
+
+    private static List<CanonicalFlowRecord> extractDecoded(
+            JsonNode envelope,
+            String protocol,
+            String tenantId,
+            String exporterId,
+            String sensorId,
+            long batchSequence,
+            Instant receivedAt
+    ) {
+        JsonNode flows = envelope.path("flows");
+        String exporterSequence = envelope.path("exporterSequence").asText("").trim();
+        if (!flows.isArray() || flows.size() > MAX_DECODED_FLOWS || exporterSequence.isEmpty()
+                || exporterSequence.length() > 128) {
+            throw new IngestionException(HttpStatus.BAD_REQUEST, "ERR_MALFORMED_RECORD_PAYLOAD",
+                    "Flow record sequence " + batchSequence + " has no usable decoded flows");
+        }
+        long domain = envelope.path("observationDomain").asLong(0L) & 0xFFFFFFFFL;
+        // Identity of the export packet, so that a repeated datagram is stored once.
+        String prefix = tenantId + ":" + exporterId + ":" + protocol + ":" + domain + ":" + exporterSequence;
+
+        List<CanonicalFlowRecord> out = new ArrayList<>(flows.size());
+        int ordinal = 0;
+        for (JsonNode flow : flows) {
+            String srcIp = parseAddress(flow.path("srcIp").asText(""));
+            String dstIp = parseAddress(flow.path("dstIp").asText(""));
+            if (srcIp == null || dstIp == null) {
+                throw new IngestionException(HttpStatus.BAD_REQUEST, "ERR_MALFORMED_RECORD_PAYLOAD",
+                        "Flow ordinal " + ordinal + " is missing a valid address");
+            }
+            long bytes = Math.max(0L, flow.path("bytes").asLong(0L));
+            long packets = Math.max(0L, flow.path("packets").asLong(0L));
+            long rate = Math.max(0L, flow.path("samplingRate").asLong(0L));
+            String state = rate == 0 ? CanonicalFlowRecord.SAMPLING_UNKNOWN
+                    : rate == 1 ? CanonicalFlowRecord.SAMPLING_UNSAMPLED : CanonicalFlowRecord.SAMPLING_KNOWN;
+            String cohort = rate == 0 ? "cohort/sampled_unknown"
+                    : rate == 1 ? "cohort/unsampled" : "cohort/rate:" + rate;
+            boolean sampled = rate > 1;
+            out.add(new CanonicalFlowRecord(
+                    tenantId, exporterId, domain, resolveIngressContext(envelope), sensorId,
+                    prefix + ":" + ordinal, protocol, receivedAt, receivedAt, srcIp, dstIp,
+                    flow.path("srcPort").asInt(0) & 0xFFFF,
+                    flow.path("dstPort").asInt(0) & 0xFFFF,
+                    flow.path("proto").asInt(0) & 0xFF,
+                    flow.path("inIf").asLong(0L),
+                    flow.path("outIf").asLong(0L),
+                    bytes, packets, 1L,
+                    flow.path("tcpFlags").asInt(0) & 0xFFFF,
+                    state, rate, cohort,
+                    CanonicalFlowRecord.DIRECTION_UNKNOWN,
+                    sampled ? safeMultiply(bytes, rate) : null,
+                    sampled ? safeMultiply(packets, rate) : null,
+                    0, 1));
+            ordinal++;
+        }
+        return out;
+    }
+
+    /** An IPv4 or IPv6 literal; never a name to resolve. */
+    private static String parseAddress(String text) {
+        if (text.indexOf(':') < 0) {
+            return parseIpv4Literal(text);
+        }
+        if (!text.matches("[0-9A-Fa-f:.]{2,45}")) {
+            return null;
+        }
+        try {
+            return InetAddress.getByName(text).getHostAddress();
+        } catch (java.net.UnknownHostException e) {
+            return null;
+        }
     }
 
     private static List<CanonicalFlowRecord> extractNetFlowV5(
