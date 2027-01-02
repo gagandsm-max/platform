@@ -189,6 +189,13 @@ grep -q 'CLICKHOUSE_FLOW_RAW_TTL_DAYS' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE
 grep -q 'Upgrade' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits upgrade"
 grep -q 'customer Sensor enrollment API' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the enrollment gap"
 grep -q 'PLATFORM_INSTALL_UI_HOST' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the UI address choice"
+# Device polling capacity; keep in step with sensor/cmd/sensor/device_polling_capacity_test.go.
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS: \"194\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH: \"196\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS: \"1100\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS: \"390\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_POOLS_JSON: '{\"NETWORK_POLL\":{\"workers\":192,\"queueDepth\":192},\"STREAMING\":{\"workers\":2,\"queueDepth\":4}}'" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_TRANSPORT_MAX_RESPONSE_BYTES: \"8388608\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
 grep -q 'PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "false"' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "install overlay turned development bootstrap on"
 test "$(grep -c 'PLATFORM_SENSOR_CONTROL_REGISTER_INSTALLED_SENSORS: "true"' "${ROOT_DIR}/deploy/install/compose.install.yaml")" = 2 || fail "install overlay does not register the bundled Sensors on both Core services"
 
