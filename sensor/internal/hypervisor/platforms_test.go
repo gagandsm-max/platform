@@ -106,7 +106,7 @@ nodememstats) printf 'total  : 16000 KiB\nfree   : 4000 KiB\nbuffers: 1000 KiB\n
 'nodecpustats --percent') printf 'usage:   12.5%%\nidle:    87.5%%\n' ;;
 'domstats --cpu-total') printf "Domain: 'web server'\n  cpu.time=1000000000\n" ;;
 'domstats --state --cpu-total --balloon --vcpu') printf "Domain: 'web server'\n  state.state=1\n  cpu.time=6000000000\n  vcpu.current=2\n  balloon.available=1000\n  balloon.usable=250\n\nDomain: 'idle'\n  state.state=5\n" ;;
-'pool-list --all --name') printf 'default\nold images\n\n' ;;
+'pool-list --all --name') printf 'default             \nold images          \n\n' ;;
 'pool-info --bytes default') printf 'State:          running\nCapacity:       1000\nAllocation:     400\n' ;;
 'pool-info --bytes old images') printf 'State:          inactive\n' ;;
 *) exit 1 ;;

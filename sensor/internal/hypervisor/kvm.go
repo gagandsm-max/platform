@@ -25,7 +25,7 @@ echo @CPU; v nodecpustats --percent
 echo @FIRST; date +%s%N; v domstats --cpu-total
 sleep 5
 echo @SECOND; date +%s%N; v domstats --state --cpu-total --balloon --vcpu
-v pool-list --all --name | while IFS= read -r p; do
+v pool-list --all --name | while read -r p; do
   [ -n "$p" ] || continue
   printf '@POOL %s\n' "$p"; v pool-info --bytes "$p"
 done
