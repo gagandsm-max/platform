@@ -451,20 +451,24 @@ func (p *devicePoller) submitOne(ctx context.Context, state *devicePollState, ke
 		if timeout < requestTimeout {
 			requestTimeout = timeout
 		}
+		oids := labInterfaceOIDs
+		if version == protocolsnmp.Version1 {
+			oids = labV1InterfaceOIDs
+		}
 		jobKind = protocolsnmp.SchedulerJobKind
 		payload, err = protocolsnmp.EncodeSchedulerPayload(protocolsnmp.Request{
 			Target:           a.Address,
 			Port:             a.Port,
 			Version:          version,
 			Credentials:      creds,
-			OIDs:             append([]string(nil), labInterfaceOIDs...),
+			OIDs:             append([]string(nil), oids...),
 			HostResourceOIDs: append([]string(nil), labHostResourceOIDs...),
 			Operation:        protocolsnmp.OperationGet,
 			Timeout:          requestTimeout,
 			ExecutionTimeout: timeout,
 			Retry:            protocolsnmp.RetryPolicy{MaxAttempts: 1},
 			Limits: protocolsnmp.Limits{
-				MaxOIDs: len(labInterfaceOIDs), MaxWalkEntries: labHostResourceMaxWalkEntries, MaxBulkRepetitions: 1,
+				MaxOIDs: len(oids), MaxWalkEntries: labHostResourceMaxWalkEntries, MaxBulkRepetitions: 1,
 				MaxResults: labHostResourceMaxWalkEntries, MaxResultBytes: 65536,
 			},
 			CorrelationID: jobID,
