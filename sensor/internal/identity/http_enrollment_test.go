@@ -133,6 +133,40 @@ func TestHTTPEnrollmentTransportErrorNeverContainsToken(t *testing.T) {
 	}
 }
 
+func TestHTTPEnrollmentTransportRefusesRedirectsAndDoesNotLeakToken(t *testing.T) {
+	redirectHits := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	redirector := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/capture", http.StatusTemporaryRedirect)
+	}))
+	defer redirector.Close()
+
+	caFile := filepath.Join(t.TempDir(), "ca.crt")
+	_ = os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: redirector.Certificate().Raw}), 0600)
+	transport, err := NewHTTPEnrollmentTransport(redirector.URL+"/api/v1/sensor/enrollment", caFile, time.Second, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = transport.Enroll(context.Background(), []byte("secret-redirect-token"), EnrollmentRequest{
+		Role:   "NETWORK",
+		CSRPem: "-----BEGIN CERTIFICATE REQUEST-----\nMIIB\n-----END CERTIFICATE REQUEST-----\n",
+	})
+	if err == nil || !strings.Contains(err.Error(), "SENSOR_ENROLLMENT_REJECTED") {
+		t.Fatalf("expected redirect rejection, got: %v", err)
+	}
+	if strings.Contains(err.Error(), "secret-redirect-token") {
+		t.Fatalf("error leaked bootstrap token: %v", err)
+	}
+	if redirectHits != 0 {
+		t.Fatalf("redirect target received %d request(s); expected 0", redirectHits)
+	}
+}
+
 func TestHTTPEnrollmentTransportResponseBound(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(strings.Repeat("x", 128)))
