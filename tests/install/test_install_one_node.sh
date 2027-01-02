@@ -93,6 +93,7 @@ bindings = {
     "credential.use": "CREDENTIAL",
     "credential.edit": "CREDENTIAL",
     "alerts.read": "TENANT",
+    "flow.read": "TENANT",
     "ncm.read": "TENANT",
     "ncm.backup": "TENANT",
     "capability_pack.read": "TENANT",
@@ -105,7 +106,13 @@ if missing:
 PY
 grep -q 'ui_host=127.0.0.1' "${WORKDIR}/install/state" || fail "default UI host is not loopback"
 openssl x509 -in "${WORKDIR}/install/certs/ui.crt" -noout -ext subjectAltName | grep -q 'IP Address:127.0.0.1' || fail "default UI certificate is missing loopback"
-grep -q 'PLATFORM_SENSOR_BOOTSTRAP_TOKEN' "${WORKDIR}/install/install.env" && fail "install env contains an enrollment token"
+if grep -q 'PLATFORM_SENSOR_BOOTSTRAP_TOKEN' "${WORKDIR}/install/install.env"; then
+  fail "install env contains an enrollment token"
+fi
+test ! -e "${WORKDIR}/install/certs/sensor-ca.key" || fail "default install created a Sensor enrollment CA"
+if grep -q '^sensor_host=' "${WORKDIR}/install/state"; then
+  fail "default install recorded a remote Sensor host"
+fi
 grep -q 'prepare_runtime_ownership' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "Keycloak file ownership step missing"
 grep -q 'chown 70:70 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh" "${INSTALL_ROOT}/secrets/keycloak-db.password"' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "PostgreSQL init ownership missing"
 grep -q 'chmod 0500 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh"' "${ROOT_DIR}/scripts/install-one-node.sh" || fail "PostgreSQL init executable mode missing"
@@ -155,6 +162,32 @@ if PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLAT
   fail "a malformed internal range was accepted"
 fi
 
+# An install made before flow.read existed gets the grant on re-run, exactly once.
+DIRECTORY="${WORKDIR}/install/admin/directory.sql"
+rerun_install() {
+  PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT" > "${WORKDIR}/rerun.log" 2>&1
+}
+grep -q 'Added the flow read permission' "${WORKDIR}/second.log" && fail "re-run changed a current directory seed"
+sed -i "/'flow.read'/d" "$DIRECTORY"
+cp "$DIRECTORY" "${WORKDIR}/legacy.sql"
+cp "${WORKDIR}/install/state" "${WORKDIR}/state.saved"
+sed -i "s/^admin_subject=.*/admin_subject=x'; DROP/" "${WORKDIR}/install/state"
+if rerun_install; then
+  fail "an invalid administrator subject was accepted"
+fi
+cmp -s "$DIRECTORY" "${WORKDIR}/legacy.sql" || fail "refused re-run changed the directory seed"
+cp "${WORKDIR}/state.saved" "${WORKDIR}/install/state"
+rerun_install || fail "re-run over an older directory seed failed"
+admin_subject="$(awk -F= '$1 == "admin_subject" { print $2 }' "${WORKDIR}/install/state")"
+cmp -n "$(stat -c %s "${WORKDIR}/legacy.sql")" "$DIRECTORY" "${WORKDIR}/legacy.sql" || fail "re-run rewrote the existing directory seed"
+grep -q "'flow.read', 'TENANT', 'TENANT_WIDE'" "$DIRECTORY" || fail "re-run did not add flow.read"
+grep -q "scope.subject_id = '${admin_subject}'::uuid" "$DIRECTORY" || fail "flow.read is not bound to the installed administrator"
+grep -q "scope.tenant_id = '018f0e0a-0000-7000-8000-000000000001'::uuid" "$DIRECTORY" || fail "flow.read is not bound to the installed tenant"
+test "$(stat -c '%a' "$DIRECTORY")" = "600" || fail "directory seed mode changed"
+cp "$DIRECTORY" "${WORKDIR}/upgraded.sql"
+rerun_install || fail "second re-run failed"
+cmp -s "$DIRECTORY" "${WORKDIR}/upgraded.sql" || fail "flow.read was added twice"
+
 # A proxy file written before the Sensor route block gains only that block on a re-run.
 PROXY_CONF="${WORKDIR}/install/ui/nginx.conf"
 rerun_prepare() { PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT"; }
@@ -190,9 +223,17 @@ fi
 grep -q 'incomplete' "${WORKDIR}/partial.log" || fail "partial state did not fail closed"
 
 grep -q 'Backup and restore' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits backup and restore"
+grep -q 'CLICKHOUSE_FLOW_RAW_TTL_DAYS' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits raw flow retention"
 grep -q 'Upgrade' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits upgrade"
 grep -q 'customer Sensor enrollment API' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the enrollment gap"
 grep -q 'PLATFORM_INSTALL_UI_HOST' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the UI address choice"
+# Device polling capacity; keep in step with sensor/cmd/sensor/device_polling_capacity_test.go.
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS: \"194\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH: \"196\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS: \"1100\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS: \"390\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_POOLS_JSON: '{\"NETWORK_POLL\":{\"workers\":192,\"queueDepth\":192},\"STREAMING\":{\"workers\":2,\"queueDepth\":4}}'" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_TRANSPORT_MAX_RESPONSE_BYTES: \"8388608\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
 grep -q 'PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "false"' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "install overlay turned development bootstrap on"
 test "$(grep -c 'PLATFORM_SENSOR_CONTROL_REGISTER_INSTALLED_SENSORS: "true"' "${ROOT_DIR}/deploy/install/compose.install.yaml")" = 2 || fail "install overlay does not register the bundled Sensors on both Core services"
 
@@ -310,9 +351,11 @@ text = open(sys.argv[1], encoding="utf-8").read()
 admin = open(sys.argv[2], encoding="utf-8").read().strip()
 env = open(sys.argv[3], encoding="utf-8").read().splitlines()
 values = dict(line.split("=", 1) for line in env if "=" in line and not line.startswith("#"))
-for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"26379\"", "published: \"28443\"", "published: \"23000\""):
+for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"26379\"", "published: \"28443\"", "published: \"23000\"", "published: \"9443\""):
     if needle in text:
         raise SystemExit("internal service port is published: " + needle)
+if "sensor-ca" in text or "PLATFORM_SENSOR_CONNECTOR_ENABLED" in text:
+    raise SystemExit("rendered install compose enabled remote sensor connector by default")
 if "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: \"false\"" not in text and "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: false" not in text:
     raise SystemExit("rendered install compose does not keep development bootstrap off")
 if "VITE_DEMO_MODE: \"true\"" not in text and "VITE_DEMO_MODE: true" not in text:
@@ -348,6 +391,129 @@ for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"263
         raise SystemExit("internal service port is published: " + needle)
 if "requirepass" in text or "trustStorePassword=" in text or "dev-file" in text:
     raise SystemExit("remote render lost a secret or Keycloak persistence check")
+PY
+fi
+
+SENSOR_ROOT="${WORKDIR}/remote-sensor"
+PLATFORM_INSTALL_ROOT="$SENSOR_ROOT" \
+PLATFORM_INSTALL_PREPARE_ONLY=1 \
+PLATFORM_INSTALL_TEST=1 \
+PLATFORM_INSTALL_UI_HOST=ui.example \
+PLATFORM_INSTALL_SENSOR_HOST=sensors.example \
+PLATFORM_SENSOR_HOST_PORT=9443 \
+  bash "$SCRIPT" > "${WORKDIR}/remote-sensor.log"
+grep -q 'PLATFORM_SENSOR_BIND=0.0.0.0' "${SENSOR_ROOT}/install.env" || fail "DNS remote sensor host did not bind 0.0.0.0"
+grep -q 'sensor_host=sensors.example' "${SENSOR_ROOT}/state" || fail "sensor_host missing from install state"
+grep -q 'sensor_origin=https://sensors.example:9443' "${SENSOR_ROOT}/state" || fail "sensor_origin missing from install state"
+openssl x509 -in "${SENSOR_ROOT}/certs/sensor-connector.crt" -noout -ext subjectAltName | grep -q 'DNS:sensors.example' || fail "Sensor connector certificate is missing remote sensor SAN"
+test -f "${SENSOR_ROOT}/certs/readers/core/sensor-ca.crt" || fail "Core sensor signer CA cert missing"
+test -f "${SENSOR_ROOT}/certs/readers/core/sensor-ca.key" || fail "Core sensor signer CA key missing"
+for forbidden in ui sensor-net sensor-infra; do
+  test ! -e "${SENSOR_ROOT}/certs/readers/${forbidden}/sensor-ca.key" || fail "sensor signer CA key exposed to ${forbidden}"
+done
+grep -q 'PLATFORM_SENSOR_AGENT_URL=https://sensors.example:9444' "${SENSOR_ROOT}/install.env" || fail "Agent telemetry address missing"
+openssl verify -purpose sslserver -CAfile "${SENSOR_ROOT}/certs/ca.crt" "${SENSOR_ROOT}/certs/readers/sensor-infra/sensor-agent.crt" >/dev/null || fail "Agent listener certificate is not a server certificate of the install CA"
+openssl x509 -in "${SENSOR_ROOT}/certs/readers/sensor-infra/sensor-agent.crt" -noout -ext subjectAltName | grep -q 'DNS:sensors.example' || fail "Agent listener certificate is missing the Sensor host"
+if PLATFORM_INSTALL_ROOT="$SENSOR_ROOT" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 PLATFORM_INSTALL_SENSOR_HOST=other.example bash "$SCRIPT" > "${WORKDIR}/remote-sensor-mismatch.log" 2>&1; then
+  fail "different remote sensor host was accepted on rerun"
+fi
+grep -q 'different remote Sensor configuration' "${WORKDIR}/remote-sensor-mismatch.log" || fail "remote sensor host change did not fail closed"
+
+# Re-run an install with the layout written before remote Sensors existed. Root and Docker are stubbed
+# so the ownership, store and start steps all run.
+RUN_BIN="${WORKDIR}/run-bin"
+mkdir -p "$RUN_BIN"
+cat > "${RUN_BIN}/id" <<'EOF'
+#!/bin/sh
+echo 0
+EOF
+cat > "${RUN_BIN}/chown" <<'EOF'
+#!/bin/sh
+shift
+for path in "$@"; do
+  [ -e "$path" ] || { echo "chown: cannot access '$path'" >&2; exit 1; }
+done
+EOF
+cat > "${RUN_BIN}/docker" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$STUB_DOCKER_LOG"
+case "$1" in
+  volume) exit 1 ;;
+  run)
+    dir=""; store=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -v) dir="${2%:/certs}" ;;
+        -keystore) store="$2" ;;
+      esac
+      shift
+    done
+    echo stub-store > "${dir}${store#/certs}" ;;
+  compose) case " $* " in *" exec -T postgres "*) cat >/dev/null ;; esac ;;
+esac
+exit 0
+EOF
+chmod 0755 "${RUN_BIN}/id" "${RUN_BIN}/chown" "${RUN_BIN}/docker"
+OLD_ROOT="${WORKDIR}/old-install"
+export STUB_DOCKER_LOG="${WORKDIR}/docker.log"
+full_run() {
+  local log="$1"
+  shift
+  env PATH="${RUN_BIN}:$PATH" PLATFORM_INSTALL_ROOT="$OLD_ROOT" "$@" bash "$SCRIPT" > "$log" 2>&1 \
+    || { cat "$log" >&2; fail "stubbed install run failed"; }
+}
+full_run "${WORKDIR}/old-first.log"
+(cd "$OLD_ROOT" && find . -type f ! -name state ! -name install.env | sort | xargs sha256sum) > "${WORKDIR}/old.sums"
+cp "${OLD_ROOT}/state" "${WORKDIR}/old.state"
+cp "${OLD_ROOT}/install.env" "${WORKDIR}/old.env"
+: > "$STUB_DOCKER_LOG"
+full_run "${WORKDIR}/old-rerun.log"
+cmp -s "${OLD_ROOT}/state" "${WORKDIR}/old.state" || fail "plain re-run changed install state"
+cmp -s "${OLD_ROOT}/install.env" "${WORKDIR}/old.env" || fail "plain re-run changed install env"
+if grep -q 'compose.remote-sensor.yaml' "$STUB_DOCKER_LOG"; then
+  fail "plain re-run enabled remote Sensors"
+fi
+: > "$STUB_DOCKER_LOG"
+full_run "${WORKDIR}/old-enable.log" PLATFORM_INSTALL_SENSOR_HOST=10.20.30.40 PLATFORM_SENSOR_HOST_PORT=19443
+(cd "$OLD_ROOT" && sha256sum -c --quiet "${WORKDIR}/old.sums") || fail "enabling remote Sensors changed existing material"
+grep -Ev '^PLATFORM_SENSOR_(BIND|HOST_PORT|AGENT_PORT|AGENT_URL)=' "${OLD_ROOT}/install.env" | cmp -s - "${WORKDIR}/old.env" || fail "enabling remote Sensors changed existing settings"
+grep -v '^sensor_' "${OLD_ROOT}/state" | cmp -s - "${WORKDIR}/old.state" || fail "enabling remote Sensors changed existing state"
+grep -q 'sensor_origin=https://10.20.30.40:19443' "${OLD_ROOT}/state" || fail "enabled Sensor origin missing"
+grep -q 'compose.remote-sensor.yaml up -d' "$STUB_DOCKER_LOG" || fail "remote Sensor overlay was not started"
+grep -q 'alias platform-sensor-ca' "$STUB_DOCKER_LOG" || fail "Sensor CA was not imported"
+openssl x509 -in "${OLD_ROOT}/certs/sensor-connector.crt" -noout -ext subjectAltName | grep -q 'IP Address:10.20.30.40' || fail "enabled connector certificate SAN missing"
+openssl verify -CAfile "${OLD_ROOT}/certs/ca.crt" "${OLD_ROOT}/certs/sensor-connector.crt" >/dev/null || fail "connector certificate is not signed by the install CA"
+(cd "$OLD_ROOT" && find . -type f | sort | xargs sha256sum) > "${WORKDIR}/enabled.sums"
+: > "$STUB_DOCKER_LOG"
+full_run "${WORKDIR}/old-again.log"
+(cd "$OLD_ROOT" && sha256sum -c --quiet "${WORKDIR}/enabled.sums") || fail "re-run replaced remote Sensor material"
+grep -q 'Remote Sensor endpoint: https://10.20.30.40:19443' "${WORKDIR}/old-again.log" || fail "re-run lost the remote Sensor endpoint"
+grep -q 'compose.remote-sensor.yaml up -d' "$STUB_DOCKER_LOG" || fail "re-run dropped the remote Sensor overlay"
+rm -f "${OLD_ROOT}/certs/sensor-ca.crt"
+if PATH="${RUN_BIN}:$PATH" PLATFORM_INSTALL_ROOT="$OLD_ROOT" bash "$SCRIPT" > "${WORKDIR}/old-lost-ca.log" 2>&1; then
+  fail "a missing Sensor CA was silently replaced"
+fi
+unset STUB_DOCKER_LOG
+
+if command -v docker >/dev/null 2>&1; then
+  docker compose -p platform-install-sensor-configcheck --env-file "${SENSOR_ROOT}/install.env" \
+    -f "${ROOT_DIR}/compose.yaml" -f "${ROOT_DIR}/deploy/install/compose.install.yaml" -f "${ROOT_DIR}/deploy/install/compose.remote-sensor.yaml" config \
+    > "${WORKDIR}/remote-sensor-rendered.yaml"
+  python3 - "${WORKDIR}/remote-sensor-rendered.yaml" <<'PY'
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+if "published: \"9443\"" not in text and "published: 9443" not in text:
+    raise SystemExit("remote sensor overlay did not publish port 9443 on Core")
+if "PLATFORM_SENSOR_CONNECTOR_ENABLED: \"true\"" not in text and "PLATFORM_SENSOR_CONNECTOR_ENABLED: true" not in text:
+    raise SystemExit("rendered remote sensor compose did not enable connector")
+for needle in ("PLATFORM_SENSOR_ENROLLMENT_CA_PRIVATE_KEY_PATH: /certs/sensor-ca.key",
+               "file:/certs/sensor-connector-keystore.p12", "file:/certs/sensor-connector-truststore.p12"):
+    if needle not in text:
+        raise SystemExit("rendered remote sensor compose is missing " + needle)
+for needle in ("SENSOR_AGENT_RECEIVER_ENABLED", "platform_install_sensor_agent_spool",
+               "PLATFORM_AGENT_ENROLLMENT_SENSOR_URL: https://sensors.example:9444"):
+    if needle not in text:
+        raise SystemExit("rendered remote sensor compose is missing " + needle)
 PY
 fi
 

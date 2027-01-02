@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { PageState } from './PageState';
 import { AlertConsole } from './AlertConsole';
+import { FlowTopTalkers } from './FlowTopTalkers';
 import { DeviceCharts } from './DeviceCharts';
 import { DeviceConfiguration } from './DeviceConfiguration';
 import { NcmOverview } from './NcmOverview';
@@ -191,6 +192,8 @@ export const WorkspaceHost: React.FC<WorkspaceHostProps> = ({
           <DeviceCharts />
         ) : workspace.id === 'ui-055' ? (
           <AlertConsole activeTab={activeTabLabel} />
+        ) : workspace.id === 'ui-017' ? (
+          <FlowTopTalkers activeTab={activeTabLabel} />
         ) : workspace.id === 'ui-029' ? (
           <InfrastructureHealthOverview
             workspace={workspace}

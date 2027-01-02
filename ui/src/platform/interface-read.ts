@@ -58,7 +58,11 @@ export const interfaceLabel = (item: InterfaceIdentity): string =>
 
 export const interfaceMetricLabel = (metric: InterfaceMetric): string => {
   if (metric.metricId.startsWith('.1.3.6.1.2.1.2.2.1.8.')) return 'Operational status';
-  if (metric.metricId.startsWith('.1.3.6.1.2.1.31.1.1.1.6.') || metric.metricId === 'system.network.rx.bytes') {
+  if (
+    metric.metricId.startsWith('.1.3.6.1.2.1.31.1.1.1.6.') ||
+    metric.metricId.startsWith('.1.3.6.1.2.1.2.2.1.10.') ||
+    metric.metricId === 'system.network.rx.bytes'
+  ) {
     return 'Received bytes (cumulative counter)';
   }
   return 'Transmitted bytes (cumulative counter)';
@@ -69,6 +73,8 @@ const expectedMetrics = (source: 'SNMP' | 'AGENT', ifIndex: number | null): Inte
     ? [
         { metricId: `.1.3.6.1.2.1.31.1.1.1.6.${ifIndex}`, valueKind: 'COUNTER64' },
         { metricId: `.1.3.6.1.2.1.31.1.1.1.10.${ifIndex}`, valueKind: 'COUNTER64' },
+        { metricId: `.1.3.6.1.2.1.2.2.1.10.${ifIndex}`, valueKind: 'NUMERIC' },
+        { metricId: `.1.3.6.1.2.1.2.2.1.16.${ifIndex}`, valueKind: 'NUMERIC' },
         { metricId: `.1.3.6.1.2.1.2.2.1.8.${ifIndex}`, valueKind: 'NUMERIC' },
       ]
     : [

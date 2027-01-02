@@ -60,9 +60,12 @@ docker run --rm --name "$HARNESS_NAME" --cidfile "$REPORT_DIR/container.cid" \
     rm -rf /build/target
     cd /build
     status=0
-    mvn -B -Dtest=DefLnx016LabelledWriteReadbackIT -DfailIfNoSpecifiedTests=true test || status=$?
+    mvn -B -Dtest=DefLnx016LabelledWriteReadbackIT,FlowBatchClickHouseIT,FlowTopTalkersClickHouseIT -DfailIfNoSpecifiedTests=true test || status=$?
     report=target/surefire-reports/TEST-com.platform.core.ingestion.agentingress.DefLnx016LabelledWriteReadbackIT.xml
     if [ -f "$report" ]; then cp "$report" /reports/labelled-readback.xml; fi
+    for flow in target/surefire-reports/TEST-*ClickHouseIT.xml; do
+      if [ -f "$flow" ]; then cp "$flow" /reports/; fi
+    done
     exit "$status"
   ' || MAVEN_STATUS=$?
 
@@ -96,6 +99,38 @@ if any(case.find(tag) is not None for case in cases for tag in ("failure", "erro
     raise SystemExit("FAIL: labelled readback testcase did not pass")
 print("PASS: labelled ClickHouse readback tests=%d failures=0 errors=0 skipped=0" % len(cases))
 PYXML
+FLOW_ACCOUNTING_STATUS=0
+python3 - "$REPORT_DIR" <<'PYFLOW' || FLOW_ACCOUNTING_STATUS=$?
+import pathlib
+import sys
+import xml.etree.ElementTree as ET
+
+required = {
+    "com.platform.core.ingestion.FlowBatchClickHouseIT": {
+        "batchOverHundredEventDaysIsStored",
+        "partitionLimitCodeIsRetryableAndBadClocksAreSkipped",
+        "tooManyPartsHoldsOffsetUntilClickHouseRecovers",
+    },
+    "com.platform.core.telemetry.read.FlowTopTalkersClickHouseIT": {
+        "everyDimensionAndMetricRanksNumerically",
+        "otherTenantsRowsNeverAppear",
+        "windowLimitAndTruncationHold",
+    },
+}
+for suite_name, methods in required.items():
+    path = pathlib.Path(sys.argv[1]) / ("TEST-%s.xml" % suite_name)
+    if not path.is_file():
+        raise SystemExit("FAIL: missing flow ClickHouse suite " + suite_name)
+    suite = ET.parse(path).getroot()
+    cases = suite.findall("testcase")
+    passed = {c.get("name") for c in cases
+              if c.get("classname") == suite_name
+              and all(c.find(t) is None for t in ("failure", "error", "skipped"))}
+    if len(passed) != len(cases) or not methods <= passed:
+        raise SystemExit("FAIL: flow ClickHouse tests did not all pass in " + suite_name)
+    print("PASS: %s tests=%d" % (suite_name, len(cases)))
+PYFLOW
+(( ACCOUNTING_STATUS != 0 )) || ACCOUNTING_STATUS=$FLOW_ACCOUNTING_STATUS
 printf 'LABELLED_READBACK_MAVEN_EXIT=%s ACCOUNTING_EXIT=%s\n' "$MAVEN_STATUS" "$ACCOUNTING_STATUS"
 (( MAVEN_STATUS == 0 )) || exit "$MAVEN_STATUS"
 (( ACCOUNTING_STATUS == 0 )) || exit "$ACCOUNTING_STATUS"

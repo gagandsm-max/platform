@@ -25,4 +25,7 @@ V024__alert_current_read_foundation.sql|Tenant-scoped current alert table for au
 V025__threshold_alert_rules.sql|POC threshold rules and tenant-scoped evaluation state for current alerts
 V026__alert_notification.sql|Tenant alert email and webhook settings with delivery status
 V027__tenant_threshold_rules.sql|Tenant-scoped editable threshold rules and enable/disable state alongside shared defaults
+V028__device_snmp_polling.sql|SNMP credential profile extensions and tenant-authorized device polling configuration
+V029__agent_enrollment_authority.sql|One-time Linux Agent enrollment authorities
+V030__ssh_server_monitoring.sql|Agentless SSH monitoring of Linux servers
 V031__alert_mail_security.sql|Mail connection security, OAuth sign-in and optional private certificate authority

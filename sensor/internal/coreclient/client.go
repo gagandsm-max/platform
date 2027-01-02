@@ -231,7 +231,14 @@ func (c *Client) Upload(ctx context.Context, batch Batch) (UploadAck, error) {
 		return UploadAck{}, err
 	}
 	if status < 200 || status >= 300 {
-		return UploadAck{}, classifyStatus(status)
+		rejected := classifyStatus(status)
+		if e, ok := rejected.(*Error); ok {
+			e.HTTPStatus = status
+			if code, _ := parseCoreErrorBody(responseBody); uploadCoreCode.MatchString(code) {
+				e.CoreCode = code
+			}
+		}
+		return UploadAck{}, rejected
 	}
 	var ack UploadAck
 	if err := json.Unmarshal(responseBody, &ack); err != nil {

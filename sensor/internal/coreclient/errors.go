@@ -29,6 +29,10 @@ type Error struct {
 	Message   string
 	cause     error
 	transient bool
+
+	// HTTPStatus and CoreCode describe a rejected telemetry upload, for logs only.
+	HTTPStatus int
+	CoreCode   string
 }
 
 func (e *Error) Error() string {
