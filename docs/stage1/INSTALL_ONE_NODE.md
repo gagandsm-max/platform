@@ -48,6 +48,10 @@ To keep older rows, raise `CLICKHOUSE_FLOW_RAW_TTL_DAYS` before that first start
 
 The limit counts from the time reported by the exporting device. Core skips and counts flow records dated more than 30 days before, or more than 1 day after, the time they were received.
 
+## Flow read permission on re-run
+
+Re-running the installer over an install made before Top Talkers existed adds the tenant-wide `flow.read` permission for the installed administrator. It applies only while that administrator and its tenant membership are active. A `flow.read` grant that was revoked stays revoked. No other user or permission changes.
+
 ## Sensor enrollment and polling
 
 The Sensors started by this slice still mount certificates and private keys created on the install host. That is not the enrollment contract. Platform_17 requires the Sensor to generate its key locally and submit a certificate request. Core must never receive the Sensor private key.
@@ -111,3 +115,21 @@ Before enabling remote Sensors, make sure the installed UI proxy (`ui/nginx.conf
 - IPv6 UI addresses.
 
 This slice was not executed on a live machine as part of its authoring checks. Those checks prepare configuration only and do not start containers. Live install, browser sign-in from another machine, Sensor enrollment, polling data in the UI, and a Keycloak restart after an administrator password change are untested.
+## Outgoing mail
+
+Set the mail server under Administration, Alert notifications, then use **Send a test**.
+
+| Your mail server | Connection security | Sign-in method |
+|---|---|---|
+| Internal relay without a login (port 25) | None or STARTTLS | Password, with the login name left empty |
+| Server with a login (port 587) | STARTTLS | Password |
+| Server with a login (port 465) | TLS from the start | Password |
+| Microsoft 365 | STARTTLS, `smtp.office365.com`, port 587 | Microsoft 365 (OAuth) |
+| Google Workspace | STARTTLS, `smtp.gmail.com`, port 587 | Google Workspace (OAuth) |
+
+* A mail server on a private address is refused until you list its range. Run the install script again with `PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS` set to comma-separated ranges.
+* If your mail server's certificate comes from your own certificate authority, paste that authority's PEM into the settings. Certificate checks cannot be turned off.
+* Microsoft 365: register an application with the Office 365 Exchange Online application permission `SMTP.SendAsApp`, have an administrator consent, register its service principal in Exchange Online and give it access to the sending mailbox. Enter the directory ID, application ID and client secret. The login name is the sending mailbox.
+* Google Workspace: create a service account key, then grant the service account domain-wide delegation for the scope `https://mail.google.com/`. Paste the key file. The login name is the sending mailbox.
+* The server needs outbound HTTPS to `login.microsoftonline.com` or `oauth2.googleapis.com` for OAuth.
+* POC / NOT_CERTIFIED: the OAuth paths have only run against local test stand-ins, never against Microsoft 365 or Google.

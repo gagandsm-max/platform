@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { AlertConsole } from './AlertConsole';
 import { DeviceCharts } from './DeviceCharts';
 import { DeviceConfiguration } from './DeviceConfiguration';
+import { FlowTopTalkers } from './FlowTopTalkers';
 import { NcmOverview } from './NcmOverview';
 import { NetworkHealthOverview } from './health-overview/NetworkHealthOverview';
 import {
@@ -108,6 +109,8 @@ export const DemoWorkspaceHost: React.FC<DemoWorkspaceHostProps> = ({
           <DeviceCharts locationSearch={locationSearch} />
         ) : workspace.id === 'ui-055' ? (
           <AlertConsole activeTab={activeTabLabel} />
+        ) : workspace.id === 'ui-017' ? (
+          <FlowTopTalkers activeTab={activeTabLabel} />
         ) : workspace.id === 'ui-062' ? (
           <NcmOverview
             activeTab={activeTabLabel}

@@ -75,7 +75,7 @@ class MigrationIntegrationTest {
         List<Map<String, Object>> history = jdbc.queryForList(
                 "SELECT version, checksum FROM platform.schema_history ORDER BY version"
         );
-        assertEquals(30, history.size());
+        assertEquals(31, history.size());
         assertEquals("V001", history.get(0).get("version"));
         assertEquals("V002", history.get(1).get("version"));
         assertEquals("V003", history.get(2).get("version"));
@@ -106,11 +106,12 @@ class MigrationIntegrationTest {
         assertEquals("V028", history.get(27).get("version"));
         assertEquals("V029", history.get(28).get("version"));
         assertEquals("V030", history.get(29).get("version"));
+        assertEquals("V031", history.get(30).get("version"));
         String checksum = String.valueOf(history.get(0).get("checksum"));
         assertTrue(checksum.matches("[a-f0-9]{64}"));
 
         pg.migrate();
-        assertEquals(30, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
+        assertEquals(31, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
 
         jdbc.update("UPDATE platform.schema_history SET checksum='deadbeef' WHERE version='V001'");
         MigrationException ex = assertThrows(MigrationException.class, pg::migrate);
@@ -220,7 +221,7 @@ class MigrationIntegrationTest {
 
         // 10. Assert restart is idempotent and does not alter data
         pg.migrate();
-        assertEquals(30, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
+        assertEquals(31, jdbc.queryForObject("SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM platform.tenant", Integer.class));
 
         // 11. V001→V018 combined upgrade must materialize Sensor/Agent Control/Capability Pack,
@@ -1292,7 +1293,7 @@ class MigrationIntegrationTest {
         // Full catalogue migrate advances the V015 checkpoint through IAM V016, audit-intent V017
         // and incarnation V018.
         pg.migrate();
-        assertEquals(30, jdbc.queryForObject(
+        assertEquals(31, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V016'", Integer.class));
@@ -1509,7 +1510,7 @@ class MigrationIntegrationTest {
 
         pg.migrate();
 
-        assertEquals(30, jdbc.queryForObject(
+        assertEquals(31, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V018'", Integer.class));
@@ -1540,7 +1541,7 @@ class MigrationIntegrationTest {
         assertTrue(v018Checksum.matches("[a-f0-9]{64}"));
 
         pg.migrate();
-        assertEquals(30, jdbc.queryForObject(
+        assertEquals(31, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
                 "Successful repeat must remain idempotent at twenty-eight history rows");
     }

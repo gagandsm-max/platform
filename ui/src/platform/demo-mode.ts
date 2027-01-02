@@ -4,6 +4,7 @@
  */
 
 import { ALERT_EMPTY_STATE, alertTabPlan } from './alert-read.js';
+import { flowTabPlan } from './flow-read.js';
 import { ncmDeviceTabPlan } from './ncm-read.js';
 import {
   PRIMARY_NAV_DESTINATIONS,
@@ -24,7 +25,7 @@ declare global {
   }
 }
 
-export const DEMO_WORKSPACE_IDS = ['ui-009', 'ui-010', 'ui-055', 'ui-062', 'ui-063'] as const;
+export const DEMO_WORKSPACE_IDS = ['ui-009', 'ui-010', 'ui-055', 'ui-017', 'ui-062', 'ui-063'] as const;
 
 export const DEMO_PRIMARY_NAV_IDS = ['administration'] as const;
 
@@ -134,6 +135,9 @@ export const demoVisibleTabs = (
   }
   if (workspaceId === 'ui-055') {
     return tabs.filter((tab) => alertTabPlan(tab).kind === 'query');
+  }
+  if (workspaceId === 'ui-017') {
+    return tabs.filter((tab) => tab !== 'Overview' && flowTabPlan(tab).kind === 'query');
   }
   if (workspaceId === 'ui-062') {
     return tabs.filter((tab) => tab === 'Overview');

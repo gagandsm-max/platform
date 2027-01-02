@@ -27,8 +27,22 @@ public class AlertNotifyRepository {
             String mailFrom,
             String mailTo,
             boolean webhookEnabled,
-            String webhookUrl
+            String webhookUrl,
+            String smtpSecurity,
+            String smtpAuth,
+            String oauthTenant,
+            String oauthClientId,
+            String smtpCaPem
     ) {
+        /** A row that only uses the STARTTLS switch and a password. */
+        public Config(UUID tenantId, boolean emailEnabled, String smtpHost, Integer smtpPort, boolean smtpStartTls,
+                      String smtpUsername, byte[] secretNonce, byte[] secretCiphertext, String keyId,
+                      String mailFrom, String mailTo, boolean webhookEnabled, String webhookUrl) {
+            this(tenantId, emailEnabled, smtpHost, smtpPort, smtpStartTls, smtpUsername, secretNonce,
+                    secretCiphertext, keyId, mailFrom, mailTo, webhookEnabled, webhookUrl,
+                    smtpStartTls ? "STARTTLS" : "NONE", "PASSWORD", null, null, null);
+        }
+
         @Override
         public String toString() {
             return "AlertNotifyConfig[tenantId=" + tenantId + ", login omitted]";
@@ -67,7 +81,8 @@ public class AlertNotifyRepository {
                 """
                 SELECT tenant_id, email_enabled, smtp_host, smtp_port, smtp_starttls, smtp_username,
                        smtp_secret_nonce, smtp_secret_ciphertext, smtp_key_id, mail_from, mail_to,
-                       webhook_enabled, webhook_url
+                       webhook_enabled, webhook_url, smtp_security, smtp_auth, oauth_tenant,
+                       oauth_client_id, smtp_ca_pem
                   FROM platform.alert_notify_config
                  WHERE tenant_id = :tenantId
                 """,
@@ -85,7 +100,12 @@ public class AlertNotifyRepository {
                         rs.getString("mail_from"),
                         rs.getString("mail_to"),
                         rs.getBoolean("webhook_enabled"),
-                        rs.getString("webhook_url")
+                        rs.getString("webhook_url"),
+                        rs.getString("smtp_security"),
+                        rs.getString("smtp_auth"),
+                        rs.getString("oauth_tenant"),
+                        rs.getString("oauth_client_id"),
+                        rs.getString("smtp_ca_pem")
                 )
         );
         return rows.stream().findFirst();
@@ -97,11 +117,13 @@ public class AlertNotifyRepository {
                 INSERT INTO platform.alert_notify_config (
                     tenant_id, email_enabled, smtp_host, smtp_port, smtp_starttls, smtp_username,
                     smtp_secret_nonce, smtp_secret_ciphertext, smtp_key_id, mail_from, mail_to,
-                    webhook_enabled, webhook_url, updated_at
+                    webhook_enabled, webhook_url, updated_at, smtp_security, smtp_auth, oauth_tenant,
+                    oauth_client_id, smtp_ca_pem
                 ) VALUES (
                     :tenantId, :emailEnabled, :smtpHost, :smtpPort, :smtpStartTls, :smtpUsername,
                     :nonce, :ciphertext, :keyId, :mailFrom, :mailTo,
-                    :webhookEnabled, :webhookUrl, :updatedAt
+                    :webhookEnabled, :webhookUrl, :updatedAt, :smtpSecurity, :smtpAuth, :oauthTenant,
+                    :oauthClientId, :smtpCaPem
                 )
                 ON CONFLICT (tenant_id) DO UPDATE SET
                     email_enabled = EXCLUDED.email_enabled,
@@ -116,7 +138,12 @@ public class AlertNotifyRepository {
                     mail_to = EXCLUDED.mail_to,
                     webhook_enabled = EXCLUDED.webhook_enabled,
                     webhook_url = EXCLUDED.webhook_url,
-                    updated_at = EXCLUDED.updated_at
+                    updated_at = EXCLUDED.updated_at,
+                    smtp_security = EXCLUDED.smtp_security,
+                    smtp_auth = EXCLUDED.smtp_auth,
+                    oauth_tenant = EXCLUDED.oauth_tenant,
+                    oauth_client_id = EXCLUDED.oauth_client_id,
+                    smtp_ca_pem = EXCLUDED.smtp_ca_pem
                 """,
                 new MapSqlParameterSource()
                         .addValue("tenantId", config.tenantId())
@@ -133,6 +160,11 @@ public class AlertNotifyRepository {
                         .addValue("webhookEnabled", config.webhookEnabled())
                         .addValue("webhookUrl", config.webhookUrl())
                         .addValue("updatedAt", Timestamp.from(updatedAt))
+                        .addValue("smtpSecurity", config.smtpSecurity())
+                        .addValue("smtpAuth", config.smtpAuth())
+                        .addValue("oauthTenant", config.oauthTenant())
+                        .addValue("oauthClientId", config.oauthClientId())
+                        .addValue("smtpCaPem", config.smtpCaPem())
         );
     }
 

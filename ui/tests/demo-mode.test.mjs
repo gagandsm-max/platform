@@ -87,17 +87,18 @@ test('demo mode off leaves menu, search, routes and the post-sign-in path unchan
   assert.deepEqual(workspace('ui-009').tabs[0], 'Overview');
 });
 
-test('demo mode on limits menu and command search to the five live screens including NCM', () => {
+test('demo mode on limits menu and command search to the six live screens including Top Talkers and NCM', () => {
   const menu = demoMenuWorkspaces(access.workspacePermissions).map((entry) => entry.label);
   assert.deepEqual(menu, [
     'Network Health Overview',
     'Network Device Detail',
     'Alert Console',
+    'Network Flow / Traffic Analytics',
     'NCM Overview',
     'Device Configuration',
   ]);
   const search = demoSearchableWorkspaces(access.workspacePermissions, '').map((entry) => entry.id);
-  assert.deepEqual(search, ['ui-009', 'ui-010', 'ui-055', 'ui-062', 'ui-063']);
+  assert.deepEqual(search, ['ui-009', 'ui-010', 'ui-055', 'ui-017', 'ui-062', 'ui-063']);
   assert.deepEqual(
     demoSearchableWorkspaces(access.workspacePermissions, 'alert').map((entry) => entry.id),
     ['ui-055'],
@@ -135,6 +136,16 @@ test('demo mode on hides tabs that have no live read and lands on Devices', () =
     'Hardware',
   ]);
   assert.deepEqual(demoVisibleTabs('ui-055', workspace('ui-055').tabs), ['All', 'Assigned']);
+  assert.deepEqual(
+    demoSearchableWorkspaces(access.workspacePermissions, 'top talkers').map((entry) => entry.id),
+    ['ui-017'],
+  );
+  assert.deepEqual(demoVisibleTabs('ui-017', workspace('ui-017').tabs), [
+    'Conversations',
+    'Sources',
+    'Destinations',
+    'Protocols',
+  ]);
   assert.deepEqual(demoVisibleTabs('ui-062', workspace('ui-062').tabs), ['Overview']);
   assert.deepEqual(demoVisibleTabs('ui-063', workspace('ui-063').tabs), [
     'Current Configuration',
@@ -360,6 +371,7 @@ test('rendered screens honor demo mode on and preserve original behavior when de
     'Network Health Overview',
     'Network Device Detail',
     'Alert Console',
+    'Network Flow / Traffic Analytics',
     'NCM Overview',
     'Device Configuration',
     'Alert notifications',
@@ -422,6 +434,18 @@ test('rendered screens honor demo mode on and preserve original behavior when de
   assert.ok(alertOffText.includes('Core raises and clears threshold alerts'));
   assert.ok(alertOffText.includes('Reading the authorized alert list from Core.'));
   assert.ok(alertOffText.includes('Unacknowledged'));
+
+  const flowOnHtml = renderWorkspace(pageOnMod, 'ui-017');
+  const flowOnText = visibleText(flowOnHtml);
+  assert.ok(flowOnHtml.includes('data-demo-screen="true"'));
+  assert.ok(flowOnHtml.includes('data-flow-talkers-state="loading"'));
+  assert.ok(flowOnText.includes('Loading top talkers...'));
+  assert.equal(flowOnText.includes('Traffic Matrix'), false);
+  assert.equal(flowOnText.includes('UI-017'), false);
+  assert.equal(flowOnText.includes('Core'), false);
+  const flowOffHtml = renderWorkspace(pageOffMod, 'ui-017');
+  assert.ok(flowOffHtml.includes('data-flow-talkers-state="loading"'));
+  assert.ok(visibleText(flowOffHtml).includes('Traffic Matrix'));
 
   // NCM Overview (ui-062) & Device Configuration (ui-063): demo on uses same wording/button rules.
   const ncmOverviewOnHtml = renderWorkspace(pageOnMod, 'ui-062');

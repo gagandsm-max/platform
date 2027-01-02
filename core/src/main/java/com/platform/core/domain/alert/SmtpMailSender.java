@@ -8,17 +8,23 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStreamWriter;
+import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
+import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 
 /**
  * Minimal SMTP sender using the JDK only.
- * Enforces STARTTLS hostname verification, refuses cleartext logins,
+ * Plain, STARTTLS or implicit TLS with hostname verification, optional private CA,
+ * password or XOAUTH2 sign-in. Refuses cleartext logins,
  * checks and pins destination IP addresses through the unified guard,
  * and bounds reply line length/count plus overall delivery time.
  */
@@ -33,15 +39,29 @@ public class SmtpMailSender {
         Socket connect(InetAddress address, int port, int timeoutMs) throws IOException;
     }
 
+    /** How the connection is protected: plain, upgraded with STARTTLS, or TLS from the first byte. */
+    public enum Security { NONE, STARTTLS, TLS }
+
+    /** How the login secret is presented. XOAUTH2 carries an access token instead of a password. */
+    public enum Auth { PASSWORD, XOAUTH2 }
+
     public record Target(
             String host,
             int port,
-            boolean startTls,
+            Security security,
+            Auth auth,
             String username,
             String password,
             String mailFrom,
-            String mailTo
+            String mailTo,
+            String caPem
     ) {
+        public Target(String host, int port, boolean startTls, String username, String password,
+                      String mailFrom, String mailTo) {
+            this(host, port, startTls ? Security.STARTTLS : Security.NONE, Auth.PASSWORD,
+                    username, password, mailFrom, mailTo, null);
+        }
+
         @Override
         public String toString() {
             return "SmtpTarget[host omitted, login omitted]";
@@ -79,57 +99,40 @@ public class SmtpMailSender {
                 || hasBreak(subject) || hasBreak(target.host())) {
             throw new NotifyDeliveryException("SMTP_CONFIG_INVALID");
         }
-        if (!blank(target.username()) && !target.startTls()) {
+        if (!blank(target.username()) && target.security() == Security.NONE) {
             throw new NotifyDeliveryException("SMTP_TLS_REQUIRED");
         }
         WebhookTargetGuard.PinnedSmtp pinned = guard.resolveAndCheckSmtp(target.host(), target.port());
         try (DeliveryDeadline deadline = new DeliveryDeadline(totalDeadline, "SMTP_DELIVERY_FAILED")) {
             Socket socket = connectPinned(pinned.address(), pinned.port(), deadline);
             socket.setSoTimeout(deadline.remainingMillis());
+            if (target.security() == Security.TLS) {
+                socket = startTls(socket, pinned, target.caPem(), deadline);
+            }
             InputStream in = socket.getInputStream();
             BufferedWriter writer = writer(socket);
             expect(socket, in, deadline, 220);
-            ehlo(socket, in, writer, deadline);
-            if (target.startTls()) {
+            List<String> capabilities = ehlo(socket, in, writer, deadline);
+            if (target.security() == Security.STARTTLS) {
                 command(socket, writer, deadline, "STARTTLS");
                 expect(socket, in, deadline, 220);
-                SSLSocket ssl = (SSLSocket) sslSocketFactory.createSocket(
-                        socket, pinned.host(), pinned.port(), true);
-                deadline.trackTls(ssl);
-                SSLParameters params = ssl.getSSLParameters();
-                params.setEndpointIdentificationAlgorithm("HTTPS");
-                ssl.setSSLParameters(params);
-                ssl.setSoTimeout(deadline.remainingMillis());
-                ssl.startHandshake();
-                socket = ssl;
+                socket = startTls(socket, pinned, target.caPem(), deadline);
                 in = socket.getInputStream();
                 writer = writer(socket);
-                ehlo(socket, in, writer, deadline);
+                capabilities = ehlo(socket, in, writer, deadline);
             }
             if (!blank(target.username())) {
-                command(socket, writer, deadline, "AUTH LOGIN");
-                expect(socket, in, deadline, 334);
-                command(socket, writer, deadline,
-                        Base64.getEncoder().encodeToString(target.username().getBytes(StandardCharsets.UTF_8)));
-                expect(socket, in, deadline, 334);
-                String secret = target.password() == null ? "" : target.password();
-                command(socket, writer, deadline,
-                        Base64.getEncoder().encodeToString(secret.getBytes(StandardCharsets.UTF_8)));
-                expect(socket, in, deadline, 235);
+                authenticate(socket, in, writer, deadline, target, capabilities);
             }
             command(socket, writer, deadline, "MAIL FROM:<" + target.mailFrom() + ">");
             expect(socket, in, deadline, 250);
             command(socket, writer, deadline, "RCPT TO:<" + target.mailTo() + ">");
-            expect(socket, in, deadline, 250);
+            expect(socket, in, deadline, 250, 251);
             command(socket, writer, deadline, "DATA");
             expect(socket, in, deadline, 354);
             socket.setSoTimeout(deadline.remainingMillis());
-            writer.write("From: " + target.mailFrom() + "\r\n");
-            writer.write("To: " + target.mailTo() + "\r\n");
-            writer.write("Subject: " + (subject == null ? "" : subject) + "\r\n");
-            writer.write("\r\n");
-            writer.write((body == null ? "" : body).replace("\n.", "\n.."));
-            writer.write("\r\n.\r\n");
+            writer.write(MailMessage.render(target.mailFrom(), target.mailTo(), subject, body));
+            writer.write(".\r\n");
             writer.flush();
             expect(socket, in, deadline, 250);
             command(socket, writer, deadline, "QUIT");
@@ -159,10 +162,71 @@ public class SmtpMailSender {
         return DEFAULT_CONNECTOR;
     }
 
-    private static void ehlo(Socket socket, InputStream in, BufferedWriter writer, DeliveryDeadline deadline)
+    private Socket startTls(Socket socket, WebhookTargetGuard.PinnedSmtp pinned, String caPem,
+                            DeliveryDeadline deadline) throws IOException {
+        SSLSocketFactory factory = blank(caPem) ? sslSocketFactory : MailTrust.socketFactory(caPem);
+        SSLSocket ssl = (SSLSocket) factory.createSocket(socket, pinned.host(), pinned.port(), true);
+        deadline.trackTls(ssl);
+        SSLParameters params = ssl.getSSLParameters();
+        params.setEndpointIdentificationAlgorithm("HTTPS");
+        ssl.setSSLParameters(params);
+        ssl.setSoTimeout(deadline.remainingMillis());
+        ssl.startHandshake();
+        return ssl;
+    }
+
+    private static List<String> ehlo(Socket socket, InputStream in, BufferedWriter writer, DeliveryDeadline deadline)
             throws IOException {
-        command(socket, writer, deadline, "EHLO platform-core");
-        expect(socket, in, deadline, 250);
+        // An address literal is a valid EHLO name; servers may refuse an unqualified host name.
+        InetAddress local = socket.getLocalAddress();
+        String literal = local instanceof Inet6Address
+                ? "[IPv6:" + local.getHostAddress().replaceAll("%.*", "") + "]"
+                : "[" + local.getHostAddress() + "]";
+        command(socket, writer, deadline, "EHLO " + literal);
+        return expect(socket, in, deadline, 250);
+    }
+
+    private static void authenticate(Socket socket, InputStream in, BufferedWriter writer, DeliveryDeadline deadline,
+                                     Target target, List<String> capabilities) throws IOException {
+        String secret = target.password() == null ? "" : target.password();
+        try {
+            if (target.auth() == Auth.XOAUTH2) {
+                String response = "user=" + target.username() + "\u0001auth=Bearer " + secret + "\u0001\u0001";
+                command(socket, writer, deadline, "AUTH XOAUTH2 " + base64(response));
+                expect(socket, in, deadline, 235);
+            } else if (offersOnlyPlain(capabilities)) {
+                command(socket, writer, deadline, "AUTH PLAIN " + base64("\0" + target.username() + "\0" + secret));
+                expect(socket, in, deadline, 235);
+            } else {
+                command(socket, writer, deadline, "AUTH LOGIN");
+                expect(socket, in, deadline, 334);
+                command(socket, writer, deadline, base64(target.username()));
+                expect(socket, in, deadline, 334);
+                command(socket, writer, deadline, base64(secret));
+                expect(socket, in, deadline, 235);
+            }
+        } catch (NotifyDeliveryException ex) {
+            throw new NotifyDeliveryException("SMTP_AUTH_FAILED");
+        }
+    }
+
+    private static boolean offersOnlyPlain(List<String> capabilities) {
+        boolean plain = false;
+        for (String line : capabilities) {
+            String text = line.length() > 4 ? line.substring(4).toUpperCase(Locale.ROOT).replace('=', ' ') : "";
+            if (text.startsWith("AUTH ")) {
+                List<String> mechanisms = Arrays.asList(text.substring(5).trim().split("\\s+"));
+                if (mechanisms.contains("LOGIN")) {
+                    return false;
+                }
+                plain = plain || mechanisms.contains("PLAIN");
+            }
+        }
+        return plain;
+    }
+
+    private static String base64(String value) {
+        return Base64.getEncoder().encodeToString(value.getBytes(StandardCharsets.UTF_8));
     }
 
     private static void command(Socket socket, BufferedWriter writer, DeliveryDeadline deadline, String command)
@@ -173,15 +237,25 @@ public class SmtpMailSender {
         writer.flush();
     }
 
-    private static void expect(Socket socket, InputStream in, DeliveryDeadline deadline, int code) throws IOException {
-        String prefix = Integer.toString(code);
+    private static List<String> expect(Socket socket, InputStream in, DeliveryDeadline deadline, int... codes)
+            throws IOException {
+        List<String> reply = new ArrayList<>();
+        String prefix = null;
         for (int lines = 0; lines < MAX_REPLY_LINES; lines++) {
             String line = readLineBounded(socket, in, deadline);
-            if (!line.startsWith(prefix)) {
+            if (prefix == null) {
+                for (int code : codes) {
+                    if (line.startsWith(Integer.toString(code))) {
+                        prefix = Integer.toString(code);
+                    }
+                }
+            }
+            if (prefix == null || !line.startsWith(prefix)) {
                 throw new NotifyDeliveryException("SMTP_DELIVERY_FAILED");
             }
+            reply.add(line);
             if (line.length() == 3 || line.charAt(3) == ' ') {
-                return;
+                return reply;
             }
             if (line.charAt(3) != '-') {
                 throw new NotifyDeliveryException("SMTP_DELIVERY_FAILED");

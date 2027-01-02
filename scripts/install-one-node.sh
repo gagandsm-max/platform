@@ -627,6 +627,7 @@ FROM (VALUES
     ('credential.use', 'CREDENTIAL'),
     ('credential.edit', 'CREDENTIAL'),
     ('alerts.read', 'TENANT'),
+    ('flow.read', 'TENANT'),
     ('ncm.read', 'TENANT'),
     ('ncm.backup', 'TENANT'),
     ('capability_pack.read', 'TENANT'),
@@ -710,6 +711,69 @@ ui_host=${UI_HOST}
 ui_origin=${UI_ORIGIN}
 EOF
   chmod 0600 "${INSTALL_ROOT}/state"
+}
+
+# Private mail relays and webhook targets are refused unless their range is listed.
+# Set PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS on any run to store or change the list.
+store_notify_internal_cidrs() {
+  local cidrs="${PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS:-}"
+  local env_file="${INSTALL_ROOT}/install.env" tmp
+  if [[ -z "$cidrs" ]]; then
+    return 0
+  fi
+  if [[ ! "$cidrs" =~ ^[0-9a-fA-F.:,/]+$ ]]; then
+    err "PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS must be comma-separated IP ranges without spaces"
+    exit 1
+  fi
+  tmp="$(mktemp "${env_file}.XXXXXX")"
+  grep -v '^PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS=' "$env_file" > "$tmp" || true
+  printf 'PLATFORM_ALERT_NOTIFY_ALLOWED_INTERNAL_CIDRS=%s\n' "$cidrs" >> "$tmp"
+  chmod 0600 "$tmp"
+  mv -f "$tmp" "$env_file"
+}
+
+# directory.sql is written once, so installs made before flow.read existed need the grant added.
+# Any existing flow.read row, including a revoked one, is left alone.
+ensure_flow_read_grant() {
+  local directory="${INSTALL_ROOT}/admin/directory.sql"
+  local subject_id tmp
+  if [[ ! -f "$directory" ]]; then
+    err "administrator directory seed is missing"
+    exit 1
+  fi
+  if grep -q "'flow.read'" "$directory"; then
+    return 0
+  fi
+  subject_id="$(awk -F= '$1 == "admin_subject" { print $2; exit }' "${INSTALL_ROOT}/state")"
+  if [[ ! "$subject_id" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    err "install state does not record a valid administrator subject"
+    exit 1
+  fi
+  tmp="$(mktemp "${directory}.XXXXXX")"
+  cat "$directory" > "$tmp"
+  cat >> "$tmp" <<EOF
+
+BEGIN;
+INSERT INTO platform.permission_grant
+    (grant_id, subject_id, tenant_id, permission, resource_type, scope_kind)
+SELECT gen_random_uuid(), scope.subject_id, scope.tenant_id, 'flow.read', 'TENANT', 'TENANT_WIDE'
+FROM platform.subject_tenant_scope scope
+JOIN platform.platform_subject subject ON subject.subject_id = scope.subject_id
+WHERE scope.subject_id = '${subject_id}'::uuid
+  AND scope.tenant_id = '018f0e0a-0000-7000-8000-000000000001'::uuid
+  AND scope.status = 'ACTIVE'
+  AND subject.status = 'ACTIVE'
+  AND NOT EXISTS (
+    SELECT 1 FROM platform.permission_grant existing
+    WHERE existing.subject_id = scope.subject_id
+      AND existing.tenant_id = scope.tenant_id
+      AND existing.permission = 'flow.read'
+);
+COMMIT;
+EOF
+  chmod 0600 "$tmp"
+  mv -f "$tmp" "$directory"
+  log "Added the flow read permission for the installed administrator."
 }
 
 prepare_runtime_ownership() {
@@ -893,6 +957,7 @@ main() {
   if state_complete; then
     assert_ui_host_unchanged
     assert_sensor_host_unchanged
+    ensure_flow_read_grant
     log "Existing install state found. Keeping passwords, certificates and the sealing key."
     stage_proxy_sensor_block
   else
@@ -901,6 +966,7 @@ main() {
     write_configuration
     log "Created install configuration under the install root. Secrets were not printed."
   fi
+  store_notify_internal_cidrs
   ensure_remote_sensor_material
   if [[ "$PREPARE_ONLY" == "1" ]]; then
     apply_proxy_sensor_block

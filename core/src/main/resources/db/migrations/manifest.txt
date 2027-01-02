@@ -28,3 +28,4 @@ V027__tenant_threshold_rules.sql|Tenant-scoped editable threshold rules and enab
 V028__device_snmp_polling.sql|SNMP credential profile extensions and tenant-authorized device polling configuration
 V029__agent_enrollment_authority.sql|One-time Linux Agent enrollment authorities
 V030__ssh_server_monitoring.sql|Agentless SSH monitoring of Linux servers
+V031__alert_mail_security.sql|Mail connection security, OAuth sign-in and optional private certificate authority

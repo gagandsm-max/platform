@@ -13,6 +13,15 @@ export type NotifyResult<T> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly kind: NotifyFailureKind; readonly message: string };
 
+export type MailSecurity = 'NONE' | 'STARTTLS' | 'TLS';
+export type MailAuth = 'PASSWORD' | 'MICROSOFT365' | 'GOOGLE';
+
+const mailSecurity = (value: unknown, startTls: boolean): MailSecurity =>
+  value === 'NONE' || value === 'STARTTLS' || value === 'TLS' ? value : startTls ? 'STARTTLS' : 'NONE';
+
+const mailAuth = (value: unknown): MailAuth =>
+  value === 'MICROSOFT365' || value === 'GOOGLE' ? value : 'PASSWORD';
+
 export interface NotifySettings {
   readonly emailEnabled: boolean;
   readonly smtpHost: string;
@@ -24,6 +33,11 @@ export interface NotifySettings {
   readonly mailTo: string;
   readonly webhookEnabled: boolean;
   readonly webhookUrl: string;
+  readonly smtpSecurity: MailSecurity;
+  readonly smtpAuth: MailAuth;
+  readonly oauthTenant: string;
+  readonly oauthClientId: string;
+  readonly smtpCaCertificate: string;
 }
 
 export interface NotifySave {
@@ -37,6 +51,11 @@ export interface NotifySave {
   readonly mailTo: string;
   readonly webhookEnabled: boolean;
   readonly webhookUrl: string;
+  readonly smtpSecurity?: MailSecurity;
+  readonly smtpAuth?: MailAuth;
+  readonly oauthTenant?: string;
+  readonly oauthClientId?: string;
+  readonly smtpCaCertificate?: string;
 }
 
 export interface NotifyTestResult {
@@ -66,6 +85,11 @@ export const emptyNotifySettings = (): NotifySettings => ({
   mailTo: '',
   webhookEnabled: false,
   webhookUrl: '',
+  smtpSecurity: 'STARTTLS',
+  smtpAuth: 'PASSWORD',
+  oauthTenant: '',
+  oauthClientId: '',
+  smtpCaCertificate: '',
 });
 
 const carriesLogin = (payload: unknown): boolean => {
@@ -92,6 +116,11 @@ export const parseNotifySettings = (payload: unknown): NotifySettings | null => 
     mailTo: text(record.mailTo),
     webhookEnabled: record.webhookEnabled,
     webhookUrl: text(record.webhookUrl),
+    smtpSecurity: mailSecurity(record.smtpSecurity, record.smtpStartTls),
+    smtpAuth: mailAuth(record.smtpAuth),
+    oauthTenant: text(record.oauthTenant),
+    oauthClientId: text(record.oauthClientId),
+    smtpCaCertificate: text(record.smtpCaCertificate),
   };
 };
 
@@ -133,11 +162,17 @@ export const saveNotifySettings = async (
 ): Promise<NotifyResult<NotifySettings>> => {
   if (!isUuid(tenantId)) return { ok: false, kind: 'invalid', message: 'Notification settings could not be saved.' };
   const port = draft.smtpPort.trim();
+  const security = draft.smtpSecurity ?? (draft.smtpStartTls ? 'STARTTLS' : 'NONE');
   const body = {
     emailEnabled: draft.emailEnabled,
     smtpHost: draft.smtpHost.trim() || null,
     smtpPort: port === '' ? null : Number(port),
-    smtpStartTls: draft.smtpStartTls,
+    smtpStartTls: security === 'STARTTLS',
+    smtpSecurity: security,
+    smtpAuth: draft.smtpAuth ?? 'PASSWORD',
+    oauthTenant: draft.oauthTenant?.trim() || null,
+    oauthClientId: draft.oauthClientId?.trim() || null,
+    smtpCaCertificate: draft.smtpCaCertificate?.trim() || null,
     smtpUsername: draft.smtpUsername.trim() || null,
     smtpPassword: draft.smtpPassword === '' ? null : draft.smtpPassword,
     mailFrom: draft.mailFrom.trim() || null,
