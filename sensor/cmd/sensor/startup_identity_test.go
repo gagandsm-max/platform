@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -445,4 +446,147 @@ func TestStartupEnrollmentFailsClosedWithoutLeakingSecrets(t *testing.T) {
 	}
 
 	_ = identity.CertificateValid
+}
+
+func TestStartupEnrollmentRecoversExpiredIdentityWithNewToken(t *testing.T) {
+	pki := newEnrollmentTestPKI(t)
+	tempDir := t.TempDir()
+	spoolDir := filepath.Join(tempDir, "spool")
+	caFile := filepath.Join(tempDir, "server-ca.crt")
+	if err := os.WriteFile(caFile, pki.serverCACertPEM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const firstToken = "token-initial-111"
+	const badRecoveryToken = "token-bad-222"
+	const recoveryToken = "token-recover-333"
+	activeToken := firstToken
+	var enrollCalls int32
+	clientCAPool := x509.NewCertPool()
+	clientCAPool.AddCert(pki.sensorCACert)
+	serverRootPool := x509.NewCertPool()
+	serverRootPool.AddCert(pki.serverCACert)
+
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case sensorEnrollmentPath:
+			var req struct {
+				Token  string `json:"token"`
+				CSRPem string `json:"csrPem"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, "bad", http.StatusBadRequest)
+				return
+			}
+			if req.Token != activeToken {
+				http.Error(w, `{"code":"ERR_SENSOR_ENROLLMENT_REJECTED"}`, http.StatusUnauthorized)
+				return
+			}
+			n := enrollCalls
+			enrollCalls++
+			sensorID := fmt.Sprintf("sensor-recover-%d", n+1)
+			certPEM := pki.signCSR(t, req.CSRPem, sensorID)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"sensorId":       sensorID,
+				"certificatePem": certPEM,
+				"caBundlePem":    string(pki.sensorCACertPEM),
+			})
+		case "/api/v1/sensor/status":
+			if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+				http.Error(w, "no cert", http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{pki.serverCert},
+		ClientCAs:    clientCAPool,
+		ClientAuth:   tls.VerifyClientCertIfGiven,
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	// 1. Initial enrollment succeeds.
+	cfg1 := enrollmentTestConfig(t, srv.URL, caFile, spoolDir, firstToken)
+	out1, err := ensureSensorStartupIdentity(context.Background(), cfg1, slog.Default())
+	if err != nil || !out1.Enrolled {
+		t.Fatalf("initial enrollment failed: out=%+v err=%v", out1, err)
+	}
+	oldCertPath := cfg1.Runtime.TLS.Certificate
+	oldKeyPath := cfg1.Runtime.TLS.PrivateKey
+
+	// 2. Mark persisted identity expired on disk without deleting the directory.
+	identityDir := filepath.Join(spoolDir, "identity")
+	metaPath := filepath.Join(identityDir, "identity.json")
+	rawMeta, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idDoc identity.Identity
+	if err := json.Unmarshal(rawMeta, &idDoc); err != nil {
+		t.Fatal(err)
+	}
+	idDoc.CertificateNotAfter = time.Now().UTC().Add(-time.Hour)
+	expiredMeta, err := json.Marshal(idDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, expiredMeta, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Expired identity WITHOUT a token fails closed.
+	cfgNoTok := enrollmentTestConfig(t, srv.URL, caFile, spoolDir, "")
+	if _, err := ensureSensorStartupIdentity(context.Background(), cfgNoTok, slog.Default()); err == nil || !strings.Contains(err.Error(), "SENSOR_IDENTITY_EXPIRED") {
+		t.Fatalf("expected SENSOR_IDENTITY_EXPIRED without token, got: %v", err)
+	}
+
+	// 4. Expired identity WITH an invalid token fails closed without wiping existing files.
+	activeToken = recoveryToken
+	cfgBadTok := enrollmentTestConfig(t, srv.URL, caFile, spoolDir, badRecoveryToken)
+	if _, err := ensureSensorStartupIdentity(context.Background(), cfgBadTok, slog.Default()); err == nil || !strings.Contains(err.Error(), "SENSOR_ENROLLMENT_REJECTED") {
+		t.Fatalf("expected SENSOR_ENROLLMENT_REJECTED with invalid token, got: %v", err)
+	}
+	if _, statErr := os.Stat(oldCertPath); statErr != nil {
+		t.Fatalf("failed recovery unexpectedly removed old cert: %v", statErr)
+	}
+
+	// 5. Expired identity WITH valid new token recovers without manual directory cleanup.
+	cfgRecover := enrollmentTestConfig(t, srv.URL, caFile, spoolDir, recoveryToken)
+	out2, err := ensureSensorStartupIdentity(context.Background(), cfgRecover, slog.Default())
+	if err != nil || !out2.Enrolled || out2.SensorID != "sensor-recover-2" {
+		t.Fatalf("expired identity recovery failed: out=%+v err=%v", out2, err)
+	}
+	if cfgRecover.Runtime.TLS.Certificate == oldCertPath || cfgRecover.Runtime.TLS.PrivateKey == oldKeyPath {
+		t.Fatalf("expected new certificate and key paths after recovery")
+	}
+	if _, statErr := os.Stat(oldCertPath); !os.IsNotExist(statErr) {
+		t.Fatalf("superseded expired cert %s was not cleaned up: %v", oldCertPath, statErr)
+	}
+	if _, statErr := os.Stat(oldKeyPath); !os.IsNotExist(statErr) {
+		t.Fatalf("superseded expired key %s was not cleaned up: %v", oldKeyPath, statErr)
+	}
+
+	// Verify mTLS works with the newly recovered certificate.
+	clientCert, err := tls.LoadX509KeyPair(cfgRecover.Runtime.TLS.Certificate, cfgRecover.Runtime.TLS.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mTLSClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:      serverRootPool,
+				Certificates: []tls.Certificate{clientCert},
+			},
+		},
+	}
+	resp, err := mTLSClient.Get(srv.URL + "/api/v1/sensor/status")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("mTLS request after expired cert recovery failed: resp=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
 }

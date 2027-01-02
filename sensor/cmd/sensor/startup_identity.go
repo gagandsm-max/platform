@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -111,33 +112,45 @@ func ensureSensorStartupIdentity(
 		return startupIdentityOutcome{}, fmt.Errorf("SENSOR_IDENTITY_STORE_INVALID: %w", err)
 	}
 
+	var previousExpired *identity.Identity
 	loaded, loadErr := store.Load()
 	if loadErr == nil {
 		if status := store.Status(loaded, 0); status.State == identity.CertificateExpired {
-			return startupIdentityOutcome{}, fmt.Errorf("SENSOR_IDENTITY_EXPIRED: persisted Sensor certificate is expired")
+			if rt.BootstrapToken.Value() == "" {
+				return startupIdentityOutcome{}, fmt.Errorf("SENSOR_IDENTITY_EXPIRED: persisted Sensor certificate is expired")
+			}
+			expiredCopy := loaded
+			previousExpired = &expiredCopy
+			if logger != nil {
+				logger.Warn("Persisted Sensor certificate is expired; re-enrolling with bootstrap token",
+					"sensor_id", loaded.SensorID,
+					"safe_context", map[string]any{
+						"cert_not_after": loaded.CertificateNotAfter.UTC().Format(time.RFC3339),
+					})
+			}
+		} else {
+			certPath, keyPath, _, pathErr := store.Paths(loaded)
+			if pathErr != nil {
+				return startupIdentityOutcome{}, fmt.Errorf("SENSOR_IDENTITY_LOAD_FAILED: %w", pathErr)
+			}
+			rt.SensorID = loaded.SensorID
+			rt.TLS.Certificate = certPath
+			rt.TLS.PrivateKey = keyPath
+			rt.BootstrapToken = ""
+			if logger != nil {
+				logger.Info("Sensor reusing persisted enrollment identity",
+					"sensor_id", loaded.SensorID,
+					"safe_context", map[string]any{
+						"cert_not_after": loaded.CertificateNotAfter.UTC().Format(time.RFC3339),
+					})
+			}
+			return startupIdentityOutcome{
+				ReusedPersisted: true,
+				SensorID:        loaded.SensorID,
+				CertExpiresAt:   loaded.CertificateNotAfter,
+			}, nil
 		}
-		certPath, keyPath, _, pathErr := store.Paths(loaded)
-		if pathErr != nil {
-			return startupIdentityOutcome{}, fmt.Errorf("SENSOR_IDENTITY_LOAD_FAILED: %w", pathErr)
-		}
-		rt.SensorID = loaded.SensorID
-		rt.TLS.Certificate = certPath
-		rt.TLS.PrivateKey = keyPath
-		rt.BootstrapToken = ""
-		if logger != nil {
-			logger.Info("Sensor reusing persisted enrollment identity",
-				"sensor_id", loaded.SensorID,
-				"safe_context", map[string]any{
-					"cert_not_after": loaded.CertificateNotAfter.UTC().Format(time.RFC3339),
-				})
-		}
-		return startupIdentityOutcome{
-			ReusedPersisted: true,
-			SensorID:        loaded.SensorID,
-			CertExpiresAt:   loaded.CertificateNotAfter,
-		}, nil
-	}
-	if !errors.Is(loadErr, os.ErrNotExist) {
+	} else if !errors.Is(loadErr, os.ErrNotExist) {
 		return startupIdentityOutcome{}, fmt.Errorf("SENSOR_IDENTITY_LOAD_FAILED: %w", loadErr)
 	}
 
@@ -181,6 +194,9 @@ func ensureSensorStartupIdentity(
 	if pathErr != nil {
 		return startupIdentityOutcome{}, fmt.Errorf("SENSOR_IDENTITY_LOAD_FAILED: %w", pathErr)
 	}
+	if previousExpired != nil {
+		removeSupersededIdentityFiles(identityDir, *previousExpired, enrolled)
+	}
 
 	rt.SensorID = enrolled.SensorID
 	rt.TLS.Certificate = certPath
@@ -199,6 +215,24 @@ func ensureSensorStartupIdentity(
 		SensorID:      enrolled.SensorID,
 		CertExpiresAt: enrolled.CertificateNotAfter,
 	}, nil
+}
+
+func removeSupersededIdentityFiles(identityDir string, oldID, newID identity.Identity) {
+	keep := map[string]struct{}{
+		newID.CertificateFile: {},
+		newID.PrivateKeyFile:  {},
+		newID.CAFile:          {},
+	}
+	for _, candidate := range []string{oldID.CertificateFile, oldID.PrivateKeyFile, oldID.CAFile} {
+		trimmed := filepath.Base(strings.TrimSpace(candidate))
+		if trimmed == "" || trimmed == "." || trimmed == ".." {
+			continue
+		}
+		if _, isKept := keep[trimmed]; isKept {
+			continue
+		}
+		_ = os.Remove(filepath.Join(identityDir, trimmed))
+	}
 }
 
 func safeStartupErrorFields(err error) (errorCode string, reasonClass string) {
