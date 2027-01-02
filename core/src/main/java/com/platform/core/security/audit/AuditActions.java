@@ -61,6 +61,8 @@ public final class AuditActions {
     public static final AuditAction ENTITY_MANAGEMENT_ENDPOINT_PRIMARY_CHANGE =
             new AuditAction("entity.management_endpoint.primary_change");
 
+    public static final AuditAction ENTITY_DEPENDENCY_CHANGE = new AuditAction("entity.dependency.change");
+
     /** Sensor enrollment bootstrap authority (token issue/revoke; no secrets). */
     public static final AuditAction SENSOR_ENROLLMENT_AUTHORITY_ISSUE =
             new AuditAction("sensor.enrollment_authority.issue");

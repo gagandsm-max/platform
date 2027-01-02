@@ -30,3 +30,4 @@ V029__agent_enrollment_authority.sql|One-time Linux Agent enrollment authorities
 V030__ssh_server_monitoring.sql|Agentless SSH monitoring of Linux servers
 V031__alert_mail_security.sql|Mail connection security, OAuth sign-in and optional private certificate authority
 V034__alert_instances.sql|Per-instance threshold evaluation with disk and service alerts
+V035__entity_dependency.sql|Operator-entered device dependencies
