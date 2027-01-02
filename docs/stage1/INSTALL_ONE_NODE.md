@@ -36,6 +36,10 @@ If an install data volume already exists and the install root is missing or inco
 
 The administrator password is read from its file when the realm is written. Cache, trust-store and database passwords are not placed on process command lines. Keycloak stores the administrator account in its own PostgreSQL database and user, so a container restart does not restore the installed password after the administrator has changed it.
 
+If the installed UI proxy configuration predates the block on `/api/v1/sensor/`, a later run adds only that block. It checks the result with `nginx -t` before replacing the file, keeps the previous file as `ui/nginx.conf.before-sensor-block` and recreates the UI container. If the check fails, or the file was edited so that the block cannot be placed safely, the run stops and the installed file is kept.
+
+A later run does not change the Keycloak realm. On an install made before the administrator profile was filled in, Keycloak asks for an email address, first name and last name at the next browser sign-in. Enter them once and submit. Do this in a browser before using any script that signs in as the administrator, because such a script stops at that prompt.
+
 ## Sensor enrollment and polling
 
 The Sensors started by this slice still mount certificates and private keys created on the install host. That is not the enrollment contract. Platform_17 requires the Sensor to generate its key locally and submit a certificate request. Core must never receive the Sensor private key.
