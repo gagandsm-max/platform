@@ -22,11 +22,11 @@ public class IncidentReadService {
 
     public record Incident(UUID incidentId, UUID rootEntityId, String rootName, String state, String cause,
                            String ruleVersion, Instant openedAt, Instant updatedAt, Instant resolvedAt,
-                           List<Member> members) {
+                           String sensorId, Integer unmonitoredDevices, List<Member> members) {
     }
 
-    private static final String SELECT = "SELECT i.*, e.display_name AS root_name FROM platform.incident i "
-            + "JOIN platform.entity e ON e.tenant_id = i.tenant_id AND e.entity_id = i.root_entity_id "
+    private static final String SELECT = "SELECT i.*, COALESCE(e.display_name, 'Sensor ' || i.sensor_id) AS root_name FROM platform.incident i "
+            + "LEFT JOIN platform.entity e ON e.tenant_id = i.tenant_id AND e.entity_id = i.root_entity_id "
             + "WHERE i.tenant_id = :tenant ";
 
     private final NamedParameterJdbcTemplate jdbc;
@@ -54,7 +54,8 @@ public class IncidentReadService {
             return new Incident(id, rs.getObject("root_entity_id", UUID.class), rs.getString("root_name"),
                     rs.getString("state"), rs.getString("cause"), rs.getString("rule_version"),
                     instant(rs.getTimestamp("opened_at")), instant(rs.getTimestamp("updated_at")),
-                    instant(rs.getTimestamp("resolved_at")), members(id));
+                    instant(rs.getTimestamp("resolved_at")), rs.getString("sensor_id"),
+                    rs.getObject("unmonitored_devices", Integer.class), members(id));
         });
     }
 

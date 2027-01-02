@@ -1,5 +1,6 @@
 package com.platform.core.domain.incident;
 
+import com.platform.core.domain.alert.AlertNotificationService;
 import com.platform.core.id.UuidV7;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
@@ -37,15 +38,30 @@ public class CorrelationService {
 
     private final NamedParameterJdbcTemplate jdbc;
     private final Clock clock;
+    private final Instant startedAt;
+    private Duration sensorSilence = Duration.ofSeconds(120);
+    private AlertNotificationService notifications;
 
     @Autowired
     public CorrelationService(NamedParameterJdbcTemplate jdbc) {
         this(jdbc, Clock.systemUTC());
     }
 
+    @Autowired(required = false)
+    void setNotifications(AlertNotificationService notifications) {
+        this.notifications = notifications;
+    }
+
     CorrelationService(NamedParameterJdbcTemplate jdbc, Clock clock) {
         this.jdbc = Objects.requireNonNull(jdbc, "jdbc");
         this.clock = clock;
+        this.startedAt = clock.instant();
+    }
+
+    /** For tests: as if Core had been running for long enough to judge silence. */
+    CorrelationService(NamedParameterJdbcTemplate jdbc, Clock clock, Duration sensorSilence) {
+        this(jdbc, clock);
+        this.sensorSilence = sensorSilence;
     }
 
     /** Tenants with something to group or to finish. */
@@ -54,7 +70,8 @@ public class CorrelationService {
                         + "JOIN platform.entity_dependency d ON d.tenant_id = a.tenant_id "
                         + " AND d.entity_id = a.entity_id AND d.valid_to IS NULL "
                         + "WHERE a.lifecycle_state <> 'CLOSED' "
-                        + "UNION SELECT tenant_id FROM platform.incident WHERE state <> 'RESOLVED'",
+                        + "UNION SELECT tenant_id FROM platform.incident WHERE state <> 'RESOLVED' "
+                        + "UNION SELECT tenant_id FROM platform.poll_device_config WHERE enabled",
                 (rs, n) -> rs.getObject(1, UUID.class));
     }
 
@@ -68,6 +85,7 @@ public class CorrelationService {
             return;
         }
         Instant now = clock.instant();
+        silentSensors(tenantId, now);
         Map<UUID, Set<UUID>> upstreams = new HashMap<>();
         jdbc.query("SELECT entity_id, upstream_entity_id FROM platform.entity_dependency "
                         + "WHERE tenant_id = :tenant AND valid_to IS NULL",
@@ -121,6 +139,58 @@ public class CorrelationService {
         }
     }
 
+    /**
+     * One incident per Sensor that has devices to poll and has stopped calling. No device is marked down.
+     * Nothing is judged until Core has itself been up long enough to have heard from a healthy Sensor.
+     */
+    private void silentSensors(UUID tenantId, Instant now) {
+        if (Duration.between(startedAt, now).compareTo(sensorSilence) < 0) {
+            return;
+        }
+        MapSqlParameterSource params = new MapSqlParameterSource("tenant", tenantId)
+                .addValue("cutoff", Timestamp.from(now.minus(sensorSilence)))
+                .addValue("now", Timestamp.from(now));
+        Map<String, Integer> silent = new HashMap<>();
+        jdbc.query("SELECT c.sensor_id, COUNT(*) FROM platform.sensor_contact c "
+                        + "JOIN platform.poll_device_config p ON p.tenant_id = c.tenant_id "
+                        + " AND p.sensor_id = c.sensor_id AND p.enabled "
+                        + "WHERE c.tenant_id = :tenant AND c.last_contact_at < :cutoff GROUP BY c.sensor_id",
+                params, rs -> {
+                    silent.put(rs.getString(1), rs.getInt(2));
+                });
+        Map<String, UUID> open = new HashMap<>();
+        jdbc.query("SELECT sensor_id, incident_id FROM platform.incident "
+                        + "WHERE tenant_id = :tenant AND sensor_id IS NOT NULL AND state <> 'RESOLVED'",
+                params, rs -> {
+                    open.put(rs.getString(1), rs.getObject(2, UUID.class));
+                });
+        silent.forEach((sensor, devices) -> {
+            if (open.containsKey(sensor)) {
+                return;
+            }
+            UUID incidentId = UuidV7.generate();
+            jdbc.update("INSERT INTO platform.incident (incident_id, tenant_id, sensor_id, unmonitored_devices, "
+                            + "state, cause, rule_version, opened_at, updated_at) VALUES "
+                            + "(:id, :tenant, :sensor, :devices, 'OPEN', 'PROBABLE', :version, :now, :now)",
+                    params.addValue("id", incidentId).addValue("sensor", sensor).addValue("devices", devices)
+                            .addValue("version", Correlation.RULE_VERSION));
+            notify(tenantId, incidentId, "OPEN");
+        });
+        open.forEach((sensor, incidentId) -> {
+            if (!silent.containsKey(sensor)) {
+                jdbc.update("UPDATE platform.incident SET state = 'RESOLVED', updated_at = :now, "
+                        + "resolved_at = :now WHERE incident_id = :id", params.addValue("id", incidentId));
+                notify(tenantId, incidentId, "CLEAR");
+            }
+        });
+    }
+
+    private void notify(UUID tenantId, UUID incidentId, String eventKind) {
+        if (notifications != null) {
+            notifications.enqueueIncident(tenantId, incidentId, eventKind);
+        }
+    }
+
     /** The newest live or just-resolved incident of each root, with its current members. */
     private Map<UUID, Incident> load(UUID tenantId, Instant now) {
         Map<UUID, Incident> byRoot = new HashMap<>();
@@ -128,7 +198,8 @@ public class CorrelationService {
         MapSqlParameterSource params = new MapSqlParameterSource("tenant", tenantId)
                 .addValue("since", Timestamp.from(now.minus(REJOIN_WINDOW)));
         jdbc.query("SELECT incident_id, root_entity_id, state FROM platform.incident WHERE tenant_id = :tenant "
-                        + "AND (state <> 'RESOLVED' OR resolved_at > :since) ORDER BY opened_at",
+                        + "AND root_entity_id IS NOT NULL AND (state <> 'RESOLVED' OR resolved_at > :since) "
+                        + "ORDER BY opened_at",
                 params, rs -> {
                     Incident incident = new Incident(rs.getObject(1, UUID.class), rs.getObject(2, UUID.class),
                             rs.getString(3), new ArrayList<>());

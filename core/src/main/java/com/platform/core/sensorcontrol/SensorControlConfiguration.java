@@ -18,8 +18,11 @@ public class SensorControlConfiguration {
     @Primary
     public SensorAuthorityResolver postgresSensorAuthorityResolver(
             SensorControlRepository repository,
-            SensorAuthorityMetrics metrics
-    ) {
-        return new PostgresSensorAuthorityResolver(repository, metrics);
+            SensorAuthorityMetrics metrics,
+            org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate jdbc) {
+        PostgresSensorAuthorityResolver resolver = new PostgresSensorAuthorityResolver(repository, metrics);
+        SensorContactRecorder recorder = new SensorContactRecorder(jdbc);
+        resolver.onContact(recorder::record);
+        return resolver;
     }
 }
