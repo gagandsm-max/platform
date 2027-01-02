@@ -115,6 +115,13 @@ services:
     container_name: platform-install-sensor-net
     environment:
       PLATFORM_ENV: production
+      # Sized for 500 devices with SNMP and companion ping (1000 assignments) every 30 s.
+      PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS: "194"
+      PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH: "196"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS: "1100"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS: "390"
+      PLATFORM_SENSOR_SCHEDULER_POOLS_JSON: '{"NETWORK_POLL":{"workers":192,"queueDepth":192},"STREAMING":{"workers":2,"queueDepth":4}}'
+      PLATFORM_SENSOR_TRANSPORT_MAX_RESPONSE_BYTES: "8388608"
     volumes:
       - platform_sensor_net_spool:/var/lib/platform/sensor/spool
       - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/sensor-net/sensor-net.crt:/certs/sensor-net.crt:ro
