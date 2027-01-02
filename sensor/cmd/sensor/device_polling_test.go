@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -280,6 +281,9 @@ func TestDevicePollerSNMPv1AndCompanionICMP(t *testing.T) {
 			}
 			if req.Version != protocolsnmp.Version1 || req.Credentials.Community == nil || req.Credentials.Community.Community != "v1-community" {
 				t.Fatalf("unexpected SNMPv1 request: %+v", req)
+			}
+			if !slices.Equal(req.OIDs, labV1InterfaceOIDs) {
+				t.Fatalf("expected SNMPv1 32-bit IF-MIB OIDs %v, got %v", labV1InterfaceOIDs, req.OIDs)
 			}
 			sawSNMP = true
 		case protocolicmp.JobKind:
