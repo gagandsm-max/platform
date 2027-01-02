@@ -302,6 +302,10 @@ public class AuthorizationRouteMapper {
         if (THRESHOLD_RULE_TOGGLE.matcher(remainder).matches()) {
             return isPost ? PlatformPermissions.TENANT_UPDATE : null;
         }
+        if (remainder.equals("/flows/top-talkers")) {
+            // Tenant flow analytics. flow.read does not grant writes, and tenant.read does not grant this route.
+            return isGet ? PlatformPermissions.FLOW_READ : null;
+        }
         if (remainder.startsWith("/capability-packs")) {
             if (isGet) {
                 return PlatformPermissions.CAPABILITY_PACK_READ;

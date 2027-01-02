@@ -93,6 +93,7 @@ bindings = {
     "credential.use": "CREDENTIAL",
     "credential.edit": "CREDENTIAL",
     "alerts.read": "TENANT",
+    "flow.read": "TENANT",
     "ncm.read": "TENANT",
     "ncm.backup": "TENANT",
     "capability_pack.read": "TENANT",
@@ -150,6 +151,32 @@ test "$(sha256sum "${WORKDIR}/install/install.env" | awk '{print $1}')" = "$env_
 test "$(sha256sum "${WORKDIR}/install/certs/ca.crt" | awk '{print $1}')" = "$cert_before" || fail "certificate changed"
 test "$(sha256sum "${WORKDIR}/install/admin/password" | awk '{print $1}')" = "$pass_before" || fail "administrator password changed"
 
+# An install made before flow.read existed gets the grant on re-run, exactly once.
+DIRECTORY="${WORKDIR}/install/admin/directory.sql"
+rerun_install() {
+  PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT" > "${WORKDIR}/rerun.log" 2>&1
+}
+grep -q 'Added the flow read permission' "${WORKDIR}/second.log" && fail "re-run changed a current directory seed"
+sed -i "/'flow.read'/d" "$DIRECTORY"
+cp "$DIRECTORY" "${WORKDIR}/legacy.sql"
+cp "${WORKDIR}/install/state" "${WORKDIR}/state.saved"
+sed -i "s/^admin_subject=.*/admin_subject=x'; DROP/" "${WORKDIR}/install/state"
+if rerun_install; then
+  fail "an invalid administrator subject was accepted"
+fi
+cmp -s "$DIRECTORY" "${WORKDIR}/legacy.sql" || fail "refused re-run changed the directory seed"
+cp "${WORKDIR}/state.saved" "${WORKDIR}/install/state"
+rerun_install || fail "re-run over an older directory seed failed"
+admin_subject="$(awk -F= '$1 == "admin_subject" { print $2 }' "${WORKDIR}/install/state")"
+cmp -n "$(stat -c %s "${WORKDIR}/legacy.sql")" "$DIRECTORY" "${WORKDIR}/legacy.sql" || fail "re-run rewrote the existing directory seed"
+grep -q "'flow.read', 'TENANT', 'TENANT_WIDE'" "$DIRECTORY" || fail "re-run did not add flow.read"
+grep -q "scope.subject_id = '${admin_subject}'::uuid" "$DIRECTORY" || fail "flow.read is not bound to the installed administrator"
+grep -q "scope.tenant_id = '018f0e0a-0000-7000-8000-000000000001'::uuid" "$DIRECTORY" || fail "flow.read is not bound to the installed tenant"
+test "$(stat -c '%a' "$DIRECTORY")" = "600" || fail "directory seed mode changed"
+cp "$DIRECTORY" "${WORKDIR}/upgraded.sql"
+rerun_install || fail "second re-run failed"
+cmp -s "$DIRECTORY" "${WORKDIR}/upgraded.sql" || fail "flow.read was added twice"
+
 # A proxy file written before the Sensor route block gains only that block on a re-run.
 PROXY_CONF="${WORKDIR}/install/ui/nginx.conf"
 rerun_prepare() { PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT"; }
@@ -189,6 +216,13 @@ grep -q 'CLICKHOUSE_FLOW_RAW_TTL_DAYS' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE
 grep -q 'Upgrade' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits upgrade"
 grep -q 'customer Sensor enrollment API' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the enrollment gap"
 grep -q 'PLATFORM_INSTALL_UI_HOST' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the UI address choice"
+# Device polling capacity; keep in step with sensor/cmd/sensor/device_polling_capacity_test.go.
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS: \"194\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH: \"196\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS: \"1100\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS: \"390\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_SCHEDULER_POOLS_JSON: '{\"NETWORK_POLL\":{\"workers\":192,\"queueDepth\":192},\"STREAMING\":{\"workers\":2,\"queueDepth\":4}}'" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
+grep -qF "PLATFORM_SENSOR_TRANSPORT_MAX_RESPONSE_BYTES: \"8388608\"" "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "network Sensor polling capacity changed"
 grep -q 'PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "false"' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "install overlay turned development bootstrap on"
 test "$(grep -c 'PLATFORM_SENSOR_CONTROL_REGISTER_INSTALLED_SENSORS: "true"' "${ROOT_DIR}/deploy/install/compose.install.yaml")" = 2 || fail "install overlay does not register the bundled Sensors on both Core services"
 
