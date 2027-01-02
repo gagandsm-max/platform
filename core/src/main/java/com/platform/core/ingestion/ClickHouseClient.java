@@ -15,12 +15,14 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 @Component
 public class ClickHouseClient {
@@ -30,6 +32,28 @@ public class ClickHouseClient {
     private static final long MAX_UINT32 = 0xFFFFFFFFL;
     private static final int MAX_UINT16 = 0xFFFF;
     private static final int MAX_UINT8 = 0xFF;
+    private static final String FLOW_TABLE = "platform.flow_record_raw";
+    private static final int MAX_FLOW_TEXT_LENGTH = 4096;
+    /** Inside the range of ClickHouse DateTime, which the flow TTL expression uses. */
+    private static final Instant MIN_FLOW_TIME = Instant.parse("1970-01-01T00:00:00Z");
+    private static final Instant MAX_FLOW_TIME = Instant.parse("2100-01-01T00:00:00Z");
+    /** Exporter clocks: a NetFlow v5 record may legitimately trail its header by about 25 days. */
+    static final Duration MAX_FLOW_CLOCK_LAG = Duration.ofDays(30);
+    static final Duration MAX_FLOW_CLOCK_LEAD = Duration.ofDays(1);
+    /** ClickHouse codes caused by the inserted data, whatever HTTP status carries them. */
+    private static final Set<Integer> FLOW_DATA_CODES = Set.of(
+            6, 26, 27, 38, 41, 53, 69, 70, 72, 117, 131, 252, 321, 349, 376, 407, 469);
+    /** ClickHouse codes caused by server, schema, access or capacity state. These always keep retrying. */
+    private static final Set<Integer> FLOW_SERVER_CODES = Set.of(
+            16, 47, 60, 62, 75, 76, 81, 159, 164, 192, 193, 194, 202, 203, 209, 210, 225, 226, 236,
+            241, 242, 243, 246, 285, 286, 319, 394, 425, 439, 473, 497, 516, 999, 1000, 1001, 1002);
+
+    /** A coded ClickHouse error on a flow insert that is neither known data nor known server trouble. */
+    public static final class ClickHouseUnclassifiedFlowException extends RuntimeException {
+        public ClickHouseUnclassifiedFlowException(String message) {
+            super(message);
+        }
+    }
 
     /** Permanent payload/schema rejection from ClickHouse (HTTP 400/422); retries will not fix it. */
     public static final class ClickHouseRejectedRecordException extends RuntimeException {
@@ -184,7 +208,20 @@ public class ClickHouseClient {
             body.append(objectMapper.writeValueAsString(row)).append("\n");
         }
 
-        postInsert("platform.flow_record_raw", body.toString(), flowRecords.size(), startTime);
+        postInsert(FLOW_TABLE, body.toString(), flowRecords.size(), startTime);
+    }
+
+    /** True when ClickHouse accepts an empty insert into the flow table. Writes no rows. */
+    public boolean flowTableAcceptsInserts() {
+        try {
+            HttpResponse<String> response = send(FLOW_TABLE, "");
+            return response.statusCode() == 200;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     static void validateFlowRecord(CanonicalFlowRecord flow) {
@@ -197,9 +234,16 @@ public class ClickHouseClient {
         requireNonBlank(flow.protocol(), "protocol");
         Objects.requireNonNull(flow.eventTime(), "eventTime must not be null");
         Objects.requireNonNull(flow.ingestTime(), "ingestTime must not be null");
+        requireFlowTime(flow.eventTime(), "eventTime");
+        requireFlowTime(flow.ingestTime(), "ingestTime");
+        if (flow.eventTime().isBefore(flow.ingestTime().minus(MAX_FLOW_CLOCK_LAG))
+                || flow.eventTime().isAfter(flow.ingestTime().plus(MAX_FLOW_CLOCK_LEAD))) {
+            throw new IllegalArgumentException("Canonical flow eventTime is implausibly far from ingestTime");
+        }
         requireNonBlank(flow.srcIp(), "srcIp");
         requireNonBlank(flow.dstIp(), "dstIp");
         Objects.requireNonNull(flow.samplingCohortId(), "samplingCohortId must not be null");
+        requireStorableText(flow.samplingCohortId(), "samplingCohortId");
         requireRange(flow.observationDomain(), 0L, MAX_UINT32, "observationDomain");
         requireRange(flow.srcPort(), 0L, MAX_UINT16, "srcPort");
         requireRange(flow.dstPort(), 0L, MAX_UINT16, "dstPort");
@@ -240,6 +284,30 @@ public class ClickHouseClient {
         if (value == null || value.isBlank()) {
             throw new IllegalArgumentException("Canonical flow " + field + " must not be blank");
         }
+        requireStorableText(value, field);
+    }
+
+    private static void requireStorableText(String value, String field) {
+        if (value.length() > MAX_FLOW_TEXT_LENGTH) {
+            throw new IllegalArgumentException("Canonical flow " + field + " is too long");
+        }
+        if (!StandardCharsets.UTF_8.newEncoder().canEncode(value)) {
+            throw new IllegalArgumentException("Canonical flow " + field + " is not valid text");
+        }
+    }
+
+    private static void requireFlowTime(Instant value, String field) {
+        if (value.isBefore(MIN_FLOW_TIME) || !value.isBefore(MAX_FLOW_TIME)) {
+            throw new IllegalArgumentException("Canonical flow " + field + " out of range");
+        }
+    }
+
+    private static int clickHouseCode(HttpResponse<String> response) {
+        try {
+            return Integer.parseInt(response.headers().firstValue("X-ClickHouse-Exception-Code").orElse("0").trim());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private static void requireRange(long value, long min, long max, String field) {
@@ -248,7 +316,7 @@ public class ClickHouseClient {
         }
     }
 
-    private void postInsert(String table, String jsonEachRowBody, int count, long startTime) throws Exception {
+    private HttpResponse<String> send(String table, String jsonEachRowBody) throws Exception {
         URI uri = URI.create(baseUrl + "/?query=INSERT+INTO+" + table + "+FORMAT+JSONEachRow");
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(uri)
@@ -258,9 +326,26 @@ public class ClickHouseClient {
                 .POST(HttpRequest.BodyPublishers.ofString(jsonEachRowBody, StandardCharsets.UTF_8))
                 .build();
 
-        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    private void postInsert(String table, String jsonEachRowBody, int count, long startTime) throws Exception {
+        HttpResponse<String> response = send(table, jsonEachRowBody);
         if (response.statusCode() != 200) {
             metrics.recordClickHouseFailure(com.platform.core.logging.CoreSupportabilityEventCodes.CLICKHOUSE_INSERT_FAILED);
+            if (FLOW_TABLE.equals(table)) {
+                int code = clickHouseCode(response);
+                String failure = "ClickHouse insert failed with status " + response.statusCode() + " code " + code;
+                if (FLOW_DATA_CODES.contains(code)) {
+                    throw new ClickHouseRejectedRecordException(failure);
+                }
+                if (FLOW_SERVER_CODES.contains(code)) {
+                    throw new RuntimeException(failure);
+                }
+                if (code > 0 && response.statusCode() != 400 && response.statusCode() != 422) {
+                    throw new ClickHouseUnclassifiedFlowException(failure);
+                }
+            }
             if (response.statusCode() == 400 || response.statusCode() == 422) {
                 throw new ClickHouseRejectedRecordException(
                         "ClickHouse insert failed with status " + response.statusCode());
