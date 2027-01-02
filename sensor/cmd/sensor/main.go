@@ -104,7 +104,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	if _, err := ensureSensorStartupIdentity(context.Background(), cfg, logger); err != nil {
+	startupIdentity, err := ensureSensorStartupIdentity(context.Background(), cfg, logger)
+	if err != nil {
 		errCode, reasonClass := safeStartupErrorFields(err)
 		logger.Error("Sensor bootstrap enrollment or persisted identity check failed",
 			"error_code", errCode,
@@ -133,6 +134,13 @@ func main() {
 		logger.Error("Failed to initialize disk spool",
 			"error_code", "SENSOR_SPOOL_INIT_FAILED",
 			"safe_context", map[string]any{"reason_class": "initialization_failed"})
+		os.Exit(1)
+	}
+
+	if err := bindSpoolOwner(diskSpool, startupIdentity); err != nil {
+		logger.Error("Failed to bind disk spool to Sensor identity",
+			"error_code", "SENSOR_SPOOL_OWNER_FAILED",
+			"safe_context", map[string]any{"spool_code": string(spool.CodeOf(err))})
 		os.Exit(1)
 	}
 
@@ -177,7 +185,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	up, err := uploader.New(uploaderConfigFromRuntime(rt, diskSpool.StreamID()), diskSpool, client)
+	upCfg := uploaderConfigFromRuntime(rt, diskSpool.StreamID())
+	upCfg.Logger = logger
+	up, err := uploader.New(upCfg, diskSpool, client)
 	if err != nil {
 		logger.Error("Failed to initialize uploader",
 			"error_code", "SENSOR_UPLOADER_INIT_FAILED",
@@ -280,6 +290,7 @@ func main() {
 		agentDrain  *agentdrain.Drain
 	)
 	if cfg.AgentReceiverEnabled {
+		cfg.PersistedIdentity = startupIdentity.Managed
 		agentServer, agentSpool, err = startAgentReceiver(cfg, client, logger, serviceInstanceID)
 		if err != nil {
 			logger.Error("Failed to start Agent Receiver",
@@ -552,6 +563,11 @@ func startAgentReceiver(cfg *config.Config, client *coreclient.Client, logger *s
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to open Agent spool: %w", err)
+	}
+
+	if err := bindSpoolOwner(agentSpool, startupIdentityOutcome{Managed: cfg.PersistedIdentity, SensorID: cfg.Runtime.SensorID}); err != nil {
+		_ = agentSpool.Close()
+		return nil, nil, fmt.Errorf("failed to bind Agent spool owner: %w", err)
 	}
 
 	ident := agentreceiver.NewFingerprintIdentityVerifier()

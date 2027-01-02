@@ -14,6 +14,9 @@ import (
 // RuntimeConfig is the sole authority for BUILD-004-controlled shared runtime fields.
 // Remaining fields are local-only process settings not represented by RuntimeConfig.
 type Config struct {
+	// PersistedIdentity is set at startup when the identity was loaded from the enrollment store.
+	PersistedIdentity bool
+
 	Runtime RuntimeConfig
 
 	Environment  string

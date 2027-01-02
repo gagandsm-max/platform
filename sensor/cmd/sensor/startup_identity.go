@@ -12,12 +12,15 @@ import (
 
 	"platform/sensor/internal/config"
 	"platform/sensor/internal/identity"
+	"platform/sensor/internal/spool"
 )
 
 const sensorEnrollmentPath = "/api/v1/sensor/enrollment"
 
 type startupIdentityOutcome struct {
-	Enrolled        bool
+	Enrolled bool
+	// Managed is true when the identity comes from the enrollment store.
+	Managed         bool
 	ReusedPersisted bool
 	SensorID        string
 	CertExpiresAt   time.Time
@@ -81,7 +84,12 @@ func loadStartupConfig() (*config.Config, error) {
 	if rtErr != nil {
 		return nil, rtErr
 	}
-	return config.LoadConfigWithRuntime(rt)
+	loadedCfg, cfgErr := config.LoadConfigWithRuntime(rt)
+	if cfgErr != nil {
+		return nil, cfgErr
+	}
+	loadedCfg.PersistedIdentity = true
+	return loadedCfg, nil
 }
 
 // ensureSensorStartupIdentity ensures operational mTLS identity exists before Core client init.
@@ -100,7 +108,7 @@ func ensureSensorStartupIdentity(
 		if rt.BootstrapToken.Value() != "" {
 			return startupIdentityOutcome{}, fmt.Errorf("SENSOR_CONFIG_IDENTITY_CONFLICT: bootstrap token and operational identity cannot coexist")
 		}
-		return startupIdentityOutcome{SensorID: rt.SensorID}, nil
+		return startupIdentityOutcome{SensorID: rt.SensorID, Managed: cfg.PersistedIdentity}, nil
 	}
 
 	identityDir, err := config.ResolveIdentityDir(cfg.IdentityDir, rt.SpoolPath)
@@ -146,6 +154,7 @@ func ensureSensorStartupIdentity(
 			}
 			return startupIdentityOutcome{
 				ReusedPersisted: true,
+				Managed:         true,
 				SensorID:        loaded.SensorID,
 				CertExpiresAt:   loaded.CertificateNotAfter,
 			}, nil
@@ -182,6 +191,20 @@ func ensureSensorStartupIdentity(
 	enrollCtx, cancel := context.WithTimeout(ctx, rt.Transport.RequestTimeout)
 	defer cancel()
 
+	// Note who wrote any existing spool before a new identity can be stored.
+	previousID := ""
+	if previousExpired != nil {
+		previousID = previousExpired.SensorID
+	}
+	for _, dir := range []string{rt.SpoolPath, cfg.AgentSpoolDir} {
+		if !filepath.IsAbs(strings.TrimSpace(dir)) {
+			continue
+		}
+		if err := spool.RecordOwnerIfUnset(dir, previousID); err != nil {
+			return startupIdentityOutcome{}, fmt.Errorf("SENSOR_SPOOL_OWNER_FAILED: %w", err)
+		}
+	}
+
 	enrolled, err := store.Enroll(enrollCtx, transport, token, identity.EnrollmentRequest{
 		Role:   string(rt.Role),
 		SiteID: rt.SiteID,
@@ -212,6 +235,7 @@ func ensureSensorStartupIdentity(
 	}
 	return startupIdentityOutcome{
 		Enrolled:      true,
+		Managed:       true,
 		SensorID:      enrolled.SensorID,
 		CertExpiresAt: enrolled.CertificateNotAfter,
 	}, nil
@@ -254,6 +278,8 @@ func safeStartupErrorFields(err error) (errorCode string, reasonClass string) {
 		return "SENSOR_ENROLLMENT_RESPONSE_TOO_LARGE", "enrollment_response_too_large"
 	case strings.Contains(msg, "SENSOR_ENROLLMENT_"):
 		return "SENSOR_ENROLLMENT_FAILED", "enrollment_request_failed"
+	case strings.Contains(msg, "SENSOR_SPOOL_OWNER_FAILED"):
+		return "SENSOR_SPOOL_OWNER_FAILED", "spool_owner_failed"
 	case strings.Contains(msg, "SENSOR_IDENTITY_EXPIRED"):
 		return "SENSOR_IDENTITY_EXPIRED", "certificate_expired"
 	case strings.Contains(msg, "SENSOR_IDENTITY_LOAD_FAILED") || strings.Contains(msg, "SENSOR_IDENTITY_"):
