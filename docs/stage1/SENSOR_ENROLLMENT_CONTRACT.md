@@ -22,7 +22,7 @@ Machine schemas:
 
 `POST /api/v1/sensor/enrollment`
 
-HTTPS only. The Sensor verifies the Core certificate and hostname against the install CA. The route is not authenticated by client certificate, because the Sensor has none yet. The single-use token is the bootstrap proof. After enrollment, control and telemetry stay on mTLS.
+HTTPS only, directly to Core's HTTPS listener (`https://<core>:8443/api/v1/sensor/enrollment`), never via the browser UI reverse proxy. The browser UI reverse proxy (`ui/nginx.conf`, `deploy/docker/nginx/nginx.conf`) refuses `/api/v1/sensor/` with HTTP `404` so browser-reachable traffic cannot share or exhaust one proxy IP rate bucket and Core does not trust `X-Forwarded-For` / `X-Real-IP` (`server.forward-headers-strategy: none`). The Sensor verifies the Core certificate and hostname against the install CA. The route is not authenticated by client certificate, because the Sensor has none yet. The single-use token is the bootstrap proof. After enrollment, control and telemetry stay on mTLS.
 
 JSON body, additional properties rejected:
 
