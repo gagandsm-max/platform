@@ -86,6 +86,10 @@ Later runs keep remote Sensors on with the same address and port. A different ad
 
 Before enabling remote Sensors, make sure the installed UI proxy (`ui/nginx.conf` in the install root) returns `404` for `/api/v1/sensor/`. Without that block the UI proxy forwards enrollment requests to Core.
 
+## Virtualization platforms
+
+VMware vCenter or a single ESXi host is read without an agent: hosts, virtual machines and datastores. Give the server an entity with a primary management address, create a credential profile (a read-only account), then `PUT /api/v1/tenants/{tenantId}/entities/{entityId}/hypervisor-source` with `kind` `VMWARE`, `credentialProfileId`, `sensorId` and either `tlsPolicy` `STRICT` with `tlsSha256`, or `ACCEPT_NEW` to record the certificate on first contact. No credential is sent before the certificate is recorded. `GET .../hypervisor-objects` lists what was read; load is also stored as `hypervisor.*` metrics. Virtual machines are listed only and are not added as monitored devices. Tested against the govmomi simulator, not a real VMware system.
+
 ## Not covered yet
 
 - Backup and restore.

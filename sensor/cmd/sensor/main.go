@@ -17,6 +17,7 @@ import (
 	"platform/sensor/internal/control"
 	"platform/sensor/internal/coreclient"
 	"platform/sensor/internal/discovery"
+	"platform/sensor/internal/hypervisor"
 	"platform/sensor/internal/health"
 	"platform/sensor/internal/ncm"
 	"platform/sensor/internal/observation"
@@ -256,6 +257,8 @@ func main() {
 	ncmService.Start(ctx)
 	sshMonitorService := sshmon.NewService(client, cfg.PollInterval, logger)
 	sshMonitorService.Start(ctx)
+	hypervisorService := hypervisor.NewService(client, cfg.PollInterval, logger)
+	hypervisorService.Start(ctx)
 
 	var packSyncer *packsync.Syncer
 	packDir, packDirErr := packsync.ResolveCapabilityPackDir(cfg.CapabilityPackDir, rt.SpoolPath)
@@ -419,6 +422,7 @@ func main() {
 	discoveryService.Stop()
 	ncmService.Stop()
 	sshMonitorService.Stop()
+	hypervisorService.Stop()
 	if packSyncer != nil {
 		packCtx, packCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer packCancel()

@@ -26,3 +26,4 @@ V025__threshold_alert_rules.sql|POC threshold rules and tenant-scoped evaluation
 V026__alert_notification.sql|Tenant alert email and webhook settings with delivery status
 V027__tenant_threshold_rules.sql|Tenant-scoped editable threshold rules and enable/disable state alongside shared defaults
 V030__ssh_server_monitoring.sql|Agentless SSH monitoring of Linux servers
+V032__hypervisor_monitoring.sql|Agentless monitoring of virtualization platforms
