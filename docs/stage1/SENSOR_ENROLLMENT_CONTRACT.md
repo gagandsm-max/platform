@@ -75,6 +75,17 @@ Authority failures collapse to `ERR_SENSOR_ENROLLMENT_REJECTED`.
 - A failed enrollment after the authority is consumed rolls back with the same database transaction, so the authority is not left consumed by that failure.
 - If the signer is not configured, the public response is the same information-poor rejection used for an invalid authority.
 
+## Queued records after re-enrollment
+
+Enrolling again after a certificate expires gives the Sensor a new ID. Records queued under the old ID cannot be delivered: Core rejects an embedded old Sensor ID (`ERR_AUTH_IDENTITY_MISMATCH`), entities and Agent assignments of the old Sensor do not carry over, and Core requires a new Sensor's stream to start at sequence 1 (`ERR_SEQUENCE_GAP`).
+
+- The Sensor records the owning Sensor ID in `spool-owner.json` in the telemetry spool and the Agent spool. This applies to identities from enrollment only.
+- At startup, before anything is collected or uploaded, a changed owner moves the whole old stream to `quarantine/superseded-<old stream id>/` inside that spool. This covers every queued record type (ICMP, SNMP, synthetic, flow, SNMP trap, syslog, operational quarantine records and Agent batches), the frozen outbound batch, and the companion state (`control`, `batch-index`, `stream-state`, `acceptance-evidence`, `agent-poison`). `manifest.json` there lists the counts by record type.
+- Moved records are kept on disk for inspection. They are never uploaded or rewritten under the new ID. The Sensor does not delete them; an operator removes the directory when it is no longer needed.
+- A new stream starts at sequence 1. An interrupted move resumes on the next start.
+- The Sensor logs `SPOOL_OWNER_SUPERSEDED` with the old ID, both stream IDs, the record count and the counts by type.
+- Other upload failures are logged with stable codes, HTTP status and Core error code, at most once per five minutes while the same failure repeats. Payloads, tokens and Core messages are not logged. Those failures still retain the queue.
+
 ## Out of this implementation
 
 - Sensor startup enrollment

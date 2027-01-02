@@ -86,6 +86,10 @@ platform:
   telemetry:
     consumer:
       enabled: ${PLATFORM_TELEMETRY_CONSUMER_ENABLED:false}
+    flow:
+      consumer:
+        # One Kafka poll is inserted as one ClickHouse batch. Offsets commit only after that batch is accepted.
+        max-batch-size: ${PLATFORM_FLOW_CONSUMER_MAX_BATCH_SIZE:500}
   lab-polling:
     # Isolated lab only. Core refuses to start if enabled outside PLATFORM_ENV=poc-lab.
     enabled: ${PLATFORM_LAB_POLLING_ENABLED:false}
@@ -99,6 +103,13 @@ platform:
     installed-network-sensor-id: ${SENSOR_NETWORK_ID:sensor-net-01}
     installed-infrastructure-sensor-id: ${SENSOR_INFRA_ID:sensor-infra-01}
     dev-cert-dir: ${PLATFORM_SENSOR_CONTROL_DEV_CERT_DIR:/certs}
+  sensor-transport:
+    # Opt-in second HTTPS connector for remote Sensors (/api/v1/sensor/** and /api/v1/telemetry only).
+    connector-enabled: ${PLATFORM_SENSOR_CONNECTOR_ENABLED:false}
+    port: ${PLATFORM_SENSOR_CONNECTOR_PORT:9443}
+    # Connector-only stores. When unset, the main connector's stores are used.
+    key-store: ${PLATFORM_SENSOR_CONNECTOR_KEYSTORE_PATH:${server.ssl.key-store}}
+    trust-store: ${PLATFORM_SENSOR_CONNECTOR_TRUSTSTORE_PATH:${server.ssl.trust-store}}
   sensor-enrollment:
     # Deployment CA material for POST /api/v1/sensor/enrollment. Empty paths fail enrollment closed.
     # The private key is never returned. Paths are references, not key material.
