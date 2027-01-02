@@ -2,7 +2,6 @@ package hypervisor
 
 import (
 	"context"
-	"crypto/tls"
 	"net"
 	"net/url"
 	"strconv"
@@ -20,10 +19,10 @@ import (
 )
 
 // collectVMware reads a vCenter server or a single ESXi host.
-func collectVMware(ctx context.Context, task coreclient.HypervisorTask, tlsConfig *tls.Config) ([]coreclient.HypervisorObject, error) {
+func collectVMware(ctx context.Context, task coreclient.HypervisorTask) ([]coreclient.HypervisorObject, error) {
 	endpoint := &url.URL{Scheme: "https", Host: net.JoinHostPort(task.Address, strconv.Itoa(task.Port)), Path: "/sdk"}
 	transport := soap.NewClient(endpoint, true)
-	transport.DefaultTransport().TLSClientConfig = tlsConfig
+	transport.DefaultTransport().TLSClientConfig = pinnedTLS(task.TLSSHA256)
 	client, err := vim25.NewClient(ctx, transport)
 	if err != nil {
 		return nil, err

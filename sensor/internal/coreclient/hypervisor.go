@@ -12,14 +12,16 @@ const (
 
 // HypervisorTask carries a management credential. Never log or persist it.
 type HypervisorTask struct {
-	HasTask   bool   `json:"has_task"`
-	LeaseID   string `json:"lease_id,omitempty"`
-	EntityID  string `json:"entity_id,omitempty"`
-	Kind      string `json:"kind,omitempty"`
-	Address   string `json:"address,omitempty"`
-	Port      int    `json:"port,omitempty"`
-	Username  string `json:"username,omitempty"`
-	Secret    []byte `json:"secret_b64,omitempty"`
+	HasTask  bool   `json:"has_task"`
+	LeaseID  string `json:"lease_id,omitempty"`
+	EntityID string `json:"entity_id,omitempty"`
+	Kind     string `json:"kind,omitempty"`
+	Address  string `json:"address,omitempty"`
+	Port     int    `json:"port,omitempty"`
+	Username string `json:"username,omitempty"`
+	Secret   []byte `json:"secret_b64,omitempty"`
+	// AuthKind is PASSWORD or PRIVATE_KEY.
+	AuthKind  string `json:"auth_kind,omitempty"`
 	TLSSHA256 string `json:"tls_sha256,omitempty"`
 }
 
