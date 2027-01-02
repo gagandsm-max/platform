@@ -60,7 +60,7 @@ docker run --rm --name "$HARNESS_NAME" --cidfile "$REPORT_DIR/container.cid" \
     rm -rf /build/target
     cd /build
     status=0
-    mvn -B -Dtest=DefLnx016LabelledWriteReadbackIT,FlowBatchClickHouseIT -DfailIfNoSpecifiedTests=true test || status=$?
+    mvn -B -Dtest=DefLnx016LabelledWriteReadbackIT,FlowBatchClickHouseIT,FlowTopTalkersClickHouseIT -DfailIfNoSpecifiedTests=true test || status=$?
     report=target/surefire-reports/TEST-com.platform.core.ingestion.agentingress.DefLnx016LabelledWriteReadbackIT.xml
     if [ -f "$report" ]; then cp "$report" /reports/labelled-readback.xml; fi
     for flow in target/surefire-reports/TEST-*ClickHouseIT.xml; do
@@ -109,6 +109,11 @@ required = {
     "com.platform.core.ingestion.FlowBatchClickHouseIT": {
         "batchOverHundredEventDaysIsStored",
         "partitionLimitCodeIsPermanentAndBadClocksAreSkipped",
+    },
+    "com.platform.core.telemetry.read.FlowTopTalkersClickHouseIT": {
+        "everyDimensionAndMetricRanksNumerically",
+        "otherTenantsRowsNeverAppear",
+        "windowLimitAndTruncationHold",
     },
 }
 for suite_name, methods in required.items():
