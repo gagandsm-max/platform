@@ -45,6 +45,9 @@ services:
       - exec java @/run/platform/core-java.args -jar /app/platform-core.jar
     environment:
       PLATFORM_ENV: production
+      PLATFORM_SENSOR_CONTROL_REGISTER_INSTALLED_SENSORS: "true"
+      SENSOR_NETWORK_ID: ${SENSOR_NETWORK_ID:-sensor-net-01}
+      SENSOR_INFRA_ID: ${SENSOR_INFRA_ID:-sensor-infra-01}
       PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "false"
       PLATFORM_SECRET_KEY_FILE: /run/platform/secret.key
       CORE_KEYSTORE_PASSWORD: ${CORE_KEYSTORE_PASSWORD:?CORE_KEYSTORE_PASSWORD is required}
@@ -74,6 +77,9 @@ services:
       - exec java @/run/platform/core-java.args -jar /app/platform-core.jar
     environment:
       PLATFORM_ENV: production
+      PLATFORM_SENSOR_CONTROL_REGISTER_INSTALLED_SENSORS: "true"
+      SENSOR_NETWORK_ID: ${SENSOR_NETWORK_ID:-sensor-net-01}
+      SENSOR_INFRA_ID: ${SENSOR_INFRA_ID:-sensor-infra-01}
       PLATFORM_SECRET_KEY_FILE: /run/platform/secret.key
       CORE_KEYSTORE_PASSWORD: ${CORE_KEYSTORE_PASSWORD:?CORE_KEYSTORE_PASSWORD is required}
       CORE_TRUSTSTORE_PASSWORD: ${CORE_TRUSTSTORE_PASSWORD:?CORE_TRUSTSTORE_PASSWORD is required}

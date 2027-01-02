@@ -155,6 +155,7 @@ grep -q 'Upgrade' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide o
 grep -q 'customer Sensor enrollment API' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the enrollment gap"
 grep -q 'PLATFORM_INSTALL_UI_HOST' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the UI address choice"
 grep -q 'PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "false"' "${ROOT_DIR}/deploy/install/compose.install.yaml" || fail "install overlay turned development bootstrap on"
+test "$(grep -c 'PLATFORM_SENSOR_CONTROL_REGISTER_INSTALLED_SENSORS: "true"' "${ROOT_DIR}/deploy/install/compose.install.yaml")" = 2 || fail "install overlay does not register the bundled Sensors on both Core services"
 
 REMOTE_ROOT="${WORKDIR}/remote"
 PLATFORM_INSTALL_ROOT="$REMOTE_ROOT" \
