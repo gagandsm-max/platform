@@ -90,6 +90,7 @@ class Lifecycle(unittest.TestCase):
         put(self.fake + "/state.json", json.dumps({"containers": {}, "images": {"platform-core:dev": "id-old"}}))
         put(self.fake + "/vol/t_pg_data/ids", "admin-1\n")
         put(self.fake + "/vol/t_ch_data/rows", "metric-1\n")
+        put(self.fake + "/klog", "offset-7\n")
         self.root, self.key, self.backups = self.tmp + "/root", self.tmp + "/keys/k", self.tmp + "/backups"
         self.old = self.source("old", ["V001"])
         self.new = self.source("new", ["V001", "V002"])
@@ -166,6 +167,7 @@ class Lifecycle(unittest.TestCase):
         shutil.rmtree(self.fake + "/vol")
         os.mkdir(self.fake + "/vol")
         shutil.rmtree(self.root)
+        os.remove(self.fake + "/klog")
 
     def test_backup_is_private_and_encrypted(self):
         path = self.ok("backup")
@@ -191,6 +193,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(get(other + "/secrets/secret.key"), "s3cret-secrets/secret.key")
         self.assertEqual(stat.S_IMODE(os.stat(other + "/secrets/secret.key").st_mode), 0o400)
         self.assertEqual(get(self.fake + "/vol/t_ch_data/rows"), "metric-1\n")
+        self.assertEqual(get(self.fake + "/klog"), "offset-7\n")
 
     def test_bad_backups_change_nothing(self):
         path = self.ok("backup")
@@ -234,6 +237,8 @@ class Lifecycle(unittest.TestCase):
         self.ok("upgrade", src=self.new)
         self.assertEqual(self.core(), "id-new")
         self.assertEqual(get(self.fake + "/vol/t_pg_data/ids"), "admin-1\n")
+        self.assertEqual(get(self.fake + "/klog"), "offset-7\n")
+        put(self.fake + "/klog", "offset-9\n")
         self.refused("DOWNGRADE_REFUSED", "upgrade", src=self.old)
         self.refused("CONFIRM_REQUIRED", "rollback", src=self.new)
         put(self.fake + "/vol/t_ch_data/rows", "later\n")
@@ -241,6 +246,7 @@ class Lifecycle(unittest.TestCase):
         self.ok("rollback", "--discard-changes", src=self.new)
         self.assertEqual(self.core(), "id-old")
         self.assertEqual(get(self.fake + "/vol/t_ch_data/rows"), "metric-1\n")
+        self.assertEqual(get(self.fake + "/klog"), "offset-7\n")
         self.assertEqual(json.loads(self.ok("status", src=self.new))["status"], "ROLLED_BACK")
 
     def test_failed_upgrades_roll_back(self):
@@ -248,6 +254,8 @@ class Lifecycle(unittest.TestCase):
             with self.subTest(mode=mode):
                 bad = self.source("bad-" + mode, ["V001", "V002"], fail=mode)
                 self.refused("UPGRADE_ROLLED_BACK", "upgrade", src=bad, PLATFORM_LIFECYCLE_TIMEOUT="3")
+                cause = {"secret": "IDENTITY_CHANGED", "identity": "IDENTITY_CHANGED", "health": "UNHEALTHY"}[mode]
+                self.assertIn(f'"code": "{cause}"', get(self.root + "-lifecycle/lifecycle.log").split("BUILD_STARTED")[-1])
                 self.assertEqual(self.core(), "id-old")
                 self.assertEqual(get(self.root + "/ui.conf"), "s3cret-ui.conf")
                 self.assertEqual(get(self.root + "/secrets/secret.key"), "s3cret-secrets/secret.key")
@@ -264,6 +272,16 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(images["platform-core:dev"], "id-old")
         self.assertFalse([i for i in images if "rollback" in i])
         self.assertTrue(self.state()["containers"]["core"]["running"])
+
+    def test_service_unhealthy_before_does_not_block(self):
+        self.source("old", ["V001"], sick_sensor=True)
+        st = self.state()
+        st["containers"]["sensor-net"]["health"] = "unhealthy"
+        put(self.fake + "/state.json", json.dumps(st))
+        self.ok("backup")
+        self.ok("upgrade", src=self.new)
+        self.ok("rollback", "--discard-changes", src=self.new)
+        self.assertEqual(self.state()["containers"]["sensor-net"]["health"], "unhealthy")
 
     def test_installer_refuses_unfinished_upgrade(self):
         os.mkdir(self.root + "-lifecycle", 0o700)

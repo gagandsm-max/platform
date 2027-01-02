@@ -35,6 +35,9 @@ REQUIRED = ("state", "install.env", "secrets/secret.key", "certs/ca.crt", "certs
 CACHE_SUFFIX = "keycloak_build"
 STOP_SECONDS = "120"
 DISK_LIMIT = 0.80
+# compose.yaml sets no log directory, so the broker keeps its data inside the container.
+KAFKA_LEGACY = "/tmp/kafka-logs"
+KAFKA_SCRATCH = ("/etc/kafka/secrets", "/mnt/shared/config", "/var/lib/kafka/data")
 
 RUN_ID = secrets.token_hex(6)
 AUDIT = None
@@ -377,6 +380,9 @@ def check_compatible(have, source, config):
                 raise Fail("DOWNGRADE_REFUSED", "this source uses an older Keycloak")
         elif old[:width] != new[:width]:
             raise Fail("INCOMPATIBLE_IMAGE", f"moving {service} to another major version is not supported")
+    kafka_env = config["services"]["kafka"].get("environment") or {}
+    if have.get("kafka_legacy") and ("KAFKA_LOG_DIRS" in kafka_env or config["services"]["kafka"].get("entrypoint")):
+        raise Fail("INCOMPATIBLE_KAFKA", "this source moves Kafka storage; that migration is a separate procedure")
     volumes = volume_map(config)
     for logical in have["volumes"]:
         if logical not in volumes:
@@ -445,13 +451,17 @@ def helper(image, volume, script, readonly=False):
 
 
 def stop(group):
-    ids = [c["Id"] for c in group if c["State"]["Running"]]
-    if ids:
-        docker("stop", "-t", STOP_SECONDS, *ids, code="STOP_FAILED")
+    # kafka-flow-topic only sleeps once its topic exists and ignores SIGTERM.
+    for seconds, chosen in ((STOP_SECONDS, STORES), ("30", None), ("2", ("kafka-flow-topic",))):
+        ids = [c["Id"] for c in group if c["State"]["Running"] and (
+            service_of(c) in chosen if chosen else service_of(c) not in STORES + ("kafka-flow-topic",))]
+        if ids:
+            docker("stop", "-t", seconds, *ids, code="STOP_FAILED")
 
 
 def remove_containers(project):
     found = containers(project)
+    stop([c for c in found if service_of(c) not in STORES])
     stop(found)
     if found:
         docker("rm", "-f", "-v", *[c["Id"] for c in found], code="REMOVE_FAILED")
@@ -459,7 +469,18 @@ def remove_containers(project):
         docker("network", "rm", net, code="REMOVE_FAILED")
 
 
-def wait_healthy(project, expected, limit):
+def is_healthy(container):
+    state = container["State"]
+    return state["Running"] and state.get("Health", {}).get("Status", "healthy") == "healthy"
+
+
+def already_unhealthy(found):
+    """Optional services that were unhealthy beforehand only have to be running afterwards."""
+    return sorted(n for n, c in found.items() if c["State"]["Running"] and not is_healthy(c)
+                  and n not in STORES + ("keycloak", "core", "ui"))
+
+
+def wait_healthy(project, expected, limit, lenient=()):
     deadline = time.monotonic() + limit
     while True:
         found, waiting = by_service(project), []
@@ -474,7 +495,7 @@ def wait_healthy(project, expected, limit):
                     raise Fail("MIGRATION_FAILED", f"{service} exited {state['ExitCode']}")
                 if state["Status"] != "exited":
                     waiting.append(service)
-            elif not state["Running"] or state.get("Health", {}).get("Status", "healthy") != "healthy":
+            elif not (state["Running"] if service in lenient else is_healthy(c)):
                 waiting.append(service)
         if not waiting:
             return found
@@ -614,23 +635,29 @@ def running_install(ctx):
     stack = Stack(source, files, project, os.path.join(ctx.root, "install.env"))
     config = stack.config()
     volumes = {}
+    scratch = set()
     for c in found.values():
         for m in c.get("Mounts", []):
             if m["Type"] == "bind" and m.get("RW") and not inside(m["Source"], ctx.root):
                 raise Fail("UNCOVERED_DATA", f"{service_of(c)} writes to {m['Source']}, outside the install root")
             if m["Type"] == "volume":
                 volumes[m["Name"]] = service_of(c)
+                # The Kafka image declares these volumes itself. Kafka's log directory is a named volume.
+                if m.get("Destination") in KAFKA_SCRATCH:
+                    scratch.add(m["Name"])
     mapped = volume_map(config)
     for name in sorted(set(volumes) - set(mapped.values())):
-        # The Kafka image declares scratch volumes; its log directory is the named one.
-        if volumes[name] != "kafka" or not re.fullmatch(r"[0-9a-f]{64}", name):
+        if name not in scratch or not re.fullmatch(r"[0-9a-f]{64}", name):
             raise Fail("UNCOVERED_DATA", "unnamed data volume in use by " + volumes[name])
     return stack, config, found
 
 
 def describe(stack, config, found):
     pg = found["postgres"]["Id"]
+    legacy = kafka_legacy_size(found["kafka"]["Id"])
     return {
+        "kafka_legacy": legacy is not None,
+        "kafka_legacy_bytes": legacy or 0,
         "arch": platform.machine(),
         "project": stack.project,
         "source": stack.source,
@@ -640,13 +667,20 @@ def describe(stack, config, found):
         "pg_schema": pg_schema(pg),
         "ch_schema": ch_catalog(stack.source),
         "images": {name: c["Config"]["Image"] for name, c in found.items()},
+        "unhealthy_before": already_unhealthy(found),
         "volumes": {k: v for k, v in volume_map(config).items() if not is_cache(k)},
     }
 
 
+def kafka_legacy_size(container):
+    res = run(["docker", "exec", container, "sh", "-c",
+               f"if [ -f {KAFKA_LEGACY}/meta.properties ]; then du -sk {KAFKA_LEGACY}; fi"], code="SIZE_FAILED")
+    return int(res.stdout.split()[0]) * 1024 if res.stdout.strip() else None
+
+
 def backup_size(ctx, manifest):
     image = manifest["images"]["postgres"]
-    total = 0
+    total = manifest.get("kafka_legacy_bytes") or 0
     for name in manifest["volumes"].values():
         total += int(run(helper(image, name, "du -sk /v", True), code="SIZE_FAILED").stdout.split()[0]) * 1024
     return total
@@ -701,6 +735,10 @@ def take_backup(ctx, stack, found, manifest, dest, key):
             cmd = helper(manifest["images"]["postgres"], name, "set -o pipefail; tar -C /v -cf - . | gzip -1", True)
             add(f"volume-{index}", lambda out: subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out),
                 volume=logical)
+        if manifest["kafka_legacy"]:
+            log("COPYING", volume="kafka-container-logs")
+            cmd = ["bash", "-o", "pipefail", "-c", 'docker cp -a "$0:$1" - | gzip -1', found["kafka"]["Id"], KAFKA_LEGACY]
+            add("kafka-logs", lambda out: subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=out), kafka=True)
         write_private(os.path.join(work, "manifest.json"), json.dumps(seal(manifest, key), indent=1))
         verify_backup(work, key)
         os.rename(work, final)
@@ -715,7 +753,7 @@ def verify_backup(path, key):
     manifest = open_backup(path, key)
     root_members(read_part(path, manifest, key, "install-root"))
     for name, part in manifest["parts"].items():
-        if "volume" in part:
+        if "volume" in part or part.get("kafka"):
             decrypt_to(path, manifest, key, name,
                        lambda src: subprocess.Popen(["gzip", "-t"], stdin=src, stderr=subprocess.DEVNULL))
     return manifest
@@ -733,7 +771,8 @@ def restart(found):
 def resume(ctx, stack, found):
     log("RESTARTING")
     restart(found)
-    wait_healthy(stack.project, {n: False for n, c in found.items() if c["State"]["Running"]}, ctx.limit)
+    wait_healthy(stack.project, {n: False for n, c in found.items() if c["State"]["Running"]}, ctx.limit,
+                 already_unhealthy(found))
 
 
 def target_files(manifest, source):
@@ -788,6 +827,18 @@ def check_clean(ctx, manifest, config):
         raise Fail("TARGET_NOT_CLEAN", "container name already in use: " + sorted(clash)[0])
 
 
+def place_kafka_logs(path, key, manifest, stack):
+    """Create the broker container and put its data back before anything starts it."""
+    if not manifest.get("kafka_legacy"):
+        return
+    stack.compose("create", "--no-build", "--pull", "never", "kafka", code="START_FAILED")
+    container = by_service(stack.project)["kafka"]["Id"]
+    log("RESTORING", volume="kafka-container-logs")
+    cmd = ["bash", "-o", "pipefail", "-c", 'gzip -dc | docker cp -a - "$0:/tmp"', container]
+    decrypt_to(path, manifest, key, "kafka-logs",
+               lambda src: subprocess.Popen(cmd, stdin=src, stdout=subprocess.DEVNULL))
+
+
 def write_data(ctx, path, key, manifest, members, env_text, config, created):
     if os.path.isdir(ctx.root):
         os.rmdir(ctx.root)
@@ -810,8 +861,12 @@ def write_data(ctx, path, key, manifest, members, env_text, config, created):
                    lambda src: subprocess.Popen(cmd, stdin=src, stdout=subprocess.DEVNULL))
 
 
-def check_started(ctx, project, config, ids, source):
-    found = wait_healthy(project, expected_services(config), ctx.limit)
+def check_started(ctx, project, config, ids, source, manifest):
+    lenient = manifest.get("unhealthy_before", [])
+    found = wait_healthy(project, expected_services(config), ctx.limit, lenient)
+    still = [n for n in lenient if n in found and not is_healthy(found[n])]
+    if still:
+        log("STILL_UNHEALTHY", services=still, note="these were unhealthy before the backup")
     pg = found["postgres"]["Id"]
     check_identities(ids, identities(pg))
     missing = set(pg_catalog(source)) - set(pg_schema(pg))
@@ -849,6 +904,10 @@ def cmd_backup(ctx):
     private_dir(dest)
     try:
         path, _ = take_backup(ctx, stack, found, manifest, dest, key)
+    except BaseException:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise
     finally:
         resume(ctx, stack, found)
     print(path)
@@ -864,13 +923,15 @@ def cmd_restore(ctx):
     ctx.require_settled()
     path = os.path.abspath(ctx.args.backup)
     key = load_key(os.path.abspath(ctx.args.key_file))
-    manifest, members, env_text, config, _ = plan_restore(ctx, path, key, SOURCE)
+    manifest, members, env_text, config, files = plan_restore(ctx, path, key, SOURCE)
     ids = json.loads(read_part(path, manifest, key, "identities"))
     created = {"root": False, "volumes": []}
     try:
         write_data(ctx, path, key, manifest, members, env_text, config, created)
+        place_kafka_logs(path, key, manifest,
+                         Stack(SOURCE, files, manifest["project"], os.path.join(ctx.root, "install.env")))
         run_installer(SOURCE, ctx.root, read_env(env_text), ctx.limit)
-        check_started(ctx, manifest["project"], config, ids, SOURCE)
+        check_started(ctx, manifest["project"], config, ids, SOURCE, manifest)
     except BaseException:
         log("RESTORE_FAILED", action="removing what this restore created; the backup is unchanged")
         remove_containers(manifest["project"])
@@ -960,8 +1021,9 @@ def cmd_upgrade(ctx):
             for logical, name in volume_map(config).items():
                 if is_cache(logical):
                     docker("volume", "rm", name, code="VOLUME_FAILED")
+        place_kafka_logs(path, key, open_backup(path, key), target)
         run_installer(SOURCE, ctx.root, env, ctx.limit)
-        check_started(ctx, stack.project, new_config, ids, SOURCE)
+        check_started(ctx, stack.project, new_config, ids, SOURCE, manifest)
         check_root_kept(digests, env, state, ctx.root)
     except BaseException as exc:
         log("UPGRADE_FAILED", code=getattr(exc, "code", type(exc).__name__), detail=str(exc))
@@ -996,8 +1058,9 @@ def rollback(ctx, journal, key):
         retag(journal["saved_images"])
         write_data(ctx, path, key, manifest, members, env_text, config, {"root": False, "volumes": []})
         stack = Stack(source, files, journal["project"], os.path.join(ctx.root, "install.env"))
+        place_kafka_logs(path, key, manifest, stack)
         stack.compose("up", "-d", "--no-build", "--pull", "never", code="START_FAILED", timeout=ctx.limit)
-        check_started(ctx, journal["project"], config, ids, source)
+        check_started(ctx, journal["project"], config, ids, source, manifest)
     except BaseException as exc:
         ctx.save(journal, "ROLLBACK_FAILED")
         raise Fail("ROLLBACK_FAILED", f"{exc}; fix the cause and run 'rollback' again. Backup: {path}")

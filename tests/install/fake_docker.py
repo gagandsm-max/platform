@@ -10,7 +10,7 @@ STATE = os.path.join(HOME, "state.json")
 SERVICES = {"postgres": "postgres:16-alpine", "clickhouse": "clickhouse/clickhouse-server:24.8-alpine",
             "clickhouse-migrate": "clickhouse/clickhouse-server:24.8-alpine", "kafka": "apache/kafka:3.8.0",
             "valkey": "valkey/valkey:7.2-alpine", "keycloak": "quay.io/keycloak/keycloak:26.8.2@sha256:ab",
-            "core": "platform-core:dev"}
+            "core": "platform-core:dev", "sensor-net": "platform-sensor:dev"}
 VOLUMES = {"postgres": "pg_data", "clickhouse": "ch_data", "keycloak": "keycloak_build"}
 
 with open(STATE) as fh:
@@ -72,12 +72,18 @@ if cmd == "compose":
             done(code=1)
         st["images"]["platform-core:dev"] = "id-" + s["version"]
         done()
+    if rest[0] == "create":
+        st["containers"]["kafka"] = {"name": "kafka", "source": source, "files": files, "image": SERVICES["kafka"],
+                                     "image_id": "id-base", "running": False, "health": "healthy"}
+        done()
     if rest[0] == "up":
         for name, svc in config(source)["services"].items():
             if name in VOLUMES:
                 os.makedirs(vol("t_" + VOLUMES[name]), exist_ok=True)
             image_id = st["images"].get(svc["image"], "id-base")
             health = "unhealthy" if s.get("fail") == "health" and name == "valkey" else "healthy"
+            if s.get("sick_sensor") and name == "sensor-net":
+                health = "unhealthy"
             st["containers"][name] = {"name": name, "source": source, "files": files, "image": svc["image"],
                                       "image_id": image_id, "running": name != "clickhouse-migrate",
                                       "health": health}
@@ -99,6 +105,8 @@ elif cmd in ("stop", "start"):
 elif cmd == "rm":
     for c in args[1:]:
         st["containers"].pop(c, None)
+        if c == "kafka" and os.path.exists(os.path.join(HOME, "klog")):
+            os.remove(os.path.join(HOME, "klog"))
     done()
 elif cmd == "network":
     done()
@@ -124,6 +132,16 @@ elif cmd == "image":
 elif cmd == "run":
     script = args[-1].replace("/v", vol(opts("-v")[0].split(":")[0]))
     sys.exit(subprocess.run(["bash", "-c", script]).returncode)
+elif cmd == "exec" and "du -sk" in args[-1]:
+    done("4\t/tmp/kafka-logs\n" if os.path.exists(os.path.join(HOME, "klog")) else "")
+elif cmd == "cp":
+    klog = os.path.join(HOME, "klog")
+    if args[-1] == "-":
+        sys.stdout.write(open(klog).read())
+    else:
+        assert "kafka" in st["containers"]
+        open(klog, "w").write(sys.stdin.read())
+    sys.exit(0)
 elif cmd == "exec":
     sql = sys.stdin.read()
     if "schema_history" in sql:

@@ -13,10 +13,12 @@ The tool stops the services, copies everything, and starts them again. Monitorin
 | PostgreSQL | Cold copy of the data volume |
 | Keycloak users, passwords and realm | The `keycloak` database in that same volume |
 | ClickHouse | Cold copy of the data volume |
-| Kafka, including unconsumed messages and offsets | Cold copy of the data volume |
+| Kafka, including unconsumed messages and offsets | Cold copy of the data volume and of `/tmp/kafka-logs` inside the broker container |
 | Valkey | Cold copy of the data volume |
 | Bundled Sensor spools | Cold copy of both spool volumes |
 | Passwords, sealing key, CA and private keys, certificates, keystores, configuration | The whole install root, with file owners and modes |
+
+`compose.yaml` sets no Kafka log directory, so the broker keeps its data in `/tmp/kafka-logs` inside its container and the named volume stays empty. The tool copies that directory and puts it back at the same path in the new container before the broker starts, on restore, upgrade and rollback. It does not move Kafka onto the named volume; that is the separate procedure in `deploy/docker/kafka/STORAGE_MIGRATION.md`. If a later source changes where Kafka stores data, the tool refuses with `INCOMPATIBLE_KAFKA`.
 
 The Keycloak build cache is left out and is rebuilt. Container images and the source tree are not in the backup, so keep the source revision recorded in `manifest.json`. Data on remote Sensors or Agents is not covered.
 
@@ -65,6 +67,8 @@ sudo /path/to/new/scripts/install-one-node-lifecycle.py upgrade
 2. It takes a full backup.
 3. It runs the new installer over the existing data. The installer keeps passwords, certificates and keys, and Core applies its migrations.
 4. It waits for every service to be healthy and checks that all migrations ran, that existing identities are unchanged, and that existing secrets, certificates and settings were not altered.
+
+Installs made before Core registered the bundled Sensors run with those Sensors unhealthy. A service other than the stores, Keycloak, Core and the UI that was already unhealthy before the backup only has to be running afterwards, and `STILL_UNHEALTHY` is logged if it has not recovered. The same applies to restore and rollback.
 
 If step 3 or 4 fails, the tool rolls back by itself and exits with `UPGRADE_ROLLED_BACK`.
 
