@@ -14,6 +14,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -67,6 +68,16 @@ public class ThresholdAlertService {
         Map<String, List<ThresholdRule>> rulesByMetric = new HashMap<>();
         for (CanonicalObservation observation : ordered) {
             evaluateOne(observation, evaluatedAt, entitySeen, rulesByMetric);
+        }
+    }
+
+    /** Closes, and reports as cleared, the alerts of instances that are no longer watched. */
+    @Transactional("transactionManager")
+    public void retire(UUID tenantId, UUID entityId, String metricId, Collection<String> kept) {
+        Instant now = clock.instant();
+        for (UUID alertId : store.dropState(tenantId, entityId, metricId, kept)) {
+            store.closeAlert(tenantId, alertId, now);
+            notify(tenantId, alertId, "CLEAR");
         }
     }
 

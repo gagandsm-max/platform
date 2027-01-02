@@ -1,5 +1,7 @@
 package com.platform.core.domain.sshmonitor;
 
+import com.platform.core.persistence.ThresholdAlertRepository;
+import com.platform.core.domain.alert.ThresholdAlertService;
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.inventory.Entity;
 import com.platform.core.domain.inventory.EntityGroupService;
@@ -130,6 +132,29 @@ class SshMonitorIntegrationTest {
     private Task claimAgain() {
         pg.jdbc().update("UPDATE platform.ssh_monitor_device SET next_run_at = NOW() - INTERVAL '1 second'");
         return monitors.claim(scope).orElseThrow();
+    }
+
+    @Test
+    void unwatchingAStoppedServiceClosesItsAlertAndKeepsTheOthers() {
+        monitors.setThresholdAlerts(new ThresholdAlertService(new ThresholdAlertRepository(pg.namedJdbc())));
+        configure("ACCEPT_NEW", FINGERPRINT, List.of("cron", "nginx"));
+        for (int i = 0; i < 2; i++) {
+            Task task = claimAgain();
+            monitors.submit(scope, new Result(task.leaseId(), server.entityId(), null, FINGERPRINT, List.of(
+                    new Measurement("system.service.state", "cron", 0.0, null),
+                    new Measurement("system.service.state", "nginx", 0.0, null))));
+        }
+        assertEquals(2, openAlerts());
+        configure("ACCEPT_NEW", FINGERPRINT, List.of("nginx"));
+        assertEquals(1, openAlerts());
+        monitors.configure(tenant.tenantId(), server.entityId(), new Settings(null, profile, "sensor-a", null,
+                "ACCEPT_NEW", FINGERPRINT, List.of("nginx"), false), "tester");
+        assertEquals(0, openAlerts());
+    }
+
+    private int openAlerts() {
+        return pg.jdbc().queryForObject("SELECT COUNT(*) FROM platform.alert_current "
+                + "WHERE lifecycle_state <> 'CLOSED'", Integer.class);
     }
 
     @Test
