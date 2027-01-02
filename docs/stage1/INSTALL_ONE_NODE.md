@@ -68,13 +68,26 @@ Smallest safe enrollment change, not implemented here:
 
 Until that contract exists, an installed system cannot securely enroll further Sensors or show polling data.
 
+## Linux Agents (opt-in)
+
+Agents use the remote Sensor path below, so set `PLATFORM_INSTALL_SENSOR_HOST` first. The install then also listens for Agent telemetry on port `9444` (`PLATFORM_SENSOR_AGENT_PORT`). Each Agent host needs to reach both ports.
+
+1. On the install host, issue one token per Agent host: `sudo ./scripts/issue-sensor-token.sh --role AGENT --count 100 --ttl 86400`. Each token works once and expires.
+2. On each Agent host, install the package (`.deb` or `.rpm`), copy over the install CA certificate (`certs/ca.crt` in the install root), and run as root, with that host's token on standard input:
+
+       /opt/platform/agent/platform-agent-linux enroll --core-url https://<SENSOR_HOST>:9443 --ca ca.crt < token
+       systemctl enable --now platform-agent
+
+   The host creates its own private key. Core registers the Agent, adds a server entity named after the host, and assigns the Agent to the infrastructure Sensor. For many hosts, run the same two commands through your configuration management tool, one token per host.
+3. Agent certificates last 90 days and are not renewed automatically. Before or after expiry, issue `--role AGENT --renew <agent-id>`, run `enroll` again on that host and restart the Agent. The Agent and server entity stay the same.
+
 ## Remote Sensor path (opt-in)
 
 By default the one-node install publishes only the UI HTTPS port (`443`) and keeps Core's dedicated Sensor connector off and unpublished.
 
 To allow a Sensor running on another machine to enroll and connect directly to Core over TLS/mTLS:
 
-1. Set `PLATFORM_INSTALL_SENSOR_HOST` to the IPv4 address or DNS name reachable by remote Sensors (and optionally `PLATFORM_SENSOR_HOST_PORT`, default `9443`) before running `scripts/install-one-node.sh`. This works on a first install and on a later run over an existing install. It creates a separate server certificate for that address, signed by the install CA, and a separate Sensor enrollment CA (`sensor-ca.crt` / `sensor-ca.key`, readable only by Core). It then enables Core's second HTTPS connector and publishes only that port. The connector has its own trust store, which holds only the Sensor enrollment CA. Existing data, passwords, certificates and stores are kept. Requests on the Sensor connector are limited strictly to `/api/v1/sensor/**` and `/api/v1/telemetry`; UI and business APIs return `404` on that port.
+1. Set `PLATFORM_INSTALL_SENSOR_HOST` to the IPv4 address or DNS name reachable by remote Sensors (and optionally `PLATFORM_SENSOR_HOST_PORT`, default `9443`) before running `scripts/install-one-node.sh`. This works on a first install and on a later run over an existing install. It creates a separate server certificate for that address, signed by the install CA, and a separate Sensor enrollment CA (`sensor-ca.crt` / `sensor-ca.key`, readable only by Core). It then enables Core's second HTTPS connector and publishes only that port. The connector has its own trust store, which holds only the Sensor enrollment CA. Existing data, passwords, certificates and stores are kept. Requests on the Sensor connector are limited strictly to `/api/v1/sensor/**`, `/api/v1/telemetry` and `/api/v1/agent/enrollment`; UI and business APIs return `404` on that port.
 2. Issue one single-use short-lived bootstrap token per remote Sensor using `sudo ./scripts/issue-sensor-token.sh --role NETWORK` (or `--role INFRASTRUCTURE`). Core's security audit log records the subject ID of the user who created each token.
 3. Copy to the remote Sensor machine only:
    - the Core server trust CA public certificate (`/var/lib/platform-install/certs/ca.crt`, never `ca.key` or `sensor-ca.key`),

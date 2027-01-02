@@ -89,6 +89,11 @@ public class SensorAgentAuthorityController {
             Long claimedGeneration = extractClaimedGeneration(payload);
             AgentAuthorityView view = agentAuthorityQueryService.resolveForSensor(
                     scope, fingerprint, claimedGeneration);
+            // Sent with a delivery by current Sensors; absent from older ones.
+            if (payload.get("host_id") instanceof String hostId && !hostId.isBlank()) {
+                int recordCount = payload.get("record_count") instanceof Number n ? n.intValue() : 0;
+                agentAuthorityQueryService.requireAcceptableHost(view, hostId.trim(), recordCount);
+            }
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("status", "ACCEPTED");
             resp.put("agent_id", view.agentId());

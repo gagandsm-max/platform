@@ -515,6 +515,24 @@ class AgentIngestionValidatorTest {
     }
 
     @Test
+    void collectionWithOnlyErrorsIsAcceptedAsAFailureCount() throws Exception {
+        stubAssignment(1, "sensor-infra-01");
+        stubEntity();
+        JsonNode payload = objectMapper.readTree("""
+                {"hostId":"host-abc","collectedAt":"2026-09-11T10:00:00Z","observations":[],
+                 "errors":[{"collector":"cpu"},{"collector":"disk"}]}
+                """);
+        AgentIngressRecord ingress = withPayload(sampleRecord(1, "sensor-infra-01", 1), payload);
+
+        var extracted = validator.validateAndExtract(new byte[0], batchWith(ingress, "sensor-infra-01"), scope);
+
+        assertEquals(1, extracted.size());
+        assertEquals("agent.collection.errors", extracted.get(0).metricId());
+        assertEquals(2.0, extracted.get(0).value());
+        assertEquals(java.time.Instant.parse("2026-09-11T10:00:00Z"), extracted.get(0).timestamp());
+    }
+
+    @Test
     void typedObjectCannotMasqueradeAsNumericObservation() throws Exception {
         JsonNode payload = objectMapper.readTree("""
                 {"hostId":"host-abc","observations":[{
