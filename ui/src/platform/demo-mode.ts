@@ -4,6 +4,7 @@
  */
 
 import { ALERT_EMPTY_STATE, alertTabPlan } from './alert-read.js';
+import { incidentTabPlan } from './incident-read.js';
 import { flowTabPlan } from './flow-read.js';
 import { ncmDeviceTabPlan } from './ncm-read.js';
 import {
@@ -25,7 +26,7 @@ declare global {
   }
 }
 
-export const DEMO_WORKSPACE_IDS = ['ui-009', 'ui-010', 'ui-055', 'ui-017', 'ui-062', 'ui-063'] as const;
+export const DEMO_WORKSPACE_IDS = ['ui-009', 'ui-010', 'ui-055', 'ui-056', 'ui-017', 'ui-062', 'ui-063'] as const;
 
 export const DEMO_PRIMARY_NAV_IDS = ['administration'] as const;
 
@@ -120,6 +121,7 @@ export const demoSearchableWorkspaces = (
  * ui-009 Devices mounts the device list. Other health tabs are presentation only.
  * ui-010 Overview, Hardware and Interfaces mount device or interface charts.
  * ui-055 tabs follow the alert list filters the read API accepts.
+ * ui-056 tabs follow the incident states Core records.
  * ui-062 Overview mounts the backup device status table.
  * ui-063 tabs follow the read-only redacted configuration views.
  */
@@ -135,6 +137,9 @@ export const demoVisibleTabs = (
   }
   if (workspaceId === 'ui-055') {
     return tabs.filter((tab) => alertTabPlan(tab).kind === 'query');
+  }
+  if (workspaceId === 'ui-056') {
+    return tabs.filter((tab) => incidentTabPlan(tab).kind === 'query');
   }
   if (workspaceId === 'ui-017') {
     return tabs.filter((tab) => tab !== 'Overview' && flowTabPlan(tab).kind === 'query');

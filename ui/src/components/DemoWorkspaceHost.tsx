@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { AlertConsole } from './AlertConsole';
+import { IncidentConsole } from './IncidentConsole';
 import { DeviceCharts } from './DeviceCharts';
 import { DeviceConfiguration } from './DeviceConfiguration';
 import { FlowTopTalkers } from './FlowTopTalkers';
@@ -109,6 +110,8 @@ export const DemoWorkspaceHost: React.FC<DemoWorkspaceHostProps> = ({
           <DeviceCharts locationSearch={locationSearch} />
         ) : workspace.id === 'ui-055' ? (
           <AlertConsole activeTab={activeTabLabel} />
+        ) : workspace.id === 'ui-056' ? (
+          <IncidentConsole activeTab={activeTabLabel} />
         ) : workspace.id === 'ui-017' ? (
           <FlowTopTalkers activeTab={activeTabLabel} />
         ) : workspace.id === 'ui-062' ? (
