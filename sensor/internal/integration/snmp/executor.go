@@ -289,7 +289,8 @@ func (e *Executor) Execute(ctx context.Context, job scheduler.Job) (scheduler.Ex
 		return scheduler.ExecutionResult{}, scheduler.Permanent(err)
 	}
 
-	// Every interface, before counters are turned into rates.
+	// Every interface.
+	fetched := decoded.Observations
 	req, decErr := protocolsnmp.DecodeSchedulerPayload(job.Payload, max(1, len(job.Payload)))
 	if decErr == nil && len(req.InterfaceColumns) > 0 {
 		decoded.Observations = mergeObservations(decoded.Observations, e.collectInterfaceObservations(ctx, job, req),
@@ -298,7 +299,9 @@ func (e *Executor) Execute(ctx context.Context, job scheduler.Job) (scheduler.Ex
 
 	// 4. Bounded Counter Series Tracking and Exact Delta/Rate Derivation (BUILD-042 Integration)
 	if e.counterTracker != nil {
-		e.counterTracker.ProcessObservations(tenantID, entityID, decoded.Observations)
+		// Walked rows are left out: rates are internal statistics, and thousands of interface series
+		// would overflow the bounded tracker and make every insert scan it.
+		e.counterTracker.ProcessObservations(tenantID, entityID, fetched)
 	}
 
 	var hostObs []observationWire

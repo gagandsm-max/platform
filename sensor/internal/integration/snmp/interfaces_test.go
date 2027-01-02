@@ -30,7 +30,14 @@ func (a threeInterfaces) Execute(_ context.Context, job scheduler.Job) (schedule
 		rows = append(rows, exceptionObs(missing, missing, protocolsnmp.CodeNoSuchInstance))
 	case root != ifHCInOctetsColumn && root != ifHCOutOctetsColumn:
 		for i := 1; i <= 3; i++ {
-			row(fmt.Sprintf("%s.%d", root, i))
+			oid := fmt.Sprintf("%s.%d", root, i)
+			if root == ifOperStatusColumn {
+				row(oid)
+				continue
+			}
+			n := uint64(i)
+			rows = append(rows, valueObs(oid, oid, 65, "Counter32",
+				protocolsnmp.Value{Kind: protocolsnmp.ValueUnsigned, Unsigned: &n}))
 		}
 	}
 	return scheduler.ExecutionResult{Payload: sampleResult(a.t, rows...)}, nil
@@ -59,5 +66,8 @@ func TestEveryInterfaceIsReadAndCountersFallBackTo32Bit(t *testing.T) {
 	// Status, 32-bit in and 32-bit out for three interfaces; the GET of interface 1 is not repeated.
 	if !strings.Contains(string(result.Payload), `"observationCount":9`) {
 		t.Fatalf("receipt: %s", result.Payload)
+	}
+	if tracked := executor.CounterTracker().Stats().TrackedSeries; tracked != 0 {
+		t.Fatalf("walked interface counters were tracked: %d", tracked)
 	}
 }
