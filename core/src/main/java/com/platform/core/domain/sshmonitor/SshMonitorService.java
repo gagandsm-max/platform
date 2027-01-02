@@ -189,6 +189,15 @@ public class SshMonitorService {
                 .addValue("services", String.join(",", services))
                 .addValue("enabled", settings.enabled() == null || settings.enabled())
                 .addValue("actor", actor).addValue("now", Timestamp.from(now())));
+        if (thresholdAlerts != null) {
+            boolean enabled = settings.enabled() == null || settings.enabled();
+            thresholdAlerts.retire(tenantId, entityId, "system.service.state", enabled ? services : List.of());
+            if (!enabled) {
+                for (String metric : GAUGES.keySet()) {
+                    thresholdAlerts.retire(tenantId, entityId, metric, List.of());
+                }
+            }
+        }
         auditConfigured(tenantId, actor, Map.of(
                 "entity_id", entityId.toString(), "sensor_id", settings.sensorId(),
                 "credential_profile_id", settings.credentialProfileId().toString(),
