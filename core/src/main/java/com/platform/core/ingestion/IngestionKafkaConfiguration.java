@@ -62,6 +62,8 @@ public class IngestionKafkaConfiguration {
     ) {
         ConcurrentKafkaListenerContainerFactory<String, String> factory = new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
+        // One poll is stored with one insert per table.
+        factory.setBatchListener(true);
         // Manual immediate acknowledgement ensures offsets ONLY commit after ClickHouse persistence succeeds
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
         // Default error handler with fail-closed recoverer: halts offset progression without skipping failed records

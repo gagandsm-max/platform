@@ -15,6 +15,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.KafkaException;
+import org.springframework.kafka.listener.BatchListenerFailedException;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.kafka.listener.ListenerExecutionFailedException;
 import org.springframework.kafka.listener.MessageListenerContainer;
@@ -29,6 +30,7 @@ import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.*;
 
 class ClickHouseTelemetryConsumerTest {
@@ -46,6 +48,46 @@ class ClickHouseTelemetryConsumerTest {
         objectMapper = new ObjectMapper().findAndRegisterModules();
         metrics = new IngestionMetrics();
         consumer = new ClickHouseTelemetryConsumer(clickHouseClient, objectMapper, metrics, 3, 10);
+    }
+
+    private ConsumerRecord<String, String> metric(long offset, String payload) {
+        return new ConsumerRecord<>("telemetry.numeric.v1", 0, offset, "k" + offset, payload);
+    }
+
+    private String sample(double value) throws Exception {
+        return objectMapper.writeValueAsString(new CanonicalObservation("tenant-1", "entity-1", "cpu",
+                "sensor-net-01", Instant.now(), value, 1, 0, "100", "snmp"));
+    }
+
+    @Test
+    void aPollIsStoredWithOneInsertAndAcknowledgedOnce() throws Exception {
+        Acknowledgment ack = mock(Acknowledgment.class);
+        consumer.consumeBatch(List.of(metric(1, sample(1)), metric(2, sample(2)), metric(3, sample(3))), ack);
+        verify(clickHouseClient).insertNumericBatch(argThat(rows -> rows.size() == 3));
+        verify(ack).acknowledge();
+    }
+
+    @Test
+    void aMalformedRecordHaltsAtItAfterTheRowsBeforeItAreStored() throws Exception {
+        Acknowledgment ack = mock(Acknowledgment.class);
+        BatchListenerFailedException failure = assertThrows(BatchListenerFailedException.class,
+                () -> consumer.consumeBatch(List.of(metric(1, sample(1)), metric(2, "not-json"),
+                        metric(3, sample(3))), ack));
+        assertEquals(1, failure.getIndex());
+        verify(clickHouseClient).insertNumericBatch(argThat(rows -> rows.size() == 1));
+        verify(ack, never()).acknowledge();
+    }
+
+    @Test
+    void aRefusedBatchIsRetriedRowByRowAndHaltsAtTheRefusedRow() throws Exception {
+        doThrow(new ClickHouseClient.ClickHouseRejectedRecordException("bad row")).when(clickHouseClient)
+                .insertNumericBatch(argThat(rows -> rows != null
+                        && rows.stream().anyMatch(row -> row.value() == 2)));
+        Acknowledgment ack = mock(Acknowledgment.class);
+        BatchListenerFailedException failure = assertThrows(BatchListenerFailedException.class,
+                () -> consumer.consumeBatch(List.of(metric(1, sample(1)), metric(2, sample(2))), ack));
+        assertEquals(1, failure.getIndex());
+        verify(ack, never()).acknowledge();
     }
 
     @Test

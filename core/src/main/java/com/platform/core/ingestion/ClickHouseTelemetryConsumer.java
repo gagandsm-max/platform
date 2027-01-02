@@ -13,6 +13,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.listener.BatchListenerFailedException;
 import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
 
@@ -81,27 +82,90 @@ public class ClickHouseTelemetryConsumer {
         return Math.min(requested, 2000);
     }
 
+    /**
+     * Inserts one Kafka poll of metric telemetry with one ClickHouse insert per table, and acknowledges
+     * the poll only after both are stored. One insert per record cannot keep up with a few hundred devices.
+     * A malformed record, or one ClickHouse rejects, still halts its partition at that record: the rows
+     * before it are stored and {@link BatchListenerFailedException} lets only their offsets commit.
+     */
     @KafkaListener(
             topics = "${platform.ingestion.kafka.topic:telemetry.numeric.v1}",
             groupId = "${spring.kafka.consumer.group-id:platform-core-group}",
             autoStartup = "${platform.telemetry.consumer.enabled:false}",
             containerFactory = "telemetryKafkaListenerContainerFactory"
     )
+    public void consumeBatch(List<ConsumerRecord<String, String>> records, Acknowledgment acknowledgment) {
+        if (records == null || records.isEmpty()) {
+            return;
+        }
+        List<CanonicalObservation> numeric = new ArrayList<>(records.size());
+        List<CanonicalCounterObservation> counters = new ArrayList<>(records.size());
+        int poison = -1;
+        Exception poisonCause = null;
+        for (int i = 0; i < records.size(); i++) {
+            try {
+                Object observation = parseMetric(records.get(i).value());
+                if (observation instanceof CanonicalCounterObservation counter) {
+                    counters.add(counter);
+                } else {
+                    numeric.add((CanonicalObservation) observation);
+                }
+            } catch (Exception e) {
+                poison = i;
+                poisonCause = poisonFailure(records.get(i), e);
+                break;
+            }
+        }
+
+        int stored = poison < 0 ? records.size() : poison;
+        if (stored > 0) {
+            try {
+                if (!numeric.isEmpty()) {
+                    clickHouseClient.insertNumericBatch(numeric);
+                }
+                if (!counters.isEmpty()) {
+                    clickHouseClient.insertCounterBatch(counters);
+                }
+                metrics.recordConsumerHealthy();
+            } catch (Exception batchFailure) {
+                // One at a time, with the usual retries, finds the record that cannot be stored.
+                for (int i = 0; i < stored; i++) {
+                    try {
+                        consume(records.get(i), null);
+                    } catch (RuntimeException e) {
+                        throw new BatchListenerFailedException("Metric telemetry was not stored", e, i);
+                    }
+                }
+            }
+        }
+        if (poison >= 0) {
+            throw new BatchListenerFailedException("Malformed Kafka telemetry message", poisonCause, poison);
+        }
+        if (acknowledgment != null) {
+            acknowledgment.acknowledge();
+        }
+    }
+
+    /** Stores one record; acknowledges it only after it is stored. */
     public void consume(ConsumerRecord<String, String> record, Acknowledgment acknowledgment) {
         final Runnable insert;
         try {
             insert = resolveInsert(record.value());
         } catch (Exception e) {
-            logPoisonEvent(record, e);
-            metrics.recordConsumerPoisonEvent(record.topic(), record.offset(), e.getClass().getSimpleName());
-            throw new IngestionException(
-                    org.springframework.http.HttpStatus.BAD_REQUEST,
-                    ERR_KAFKA_POISON_EVENT,
-                    "Malformed Kafka telemetry message at offset " + record.offset()
-            );
+            throw poisonFailure(record, e);
         }
 
         persistWithRetries(record, acknowledgment, insert, false);
+    }
+
+    private IngestionException poisonFailure(ConsumerRecord<String, String> record, Exception e) {
+        logPoisonEvent(record, e);
+        metrics.recordConsumerPoisonEvent(record.topic(), record.offset(), e.getClass().getSimpleName());
+        return new IngestionException(
+                org.springframework.http.HttpStatus.BAD_REQUEST,
+                ERR_KAFKA_POISON_EVENT,
+                "Malformed Kafka telemetry message at offset " + record.offset()
+        );
     }
 
     /**
@@ -429,6 +493,22 @@ public class ClickHouseTelemetryConsumer {
     }
 
     private Runnable resolveInsert(String payload) throws Exception {
+        Object observation = parseMetric(payload);
+        return () -> {
+            try {
+                if (observation instanceof CanonicalCounterObservation counter) {
+                    clickHouseClient.insertCounterBatch(List.of(counter));
+                } else {
+                    clickHouseClient.insertNumericBatch(List.of((CanonicalObservation) observation));
+                }
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        };
+    }
+
+    /** A {@link CanonicalCounterObservation} or a {@link CanonicalObservation}; anything else is poison. */
+    private Object parseMetric(String payload) throws Exception {
         JsonNode root = objectMapper.readTree(payload);
         if (root == null || !root.isObject()) {
             throw new IllegalArgumentException("telemetry payload is not a JSON object");
@@ -445,25 +525,12 @@ public class ClickHouseTelemetryConsumer {
             if (root.has("value")) {
                 throw new IllegalArgumentException("Counter64 payload must not also contain numeric value");
             }
-            return () -> {
-                try {
-                    clickHouseClient.insertCounterBatch(List.of(counter));
-                } catch (Exception e) {
-                    throw new RuntimeException(e);
-                }
-            };
+            return counter;
         }
 
         if (!root.has("value") || !root.get("value").isNumber()) {
             throw new IllegalArgumentException("numeric telemetry payload missing numeric value");
         }
-        CanonicalObservation obs = objectMapper.treeToValue(root, CanonicalObservation.class);
-        return () -> {
-            try {
-                clickHouseClient.insertNumericBatch(List.of(obs));
-            } catch (Exception e) {
-                throw new RuntimeException(e);
-            }
-        };
+        return objectMapper.treeToValue(root, CanonicalObservation.class);
     }
 }
