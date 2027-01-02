@@ -265,15 +265,15 @@ class ThresholdAlertServiceTest {
         }
 
         @Override
-        public EvalState lockState(UUID tenantId, UUID entityId, UUID ruleId) {
+        public EvalState lockState(UUID tenantId, UUID entityId, UUID ruleId, String instance) {
             if (serializeEvaluation) {
                 evaluationLock.lock();
             }
-            return findState(tenantId, entityId, ruleId).orElse(new EvalState(0, null, null, null));
+            return findState(tenantId, entityId, ruleId, instance).orElse(new EvalState(0, null, null, null));
         }
 
         @Override
-        public void unlockState(UUID tenantId, UUID entityId, UUID ruleId) {
+        public void unlockState(UUID tenantId, UUID entityId, UUID ruleId, String instance) {
             if (serializeEvaluation && evaluationLock.isHeldByCurrentThread()) {
                 evaluationLock.unlock();
             }
@@ -302,13 +302,13 @@ class ThresholdAlertServiceTest {
         }
 
         @Override
-        public Optional<EvalState> findState(UUID tenantId, UUID entityId, UUID ruleId) {
-            return Optional.ofNullable(states.get(tenantId + ":" + entityId + ":" + ruleId));
+        public Optional<EvalState> findState(UUID tenantId, UUID entityId, UUID ruleId, String instance) {
+            return Optional.ofNullable(states.get(tenantId + ":" + entityId + ":" + ruleId + ":" + instance));
         }
 
         @Override
-        public void saveState(UUID tenantId, UUID entityId, UUID ruleId, EvalState state) {
-            states.put(tenantId + ":" + entityId + ":" + ruleId, state);
+        public void saveState(UUID tenantId, UUID entityId, UUID ruleId, String instance, EvalState state) {
+            states.put(tenantId + ":" + entityId + ":" + ruleId + ":" + instance, state);
         }
 
         @Override
@@ -361,7 +361,7 @@ class ThresholdAlertServiceTest {
         }
 
         private EvalState state(UUID tenantId, UUID entityId, UUID ruleId) {
-            return states.get(tenantId + ":" + entityId + ":" + ruleId);
+            return states.get(tenantId + ":" + entityId + ":" + ruleId + ":");
         }
 
         private static final class Alert {

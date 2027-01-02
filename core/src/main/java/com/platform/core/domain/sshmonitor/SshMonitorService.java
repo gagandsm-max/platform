@@ -1,6 +1,7 @@
 package com.platform.core.domain.sshmonitor;
 
 import com.platform.core.domain.DomainException;
+import com.platform.core.domain.alert.ThresholdAlertService;
 import com.platform.core.domain.inventory.EntityManagementEndpoint;
 import com.platform.core.domain.inventory.EntityManagementEndpointService;
 import com.platform.core.domain.ncm.NcmService;
@@ -18,6 +19,7 @@ import com.platform.core.security.audit.AuditOutcome;
 import com.platform.core.security.http.SecurityAuditEmitter;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -74,6 +76,13 @@ public class SshMonitorService {
     private final SecretSealer sealer;
     private final KafkaTelemetryProducer telemetry;
     private final SecurityAuditEmitter audit;
+
+    private ThresholdAlertService thresholdAlerts;
+
+    @Autowired(required = false)
+    void setThresholdAlerts(ThresholdAlertService thresholdAlerts) {
+        this.thresholdAlerts = thresholdAlerts;
+    }
 
     public SshMonitorService(NamedParameterJdbcTemplate jdbc, NcmRepository credentials,
                              EntityManagementEndpointService endpoints, SecretSealer sealer,
@@ -301,7 +310,11 @@ public class SshMonitorService {
             return;
         }
         if (error == null) {
-            telemetry.publishBatchTransactionally(observations(scope, result));
+            TelemetryObservationBatch batch = observations(scope, result);
+            telemetry.publishBatchTransactionally(batch);
+            if (thresholdAlerts != null) {
+                thresholdAlerts.evaluate(batch.numericObservations());
+            }
         }
         finish(tenantId, result.entityId(), error, now());
     }

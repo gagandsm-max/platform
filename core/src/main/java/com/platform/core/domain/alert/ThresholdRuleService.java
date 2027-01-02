@@ -263,7 +263,7 @@ public class ThresholdRuleService {
         if (boundsForMetricOrNull(trimmed) == null) {
             throw new DomainException(
                     "VALIDATION_FAILED",
-                    "metricId must be a supported ping, CPU, memory, or SNMP interface status metric"
+                    "metricId must be a supported ping, CPU, memory, disk, service, temperature or SNMP interface status metric"
             );
         }
         return trimmed;
@@ -279,8 +279,10 @@ public class ThresholdRuleService {
 
     private static MetricBounds boundsForMetricOrNull(String metricId) {
         return switch (metricId) {
-            case "icmp.packet_loss_pct", "system.cpu.utilization", "system.memory.utilization" ->
-                    new MetricBounds(0.0, 100.0);
+            case "icmp.packet_loss_pct", "system.cpu.utilization", "system.memory.utilization",
+                    "system.filesystem.utilization" -> new MetricBounds(0.0, 100.0);
+            case "system.service.state" -> new MetricBounds(0.0, 1.0);
+            case "system.thermal.zone.temp_c" -> new MetricBounds(-50.0, 200.0);
             case "icmp.rtt_avg_micros" -> new MetricBounds(0.0, 60_000_000.0);
             default -> {
                 if (metricId.startsWith(IF_OPER_STATUS_PREFIX)) {
