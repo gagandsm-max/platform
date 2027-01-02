@@ -17,13 +17,20 @@ import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 @Component
 public class ClickHouseTelemetryConsumer {
     private static final Logger log = LoggerFactory.getLogger(ClickHouseTelemetryConsumer.class);
     private static final String ERR_KAFKA_POISON_EVENT = "ERR_KAFKA_POISON_EVENT";
+    /** flow_record_raw is partitioned by UTC day and ClickHouse refuses more than 100 partitions per insert. */
+    static final int MAX_FLOW_DAYS_PER_INSERT = 100;
+    /** More unclassified single-row failures than this in one poll is treated as a server problem. */
+    static final int MAX_UNCLASSIFIED_FLOW_SKIPS = 10;
 
     private final ClickHouseClient clickHouseClient;
     private final ObjectMapper objectMapper;
@@ -120,7 +127,9 @@ public class ClickHouseTelemetryConsumer {
         ConsumerRecord<String, String> anchor = records.get(0);
         for (ConsumerRecord<String, String> record : records) {
             try {
-                accepted.add(parseAndValidateFlowRecord(record == null ? null : record.value()));
+                CanonicalFlowRecord flow = parseAndValidateFlowRecord(record == null ? null : record.value());
+                requireNotAheadOfBroker(flow, record.timestamp());
+                accepted.add(flow);
             } catch (Exception e) {
                 noteSkippedFlowRecord(record, e);
             }
@@ -207,37 +216,76 @@ public class ClickHouseTelemetryConsumer {
             ConsumerRecord<String, String> anchor,
             List<CanonicalFlowRecord> accepted
     ) {
+        int[] unclassifiedSkips = {0};
         for (int start = 0; start < accepted.size(); start += flowMaxBatchSize) {
             int end = Math.min(accepted.size(), start + flowMaxBatchSize);
-            List<CanonicalFlowRecord> chunk = accepted.subList(start, end);
-            try {
-                insertFlowChunkWithRetries(anchor, chunk);
-            } catch (ClickHouseClient.ClickHouseRejectedRecordException rejected) {
-                if (chunk.size() == 1) {
-                    noteSkippedFlowRecord(anchor, rejected);
-                } else {
-                    isolateRejectedFlowChunk(anchor, chunk);
-                }
+            for (List<CanonicalFlowRecord> chunk : splitByEventDays(accepted.subList(start, end))) {
+                persistFlowChunk(anchor, chunk, unclassifiedSkips);
             }
+        }
+    }
+
+    /** Keeps arrival order and starts a new insert before the ClickHouse partition limit is passed. */
+    static List<List<CanonicalFlowRecord>> splitByEventDays(List<CanonicalFlowRecord> rows) {
+        List<List<CanonicalFlowRecord>> parts = new ArrayList<>();
+        Set<Long> days = new HashSet<>();
+        int start = 0;
+        for (int i = 0; i < rows.size(); i++) {
+            long day = Math.floorDiv(rows.get(i).eventTime().getEpochSecond(), 86_400L);
+            if (!days.contains(day) && days.size() == MAX_FLOW_DAYS_PER_INSERT) {
+                parts.add(rows.subList(start, i));
+                days.clear();
+                start = i;
+            }
+            days.add(day);
+        }
+        parts.add(rows.subList(start, rows.size()));
+        return parts;
+    }
+
+    private void persistFlowChunk(
+            ConsumerRecord<String, String> anchor,
+            List<CanonicalFlowRecord> chunk,
+            int[] unclassifiedSkips
+    ) {
+        try {
+            insertFlowChunkWithRetries(anchor, chunk, true);
+        } catch (ClickHouseClient.ClickHouseRejectedRecordException rejected) {
+            if (chunk.size() == 1) {
+                noteSkippedFlowRecord(anchor, rejected);
+            } else {
+                isolateRejectedFlowChunk(anchor, chunk, unclassifiedSkips);
+            }
+        } catch (ClickHouseClient.ClickHouseUnclassifiedFlowException unclassified) {
+            if (chunk.size() > 1) {
+                int middle = chunk.size() / 2;
+                persistFlowChunk(anchor, chunk.subList(0, middle), unclassifiedSkips);
+                persistFlowChunk(anchor, chunk.subList(middle, chunk.size()), unclassifiedSkips);
+                return;
+            }
+            if (unclassifiedSkips[0] >= MAX_UNCLASSIFIED_FLOW_SKIPS) {
+                insertFlowChunkWithRetries(anchor, chunk, false);
+                return;
+            }
+            unclassifiedSkips[0]++;
+            noteSkippedFlowRecord(anchor, unclassified);
         }
     }
 
     private void isolateRejectedFlowChunk(
             ConsumerRecord<String, String> anchor,
-            List<CanonicalFlowRecord> chunk
+            List<CanonicalFlowRecord> chunk,
+            int[] unclassifiedSkips
     ) {
         for (CanonicalFlowRecord flow : chunk) {
-            try {
-                insertFlowChunkWithRetries(anchor, List.of(flow));
-            } catch (ClickHouseClient.ClickHouseRejectedRecordException rejected) {
-                noteSkippedFlowRecord(anchor, rejected);
-            }
+            persistFlowChunk(anchor, List.of(flow), unclassifiedSkips);
         }
     }
 
     private void insertFlowChunkWithRetries(
             ConsumerRecord<String, String> anchor,
-            List<CanonicalFlowRecord> chunk
+            List<CanonicalFlowRecord> chunk,
+            boolean mayIsolateUnclassified
     ) {
         Exception lastException = null;
         for (int attempt = 1; attempt <= maxRetries; attempt++) {
@@ -270,6 +318,12 @@ public class ClickHouseTelemetryConsumer {
             if (attempt < maxRetries) {
                 sleepBackoff(attempt);
             }
+        }
+
+        if (mayIsolateUnclassified
+                && lastException instanceof ClickHouseClient.ClickHouseUnclassifiedFlowException unclassified
+                && clickHouseClient.flowTableAcceptsInserts()) {
+            throw unclassified;
         }
 
         metrics.recordConsumerDegraded(CoreSupportabilityEventCodes.TELEMETRY_CLICKHOUSE_UNAVAILABLE);
@@ -338,6 +392,14 @@ public class ClickHouseTelemetryConsumer {
                         ERR_KAFKA_POISON_EVENT
                 )
         );
+    }
+
+    /** ingestTime is supplied by the sender, so the broker timestamp bounds how far ahead a row may be. */
+    private static void requireNotAheadOfBroker(CanonicalFlowRecord flow, long brokerTimestampMs) {
+        if (brokerTimestampMs > 0
+                && flow.eventTime().isAfter(Instant.ofEpochMilli(brokerTimestampMs).plus(ClickHouseClient.MAX_FLOW_CLOCK_LEAD))) {
+            throw new IllegalArgumentException("Canonical flow eventTime is ahead of the broker timestamp");
+        }
     }
 
     private CanonicalFlowRecord parseAndValidateFlowRecord(String payload) throws Exception {
