@@ -24,6 +24,7 @@ import (
 	sensorruntime "platform/sensor/internal/runtime"
 	"platform/sensor/internal/scheduler"
 	"platform/sensor/internal/spool"
+	"platform/sensor/internal/sshmon"
 	"platform/sensor/internal/supportability"
 	"platform/sensor/internal/uploader"
 )
@@ -78,11 +79,16 @@ func main() {
 	logger := supportability.NewJSONLogger(os.Stdout, levelVar, sensorVersion, serviceInstanceID)
 	slog.SetDefault(logger)
 
-	cfg, err := config.LoadConfig()
+	cfg, err := loadStartupConfig()
 	if err != nil {
+		errCode, reasonClass := safeStartupErrorFields(err)
+		if !strings.Contains(err.Error(), "SENSOR_IDENTITY_") {
+			errCode = "SENSOR_CONFIG_INVALID"
+			reasonClass = "config_load_failed"
+		}
 		logger.Error("Invalid Sensor configuration",
-			"error_code", "SENSOR_CONFIG_INVALID",
-			"safe_context", map[string]any{"reason_class": "config_load_failed"})
+			"error_code", errCode,
+			"safe_context", map[string]any{"reason_class": reasonClass})
 		os.Exit(1)
 	}
 	labCommunityFile, labPollingEnabled, labErr := labPollingFile(cfg, os.Getenv)
@@ -96,6 +102,15 @@ func main() {
 		logger.Error("Invalid Sensor log level",
 			"error_code", "SENSOR_CONFIG_INVALID",
 			"safe_context", map[string]any{"reason_class": "log_level_invalid"})
+		os.Exit(1)
+	}
+
+	startupIdentity, err := ensureSensorStartupIdentity(context.Background(), cfg, logger)
+	if err != nil {
+		errCode, reasonClass := safeStartupErrorFields(err)
+		logger.Error("Sensor bootstrap enrollment or persisted identity check failed",
+			"error_code", errCode,
+			"safe_context", map[string]any{"reason_class": reasonClass})
 		os.Exit(1)
 	}
 
@@ -120,6 +135,13 @@ func main() {
 		logger.Error("Failed to initialize disk spool",
 			"error_code", "SENSOR_SPOOL_INIT_FAILED",
 			"safe_context", map[string]any{"reason_class": "initialization_failed"})
+		os.Exit(1)
+	}
+
+	if err := bindSpoolOwner(diskSpool, startupIdentity); err != nil {
+		logger.Error("Failed to bind disk spool to Sensor identity",
+			"error_code", "SENSOR_SPOOL_OWNER_FAILED",
+			"safe_context", map[string]any{"spool_code": string(spool.CodeOf(err))})
 		os.Exit(1)
 	}
 
@@ -164,7 +186,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	up, err := uploader.New(uploaderConfigFromRuntime(rt, diskSpool.StreamID()), diskSpool, client)
+	upCfg := uploaderConfigFromRuntime(rt, diskSpool.StreamID())
+	upCfg.Logger = logger
+	up, err := uploader.New(upCfg, diskSpool, client)
 	if err != nil {
 		logger.Error("Failed to initialize uploader",
 			"error_code", "SENSOR_UPLOADER_INIT_FAILED",
@@ -230,6 +254,8 @@ func main() {
 	discoveryService.Start(ctx)
 	ncmService := ncm.NewService(client, cfg.PollInterval, logger)
 	ncmService.Start(ctx)
+	sshMonitorService := sshmon.NewService(client, cfg.PollInterval, logger)
+	sshMonitorService.Start(ctx)
 
 	var packSyncer *packsync.Syncer
 	packDir, packDirErr := packsync.ResolveCapabilityPackDir(cfg.CapabilityPackDir, rt.SpoolPath)
@@ -267,6 +293,7 @@ func main() {
 		agentDrain  *agentdrain.Drain
 	)
 	if cfg.AgentReceiverEnabled {
+		cfg.PersistedIdentity = startupIdentity.Managed
 		agentServer, agentSpool, err = startAgentReceiver(cfg, client, logger, serviceInstanceID)
 		if err != nil {
 			logger.Error("Failed to start Agent Receiver",
@@ -391,6 +418,7 @@ func main() {
 	}
 	discoveryService.Stop()
 	ncmService.Stop()
+	sshMonitorService.Stop()
 	if packSyncer != nil {
 		packCtx, packCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer packCancel()
@@ -539,6 +567,11 @@ func startAgentReceiver(cfg *config.Config, client *coreclient.Client, logger *s
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to open Agent spool: %w", err)
+	}
+
+	if err := bindSpoolOwner(agentSpool, startupIdentityOutcome{Managed: cfg.PersistedIdentity, SensorID: cfg.Runtime.SensorID}); err != nil {
+		_ = agentSpool.Close()
+		return nil, nil, fmt.Errorf("failed to bind Agent spool owner: %w", err)
 	}
 
 	ident := agentreceiver.NewFingerprintIdentityVerifier()

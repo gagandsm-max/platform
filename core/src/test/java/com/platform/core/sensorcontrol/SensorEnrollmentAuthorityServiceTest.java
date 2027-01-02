@@ -90,6 +90,34 @@ class SensorEnrollmentAuthorityServiceTest {
     }
 
     @Test
+    void issueForUserRecordsTheIssuingUserAsAuditActor() {
+        UUID actor = UUID.fromString("018f0e0a-0000-7000-8000-0000000000c1");
+        IssuedSensorEnrollmentAuthority issued = service.issueForUser(
+                actor, TENANT, "deploy-a", null, SensorRole.NETWORK, Duration.ofHours(1));
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Map<String, String>> meta = ArgumentCaptor.forClass(Map.class);
+        verify(audit).emitUserEvent(
+                eq(AuditCategory.SECURITY_ADMINISTRATION),
+                eq(AuditActions.SENSOR_ENROLLMENT_AUTHORITY_ISSUE),
+                eq(AuditOutcome.SUCCESS),
+                eq(actor),
+                eq(TENANT),
+                eq("SENSOR_ENROLLMENT_AUTHORITY_ISSUED"),
+                meta.capture());
+        verify(audit, never()).emitControlEvent(any(), any(), any(), any(), any(), any());
+        assertEquals(issued.authorityId().toString(), meta.getValue().get("authority_id"));
+        assertFalse(String.join(",", meta.getValue().values()).contains(issued.plaintextToken()));
+    }
+
+    @Test
+    void issueForUserWithoutActorIssuesNothing() {
+        assertThrows(NullPointerException.class, () -> service.issueForUser(
+                null, TENANT, "deploy-a", null, SensorRole.NETWORK, Duration.ofHours(1)));
+        verify(authorities, never()).tryInsert(any());
+    }
+
+    @Test
     void issueRetriesOnNonExceptionalConflictThenSucceedsOnce() {
         AtomicInteger attempts = new AtomicInteger();
         AtomicReference<SensorEnrollmentAuthority> accepted = new AtomicReference<>();

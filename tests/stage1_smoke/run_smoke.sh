@@ -1775,11 +1775,11 @@ if (( pre_flow_count_ok == 0 )); then
 else
 flow_from="$(date -u -d '10 minutes ago' '+%Y-%m-%dT%H:%M:%SZ')"
 flow_send_out="$(docker run -i --rm --pull=never --network "${PROJECT_NAME}-net" "$PY_IMAGE" python3 - "sensor-net" 2055 <<'PY' 2>&1 || true
-import socket, struct, sys
+import socket, struct, sys, time
 
 target_host, port = sys.argv[1], int(sys.argv[2])
 def build_netflow_v5():
-    hdr = struct.pack("!HHIIIIBBH", 5, 1, 1000, 1766832000, 0, 1, 0, 0, 0)
+    hdr = struct.pack("!HHIIIIBBH", 5, 1, 1000, int(time.time()), 0, 1, 0, 0, 0)
     rec = (socket.inet_aton("198.51.100.10") + socket.inet_aton("203.0.113.20") + socket.inet_aton("198.51.100.1") +
            struct.pack("!HHIIIIHHBBBBHHBBH", 1, 2, 10, 15000, 500, 900, 12345, 443, 0, 0x18, 6, 0, 65001, 65002, 24, 24, 0))
     return hdr + rec
@@ -1789,7 +1789,7 @@ def build_ipfix():
     s_tmpl = struct.pack("!HH", 2, 4 + len(tmpl)) + tmpl
     data = socket.inet_aton("198.51.100.10") + socket.inet_aton("203.0.113.20") + struct.pack("!Q", 15000)
     s_data = struct.pack("!HH", 256, 4 + len(data)) + data
-    return struct.pack("!HHIII", 10, 16 + len(s_tmpl) + len(s_data), 1766832000, 1, 1) + s_tmpl + s_data
+    return struct.pack("!HHIII", 10, 16 + len(s_tmpl) + len(s_data), int(time.time()), 1, 1) + s_tmpl + s_data
 
 def build_sflow_v5():
     eth = bytes([0,0,0x5e,0,0x53,1, 0,0,0x5e,0,0x53,2, 8,0, 0x45,0,0,0x28,0,1,0,0,0x40,6,0,0]) + \
