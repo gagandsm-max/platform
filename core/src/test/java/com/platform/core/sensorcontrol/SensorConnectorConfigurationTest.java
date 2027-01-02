@@ -25,6 +25,8 @@ class SensorConnectorConfigurationTest {
         assertTrue(SensorConnectorConfiguration.isAllowedSensorConnectorUri("/api/v1/sensor/control/desired-state"));
         assertTrue(SensorConnectorConfiguration.isAllowedSensorConnectorUri("/api/v1/telemetry"));
 
+        assertTrue(SensorConnectorConfiguration.isAllowedSensorConnectorUri("/api/v1/agent/enrollment"));
+        assertFalse(SensorConnectorConfiguration.isAllowedSensorConnectorUri("/api/v1/agent/enrollment/x"));
         assertFalse(SensorConnectorConfiguration.isAllowedSensorConnectorUri("/api/v1/tenants"));
         assertFalse(SensorConnectorConfiguration.isAllowedSensorConnectorUri("/api/v1/tenants/123/sensor-enrollment-authorities"));
         assertFalse(SensorConnectorConfiguration.isAllowedSensorConnectorUri("/actuator/health"));
