@@ -55,6 +55,7 @@ class IngestionKafkaConfigurationTest {
 
         assertEquals(ContainerProperties.AckMode.MANUAL_IMMEDIATE,
                 factory.getContainerProperties().getAckMode());
+        assertEquals(Boolean.TRUE, factory.isBatchListener());
 
         Object errorHandlerObj = org.springframework.test.util.ReflectionTestUtils.getField(factory, "commonErrorHandler");
         assertInstanceOf(DefaultErrorHandler.class, errorHandlerObj);
