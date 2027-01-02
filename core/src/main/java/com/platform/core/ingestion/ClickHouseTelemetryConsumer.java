@@ -17,25 +17,44 @@ import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 @Component
 public class ClickHouseTelemetryConsumer {
     private static final Logger log = LoggerFactory.getLogger(ClickHouseTelemetryConsumer.class);
     private static final String ERR_KAFKA_POISON_EVENT = "ERR_KAFKA_POISON_EVENT";
+    /** flow_record_raw is partitioned by UTC day and ClickHouse refuses more than 100 partitions per insert. */
+    static final int MAX_FLOW_DAYS_PER_INSERT = 100;
+    /** More unclassified single-row failures than this in one poll is treated as a server problem. */
+    static final int MAX_UNCLASSIFIED_FLOW_SKIPS = 10;
 
     private final ClickHouseClient clickHouseClient;
     private final ObjectMapper objectMapper;
     private final IngestionMetrics metrics;
     private final int maxRetries;
     private final long backoffMs;
+    private final int flowMaxBatchSize;
 
     public ClickHouseTelemetryConsumer(
             ClickHouseClient clickHouseClient,
             ObjectMapper objectMapper,
             IngestionMetrics metrics
     ) {
-        this(clickHouseClient, objectMapper, metrics, 5, 200);
+        this(clickHouseClient, objectMapper, metrics, 5, 200, 500);
+    }
+
+    public ClickHouseTelemetryConsumer(
+            ClickHouseClient clickHouseClient,
+            ObjectMapper objectMapper,
+            IngestionMetrics metrics,
+            int maxRetries,
+            long backoffMs
+    ) {
+        this(clickHouseClient, objectMapper, metrics, maxRetries, backoffMs, 500);
     }
 
     @Autowired
@@ -44,13 +63,22 @@ public class ClickHouseTelemetryConsumer {
             ObjectMapper objectMapper,
             IngestionMetrics metrics,
             @Value("${platform.telemetry.consumer.max-retries:5}") int maxRetries,
-            @Value("${platform.telemetry.consumer.backoff-ms:200}") long backoffMs
+            @Value("${platform.telemetry.consumer.backoff-ms:200}") long backoffMs,
+            @Value("${platform.telemetry.flow.consumer.max-batch-size:500}") int flowMaxBatchSize
     ) {
         this.clickHouseClient = clickHouseClient;
         this.objectMapper = objectMapper;
         this.metrics = metrics;
         this.maxRetries = maxRetries;
         this.backoffMs = backoffMs;
+        this.flowMaxBatchSize = boundFlowBatchSize(flowMaxBatchSize);
+    }
+
+    static int boundFlowBatchSize(int requested) {
+        if (requested < 1) {
+            return 1;
+        }
+        return Math.min(requested, 2000);
     }
 
     @KafkaListener(
@@ -76,30 +104,46 @@ public class ClickHouseTelemetryConsumer {
         persistWithRetries(record, acknowledgment, insert, false);
     }
 
+    /**
+     * Inserts one Kafka poll as ClickHouse batches and acknowledges the poll only after
+     * every accepted row in that poll has been stored. Poison rows are skipped and are
+     * not acknowledged ahead of a failed batch.
+     */
     @KafkaListener(
             topics = "${platform.ingestion.kafka.flow-topic:telemetry.flow.v1}",
             groupId = "${spring.kafka.consumer.flow-group-id:platform-core-flow-group}",
             autoStartup = "${platform.telemetry.flow.consumer.enabled:${platform.telemetry.consumer.enabled:false}}",
             containerFactory = "flowKafkaListenerContainerFactory"
     )
-    public void consumeFlow(ConsumerRecord<String, String> record, Acknowledgment acknowledgment) {
-        final CanonicalFlowRecord flow;
-        try {
-            flow = parseAndValidateFlowRecord(record == null ? null : record.value());
-        } catch (Exception e) {
-            skipBadFlowRecord(record, acknowledgment, e);
+    public void consumeFlow(List<ConsumerRecord<String, String>> records, Acknowledgment acknowledgment) {
+        if (records == null || records.isEmpty()) {
+            if (acknowledgment != null) {
+                acknowledgment.acknowledge();
+            }
             return;
         }
 
-        persistWithRetries(record, acknowledgment, () -> {
+        List<CanonicalFlowRecord> accepted = new ArrayList<>(records.size());
+        ConsumerRecord<String, String> anchor = records.get(0);
+        for (ConsumerRecord<String, String> record : records) {
             try {
-                clickHouseClient.insertFlowBatch(List.of(flow));
-            } catch (RuntimeException re) {
-                throw re;
+                CanonicalFlowRecord flow = parseAndValidateFlowRecord(record == null ? null : record.value());
+                requireNotAheadOfBroker(flow, record.timestamp());
+                accepted.add(flow);
             } catch (Exception e) {
-                throw new RuntimeException(e);
+                noteSkippedFlowRecord(record, e);
             }
-        }, true);
+        }
+
+        if (!accepted.isEmpty()) {
+            persistFlowBatchWithRetries(anchor, accepted);
+        }
+        if (acknowledgment != null) {
+            acknowledgment.acknowledge();
+        }
+        if (!accepted.isEmpty()) {
+            metrics.recordConsumerHealthy();
+        }
     }
 
     private void persistWithRetries(
@@ -144,12 +188,7 @@ public class ClickHouseTelemetryConsumer {
                     )
             );
             if (attempt < maxRetries) {
-                try {
-                    Thread.sleep(backoffMs * (1L << (attempt - 1)));
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw new RuntimeException("Consumer retry interrupted", ie);
-                }
+                sleepBackoff(attempt);
             }
         }
 
@@ -173,15 +212,164 @@ public class ClickHouseTelemetryConsumer {
         );
     }
 
+    private void persistFlowBatchWithRetries(
+            ConsumerRecord<String, String> anchor,
+            List<CanonicalFlowRecord> accepted
+    ) {
+        int[] unclassifiedSkips = {0};
+        for (int start = 0; start < accepted.size(); start += flowMaxBatchSize) {
+            int end = Math.min(accepted.size(), start + flowMaxBatchSize);
+            for (List<CanonicalFlowRecord> chunk : splitByEventDays(accepted.subList(start, end))) {
+                persistFlowChunk(anchor, chunk, unclassifiedSkips);
+            }
+        }
+    }
+
+    /** Keeps arrival order and starts a new insert before the ClickHouse partition limit is passed. */
+    static List<List<CanonicalFlowRecord>> splitByEventDays(List<CanonicalFlowRecord> rows) {
+        List<List<CanonicalFlowRecord>> parts = new ArrayList<>();
+        Set<Long> days = new HashSet<>();
+        int start = 0;
+        for (int i = 0; i < rows.size(); i++) {
+            long day = Math.floorDiv(rows.get(i).eventTime().getEpochSecond(), 86_400L);
+            if (!days.contains(day) && days.size() == MAX_FLOW_DAYS_PER_INSERT) {
+                parts.add(rows.subList(start, i));
+                days.clear();
+                start = i;
+            }
+            days.add(day);
+        }
+        parts.add(rows.subList(start, rows.size()));
+        return parts;
+    }
+
+    private void persistFlowChunk(
+            ConsumerRecord<String, String> anchor,
+            List<CanonicalFlowRecord> chunk,
+            int[] unclassifiedSkips
+    ) {
+        try {
+            insertFlowChunkWithRetries(anchor, chunk, true);
+        } catch (ClickHouseClient.ClickHouseRejectedRecordException rejected) {
+            if (chunk.size() == 1) {
+                noteSkippedFlowRecord(anchor, rejected);
+            } else {
+                isolateRejectedFlowChunk(anchor, chunk, unclassifiedSkips);
+            }
+        } catch (ClickHouseClient.ClickHouseUnclassifiedFlowException unclassified) {
+            if (chunk.size() > 1) {
+                int middle = chunk.size() / 2;
+                persistFlowChunk(anchor, chunk.subList(0, middle), unclassifiedSkips);
+                persistFlowChunk(anchor, chunk.subList(middle, chunk.size()), unclassifiedSkips);
+                return;
+            }
+            if (unclassifiedSkips[0] >= MAX_UNCLASSIFIED_FLOW_SKIPS) {
+                insertFlowChunkWithRetries(anchor, chunk, false);
+                return;
+            }
+            unclassifiedSkips[0]++;
+            noteSkippedFlowRecord(anchor, unclassified);
+        }
+    }
+
+    private void isolateRejectedFlowChunk(
+            ConsumerRecord<String, String> anchor,
+            List<CanonicalFlowRecord> chunk,
+            int[] unclassifiedSkips
+    ) {
+        for (CanonicalFlowRecord flow : chunk) {
+            persistFlowChunk(anchor, List.of(flow), unclassifiedSkips);
+        }
+    }
+
+    private void insertFlowChunkWithRetries(
+            ConsumerRecord<String, String> anchor,
+            List<CanonicalFlowRecord> chunk,
+            boolean mayIsolateUnclassified
+    ) {
+        Exception lastException = null;
+        for (int attempt = 1; attempt <= maxRetries; attempt++) {
+            try {
+                clickHouseClient.insertFlowBatch(chunk);
+                return;
+            } catch (ClickHouseClient.ClickHouseRejectedRecordException rejected) {
+                throw rejected;
+            } catch (Exception e) {
+                ClickHouseClient.ClickHouseRejectedRecordException rejected = findRejectedCause(e);
+                if (rejected != null) {
+                    throw rejected;
+                }
+                lastException = e;
+            }
+            final int attemptNumber = attempt;
+            final String failureClass = lastException.getClass().getSimpleName();
+            SupportabilityMdc.withEventCode(CoreSupportabilityEventCodes.CLICKHOUSE_INSERT_FAILED, () ->
+                    log.warn(
+                            "ClickHouse flow batch insert attempt {}/{} failed for topic={} partition={} offset={} batchSize={} failureClass={}",
+                            attemptNumber,
+                            maxRetries,
+                            anchor == null ? "unknown" : anchor.topic(),
+                            anchor == null ? -1 : anchor.partition(),
+                            anchor == null ? -1L : anchor.offset(),
+                            chunk.size(),
+                            failureClass
+                    )
+            );
+            if (attempt < maxRetries) {
+                sleepBackoff(attempt);
+            }
+        }
+
+        if (mayIsolateUnclassified
+                && lastException instanceof ClickHouseClient.ClickHouseUnclassifiedFlowException unclassified
+                && clickHouseClient.flowTableAcceptsInserts()) {
+            throw unclassified;
+        }
+
+        metrics.recordConsumerDegraded(CoreSupportabilityEventCodes.TELEMETRY_CLICKHOUSE_UNAVAILABLE);
+        final String exhaustedFailureClass = lastException == null
+                ? "unknown"
+                : lastException.getClass().getSimpleName();
+        SupportabilityMdc.withEventCode(CoreSupportabilityEventCodes.TELEMETRY_RETRIES_EXHAUSTED, () ->
+                log.error(
+                        "ClickHouse flow batch retries exhausted for topic={} partition={} offset={} batchSize={} attempts={} failureClass={}. Offset will NOT progress.",
+                        anchor == null ? "unknown" : anchor.topic(),
+                        anchor == null ? -1 : anchor.partition(),
+                        anchor == null ? -1L : anchor.offset(),
+                        chunk.size(),
+                        maxRetries,
+                        exhaustedFailureClass
+                )
+        );
+        throw new RuntimeException(
+                "ClickHouse persistence unavailable; stopping offset progression at offset "
+                        + (anchor == null ? -1L : anchor.offset()),
+                lastException
+        );
+    }
+
+    private void noteSkippedFlowRecord(ConsumerRecord<String, String> record, Throwable failure) {
+        logPoisonEvent(record, failure);
+        metrics.recordFlowConsumerPoisonSkipped();
+    }
+
     private void skipBadFlowRecord(
             ConsumerRecord<String, String> record,
             Acknowledgment acknowledgment,
             Throwable failure
     ) {
-        logPoisonEvent(record, failure);
-        metrics.recordFlowConsumerPoisonSkipped();
+        noteSkippedFlowRecord(record, failure);
         if (acknowledgment != null) {
             acknowledgment.acknowledge();
+        }
+    }
+
+    private void sleepBackoff(int attempt) {
+        try {
+            Thread.sleep(backoffMs * (1L << (attempt - 1)));
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Consumer retry interrupted", ie);
         }
     }
 
@@ -206,6 +394,14 @@ public class ClickHouseTelemetryConsumer {
         );
     }
 
+    /** ingestTime is supplied by the sender, so the broker timestamp bounds how far ahead a row may be. */
+    private static void requireNotAheadOfBroker(CanonicalFlowRecord flow, long brokerTimestampMs) {
+        if (brokerTimestampMs > 0
+                && flow.eventTime().isAfter(Instant.ofEpochMilli(brokerTimestampMs).plus(ClickHouseClient.MAX_FLOW_CLOCK_LEAD))) {
+            throw new IllegalArgumentException("Canonical flow eventTime is ahead of the broker timestamp");
+        }
+    }
+
     private CanonicalFlowRecord parseAndValidateFlowRecord(String payload) throws Exception {
         if (payload == null || payload.isBlank()) {
             throw new IllegalArgumentException("flow payload must not be blank");
@@ -219,12 +415,12 @@ public class ClickHouseTelemetryConsumer {
         return flow;
     }
 
-    private static Throwable findRejectedCause(Throwable throwable) {
+    private static ClickHouseClient.ClickHouseRejectedRecordException findRejectedCause(Throwable throwable) {
         Throwable cursor = throwable;
         int depth = 0;
         while (cursor != null && depth < 16) {
-            if (cursor instanceof ClickHouseClient.ClickHouseRejectedRecordException) {
-                return cursor;
+            if (cursor instanceof ClickHouseClient.ClickHouseRejectedRecordException rejected) {
+                return rejected;
             }
             cursor = cursor.getCause();
             depth++;
