@@ -2,6 +2,7 @@ package com.platform.core.domain.incident;
 
 import com.platform.core.domain.alert.AlertNotificationService;
 import com.platform.core.id.UuidV7;
+import com.platform.core.persistence.AlertNotifyRepository;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -97,7 +98,7 @@ public class CorrelationService {
         jdbc.query("SELECT a.entity_id, a.alert_id, a.first_fired_at, a.last_evaluated_at, "
                         + "COALESCE(p.interval_seconds, 30) "
                         + "FROM platform.alert_current a "
-                        + "JOIN platform.threshold_rule r ON r.rule_id = a.policy_id AND (r.metric_id LIKE 'icmp.%' OR r.metric_id = 'system.ssh.reachable') "
+                        + "JOIN platform.threshold_rule r ON r.rule_id = a.policy_id AND " + AlertNotifyRepository.NOT_RESPONDING_RULE + " "
                         + "LEFT JOIN platform.poll_device_config p "
                         + "  ON p.tenant_id = a.tenant_id AND p.entity_id = a.entity_id "
                         + "WHERE a.tenant_id = :tenant AND a.lifecycle_state <> 'CLOSED' "
@@ -109,7 +110,7 @@ public class CorrelationService {
                 });
         Map<UUID, Instant> recovered = new HashMap<>();
         jdbc.query("SELECT a.entity_id, MAX(a.last_evaluated_at) FROM platform.alert_current a "
-                        + "JOIN platform.threshold_rule r ON r.rule_id = a.policy_id AND (r.metric_id LIKE 'icmp.%' OR r.metric_id = 'system.ssh.reachable') "
+                        + "JOIN platform.threshold_rule r ON r.rule_id = a.policy_id AND " + AlertNotifyRepository.NOT_RESPONDING_RULE + " "
                         + "WHERE a.tenant_id = :tenant AND a.lifecycle_state = 'CLOSED' "
                         + "AND a.last_evaluated_at > :since GROUP BY a.entity_id",
                 tenant.addValue("since", Timestamp.from(now.minus(RECOVERY_LOOKBACK))),
@@ -252,10 +253,15 @@ public class CorrelationService {
             } else if (sameAlert && symptoms.containsKey(member.entityId())) {
                 present.add(member.alertId());
                 anyOpen = true;
-                if (symptoms.get(member.entityId()).suppress() && !member.suppressed()) {
+                Correlation.Symptom symptom = symptoms.get(member.entityId());
+                if (symptom.suppress() && !member.suppressed()) {
                     suppress(tenantId, member.memberId(), member.alertId());
+                } else if (!symptom.suppress() && member.suppressed()) {
+                    // The grouping stays, but it no longer justifies keeping the message back.
+                    unsuppress(tenantId, member, symptom.reason(), now);
                 }
-            } else if (rootDown == null && result.awaiting().contains(member.entityId())) {
+            } else if (result.awaiting().contains(member.entityId())) {
+                // Its upstream has only just returned, whether or not the root has.
                 present.add(member.alertId());
                 anyOpen = true;
             } else if (rootDown == null || sameAlert) {
@@ -342,6 +348,13 @@ public class CorrelationService {
         jdbc.update("UPDATE platform.alert_notify_delivery SET status = 'SUPPRESSED' WHERE tenant_id = :tenant "
                 + "AND alert_id = :alert AND event_kind = 'OPEN' AND status = 'PENDING' AND attempts = 0", params);
         jdbc.update("UPDATE platform.incident_member SET suppressed = TRUE WHERE member_id = :member", params);
+    }
+
+    private void unsuppress(UUID tenantId, Member member, String reason, Instant now) {
+        releaseMessages(tenantId, member.alertId(), now);
+        jdbc.update("UPDATE platform.incident_member SET suppressed = FALSE, reason = :reason "
+                        + "WHERE member_id = :member",
+                new MapSqlParameterSource("member", member.memberId()).addValue("reason", reason));
     }
 
     private void release(UUID tenantId, UUID alertId, Instant now) {

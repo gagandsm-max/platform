@@ -151,6 +151,24 @@ class SshMonitorIntegrationTest {
         monitors.submit(scope, new Result(task.leaseId(), server.entityId(), error, null, null));
     }
 
+    @Test
+    void unwatchingAStoppedServiceClosesItsAlertAndKeepsTheOthers() {
+        monitors.setThresholdAlerts(new ThresholdAlertService(new ThresholdAlertRepository(pg.namedJdbc())));
+        configure("ACCEPT_NEW", FINGERPRINT, List.of("cron", "nginx"));
+        for (int i = 0; i < 2; i++) {
+            Task task = claimAgain();
+            monitors.submit(scope, new Result(task.leaseId(), server.entityId(), null, FINGERPRINT, List.of(
+                    new Measurement("system.service.state", "cron", 0.0, null),
+                    new Measurement("system.service.state", "nginx", 0.0, null))));
+        }
+        assertEquals(2, openAlerts());
+        configure("ACCEPT_NEW", FINGERPRINT, List.of("nginx"));
+        assertEquals(1, openAlerts());
+        monitors.configure(tenant.tenantId(), server.entityId(), new Settings(null, profile, "sensor-a", null,
+                "ACCEPT_NEW", FINGERPRINT, List.of("nginx"), false), "tester");
+        assertEquals(0, openAlerts());
+    }
+
     private int openAlerts() {
         return pg.jdbc().queryForObject("SELECT COUNT(*) FROM platform.alert_current "
                 + "WHERE lifecycle_state <> 'CLOSED'", Integer.class);
