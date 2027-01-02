@@ -15,6 +15,12 @@ import com.platform.core.persistence.EntityManagementEndpointRepository;
 import com.platform.core.security.audit.AuditActions;
 import com.platform.core.security.audit.AuditCategory;
 import com.platform.core.security.audit.AuditOutcome;
+import com.platform.core.security.audit.AuditAction;
+import com.platform.core.security.authorization.AuthorizationEvaluator;
+import com.platform.core.security.authorization.AuthorizationRequest;
+import com.platform.core.security.authorization.PlatformPermissions;
+import com.platform.core.security.authorization.PrincipalContext;
+import com.platform.core.security.authorization.ResourceType;
 import com.platform.core.security.http.PlatformSecurityContext;
 import com.platform.core.security.http.SecurityAuditEmitter;
 import com.platform.core.sensorcontrol.SensorControlRepository;
@@ -63,7 +69,10 @@ public class DevicePollingService {
     private static final int MAX_INTERVAL_SECONDS = 86_400;
     private static final int DEFAULT_INTERVAL_SECONDS = 30;
     private static final int DEFAULT_SNMP_PORT = 161;
-    private static final int MAX_ASSIGNMENTS_PER_SENSOR = 256;
+    /** 500 devices, each with an SNMP and a companion ICMP assignment. The Sensor enforces the same bound. */
+    static final int MAX_ASSIGNMENTS_PER_SENSOR = 1000;
+    private static final AuthorizationEvaluator EVALUATOR = new AuthorizationEvaluator();
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DevicePollingService.class);
     private static final long MAX_SAFE_GENERATION = 9007199254740991L;
     private static final Pattern IPV4_SHAPE = Pattern.compile("^\\d{1,3}(\\.\\d{1,3}){3}$");
 
@@ -189,6 +198,9 @@ public class DevicePollingService {
 
     public PollDeviceSummary createDevice(UUID tenantId, UpsertPollDeviceCommand command) {
         ValidatedCommand validated = validateCommand(command, true);
+        if ("SNMP".equals(validated.protocol())) {
+            requireCredentialUse(tenantId, validated.credentialProfileId());
+        }
         String actor = currentActor();
         return tx.execute(status -> {
             lockTenant(tenantId);
@@ -239,6 +251,15 @@ public class DevicePollingService {
             }
             PollConfigRow currentConfig = findConfig(tenantId, entityId)
                     .orElseThrow(() -> new DomainException("ENTITY_NOT_FOUND", "Polling device not found"));
+            // Any edit of an SNMP device can direct its credential, so the caller must be allowed to use it.
+            String requested = validated.protocol() != null ? validated.protocol() : currentConfig.protocol();
+            if ("SNMP".equals(requested)) {
+                UUID used = validated.credentialProfileId() != null
+                        ? validated.credentialProfileId() : currentConfig.credentialProfileId();
+                if (used != null) {
+                    requireCredentialUse(tenantId, used);
+                }
+            }
 
             ManagementEndpointAddressValidator.NormalizedAddress addr = validated.address();
             UUID endpointId = currentConfig.endpointId();
@@ -288,6 +309,9 @@ public class DevicePollingService {
             entityService.get(tenantId, entityId);
             PollConfigRow currentConfig = findConfig(tenantId, entityId)
                     .orElseThrow(() -> new DomainException("ENTITY_NOT_FOUND", "Polling device not found"));
+            if (enabled && "SNMP".equals(currentConfig.protocol())) {
+                requireCredentialUse(tenantId, currentConfig.credentialProfileId());
+            }
             ValidatedCommand cmd = new ValidatedCommand(
                     null,
                     null,
@@ -335,8 +359,15 @@ public class DevicePollingService {
                    AND g.status = 'ISSUED'
                    AND g.profile_plan_version = :planVersion
                    AND s.status = 'ACTIVE'
-                   AND e.lifecycle_state <> 'RETIRED'
+                   AND s.role IN ('NETWORK', 'COMBINED')
+                   AND e.lifecycle_state = 'ACTIVE'
                    AND ep.state = 'ACTIVE'
+                   AND ep.address = g.issued_address
+                   AND ep.address_type = g.issued_address_type
+                   AND (s.allow_all_tenant_entities OR EXISTS (
+                        SELECT 1 FROM platform.sensor_allowed_entity a
+                         WHERE a.tenant_id = g.tenant_id AND a.sensor_id = g.sensor_id
+                           AND a.entity_id = g.entity_id))
                    AND g.window_start <= :now
                    AND g.window_end > :now
                  ORDER BY g.assignment_generation, g.grant_id
@@ -360,27 +391,20 @@ public class DevicePollingService {
                         rs.getObject("window_start", OffsetDateTime.class).toInstant(),
                         rs.getObject("window_end", OffsetDateTime.class).toInstant()));
 
-        return rows.stream().map(row -> {
+        // Each profile is opened once per response. An unreadable one skips only its own devices.
+        Map<UUID, Optional<SensorSnmpCredentials>> opened = new java.util.HashMap<>();
+        List<SensorPollAssignment> out = new java.util.ArrayList<>(rows.size());
+        for (ActiveSensorGrantRow row : rows) {
             boolean isIcmp = "ICMP".equals(row.protocol());
             SensorSnmpCredentials snmpCreds = null;
-            if (!isIcmp && row.credentialProfileId() != null) {
-                Optional<UnsealedSnmpCredential> opened =
-                        credentials.unsealForSensor(tenantId, row.credentialProfileId());
-                if (opened.isEmpty()) {
-                    throw new DomainException("CREDENTIAL_PROFILE_NOT_FOUND", "SNMP credential profile not found");
+            if (!isIcmp) {
+                snmpCreds = opened.computeIfAbsent(row.credentialProfileId(),
+                        id -> openForSensor(tenantId, id)).orElse(null);
+                if (snmpCreds == null) {
+                    continue;
                 }
-                UnsealedSnmpCredential u = opened.get();
-                snmpCreds = new SensorSnmpCredentials(
-                        u.version(),
-                        u.community(),
-                        u.username(),
-                        u.securityLevel(),
-                        u.authProtocol(),
-                        u.authPassword(),
-                        u.privProtocol(),
-                        u.privPassword());
             }
-            return new SensorPollAssignment(
+            out.add(new SensorPollAssignment(
                     row.grantId(),
                     row.sensorId(),
                     row.entityId(),
@@ -394,8 +418,48 @@ public class DevicePollingService {
                     isIcmp ? List.of() : SNMP_OIDS,
                     row.windowStart().toString(),
                     row.windowEnd().toString(),
-                    snmpCreds);
-        }).toList();
+                    snmpCreds));
+        }
+        return List.copyOf(out);
+    }
+
+    private Optional<SensorSnmpCredentials> openForSensor(UUID tenantId, UUID profileId) {
+        try {
+            Optional<UnsealedSnmpCredential> opened = credentials.unsealForSensor(tenantId, profileId);
+            if (opened.isEmpty()) {
+                LOG.warn("event_code=POLL_CREDENTIAL_UNAVAILABLE credential_profile_id={}", profileId);
+            }
+            return opened.map(u -> new SensorSnmpCredentials(u.version(), u.community(), u.username(),
+                    u.securityLevel(), u.authProtocol(), u.authPassword(), u.privProtocol(), u.privPassword()));
+        } catch (DomainException ex) {
+            LOG.warn("event_code=POLL_CREDENTIAL_UNAVAILABLE credential_profile_id={} code={}",
+                    profileId, ex.getCode());
+            return Optional.empty();
+        }
+    }
+
+    /** Fails closed without an authenticated caller holding credential.use on this profile. */
+    private void requireCredentialUse(UUID tenantId, UUID profileId) {
+        PrincipalContext principal = PlatformSecurityContext.requirePrincipal();
+        if (!EVALUATOR.authorize(principal, new AuthorizationRequest(
+                tenantId, PlatformPermissions.CREDENTIAL_USE, ResourceType.CREDENTIAL, profileId)).allowed()) {
+            auditAs(audit, principal.subjectId(), AuditActions.CREDENTIAL_USE, AuditOutcome.DENIED, tenantId,
+                    "SNMP_CREDENTIAL_USE_DENIED", Map.of("credential_profile_id", profileId.toString()));
+            throw new DomainException("CREDENTIAL_USE_DENIED",
+                    "Permission to use this SNMP credential is required");
+        }
+    }
+
+    static void auditAs(SecurityAuditEmitter audit, String actor, AuditAction action, AuditOutcome outcome,
+                        UUID tenantId, String reason, Map<String, String> metadata) {
+        UUID subject;
+        try {
+            subject = UUID.fromString(actor);
+        } catch (IllegalArgumentException ex) {
+            audit.emitControlEvent(AuditCategory.SECURITY_ADMINISTRATION, action, outcome, tenantId, reason, metadata);
+            return;
+        }
+        audit.emitUserEvent(AuditCategory.SECURITY_ADMINISTRATION, action, outcome, subject, tenantId, reason, metadata);
     }
 
     private void upsertConfigAndGrant(
@@ -406,7 +470,8 @@ public class DevicePollingService {
             String actor
     ) {
         SensorPrincipal sensor = sensors.lockPrincipalForShare(tenantId, cmd.sensorId());
-        if (sensor.status() != SensorLifecycleStatus.ACTIVE) {
+        // A device on a Sensor that is no longer active can still be switched off.
+        if (cmd.enabled() && sensor.status() != SensorLifecycleStatus.ACTIVE) {
             throw new DomainException("SENSOR_NOT_ACTIVE", "Target Sensor must be ACTIVE");
         }
         if ("SNMP".equals(cmd.protocol())) {
@@ -417,9 +482,7 @@ public class DevicePollingService {
             if (!credentials.existsSnmpProfile(tenantId, cmd.credentialProfileId())) {
                 throw new DomainException("CREDENTIAL_PROFILE_NOT_FOUND", "SNMP credential profile not found");
             }
-        } else if (sensor.role() != SensorRole.NETWORK
-                && sensor.role() != SensorRole.INFRASTRUCTURE
-                && sensor.role() != SensorRole.COMBINED) {
+        } else if (sensor.role() != SensorRole.NETWORK && sensor.role() != SensorRole.COMBINED) {
             throw new DomainException("VALIDATION_FAILED", "Assigned Sensor role cannot execute ICMP polling");
         }
 
@@ -467,6 +530,15 @@ public class DevicePollingService {
 
         for (PreviousGrant old : previous) {
             terminateGrant(tenantId, old, actor, cmd.enabled());
+        }
+
+        if ("SNMP".equals(cmd.protocol())) {
+            Map<String, String> bound = Map.of("entity_id", entityId.toString(),
+                    "endpoint_id", endpointId.toString(), "sensor_id", cmd.sensorId(),
+                    "credential_profile_id", cmd.credentialProfileId().toString(),
+                    "snmp_port", Integer.toString(cmd.snmpPort()), "enabled", Boolean.toString(cmd.enabled()));
+            afterCommit(() -> auditAs(audit, actor, AuditActions.CREDENTIAL_USE, AuditOutcome.SUCCESS, tenantId,
+                    "SNMP_CREDENTIAL_BOUND", bound));
         }
 
         if (!cmd.enabled()) {
@@ -594,7 +666,8 @@ public class DevicePollingService {
                   JOIN platform.entity e
                     ON e.tenant_id = cfg.tenant_id AND e.entity_id = cfg.entity_id
                   JOIN platform.entity_management_endpoint ep
-                    ON ep.endpoint_id = cfg.endpoint_id
+                    ON ep.tenant_id = cfg.tenant_id AND ep.entity_id = cfg.entity_id
+                   AND ep.endpoint_id = cfg.endpoint_id
                   LEFT JOIN platform.credential_profile cp
                     ON cp.tenant_id = cfg.tenant_id AND cp.profile_id = cfg.credential_profile_id
                   LEFT JOIN LATERAL (
@@ -825,7 +898,23 @@ public class DevicePollingService {
         } else {
             type = ManagementEndpointAddressType.FQDN;
         }
-        return ManagementEndpointAddressValidator.normalizeAndValidate(type, trimmed);
+        ManagementEndpointAddressValidator.NormalizedAddress normalized =
+                ManagementEndpointAddressValidator.normalizeAndValidate(type, trimmed);
+        if (type != ManagementEndpointAddressType.FQDN) {
+            java.net.InetAddress ip;
+            try {
+                // Already a validated literal, so no lookup happens.
+                ip = java.net.InetAddress.getByName(normalized.address());
+            } catch (java.net.UnknownHostException ex) {
+                throw new DomainException("VALIDATION_FAILED", "address is invalid");
+            }
+            if (ip.isLoopbackAddress() || ip.isLinkLocalAddress() || ip.isMulticastAddress()
+                    || ip.isAnyLocalAddress()) {
+                throw new DomainException("VALIDATION_FAILED",
+                        "Loopback, link-local, multicast and unspecified addresses cannot be polled");
+            }
+        }
+        return normalized;
     }
 
     private static String requireNonBlank(String value, String field, int max) {

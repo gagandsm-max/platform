@@ -175,9 +175,10 @@ public class AuthorizationRouteMapper {
         }
         if (remainder.equals("/poll-devices")) {
             if (isGet) {
-                return PlatformPermissions.TENANT_READ;
+                return PlatformPermissions.ENTITY_READ;
             }
             if (isPost) {
+                // DevicePollingService also requires credential.use on the profile of an SNMP device.
                 return PlatformPermissions.ENTITY_CREATE;
             }
             return null;
@@ -310,7 +311,7 @@ public class AuthorizationRouteMapper {
             "^/(sites|groups|tags|entities|poll-devices)/([0-9a-fA-F-]{36})(?:/.*)?$"
     );
     private static final Pattern SNMP_CREDENTIAL_NAMED = Pattern.compile(
-            "^/snmp-credentials/[0-9a-fA-F-]{36}$"
+            "^/snmp-credentials/([0-9a-fA-F-]{36})$"
     );
     private static final Pattern POLL_DEVICE_NAMED = Pattern.compile(
             "^/poll-devices/[0-9a-fA-F-]{36}$"
@@ -336,6 +337,12 @@ public class AuthorizationRouteMapper {
                 return UUID.fromString(identifier.group(1));
             }
             return null;
+        }
+        if (resourceType == ResourceType.CREDENTIAL) {
+            Matcher credential = SNMP_CREDENTIAL_NAMED.matcher(remainder);
+            if (credential.matches()) {
+                return UUID.fromString(credential.group(1));
+            }
         }
         // /sites/{uuid}, /groups/{uuid}, /tags/{uuid}, /entities/{uuid} (parent for nested ops)
         Matcher m = NAMED_PARENT.matcher(remainder);

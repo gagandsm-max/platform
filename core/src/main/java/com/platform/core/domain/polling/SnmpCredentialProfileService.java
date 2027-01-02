@@ -4,7 +4,6 @@ import com.platform.core.domain.DomainException;
 import com.platform.core.domain.ncm.SecretSealer;
 import com.platform.core.id.UuidV7;
 import com.platform.core.security.audit.AuditActions;
-import com.platform.core.security.audit.AuditCategory;
 import com.platform.core.security.audit.AuditOutcome;
 import com.platform.core.security.http.PlatformSecurityContext;
 import com.platform.core.security.http.SecurityAuditEmitter;
@@ -170,7 +169,7 @@ public class SnmpCredentialProfileService {
                 case "V3_NO_AUTH_NO_PRIV" -> sealedPrimary = sealer.seal(new byte[0], secretAssociatedData(tenantId, profileId));
                 case "V3_AUTH_NO_PRIV" -> {
                     resolvedAuthAlg = requireProtocol(authProtocol, AUTH_PROTOCOLS, "authProtocol");
-                    String authPass = requireSecret(secret, "secret");
+                    String authPass = requirePassphrase(secret, "secret");
                     sealedPrimary = sealer.seal(
                             authPass.getBytes(StandardCharsets.UTF_8),
                             secretAssociatedData(tenantId, profileId));
@@ -178,8 +177,8 @@ public class SnmpCredentialProfileService {
                 case "V3_AUTH_PRIV" -> {
                     resolvedAuthAlg = requireProtocol(authProtocol, AUTH_PROTOCOLS, "authProtocol");
                     resolvedPrivAlg = requireProtocol(privProtocol, PRIV_PROTOCOLS, "privProtocol");
-                    String authPass = requireSecret(secret, "secret");
-                    String privPass = requireSecret(privSecret, "privSecret");
+                    String authPass = requirePassphrase(secret, "secret");
+                    String privPass = requirePassphrase(privSecret, "privSecret");
                     sealedPrimary = sealer.seal(
                             authPass.getBytes(StandardCharsets.UTF_8),
                             secretAssociatedData(tenantId, profileId));
@@ -227,8 +226,7 @@ public class SnmpCredentialProfileService {
             throw new DomainException("RESOURCE_CONFLICT", "An SNMP credential profile with that name already exists");
         }
 
-        audit.emitControlEvent(
-                AuditCategory.SECURITY_ADMINISTRATION,
+        DevicePollingService.auditAs(audit, currentActor(),
                 AuditActions.CREDENTIAL_EDIT,
                 AuditOutcome.SUCCESS,
                 tenantId,
@@ -266,8 +264,7 @@ public class SnmpCredentialProfileService {
             throw new DomainException("RESOURCE_CONFLICT",
                     "SNMP credential profile is currently assigned to one or more polling devices");
         }
-        audit.emitControlEvent(
-                AuditCategory.SECURITY_ADMINISTRATION,
+        DevicePollingService.auditAs(audit, currentActor(),
                 AuditActions.CREDENTIAL_EDIT,
                 AuditOutcome.SUCCESS,
                 tenantId,
@@ -365,6 +362,15 @@ public class SnmpCredentialProfileService {
             throw new DomainException("VALIDATION_FAILED", field + " is required and must be at most " + max + " characters");
         }
         return value.trim();
+    }
+
+    /** RFC 3414 section 11.2: SNMPv3 passphrases are at least 8 characters. */
+    private static String requirePassphrase(String value, String field) {
+        String checked = requireSecret(value, field);
+        if (checked.length() < 8) {
+            throw new DomainException("VALIDATION_FAILED", field + " must be at least 8 characters for SNMPv3");
+        }
+        return checked;
     }
 
     private static String requireSecret(String value, String field) {

@@ -36,6 +36,36 @@ class SensorConnectorConfigurationTest {
     }
 
     @Test
+    void connectorUsesItsOwnStoresAndFallsBackToTheMainOnes() {
+        assertEquals("/own-key.p12", keyStoreOf(java.util.Map.of(
+                "server.ssl.key-store", "/main-key.p12",
+                "server.ssl.trust-store", "/main-trust.p12",
+                "platform.sensor-transport.key-store", "/own-key.p12",
+                "platform.sensor-transport.trust-store", "/own-trust.p12"), "/own-trust.p12"));
+        assertEquals("/main-key.p12", keyStoreOf(java.util.Map.of(
+                "server.ssl.key-store", "/main-key.p12",
+                "server.ssl.trust-store", "/main-trust.p12"), "/main-trust.p12"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String keyStoreOf(java.util.Map<String, Object> properties, String expectedTrust) {
+        try (var context = new org.springframework.context.annotation.AnnotationConfigApplicationContext()) {
+            context.getEnvironment().getPropertySources().addFirst(
+                    new org.springframework.core.env.MapPropertySource("test", properties));
+            context.getEnvironment().getPropertySources().addFirst(
+                    new org.springframework.core.env.MapPropertySource("on",
+                            java.util.Map.of("platform.sensor-transport.connector-enabled", "true")));
+            context.register(SensorConnectorConfiguration.class);
+            context.refresh();
+            var factory = new org.springframework.boot.web.embedded.tomcat.TomcatServletWebServerFactory();
+            context.getBean(org.springframework.boot.web.server.WebServerFactoryCustomizer.class).customize(factory);
+            var ssl = factory.getAdditionalTomcatConnectors().get(0).findSslHostConfigs()[0];
+            assertEquals(expectedTrust, ssl.getTruststoreFile());
+            return ssl.getCertificates().iterator().next().getCertificateKeystoreFile();
+        }
+    }
+
+    @Test
     void scopeFilterBlocksBusinessRoutesOnSensorPortAndPassesPrimaryPort() throws Exception {
         SensorConnectorScopeFilter filter = new SensorConnectorScopeFilter(new AtomicInteger(9443));
 

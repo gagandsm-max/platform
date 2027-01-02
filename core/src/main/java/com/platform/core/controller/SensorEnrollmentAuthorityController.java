@@ -1,6 +1,8 @@
 package com.platform.core.controller;
 
 import com.platform.core.domain.DomainException;
+import com.platform.core.security.http.PlatformSecurityContext;
+import com.platform.core.security.http.UnauthorizedAccessException;
 import com.platform.core.sensorcontrol.IssuedSensorEnrollmentAuthority;
 import com.platform.core.sensorcontrol.SensorEnrollmentAuthorityService;
 import com.platform.core.sensorcontrol.SensorRole;
@@ -62,6 +64,7 @@ public class SensorEnrollmentAuthorityController {
             @PathVariable UUID tenantId,
             @RequestBody IssueAuthorityRequest body
     ) {
+        UUID actor = requireActor();
         if (body == null) {
             throw new DomainException("VALIDATION_FAILED", "Request body is required");
         }
@@ -73,7 +76,8 @@ public class SensorEnrollmentAuthorityController {
         if (ttlSeconds <= 0) {
             throw new DomainException("VALIDATION_FAILED", "ttlSeconds must be positive");
         }
-        IssuedSensorEnrollmentAuthority issued = authorities.issue(
+        IssuedSensorEnrollmentAuthority issued = authorities.issueForUser(
+                actor,
                 tenantId,
                 deploymentId,
                 body.siteId(),
@@ -90,6 +94,16 @@ public class SensorEnrollmentAuthorityController {
                 issued.issuedAt(),
                 issued.expiresAt()
         ));
+    }
+
+    /** No authority is issued unless the audit log can name who asked for it. */
+    private static UUID requireActor() {
+        String subjectId = PlatformSecurityContext.requirePrincipal().subjectId();
+        try {
+            return UUID.fromString(subjectId);
+        } catch (RuntimeException ex) {
+            throw new UnauthorizedAccessException("AUTH_REQUIRED", "Authentication required");
+        }
     }
 
     private static SensorRole parseRole(String raw) {

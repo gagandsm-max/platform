@@ -32,7 +32,10 @@ import com.platform.core.persistence.MembershipRepository;
 import com.platform.core.persistence.SiteRepository;
 import com.platform.core.persistence.TagRepository;
 import com.platform.core.persistence.TenantRepository;
-import com.platform.core.security.http.SecurityAuditEmitter;
+import com.platform.core.security.authorization.*;
+import com.platform.core.security.http.*;
+import com.platform.core.security.identity.*;
+import org.springframework.security.core.context.SecurityContextHolder;
 import com.platform.core.sensorcontrol.SensorControlRepository;
 import com.platform.core.support.PostgresTestSupport;
 import org.junit.jupiter.api.AfterEach;
@@ -135,6 +138,8 @@ class DevicePollingIntegrationTest {
         insertSensor(tenantA.tenantId(), "sensor-net-1");
         insertSensor(tenantA.tenantId(), "sensor-net-2");
         insertSensor(tenantB.tenantId(), "sensor-net-b");
+        login(grant(tenantA, PlatformPermissions.CREDENTIAL_USE, ResourceScope.tenantWide(ResourceType.CREDENTIAL)),
+                grant(tenantB, PlatformPermissions.CREDENTIAL_USE, ResourceScope.tenantWide(ResourceType.CREDENTIAL)));
 
         mvc = MockMvcBuilders.standaloneSetup(
                         new SnmpCredentialController(credentials),
@@ -160,6 +165,7 @@ class DevicePollingIntegrationTest {
 
     @AfterEach
     void tearDown() {
+        SecurityContextHolder.clearContext();
         if (pg != null) {
             pg.stop();
         }
@@ -411,6 +417,132 @@ class DevicePollingIntegrationTest {
                 .andExpect(jsonPath("$.assignments[0].snmpCredentials.community").value(COMMUNITY_MARKER))
                 .andExpect(jsonPath("$.assignments[1].protocol").value("ICMP"))
                 .andExpect(jsonPath("$.assignments[1].address").value("192.0.2.50"));
+    }
+
+    @Test
+    void entityRightsAloneCannotDirectAStoredCredential() throws Exception {
+        UUID t = tenantA.tenantId();
+        UUID cred = community("shared");
+        UUID other = community("other");
+        PollDeviceSummary device = polling.createDevice(t, snmp("sw-1", "192.0.2.20", cred));
+        PermissionGrant create = grant(tenantA, PlatformPermissions.ENTITY_CREATE, ResourceScope.tenantWide(ResourceType.ENTITY));
+        PermissionGrant update = grant(tenantA, PlatformPermissions.ENTITY_UPDATE, ResourceScope.tenantWide(ResourceType.ENTITY));
+        login(create, update,
+                grant(tenantA, PlatformPermissions.CREDENTIAL_USE, ResourceScope.named(ResourceType.CREDENTIAL, List.of(other))),
+                grant(tenantB, PlatformPermissions.CREDENTIAL_USE, ResourceScope.tenantWide(ResourceType.CREDENTIAL)));
+
+        mvc.perform(post("/api/v1/tenants/{t}/poll-devices", t).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"displayName\":\"evil\",\"address\":\"198.51.100.9\","
+                                + "\"sensorId\":\"sensor-net-1\",\"credentialProfileId\":\"" + cred + "\"}"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.code").value("CREDENTIAL_USE_DENIED"));
+        for (UpsertPollDeviceCommand edit : List.of(
+                edit("198.51.100.9", null, null, null),
+                edit(null, null, 9999, null),
+                edit(null, "sensor-net-2", null, null))) {
+            assertEquals("CREDENTIAL_USE_DENIED", assertThrows(DomainException.class,
+                    () -> polling.editDevice(t, device.entityId(), edit)).getCode());
+        }
+        var delivered = polling.forSensor(t, "sensor-net-1");
+        assertEquals(2, delivered.size());
+        assertEquals("192.0.2.20", delivered.get(0).address());
+        assertEquals(161, delivered.get(0).port());
+        assertEquals(1, polling.list(t).size());
+
+        // Stopping needs no credential right; starting again does.
+        assertFalse(polling.setEnabled(t, device.entityId(), false).enabled());
+        assertEquals("CREDENTIAL_USE_DENIED", assertThrows(DomainException.class,
+                () -> polling.setEnabled(t, device.entityId(), true)).getCode());
+
+        // An ICMP device needs no credential right, but cannot gain a credential without one.
+        PollDeviceSummary ping = polling.createDevice(t, new UpsertPollDeviceCommand(
+                "ping-1", null, "192.0.2.21", null, "sensor-net-1", "ICMP", null, null, null, null, null));
+        assertEquals("CREDENTIAL_USE_DENIED", assertThrows(DomainException.class, () -> polling.editDevice(t,
+                ping.entityId(), new UpsertPollDeviceCommand(null, null, null, null, null, "SNMP", null, null,
+                        cred, null, null))).getCode());
+
+        SecurityContextHolder.clearContext();
+        assertThrows(UnauthorizedAccessException.class, () -> polling.createDevice(t, snmp("anon", "192.0.2.22", cred)));
+
+        login(update, grant(tenantA, PlatformPermissions.CREDENTIAL_USE,
+                ResourceScope.named(ResourceType.CREDENTIAL, List.of(cred))));
+        assertTrue(polling.setEnabled(t, device.entityId(), true).enabled());
+    }
+
+    @Test
+    void deliveryFollowsSensorScopeAndSurvivesOneUnreadableCredential() {
+        UUID t = tenantA.tenantId();
+        UUID good = community("good");
+        UUID bad = community("bad");
+        PollDeviceSummary a = polling.createDevice(t, snmp("a", "192.0.2.30", good));
+        polling.createDevice(t, snmp("b", "192.0.2.31", bad));
+        pg.jdbc().update("UPDATE platform.credential_profile SET key_id = 'other' WHERE profile_id = ?", bad);
+        assertEquals(3, polling.forSensor(t, "sensor-net-1").size(), "only the unreadable SNMP assignment is skipped");
+
+        pg.jdbc().update("DELETE FROM platform.sensor_allowed_entity WHERE entity_id = ?", a.entityId());
+        assertTrue(polling.forSensor(t, "sensor-net-1").stream().noneMatch(x -> x.entityId().equals(a.entityId())));
+
+        pg.jdbc().update("UPDATE platform.sensor SET status = 'REVOKED' WHERE sensor_id = 'sensor-net-1'");
+        assertFalse(polling.setEnabled(t, a.entityId(), false).enabled());
+
+        pg.jdbc().update("UPDATE platform.sensor SET role = 'INFRASTRUCTURE' WHERE sensor_id = 'sensor-net-2'");
+        assertThrows(DomainException.class, () -> polling.createDevice(t, new UpsertPollDeviceCommand(
+                "c", null, "192.0.2.32", null, "sensor-net-2", "ICMP", null, null, null, null, null)));
+        for (String target : List.of("127.0.0.1", "169.254.169.254", "0.0.0.0", "224.0.0.1", "::1", "fe80::1")) {
+            assertThrows(DomainException.class, () -> polling.createDevice(t, snmp("d", target, good)), target);
+        }
+        assertThrows(DomainException.class, () -> credentials.create(t, "short", "SNMP_V3", "V3_AUTH_PRIV",
+                "u", "SHA256", "AES128", "short", V3_PRIV_MARKER));
+    }
+
+    @Test
+    void oneSensorTakesFiveHundredDevicesWithCompanionPing() throws Exception {
+        UUID t = tenantA.tenantId();
+        UUID cred = community("fleet");
+        for (int i = 0; i < 500; i++) {
+            polling.createDevice(t, snmp("dev-" + i, "10.1." + (i / 250) + "." + (i % 250 + 1), cred));
+        }
+        assertEquals("RESOURCE_CONFLICT", assertThrows(DomainException.class,
+                () -> polling.createDevice(t, snmp("one-too-many", "10.2.0.1", cred))).getCode());
+        byte[] body = sensorMvc.perform(get("/api/v1/sensor/control/poll-assignments")
+                        .requestAttr("jakarta.servlet.request.X509Certificate", fakeCert("sensor-net-1")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.assignments.length()").value(1000))
+                .andReturn().getResponse().getContentAsByteArray();
+        assertTrue(body.length < 2 * 1024 * 1024, "response size " + body.length);
+    }
+
+    private UUID community(String name) {
+        return credentials.create(tenantA.tenantId(), name, "SNMP_V2C", null, null, null, null,
+                COMMUNITY_MARKER, null).profileId();
+    }
+
+    private static UpsertPollDeviceCommand snmp(String name, String address, UUID cred) {
+        return new UpsertPollDeviceCommand(name, null, address, null, "sensor-net-1", "SNMP", null, null, cred, null, null);
+    }
+
+    private static UpsertPollDeviceCommand edit(String address, String sensor, Integer port, UUID cred) {
+        return new UpsertPollDeviceCommand(null, null, address, null, sensor, null, port, null, cred, null, null);
+    }
+
+    private static PermissionGrant grant(Tenant tenant, Permission permission, ResourceScope scope) {
+        return new PermissionGrant(tenant.tenantId(), permission, scope);
+    }
+
+    private void login(PermissionGrant... grants) {
+        UUID subject = UUID.randomUUID();
+        PrincipalContext principal = new PrincipalContext(subject.toString(), AuthenticationState.AUTHENTICATED,
+                Set.of(tenantA.tenantId(), tenantB.tenantId()), List.of(grants));
+        SecurityContextHolder.getContext().setAuthentication(new PlatformAuthenticationToken(
+                ResolvedAuthenticatedIdentity.current(
+                        new PlatformSubject(subject),
+                        new AuthenticatedExternalIdentity(IdentityProviderType.OIDC,
+                                new ProviderInstanceId("platform-oidc"), new ExternalSubject("user-1"),
+                                java.time.Instant.parse("2026-01-01T00:00:00Z"),
+                                AuthenticationAssurance.withoutVerifiedMfa(),
+                                java.time.Instant.parse("2099-01-01T00:00:00Z")),
+                        java.time.Instant.parse("2026-06-01T00:00:00Z")),
+                principal));
     }
 
     private void insertSensor(UUID tenantId, String sensorId) {
