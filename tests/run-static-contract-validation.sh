@@ -102,6 +102,9 @@ PLATFORM_DEV_PKI_FULL_GATE=1 \
 echo "--> Post-reboot verifier strict-auth fixtures"
 bash "${ROOT_DIR}/tests/test-post-reboot-verify.sh"
 
+echo "--> One-node install prepare-only checks"
+bash "${ROOT_DIR}/tests/install/test_install_one_node.sh"
+
 echo "--> Mother Reference validator unit tests"
 python3 -m unittest discover -s "${ROOT_DIR}/project_documentation/tools" -p 'test_validate_mother_references.py' -v
 
