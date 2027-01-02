@@ -158,6 +158,36 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
+        if (remainder.equals("/snmp-credentials")) {
+            if (isGet) {
+                return PlatformPermissions.CREDENTIAL_USE;
+            }
+            if (isPost) {
+                return PlatformPermissions.CREDENTIAL_EDIT;
+            }
+            return null;
+        }
+        if (SNMP_CREDENTIAL_NAMED.matcher(remainder).matches()) {
+            return HttpMethod.DELETE.matches(method) ? PlatformPermissions.CREDENTIAL_EDIT : null;
+        }
+        if (remainder.equals("/sensors")) {
+            return isGet ? PlatformPermissions.TENANT_READ : null;
+        }
+        if (remainder.equals("/poll-devices")) {
+            if (isGet) {
+                return PlatformPermissions.TENANT_READ;
+            }
+            if (isPost) {
+                return PlatformPermissions.ENTITY_CREATE;
+            }
+            return null;
+        }
+        if (POLL_DEVICE_NAMED.matcher(remainder).matches()) {
+            return isPut ? PlatformPermissions.ENTITY_UPDATE : null;
+        }
+        if (POLL_DEVICE_TOGGLE.matcher(remainder).matches()) {
+            return isPost ? PlatformPermissions.ENTITY_UPDATE : null;
+        }
         if (remainder.startsWith("/entities")) {
             if (remainder.contains("/identifiers")) {
                 if (isGet) {
@@ -277,7 +307,16 @@ public class AuthorizationRouteMapper {
             "^/entities/[0-9a-fA-F-]{36}/identifiers/([0-9a-fA-F-]{36})$"
     );
     private static final Pattern NAMED_PARENT = Pattern.compile(
-            "^/(sites|groups|tags|entities)/([0-9a-fA-F-]{36})(?:/.*)?$"
+            "^/(sites|groups|tags|entities|poll-devices)/([0-9a-fA-F-]{36})(?:/.*)?$"
+    );
+    private static final Pattern SNMP_CREDENTIAL_NAMED = Pattern.compile(
+            "^/snmp-credentials/[0-9a-fA-F-]{36}$"
+    );
+    private static final Pattern POLL_DEVICE_NAMED = Pattern.compile(
+            "^/poll-devices/[0-9a-fA-F-]{36}$"
+    );
+    private static final Pattern POLL_DEVICE_TOGGLE = Pattern.compile(
+            "^/poll-devices/[0-9a-fA-F-]{36}/(enable|disable)$"
     );
     private static final Pattern THRESHOLD_RULE_NAMED = Pattern.compile(
             "^/threshold-rules/[0-9a-fA-F-]{36}$"
