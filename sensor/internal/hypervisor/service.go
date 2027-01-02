@@ -23,8 +23,12 @@ type CoreClient interface {
 	SubmitHypervisorResult(ctx context.Context, result coreclient.HypervisorResult) error
 }
 
-// Collector reads one kind of platform over a connection pinned to the task's certificate.
-type Collector func(ctx context.Context, task coreclient.HypervisorTask, tlsConfig *tls.Config) ([]coreclient.HypervisorObject, error)
+// platformKind is how one kind of platform is reached. probe reads the server's certificate or host
+// key fingerprint and sends nothing; read talks only to the server that has the recorded fingerprint.
+type platformKind struct {
+	probe func(ctx context.Context, address string, port int) (string, error)
+	read  func(ctx context.Context, task coreclient.HypervisorTask) ([]coreclient.HypervisorObject, error)
+}
 
 const (
 	// One management server covers many hosts, so few sources are read at a time.
@@ -46,11 +50,15 @@ const (
 
 var (
 	errTLSMismatch = errors.New("certificate does not match the recorded fingerprint")
-	// ErrAuth is returned by a Collector when the platform refuses the credential.
+	// ErrAuth is returned by a reader when the platform refuses the credential.
 	ErrAuth = errors.New("credential refused")
 )
 
-var collectors = map[string]Collector{"VMWARE": collectVMware}
+var platforms = map[string]platformKind{
+	"VMWARE":  {probeCertificate, collectVMware},
+	"PROXMOX": {probeCertificate, collectProxmox},
+	"KVM":     {probeHostKey, collectKVM},
+}
 
 // Service pulls due sources from Core and reads them.
 type Service struct {
@@ -148,21 +156,21 @@ func (s *Service) PollOnce(ctx context.Context) (busy bool, err error) {
 }
 
 func collect(ctx context.Context, task coreclient.HypervisorTask) ([]coreclient.HypervisorObject, string, string) {
-	collector, ok := collectors[task.Kind]
+	kind, ok := platforms[task.Kind]
 	if !ok {
 		return nil, "", codeUnsupported
 	}
 	ctx, cancel := context.WithTimeout(ctx, collectTimeout)
 	defer cancel()
-	// No recorded certificate yet: read it and stop. Core records it and the next run logs in.
+	// No recorded fingerprint yet: read it and stop. Core records it and the next run logs in.
 	if task.TLSSHA256 == "" {
-		fingerprint, err := probeCertificate(ctx, task.Address, task.Port)
+		fingerprint, err := kind.probe(ctx, task.Address, task.Port)
 		if err != nil {
 			return nil, "", codeConnect
 		}
 		return nil, fingerprint, ""
 	}
-	objects, err := collector(ctx, task, pinnedTLS(task.TLSSHA256))
+	objects, err := kind.read(ctx, task)
 	switch {
 	case errors.Is(err, errTLSMismatch):
 		return nil, "", codeTLSMismatch

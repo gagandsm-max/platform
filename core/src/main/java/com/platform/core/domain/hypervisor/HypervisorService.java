@@ -56,7 +56,7 @@ public class HypervisorService {
     private static final Pattern REF = Pattern.compile("[A-Za-z0-9._:/@-]{1,128}");
     private static final Set<String> OBJECT_KINDS = Set.of("HOST", "VM", "DATASTORE");
     /** Platform kind to its usual management port. */
-    private static final Map<String, Integer> KINDS = Map.of("VMWARE", 443);
+    private static final Map<String, Integer> KINDS = Map.of("VMWARE", 443, "PROXMOX", 8006, "KVM", 22);
     private static final int QUALITY_GOOD = 1;
 
     private final NamedParameterJdbcTemplate jdbc;
@@ -88,7 +88,7 @@ public class HypervisorService {
 
     /** Carries the credential to the Sensor. Never log this value. */
     public record Task(UUID leaseId, UUID entityId, String kind, String address, int port, String username,
-                       byte[] secret, String tlsSha256) {
+                       String authKind, byte[] secret, String tlsSha256) {
         @Override
         public String toString() {
             return "Task[entityId=" + entityId + ", secret omitted]";
@@ -127,9 +127,11 @@ public class HypervisorService {
         require(!"STRICT".equals(policy) || fingerprint != null, "STRICT needs tlsSha256");
         require(settings.credentialProfileId() != null && settings.sensorId() != null,
                 "credentialProfileId and sensorId are required");
-        if (credentials.findSealedProfile(tenantId, settings.credentialProfileId()).isEmpty()) {
-            throw new DomainException("CREDENTIAL_PROFILE_NOT_FOUND", "Credential profile not found");
-        }
+        NcmRepository.SealedProfile chosen = credentials.findSealedProfile(tenantId, settings.credentialProfileId())
+                .orElseThrow(() -> new DomainException("CREDENTIAL_PROFILE_NOT_FOUND", "Credential profile not found"));
+        // Only KVM is reached over SSH, so only it can use a private key.
+        require("KVM".equals(kind) || "PASSWORD".equals(chosen.authKind()),
+                kind + " needs a PASSWORD credential profile");
         String address = primaryAddress(tenantId, entityId).orElse(null);
         require(address != null, "The entity needs a primary management address first");
         // A recorded certificate stays with the address and port it was seen on; moving either forgets it.
@@ -236,7 +238,7 @@ public class HypervisorService {
         // Without a recorded certificate the Sensor only reads it: no credential leaves Core.
         if (monitor.tlsSha256() == null) {
             return Optional.of(new Task(lease, monitor.entityId(), monitor.kind(), monitor.address(),
-                    monitor.port(), profile.username(), new byte[0], null));
+                    monitor.port(), profile.username(), profile.authKind(), new byte[0], null));
         }
         byte[] secret;
         try {
@@ -252,7 +254,7 @@ public class HypervisorService {
                 Map.of("entity_id", monitor.entityId().toString(), "sensor_id", scope.sensorId(),
                         "credential_profile_id", profile.profileId().toString()));
         return Optional.of(new Task(lease, monitor.entityId(), monitor.kind(), monitor.address(), monitor.port(),
-                profile.username(), secret, monitor.tlsSha256()));
+                profile.username(), profile.authKind(), secret, monitor.tlsSha256()));
     }
 
     /**

@@ -59,6 +59,7 @@ public class HypervisorSensorController {
             body.put("address", task.address());
             body.put("port", task.port());
             body.put("username", task.username());
+            body.put("auth_kind", task.authKind());
             body.put("secret_b64", task.secret());
             if (task.tlsSha256() != null) {
                 body.put("tls_sha256", task.tlsSha256());

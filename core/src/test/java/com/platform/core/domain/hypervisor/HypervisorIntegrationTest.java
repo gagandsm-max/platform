@@ -202,6 +202,23 @@ class HypervisorIntegrationTest {
     }
 
     @Test
+    void eachPlatformHasItsPortAndCredentialType() {
+        UUID key = ncm.createProfile(tenant.tenantId(), "ssh-key", "monitor", "PRIVATE_KEY",
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nKEY-MARKER\n-----END OPENSSH PRIVATE KEY-----\n").profileId();
+        for (String kind : List.of("VMWARE", "PROXMOX")) {
+            assertThrows(DomainException.class, () -> hypervisors.configure(tenant.tenantId(), server.entityId(),
+                    new Settings(kind, null, key, "sensor-a", null, "ACCEPT_NEW", null, null), "tester"));
+        }
+        assertEquals(8006, hypervisors.configure(tenant.tenantId(), server.entityId(),
+                new Settings("PROXMOX", null, profile, "sensor-a", null, "ACCEPT_NEW", null, null), "tester").port());
+        assertEquals(22, hypervisors.configure(tenant.tenantId(), server.entityId(),
+                new Settings("KVM", null, key, "sensor-a", null, "STRICT", FINGERPRINT, null), "tester").port());
+        Task task = claim();
+        assertEquals("PRIVATE_KEY", task.authKind());
+        assertEquals("KVM", task.kind());
+    }
+
+    @Test
     void settingsAreValidated() {
         assertThrows(DomainException.class, () -> configure("STRICT", null));
         assertThrows(DomainException.class, () -> hypervisors.configure(tenant.tenantId(), server.entityId(),

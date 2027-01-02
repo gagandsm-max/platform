@@ -28,3 +28,4 @@ V027__tenant_threshold_rules.sql|Tenant-scoped editable threshold rules and enab
 V029__agent_enrollment_authority.sql|One-time Linux Agent enrollment authorities
 V030__ssh_server_monitoring.sql|Agentless SSH monitoring of Linux servers
 V032__hypervisor_monitoring.sql|Agentless monitoring of virtualization platforms
+V033__hypervisor_kinds.sql|Proxmox VE and KVM hypervisor monitoring

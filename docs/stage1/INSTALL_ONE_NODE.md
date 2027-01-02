@@ -103,6 +103,10 @@ Before enabling remote Sensors, make sure the installed UI proxy (`ui/nginx.conf
 
 VMware vCenter or a single ESXi host is read without an agent: hosts, virtual machines and datastores. Give the server an entity with a primary management address, create a credential profile (a read-only account), then `PUT /api/v1/tenants/{tenantId}/entities/{entityId}/hypervisor-source` with `kind` `VMWARE`, `credentialProfileId`, `sensorId` and either `tlsPolicy` `STRICT` with `tlsSha256`, or `ACCEPT_NEW` to record the certificate on first contact. No credential is sent before the certificate is recorded. `GET .../hypervisor-objects` lists what was read; load is also stored as `hypervisor.*` metrics. Virtual machines are listed only and are not added as monitored devices. Tested against the govmomi simulator, not a real VMware system.
 
+Proxmox VE uses `kind` `PROXMOX` (port 8006). In the credential profile, the username is an API token ID (`user@realm!token`) with the token as the password, or a `user@realm` with its password. Give it a read-only role (`PVEAuditor`) on `/`.
+
+KVM/libvirt uses `kind` `KVM` over SSH (port 22) with a password or private-key profile; `tlsSha256` is then the SSH host key fingerprint. The host needs `virsh` and an account allowed to open a read-only connection to `qemu:///system`. Virtual machine memory is shown only when the guest has a balloon driver.
+
 ## Not covered yet
 
 - Backup and restore.
