@@ -90,21 +90,26 @@ test('parser keeps full UInt64 counters as strings and rejects numeric counters'
   assert.equal(parseFlowTalkerPage({ ...page, sourceView: 'platform.flow_record_raw' }, tenantId), null);
 });
 
-test('a missing Top Talkers route is unavailable, not an empty window', async () => {
-  const result = await loadTopTalkers(
-    tenantId,
-    {
-      from: '2026-12-28T09:00:00Z',
-      to: '2026-12-28T10:00:00Z',
-      dimension: 'source',
-      metric: 'bytes',
-      limit: 20,
-    },
-    new AbortController().signal,
-    async () => new Response('', { status: 404 }),
-  );
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.kind, 'unavailable');
+test('a refused Top Talkers read is access denied, not an empty window', async () => {
+  for (const status of [403, 404]) {
+    const result = await loadTopTalkers(
+      tenantId,
+      {
+        from: '2026-12-28T09:00:00Z',
+        to: '2026-12-28T10:00:00Z',
+        dimension: 'source',
+        metric: 'bytes',
+        limit: 20,
+      },
+      new AbortController().signal,
+      async () => new Response('', { status }),
+    );
+    assert.equal(result.ok, false);
+    if (!result.ok) {
+      assert.equal(result.kind, 'not-found');
+      assert.match(result.message, /^Access denied/);
+    }
+  }
 });
 
 test('an authorized empty Top Talkers page is a normal empty window', async () => {
@@ -204,6 +209,13 @@ test('rendered Top Talkers states: loading, empty, error and rows', async () => 
   assert.match(failed, /Try again/);
   assert.doesNotMatch(failed, /<table|No flow data|Core/);
   assert.doesNotMatch(render({ kind: 'failed', failure: 'unauthorized', message: '' }), /Try again/);
+
+  for (const demoMode of [true, false]) {
+    const denied = render({ kind: 'failed', failure: 'not-found', message: 'Core failed' }, demoMode);
+    assert.match(denied, /role="alert"/);
+    assert.match(denied, /Access denied\. Your account does not have permission to view top talkers/);
+    assert.doesNotMatch(denied, /Try again|<button|<table|No flow data|Unable to load/);
+  }
 
   const rows = render(ready({ truncated: true, items: [{ ...sample, observedBytes: '2048', observedPackets: '12000' }] }));
   assert.match(rows, /Top sources by bytes/);

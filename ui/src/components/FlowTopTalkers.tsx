@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  FLOW_ACCESS_DENIED,
   FLOW_DEFAULT_LIMIT,
   FLOW_DIMENSION_LABEL,
   FLOW_EMPTY_STATE,
@@ -76,6 +77,13 @@ export const FlowTalkersResult: React.FC<{
           ? 'No tenants available for this account.'
           : 'Core returned no authorized tenants. No Top Talkers query was requested.'}
       </p>
+    );
+  }
+  if (state.kind === 'failed' && state.failure === 'not-found') {
+    return (
+      <div role="alert">
+        <p>{FLOW_ACCESS_DENIED}</p>
+      </div>
     );
   }
   if (state.kind === 'failed') {

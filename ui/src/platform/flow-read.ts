@@ -15,6 +15,9 @@ import {
 export const FLOW_EMPTY_STATE =
   'No observed flow rows for this tenant and window. Core returned an authorized empty Top Talkers result. This is not a device-down state, and no traffic totals were invented.';
 
+export const FLOW_ACCESS_DENIED =
+  'Access denied. Your account does not have permission to view top talkers for this tenant, or the tenant was not found. Ask an administrator for flow read access.';
+
 export const FLOW_SOURCE_VIEW = 'platform.flow_record';
 export const FLOW_COUNTER_CLASS = 'observed';
 export const FLOW_DEFAULT_LIMIT = 20;
@@ -115,7 +118,7 @@ export const flowFailureMessage = (kind: ReadFailureKind): string => {
     case 'unauthorized':
       return 'Core rejected the Top Talkers read because the browser session is not authenticated.';
     case 'not-found':
-      return 'Core did not return this Top Talkers list. The tenant may be outside the authorized scope.';
+      return FLOW_ACCESS_DENIED;
     case 'invalid':
       return 'Core returned a flow payload that does not match the Top Talkers read contract.';
     default:
@@ -197,10 +200,7 @@ export const loadTopTalkers = async (
   const result = await getJson(flowTalkerPath(tenantId, query), signal, fetcher);
   if (result.ok !== true) {
     const kind = result.ok === false ? result.kind : 'invalid';
-    // A missing flow route is unavailable, not an authorized empty window.
-    if (kind === 'not-found') {
-      return { ok: false, kind: 'unavailable', message: flowFailureMessage('unavailable') };
-    }
+    // Core answers 404 when flow.read is missing. It stays a failure, never an empty window.
     return { ok: false, kind, message: flowFailureMessage(kind) };
   }
   const page = parseFlowTalkerPage(result.ok === true ? result.value : null, tenantId);
