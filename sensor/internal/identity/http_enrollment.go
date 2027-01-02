@@ -64,8 +64,14 @@ func NewHTTPEnrollmentTransport(endpointURL, caFile string, timeout time.Duratio
 		ForceAttemptHTTP2: true,
 	}
 	return &HTTPEnrollmentTransport{
-		endpoint:         u,
-		client:           &http.Client{Transport: transport, Timeout: timeout},
+		endpoint: u,
+		client: &http.Client{
+			Transport: transport,
+			Timeout:   timeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
 		maxResponseBytes: maxResponseBytes,
 	}, nil
 }

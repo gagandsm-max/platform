@@ -103,6 +103,9 @@ platform:
     # Opt-in second HTTPS connector for remote Sensors (/api/v1/sensor/** and /api/v1/telemetry only).
     connector-enabled: ${PLATFORM_SENSOR_CONNECTOR_ENABLED:false}
     port: ${PLATFORM_SENSOR_CONNECTOR_PORT:9443}
+    # Connector-only stores. When unset, the main connector's stores are used.
+    key-store: ${PLATFORM_SENSOR_CONNECTOR_KEYSTORE_PATH:${server.ssl.key-store}}
+    trust-store: ${PLATFORM_SENSOR_CONNECTOR_TRUSTSTORE_PATH:${server.ssl.trust-store}}
   sensor-enrollment:
     # Deployment CA material for POST /api/v1/sensor/enrollment. Empty paths fail enrollment closed.
     # The private key is never returned. Paths are references, not key material.

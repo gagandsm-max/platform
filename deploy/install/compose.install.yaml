@@ -49,11 +49,6 @@ services:
       SENSOR_NETWORK_ID: ${SENSOR_NETWORK_ID:-sensor-net-01}
       SENSOR_INFRA_ID: ${SENSOR_INFRA_ID:-sensor-infra-01}
       PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: "false"
-      PLATFORM_SENSOR_ENROLLMENT_CA_CERTIFICATE_PATH: /certs/sensor-ca.crt
-      PLATFORM_SENSOR_ENROLLMENT_CA_PRIVATE_KEY_PATH: /certs/sensor-ca.key
-      PLATFORM_SENSOR_ENROLLMENT_CA_BUNDLE_PATH: /certs/sensor-ca.crt
-      PLATFORM_SENSOR_CONNECTOR_ENABLED: ${PLATFORM_SENSOR_CONNECTOR_ENABLED:-false}
-      PLATFORM_SENSOR_CONNECTOR_PORT: ${PLATFORM_SENSOR_CONNECTOR_PORT:-9443}
       PLATFORM_SECRET_KEY_FILE: /run/platform/secret.key
       CORE_KEYSTORE_PASSWORD: ${CORE_KEYSTORE_PASSWORD:?CORE_KEYSTORE_PASSWORD is required}
       CORE_TRUSTSTORE_PASSWORD: ${CORE_TRUSTSTORE_PASSWORD:?CORE_TRUSTSTORE_PASSWORD is required}
@@ -63,8 +58,6 @@ services:
       PLATFORM_SECURITY_DIRECTORIES_PERSISTENCE_ENABLED: "true"
     volumes:
       - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/core/ca.crt:/certs/ca.crt:ro
-      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-ca.crt:/certs/sensor-ca.crt:ro
-      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-ca.key:/certs/sensor-ca.key:ro
       - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/core-keystore.p12:/certs/core-keystore.p12:ro
       - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/core-truststore.p12:/certs/core-truststore.p12:ro
       - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/core-truststore.jks:/certs/core-truststore.jks:ro
@@ -87,11 +80,6 @@ services:
       PLATFORM_SENSOR_CONTROL_REGISTER_INSTALLED_SENSORS: "true"
       SENSOR_NETWORK_ID: ${SENSOR_NETWORK_ID:-sensor-net-01}
       SENSOR_INFRA_ID: ${SENSOR_INFRA_ID:-sensor-infra-01}
-      PLATFORM_SENSOR_ENROLLMENT_CA_CERTIFICATE_PATH: /certs/sensor-ca.crt
-      PLATFORM_SENSOR_ENROLLMENT_CA_PRIVATE_KEY_PATH: /certs/sensor-ca.key
-      PLATFORM_SENSOR_ENROLLMENT_CA_BUNDLE_PATH: /certs/sensor-ca.crt
-      PLATFORM_SENSOR_CONNECTOR_ENABLED: ${PLATFORM_SENSOR_CONNECTOR_ENABLED:-false}
-      PLATFORM_SENSOR_CONNECTOR_PORT: ${PLATFORM_SENSOR_CONNECTOR_PORT:-9443}
       PLATFORM_SECRET_KEY_FILE: /run/platform/secret.key
       CORE_KEYSTORE_PASSWORD: ${CORE_KEYSTORE_PASSWORD:?CORE_KEYSTORE_PASSWORD is required}
       CORE_TRUSTSTORE_PASSWORD: ${CORE_TRUSTSTORE_PASSWORD:?CORE_TRUSTSTORE_PASSWORD is required}
@@ -101,8 +89,6 @@ services:
       PLATFORM_SECURITY_DIRECTORIES_PERSISTENCE_ENABLED: "true"
     volumes:
       - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/core/ca.crt:/certs/ca.crt:ro
-      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-ca.crt:/certs/sensor-ca.crt:ro
-      - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/sensor-ca.key:/certs/sensor-ca.key:ro
       - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/core-keystore.p12:/certs/core-keystore.p12:ro
       - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/core-truststore.p12:/certs/core-truststore.p12:ro
       - ${PLATFORM_INSTALL_CERT_DIR}/readers/core/core-truststore.jks:/certs/core-truststore.jks:ro
@@ -129,6 +115,13 @@ services:
     container_name: platform-install-sensor-net
     environment:
       PLATFORM_ENV: production
+      # Sized for 500 devices with SNMP and companion ping (1000 assignments) every 30 s.
+      PLATFORM_SENSOR_SCHEDULER_MAX_WORKERS: "194"
+      PLATFORM_SENSOR_SCHEDULER_MAX_QUEUE_DEPTH: "196"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_ASSIGNMENTS: "1100"
+      PLATFORM_SENSOR_SCHEDULER_MAX_TRACKED_JOBS: "390"
+      PLATFORM_SENSOR_SCHEDULER_POOLS_JSON: '{"NETWORK_POLL":{"workers":192,"queueDepth":192},"STREAMING":{"workers":2,"queueDepth":4}}'
+      PLATFORM_SENSOR_TRANSPORT_MAX_RESPONSE_BYTES: "8388608"
     volumes:
       - platform_sensor_net_spool:/var/lib/platform/sensor/spool
       - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/sensor-net/sensor-net.crt:/certs/sensor-net.crt:ro

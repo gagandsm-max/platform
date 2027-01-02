@@ -21,9 +21,9 @@ import (
 )
 
 type fakeDevicePollRuntime struct {
-	mu       sync.Mutex
-	jobs     []scheduler.Job
-	retired  []scheduler.AssignmentKey
+	mu        sync.Mutex
+	jobs      []scheduler.Job
+	retired   []scheduler.AssignmentKey
 	forgotten []scheduler.AssignmentKey
 }
 
