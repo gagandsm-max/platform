@@ -46,7 +46,7 @@ public final class EntityInterfaceRead {
                   AND entity_id = {entity_id:String}
                   AND ts >= toDateTime64({from_ts:String}, 3, 'UTC')
                   AND ts < toDateTime64({to_ts:String}, 3, 'UTC')
-                  AND match(metric_id, '^[.]1[.]3[.]6[.]1[.]2[.]1[.]2[.]2[.]1[.]8[.][1-9][0-9]{0,9}$')
+                  AND match(metric_id, '^[.]1[.]3[.]6[.]1[.]2[.]1[.]2[.]2[.]1[.](8|10|16)[.][1-9][0-9]{0,9}$')
                   AND toUInt64OrZero(arrayElement(splitByChar('.', metric_id), -1)) <= 2147483647
             )
             GROUP BY tenant_id, entity_id, source, identity
@@ -132,8 +132,10 @@ public final class EntityInterfaceRead {
                         kind = MetricValueKind.COUNTER64;
                     }
                 }
-                if (id.equals(".1.3.6.1.2.1.2.2.1.8." + identity)) {
-                    kind = MetricValueKind.NUMERIC;
+                for (String prefix : List.of(".1.3.6.1.2.1.2.2.1.8.", ".1.3.6.1.2.1.2.2.1.10.", ".1.3.6.1.2.1.2.2.1.16.")) {
+                    if (id.equals(prefix + identity)) {
+                        kind = MetricValueKind.NUMERIC;
+                    }
                 }
             }
             if (kind == null || AllowedMetricSelector.find(id, kind).isEmpty()) {
