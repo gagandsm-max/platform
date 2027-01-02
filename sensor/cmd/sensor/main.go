@@ -365,6 +365,7 @@ func main() {
 			sensorID:     rt.SensorID,
 			capabilities: append([]sensorruntime.Capability(nil), cfg.Runtime.EnabledCapabilities...),
 			maxPayload:   rt.Scheduler.MaxPayloadBytes,
+			maxTracked:   rt.Scheduler.MaxTrackedAssignments,
 			fetch:        client.FetchPollAssignments,
 			submit:       bootstrap.Runtime,
 			retire:       bootstrap.Scheduler,

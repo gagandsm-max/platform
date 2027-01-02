@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"platform/sensor/internal/coreclient"
@@ -23,13 +24,41 @@ const (
 	devicePollRefresh     = 10 * time.Second
 	devicePollMinInterval = 10
 	devicePollMaxInterval = 86400
-	devicePollMaxEntries  = 256
+	// 500 devices, each with SNMP and companion ICMP. Core enforces the same bound.
+	devicePollMaxEntries = 1000
+	// New assignments beyond this many are spread over their interval instead of starting together.
+	devicePollBurst = 16
+	// How long polling continues on the last assignments while Core is temporarily unreachable.
+	devicePollGrace     = 15 * time.Minute
+	devicePollResolvers = 16
+)
+
+type devicePollResult int
+
+const (
+	devicePollDone devicePollResult = iota
+	devicePollRetry
+	devicePollBusy
 )
 
 type devicePollState struct {
 	assignment coreclient.PollAssignment
 	next       time.Time
 	submitted  bool
+
+	// Resolved ICMP target for a host name, refreshed in the background.
+	resolved   string
+	ipVersion  int
+	resolvedAt time.Time
+	resolving  bool
+}
+
+type devicePollResolution struct {
+	state     *devicePollState
+	target    string
+	ipVersion int
+	err       error
+	at        time.Time
 }
 
 type devicePoller struct {
@@ -43,7 +72,16 @@ type devicePoller struct {
 	logger       *slog.Logger
 	assignments  map[scheduler.AssignmentKey]*devicePollState
 	lastRefresh  time.Time
+	lastSuccess  time.Time
+	lastBusyLog  time.Time
 	sequence     uint64
+	maxTracked   int
+
+	resolve      func(context.Context, coreclient.PollAssignment) (string, int, error)
+	resolveMu    sync.Mutex
+	resolutions  []devicePollResolution
+	resolving    int
+	resolveGroup sync.WaitGroup
 }
 
 func hasPollCapability(capabilities []sensorruntime.Capability) bool {
@@ -281,7 +319,7 @@ func filterDevicePollAssignments(
 			if logger != nil {
 				logger.Warn("Ignoring device polling assignment for unsupported protocol",
 					"error_code", "SENSOR_DEVICE_POLL_UNSUPPORTED_PROTOCOL",
-					"grant_id", a.GrantID)
+					"entity_id", a.EntityID)
 			}
 			continue
 		}
@@ -289,7 +327,7 @@ func filterDevicePollAssignments(
 			if logger != nil {
 				logger.Warn("Ignoring invalid device polling assignment",
 					"error_code", "SENSOR_DEVICE_POLL_ASSIGNMENT_INVALID",
-					"grant_id", a.GrantID)
+					"entity_id", a.EntityID)
 			}
 			continue
 		}
@@ -314,7 +352,9 @@ func (p *devicePoller) remove(key scheduler.AssignmentKey) error {
 		return nil
 	}
 	if state.submitted && p.retire != nil {
-		if err := p.retire.RetireAssignment(key, state.assignment.AssignmentVersion); err != nil {
+		// A rejected first job may have left nothing to retire; a full table must not block removal.
+		if err := p.retire.RetireAssignment(key, state.assignment.AssignmentVersion); err != nil &&
+			!scheduler.IsCode(err, scheduler.CodeTrackingCapacity) {
 			return err
 		}
 		if err := p.retire.ForgetAssignmentFence(key, state.assignment.AssignmentVersion); err != nil {
@@ -334,11 +374,20 @@ func (p *devicePoller) clear() {
 	}
 }
 
-func (p *devicePoller) apply(response *coreclient.PollAssignments) bool {
+func (p *devicePoller) apply(response *coreclient.PollAssignments, now time.Time) bool {
 	next := make(map[scheduler.AssignmentKey]coreclient.PollAssignment)
 	if response != nil {
 		p.tenantID = response.TenantID
-		for _, a := range response.Assignments {
+		assignments := response.Assignments
+		if p.maxTracked > 0 && len(assignments) > p.maxTracked {
+			// Core lists the oldest first, so the same assignments keep running.
+			assignments = assignments[:p.maxTracked]
+			if p.logger != nil {
+				p.logger.Error("Device polling assignments exceed the scheduler's tracked assignment limit; the newest are not polled",
+					"error_code", "SENSOR_DEVICE_POLL_CAPACITY_EXCEEDED")
+			}
+		}
+		for _, a := range assignments {
 			next[devicePollKey(a)] = a
 		}
 	}
@@ -355,10 +404,20 @@ func (p *devicePoller) apply(response *coreclient.PollAssignments) bool {
 			return false
 		}
 	}
-	for key, a := range next {
+	var added []scheduler.AssignmentKey
+	for key := range next {
 		if _, exists := p.assignments[key]; !exists {
-			p.assignments[key] = &devicePollState{assignment: a}
+			added = append(added, key)
 		}
+	}
+	slices.Sort(added)
+	for i, key := range added {
+		state := &devicePollState{assignment: next[key]}
+		if len(added) > devicePollBurst {
+			interval := time.Duration(state.assignment.IntervalSeconds) * time.Second
+			state.next = now.Add(interval * time.Duration(i) / time.Duration(len(added)))
+		}
+		p.assignments[key] = state
 	}
 	return true
 }
@@ -375,11 +434,21 @@ func (p *devicePoller) tick(ctx context.Context, now time.Time) {
 		if ctx.Err() != nil {
 			return
 		}
+		if err != nil && (coreclient.IsTransient(err) || coreclient.IsCode(err, coreclient.CodeDeadlineExceeded)) &&
+			!p.lastSuccess.IsZero() && now.Sub(p.lastSuccess) < devicePollGrace {
+			if p.logger != nil {
+				p.logger.Warn("Device polling refresh failed; continuing with the last assignments",
+					"error_code", "SENSOR_DEVICE_POLL_REFRESH_STALE")
+			}
+			p.submitDue(ctx, now)
+			return
+		}
 		var filtered *coreclient.PollAssignments
 		if err == nil {
 			filtered, err = filterDevicePollAssignments(p.sensorID, p.tenantID, p.supportsProtocol, response, p.logger)
 		}
 		if err != nil {
+			p.lastSuccess = time.Time{}
 			p.clear()
 			if p.logger != nil {
 				p.logger.Warn("Device polling refresh failed; active polling jobs cleared",
@@ -387,12 +456,19 @@ func (p *devicePoller) tick(ctx context.Context, now time.Time) {
 			}
 			return
 		}
-		if !p.apply(filtered) {
+		if !p.apply(filtered, now) {
+			p.lastSuccess = time.Time{}
 			p.clear()
 			return
 		}
+		p.lastSuccess = now
 	}
+	p.submitDue(ctx, now)
+}
 
+func (p *devicePoller) submitDue(ctx context.Context, now time.Time) {
+	p.collectResolutions()
+	var due []scheduler.AssignmentKey
 	for key, state := range p.assignments {
 		a := state.assignment
 		if !now.Before(a.WindowEnd) {
@@ -405,12 +481,91 @@ func (p *devicePoller) tick(ctx context.Context, now time.Time) {
 		if now.Before(a.WindowStart) || now.Before(state.next) {
 			continue
 		}
-		state.next = now.Add(time.Duration(a.IntervalSeconds) * time.Second)
-		p.submitOne(ctx, state, key, now)
+		due = append(due, key)
+	}
+	// Longest waiting first, so a full scheduler delays devices evenly.
+	slices.SortFunc(due, func(x, y scheduler.AssignmentKey) int {
+		if c := p.assignments[x].next.Compare(p.assignments[y].next); c != 0 {
+			return c
+		}
+		return strings.Compare(string(x), string(y))
+	})
+	for _, key := range due {
+		state := p.assignments[key]
+		switch p.submitOne(ctx, state, key, now) {
+		case devicePollRetry:
+			continue
+		case devicePollBusy:
+			// Leave this and later jobs due, to be tried again on the next tick.
+			if p.logger != nil && now.Sub(p.lastBusyLog) >= time.Minute {
+				p.lastBusyLog = now
+				p.logger.Warn("Device polling is behind; the scheduler is full",
+					"error_code", "SENSOR_DEVICE_POLL_BACKLOG", "entity_id", state.assignment.EntityID)
+			}
+			return
+		}
+		interval := time.Duration(state.assignment.IntervalSeconds) * time.Second
+		// Keep the original phase so spread assignments stay spread.
+		if state.next.IsZero() || now.Sub(state.next) >= interval {
+			state.next = now.Add(interval)
+		} else {
+			state.next = state.next.Add(interval)
+		}
 	}
 }
 
-func (p *devicePoller) submitOne(ctx context.Context, state *devicePollState, key scheduler.AssignmentKey, now time.Time) {
+func (p *devicePoller) collectResolutions() {
+	p.resolveMu.Lock()
+	done := p.resolutions
+	p.resolutions = nil
+	p.resolveMu.Unlock()
+	for _, r := range done {
+		p.resolving--
+		s := r.state
+		s.resolving = false
+		s.resolved, s.ipVersion, s.resolvedAt = r.target, r.ipVersion, r.at
+		if r.err != nil {
+			s.resolved = ""
+			s.next = r.at.Add(time.Duration(s.assignment.IntervalSeconds) * time.Second)
+			if p.logger != nil {
+				p.logger.Warn("ICMP target resolution failed",
+					"error_code", "SENSOR_DEVICE_POLL_TARGET_UNRESOLVED", "entity_id", s.assignment.EntityID)
+			}
+		}
+	}
+}
+
+// icmpTarget resolves host names off the polling loop, so slow DNS delays only those devices.
+func (p *devicePoller) icmpTarget(ctx context.Context, s *devicePollState, now time.Time) (string, int, bool) {
+	if s.assignment.AddressType != "FQDN" {
+		target, version, err := resolveICMPTarget(ctx, s.assignment)
+		return target, version, err == nil
+	}
+	interval := time.Duration(s.assignment.IntervalSeconds) * time.Second
+	if s.resolved != "" && now.Sub(s.resolvedAt) < interval/2 {
+		return s.resolved, s.ipVersion, true
+	}
+	if !s.resolving && p.resolving < devicePollResolvers {
+		s.resolving = true
+		p.resolving++
+		resolve := p.resolve
+		if resolve == nil {
+			resolve = resolveICMPTarget
+		}
+		a := s.assignment
+		p.resolveGroup.Add(1)
+		go func() {
+			defer p.resolveGroup.Done()
+			target, version, err := resolve(ctx, a)
+			p.resolveMu.Lock()
+			p.resolutions = append(p.resolutions, devicePollResolution{s, target, version, err, now})
+			p.resolveMu.Unlock()
+		}()
+	}
+	return "", 0, false
+}
+
+func (p *devicePoller) submitOne(ctx context.Context, state *devicePollState, key scheduler.AssignmentKey, now time.Time) devicePollResult {
 	a := state.assignment
 	leaseDuration := labPollLease
 	if half := time.Duration(a.IntervalSeconds) * time.Second / 2; half > 5*time.Second && half < leaseDuration {
@@ -425,7 +580,7 @@ func (p *devicePoller) submitOne(ctx context.Context, state *devicePollState, ke
 		timeout = remaining.Truncate(time.Millisecond)
 	}
 	if timeout <= 0 {
-		return
+		return devicePollDone
 	}
 
 	var (
@@ -443,9 +598,9 @@ func (p *devicePoller) submitOne(ctx context.Context, state *devicePollState, ke
 			if p.logger != nil {
 				p.logger.Warn("Device polling credentials unavailable",
 					"error_code", "SENSOR_DEVICE_POLL_CREDENTIAL_INVALID",
-					"grant_id", a.GrantID)
+					"entity_id", a.EntityID)
 			}
-			return
+			return devicePollDone
 		}
 		requestTimeout := 2 * time.Second
 		if timeout < requestTimeout {
@@ -474,14 +629,9 @@ func (p *devicePoller) submitOne(ctx context.Context, state *devicePollState, ke
 			CorrelationID: jobID,
 		})
 	case "ICMP":
-		icmpTarget, ipVersion, resolveErr := resolveICMPTarget(ctx, a)
-		if resolveErr != nil {
-			if p.logger != nil {
-				p.logger.Warn("ICMP target resolution failed",
-					"error_code", "SENSOR_DEVICE_POLL_TARGET_UNRESOLVED",
-					"grant_id", a.GrantID)
-			}
-			return
+		icmpTarget, ipVersion, ok := p.icmpTarget(ctx, state, now)
+		if !ok {
+			return devicePollRetry
 		}
 		samples := labICMPSamples
 		sampleTimeout := labICMPTimeout
@@ -508,15 +658,15 @@ func (p *devicePoller) submitOne(ctx context.Context, state *devicePollState, ke
 			ExecutionTimeoutMillis: timeout.Milliseconds(),
 		})
 	default:
-		return
+		return devicePollDone
 	}
 
 	if err != nil || len(payload) > p.maxPayload {
 		if p.logger != nil {
 			p.logger.Warn("Device polling payload rejected",
-				"error_code", "SENSOR_DEVICE_POLL_PAYLOAD_INVALID", "grant_id", a.GrantID)
+				"error_code", "SENSOR_DEVICE_POLL_PAYLOAD_INVALID", "entity_id", a.EntityID)
 		}
-		return
+		return devicePollDone
 	}
 
 	state.submitted = true
@@ -532,18 +682,22 @@ func (p *devicePoller) submitOne(ctx context.Context, state *devicePollState, ke
 		Timeout:           timeout,
 		Payload:           payload,
 	})
+	if scheduler.IsCode(err, scheduler.CodeQueueFull) || scheduler.IsCode(err, scheduler.CodeTrackingCapacity) {
+		return devicePollBusy
+	}
 	if err != nil {
 		if p.logger != nil {
 			p.logger.Warn("Device polling job was not admitted",
-				"error_code", "SENSOR_DEVICE_POLL_SUBMIT_FAILED", "grant_id", a.GrantID)
+				"error_code", "SENSOR_DEVICE_POLL_SUBMIT_FAILED", "entity_id", a.EntityID)
 		}
-		return
+		return devicePollDone
 	}
 	if p.logger != nil {
-		p.logger.Info("Device polling job submitted",
+		p.logger.Debug("Device polling job submitted",
 			"event_code", "SENSOR_DEVICE_POLL_SUBMITTED",
-			"grant_id", a.GrantID, "entity_id", a.EntityID, "correlation_id", jobID)
+			"entity_id", a.EntityID, "correlation_id", jobID)
 	}
+	return devicePollDone
 }
 
 func resolveICMPTarget(ctx context.Context, a coreclient.PollAssignment) (string, int, error) {
@@ -577,6 +731,7 @@ func resolveICMPTarget(ctx context.Context, a coreclient.PollAssignment) (string
 
 func (p *devicePoller) run(ctx context.Context) {
 	defer p.clear()
+	defer p.resolveGroup.Wait()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	p.tick(ctx, time.Now())
