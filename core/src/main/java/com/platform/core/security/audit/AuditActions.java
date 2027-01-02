@@ -83,5 +83,15 @@ public final class AuditActions {
     public static final AuditAction ALERT_NOTIFY_TEST_SEND =
             new AuditAction("alert.notify.test.send");
 
+    /** Tenant-scoped threshold rule lifecycle changes. */
+    public static final AuditAction ALERT_THRESHOLD_RULE_CREATE =
+            new AuditAction("alert.threshold_rule.create");
+    public static final AuditAction ALERT_THRESHOLD_RULE_UPDATE =
+            new AuditAction("alert.threshold_rule.update");
+    public static final AuditAction ALERT_THRESHOLD_RULE_ENABLE =
+            new AuditAction("alert.threshold_rule.enable");
+    public static final AuditAction ALERT_THRESHOLD_RULE_DISABLE =
+            new AuditAction("alert.threshold_rule.disable");
+
     private AuditActions() {}
 }

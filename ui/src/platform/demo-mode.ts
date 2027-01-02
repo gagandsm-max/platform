@@ -6,6 +6,11 @@
 import { ALERT_EMPTY_STATE, alertTabPlan } from './alert-read.js';
 import { ncmDeviceTabPlan } from './ncm-read.js';
 import {
+  PRIMARY_NAV_DESTINATIONS,
+  type PrimaryNavDestination,
+  type PrimaryNavPresentationPermission,
+} from './primary-navigation.js';
+import {
   WORKSPACES,
   type WorkspaceDefinition,
   type WorkspacePresentationPermission,
@@ -21,9 +26,43 @@ declare global {
 
 export const DEMO_WORKSPACE_IDS = ['ui-009', 'ui-010', 'ui-055', 'ui-062', 'ui-063'] as const;
 
+export const DEMO_PRIMARY_NAV_IDS = ['administration'] as const;
+
 export type DemoWorkspaceId = (typeof DEMO_WORKSPACE_IDS)[number];
 
 const DEMO_ID_SET: ReadonlySet<string> = new Set(DEMO_WORKSPACE_IDS);
+
+export const demoPrimaryLabel = (destination: PrimaryNavDestination): string =>
+  destination.id === 'administration' ? 'Alert notifications' : destination.label;
+
+export const demoMenuPrimaryDestinations = (
+  permissions: ReadonlySet<PrimaryNavPresentationPermission>,
+): readonly PrimaryNavDestination[] =>
+  DEMO_PRIMARY_NAV_IDS
+    .map((id) => PRIMARY_NAV_DESTINATIONS.find((destination) => destination.id === id))
+    .filter((destination): destination is PrimaryNavDestination =>
+      Boolean(destination && permissions.has(destination.presentationPermission)),
+    );
+
+export const demoSearchablePrimaryDestinations = (
+  permissions: ReadonlySet<PrimaryNavPresentationPermission>,
+  query: string,
+): readonly PrimaryNavDestination[] => {
+  const pool = demoMenuPrimaryDestinations(permissions);
+  const needle = query.trim().toLowerCase();
+  if (!needle) return pool;
+  return pool.filter((destination) => {
+    const haystack = [
+      demoPrimaryLabel(destination),
+      destination.label,
+      destination.path,
+      'email webhook smtp alert',
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(needle);
+  });
+};
 
 const ON_VALUES: ReadonlySet<string> = new Set(['1', 'true', 'yes', 'on']);
 
