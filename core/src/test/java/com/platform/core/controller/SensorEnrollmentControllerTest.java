@@ -125,4 +125,59 @@ class SensorEnrollmentControllerTest {
                 .andExpect(jsonPath("$.code").value(SensorEnrollmentException.REJECTED))
                 .andExpect(jsonPath("$.message").value("Enrollment was rejected"));
     }
+
+    @Test
+    void spoofedForwardedHeadersDoNotBypassPerPeerRateLimitOrBlockOtherCallers() throws Exception {
+        SensorEnrollmentService localEnrollment = mock(SensorEnrollmentService.class);
+        when(localEnrollment.enroll(any(), eq("NETWORK"), isNull(), isNull(), any()))
+                .thenReturn(new SensorEnrollmentResult(
+                        "sensor-01",
+                        "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+                        "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----\n"));
+        MockMvc limitedMvc = MockMvcBuilders.standaloneSetup(
+                new SensorEnrollmentController(localEnrollment, new SensorEnrollmentRateLimiter(2)))
+                .build();
+
+        String body = """
+                {"token":"fixture-enrollment-token","role":"NETWORK","csrPem":"-----BEGIN CERTIFICATE REQUEST-----\\nZg==\\n-----END CERTIFICATE REQUEST-----\\n"}
+                """;
+
+        // Same TCP remoteAddr with distinct X-Forwarded-For / X-Real-IP shares one bucket and trips at attempt 3.
+        for (int i = 1; i <= 2; i++) {
+            limitedMvc.perform(post("/api/v1/sensor/enrollment")
+                            .secure(true)
+                            .header("X-Forwarded-For", "203.0.113." + i)
+                            .header("X-Real-IP", "203.0.113." + i)
+                            .with(req -> {
+                                req.setRemoteAddr("198.51.100.10");
+                                return req;
+                            })
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content(body))
+                    .andExpect(status().isOk());
+        }
+        limitedMvc.perform(post("/api/v1/sensor/enrollment")
+                        .secure(true)
+                        .header("X-Forwarded-For", "203.0.113.99")
+                        .header("X-Real-IP", "203.0.113.99")
+                        .with(req -> {
+                            req.setRemoteAddr("198.51.100.10");
+                            return req;
+                        })
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isTooManyRequests())
+                .andExpect(jsonPath("$.code").value(SensorEnrollmentException.RATE_LIMITED));
+
+        // Another real peer address keeps its own bucket.
+        limitedMvc.perform(post("/api/v1/sensor/enrollment")
+                        .secure(true)
+                        .with(req -> {
+                            req.setRemoteAddr("198.51.100.11");
+                            return req;
+                        })
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk());
+    }
 }
