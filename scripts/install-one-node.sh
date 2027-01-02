@@ -352,6 +352,10 @@ realm = {
     "id": user_id,
     "username": "administrator",
     "enabled": True,
+    "emailVerified": True,
+    "firstName": "Platform",
+    "lastName": "Administrator",
+    "email": "administrator@example.invalid",
     "credentials": [{"type": "password", "temporary": False, "value": password}]
   }]
 }
