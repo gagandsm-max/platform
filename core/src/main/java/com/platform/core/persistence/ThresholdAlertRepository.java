@@ -5,6 +5,8 @@ import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
@@ -31,21 +33,225 @@ public class ThresholdAlertRepository {
     public List<ThresholdRule> rulesForMetric(String metricId) {
         return jdbc.query(
                 """
-                SELECT rule_id, title, metric_id, operator, limit_value, consecutive_samples, severity, unknown_behavior
+                SELECT rule_id, tenant_id, title, metric_id, operator, limit_value,
+                       consecutive_samples, severity, unknown_behavior, enabled, created_at, updated_at
                   FROM platform.threshold_rule
                  WHERE metric_id = :metricId
+                   AND enabled = TRUE
+                   AND tenant_id IS NULL
+                 ORDER BY rule_id
                 """,
                 new MapSqlParameterSource("metricId", metricId),
-                (rs, rowNum) -> new ThresholdRule(
-                        rs.getObject("rule_id", UUID.class),
-                        rs.getString("title"),
-                        rs.getString("metric_id"),
-                        rs.getString("operator"),
-                        rs.getDouble("limit_value"),
-                        rs.getInt("consecutive_samples"),
-                        rs.getString("severity"),
-                        rs.getString("unknown_behavior")
+                (rs, rowNum) -> readRule(rs)
+        );
+    }
+
+    public List<ThresholdRule> rulesForTenantMetric(UUID tenantId, String metricId) {
+        return jdbc.query(
+                """
+                SELECT rule_id, tenant_id, title, metric_id, operator, limit_value,
+                       consecutive_samples, severity, unknown_behavior, enabled, created_at, updated_at
+                  FROM platform.threshold_rule
+                 WHERE metric_id = :metricId
+                   AND enabled = TRUE
+                   AND (tenant_id IS NULL OR tenant_id = :tenantId)
+                 ORDER BY tenant_id NULLS FIRST, rule_id
+                 FOR SHARE
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("metricId", metricId),
+                (rs, rowNum) -> readRule(rs)
+        );
+    }
+
+    public List<ThresholdRule> listVisibleForTenant(UUID tenantId) {
+        return jdbc.query(
+                """
+                SELECT rule_id, tenant_id, title, metric_id, operator, limit_value,
+                       consecutive_samples, severity, unknown_behavior, enabled, created_at, updated_at
+                  FROM platform.threshold_rule
+                 WHERE tenant_id IS NULL OR tenant_id = :tenantId
+                 ORDER BY (tenant_id IS NOT NULL), created_at DESC, rule_id
+                """,
+                new MapSqlParameterSource("tenantId", tenantId),
+                (rs, rowNum) -> readRule(rs)
+        );
+    }
+
+    public Optional<ThresholdRule> findRuleById(UUID ruleId) {
+        List<ThresholdRule> rows = jdbc.query(
+                """
+                SELECT rule_id, tenant_id, title, metric_id, operator, limit_value,
+                       consecutive_samples, severity, unknown_behavior, enabled, created_at, updated_at
+                  FROM platform.threshold_rule
+                 WHERE rule_id = :ruleId
+                """,
+                new MapSqlParameterSource("ruleId", ruleId),
+                (rs, rowNum) -> readRule(rs)
+        );
+        return rows.stream().findFirst();
+    }
+
+    public long countTenantRules(UUID tenantId) {
+        Long count = jdbc.queryForObject(
+                """
+                SELECT COUNT(*) FROM platform.threshold_rule WHERE tenant_id = :tenantId
+                """,
+                new MapSqlParameterSource("tenantId", tenantId),
+                Long.class
+        );
+        return count == null ? 0L : count;
+    }
+
+    public long countEnabledTenantRulesForMetric(UUID tenantId, String metricId, UUID excludingRuleId) {
+        MapSqlParameterSource params = new MapSqlParameterSource()
+                .addValue("tenantId", tenantId)
+                .addValue("metricId", metricId);
+        String sql = """
+                SELECT COUNT(*) FROM platform.threshold_rule
+                 WHERE tenant_id = :tenantId
+                   AND metric_id = :metricId
+                   AND enabled = TRUE
+                """;
+        if (excludingRuleId != null) {
+            sql += " AND rule_id <> :excludingRuleId";
+            params.addValue("excludingRuleId", excludingRuleId);
+        }
+        Long count = jdbc.queryForObject(sql, params, Long.class);
+        return count == null ? 0L : count;
+    }
+
+    public ThresholdRule insertRule(
+            UUID ruleId,
+            UUID tenantId,
+            String title,
+            String metricId,
+            String operator,
+            double limitValue,
+            int consecutiveSamples,
+            String severity,
+            String unknownBehavior,
+            boolean enabled,
+            Instant now
+    ) {
+        jdbc.update(
+                """
+                INSERT INTO platform.threshold_rule (
+                    rule_id, tenant_id, title, metric_id, operator, limit_value,
+                    consecutive_samples, severity, unknown_behavior, enabled, created_at, updated_at
+                ) VALUES (
+                    :ruleId, :tenantId, :title, :metricId, :operator, :limitValue,
+                    :consecutiveSamples, :severity, :unknownBehavior, :enabled, :now, :now
                 )
+                """,
+                new MapSqlParameterSource()
+                        .addValue("ruleId", ruleId)
+                        .addValue("tenantId", tenantId)
+                        .addValue("title", title)
+                        .addValue("metricId", metricId)
+                        .addValue("operator", operator)
+                        .addValue("limitValue", limitValue)
+                        .addValue("consecutiveSamples", consecutiveSamples)
+                        .addValue("severity", severity)
+                        .addValue("unknownBehavior", unknownBehavior)
+                        .addValue("enabled", enabled)
+                        .addValue("now", Timestamp.from(now))
+        );
+        return findRuleById(ruleId).orElseThrow();
+    }
+
+    public Optional<ThresholdRule> updateTenantRule(
+            UUID tenantId,
+            UUID ruleId,
+            String title,
+            String metricId,
+            String operator,
+            double limitValue,
+            int consecutiveSamples,
+            String severity,
+            String unknownBehavior,
+            Instant now
+    ) {
+        int updated = jdbc.update(
+                """
+                UPDATE platform.threshold_rule
+                   SET title = :title,
+                       metric_id = :metricId,
+                       operator = :operator,
+                       limit_value = :limitValue,
+                       consecutive_samples = :consecutiveSamples,
+                       severity = :severity,
+                       unknown_behavior = :unknownBehavior,
+                       updated_at = :now
+                 WHERE tenant_id = :tenantId
+                   AND rule_id = :ruleId
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("ruleId", ruleId)
+                        .addValue("title", title)
+                        .addValue("metricId", metricId)
+                        .addValue("operator", operator)
+                        .addValue("limitValue", limitValue)
+                        .addValue("consecutiveSamples", consecutiveSamples)
+                        .addValue("severity", severity)
+                        .addValue("unknownBehavior", unknownBehavior)
+                        .addValue("now", Timestamp.from(now))
+        );
+        return updated == 0 ? Optional.empty() : findRuleById(ruleId);
+    }
+
+    public Optional<ThresholdRule> setTenantRuleEnabled(UUID tenantId, UUID ruleId, boolean enabled, Instant now) {
+        int updated = jdbc.update(
+                """
+                UPDATE platform.threshold_rule
+                   SET enabled = :enabled,
+                       updated_at = :now
+                 WHERE tenant_id = :tenantId
+                   AND rule_id = :ruleId
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("ruleId", ruleId)
+                        .addValue("enabled", enabled)
+                        .addValue("now", Timestamp.from(now))
+        );
+        return updated == 0 ? Optional.empty() : findRuleById(ruleId);
+    }
+
+    public void resetRuleEvalState(UUID tenantId, UUID ruleId, boolean clearOpenAlert) {
+        jdbc.update(
+                """
+                UPDATE platform.threshold_eval_state
+                   SET consecutive_count = 0,
+                       open_alert_id = CASE WHEN :clearOpenAlert THEN NULL ELSE open_alert_id END
+                 WHERE tenant_id = :tenantId
+                   AND rule_id = :ruleId
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("ruleId", ruleId)
+                        .addValue("clearOpenAlert", clearOpenAlert)
+        );
+    }
+
+    public List<UUID> closeOpenAlertsForRule(UUID tenantId, UUID ruleId, Instant evaluatedAt) {
+        return jdbc.query(
+                """
+                UPDATE platform.alert_current
+                   SET lifecycle_state = 'CLOSED',
+                       last_evaluated_at = :evaluatedAt
+                 WHERE tenant_id = :tenantId
+                   AND policy_id = :ruleId
+                   AND lifecycle_state <> 'CLOSED'
+                RETURNING alert_id
+                """,
+                new MapSqlParameterSource()
+                        .addValue("tenantId", tenantId)
+                        .addValue("ruleId", ruleId)
+                        .addValue("evaluatedAt", Timestamp.from(evaluatedAt)),
+                (rs, rowNum) -> rs.getObject("alert_id", UUID.class)
         );
     }
 
@@ -112,7 +318,24 @@ public class ThresholdAlertRepository {
     public void unlockState(UUID tenantId, UUID entityId, UUID ruleId) {
     }
 
-    private static EvalState readState(java.sql.ResultSet rs) throws java.sql.SQLException {
+    private static ThresholdRule readRule(ResultSet rs) throws SQLException {
+        return new ThresholdRule(
+                rs.getObject("rule_id", UUID.class),
+                rs.getObject("tenant_id", UUID.class),
+                rs.getString("title"),
+                rs.getString("metric_id"),
+                rs.getString("operator"),
+                rs.getDouble("limit_value"),
+                rs.getInt("consecutive_samples"),
+                rs.getString("severity"),
+                rs.getString("unknown_behavior"),
+                rs.getBoolean("enabled"),
+                rs.getTimestamp("created_at") == null ? null : rs.getTimestamp("created_at").toInstant(),
+                rs.getTimestamp("updated_at") == null ? null : rs.getTimestamp("updated_at").toInstant()
+        );
+    }
+
+    private static EvalState readState(ResultSet rs) throws SQLException {
         return new EvalState(
                 rs.getInt("consecutive_count"),
                 rs.getTimestamp("last_sample_at") == null ? null : rs.getTimestamp("last_sample_at").toInstant(),

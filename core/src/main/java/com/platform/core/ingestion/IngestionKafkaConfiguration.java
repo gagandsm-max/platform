@@ -74,4 +74,27 @@ public class IngestionKafkaConfiguration {
         factory.setCommonErrorHandler(errorHandler);
         return factory;
     }
+
+    /**
+     * Flow listener container factory: retains unacknowledged offsets indefinitely during
+     * ClickHouse outages so valid flow records are never dropped or skipped, while permanent
+     * poison records are skipped cleanly in {@link ClickHouseTelemetryConsumer#consumeFlow}.
+     */
+    @Bean
+    @ConditionalOnMissingBean(name = "flowKafkaListenerContainerFactory")
+    public ConcurrentKafkaListenerContainerFactory<String, String> flowKafkaListenerContainerFactory(
+            ConsumerFactory<String, String> consumerFactory,
+            @Value("${platform.telemetry.flow.consumer.container-retry-backoff-ms:1000}") long containerRetryBackoffMs
+    ) {
+        ConcurrentKafkaListenerContainerFactory<String, String> factory = new ConcurrentKafkaListenerContainerFactory<>();
+        factory.setConsumerFactory(consumerFactory);
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
+        long boundedBackoff = Math.max(10L, containerRetryBackoffMs);
+        DefaultErrorHandler errorHandler = new DefaultErrorHandler(
+                new FixedBackOff(boundedBackoff, FixedBackOff.UNLIMITED_ATTEMPTS)
+        );
+        errorHandler.setAckAfterHandle(false);
+        factory.setCommonErrorHandler(errorHandler);
+        return factory;
+    }
 }

@@ -25,11 +25,14 @@ import {
   demoInterfaceTruncationNotice,
   demoLandingPath,
   demoLandingTab,
+  demoMenuPrimaryDestinations,
   demoMenuWorkspaces,
   demoModeEnabled,
   demoNcmDeviceNotice,
   demoNcmOverviewNotice,
   demoObservationStatusText,
+  demoPrimaryLabel,
+  demoSearchablePrimaryDestinations,
   demoSearchableWorkspaces,
   demoShellHidesPlaceholderActions,
   demoShouldHideEmptyMetricChart,
@@ -111,6 +114,14 @@ test('demo mode on limits menu and command search to the five live screens inclu
     demoSearchableWorkspaces(access.workspacePermissions, 'backup').map((entry) => entry.id),
     ['ui-062'],
   );
+  const primaryDemo = demoMenuPrimaryDestinations(access.primaryNavPermissions);
+  assert.deepEqual(primaryDemo.map((entry) => entry.id), ['administration']);
+  assert.deepEqual(primaryDemo.map((entry) => demoPrimaryLabel(entry)), ['Alert notifications']);
+  assert.deepEqual(
+    demoSearchablePrimaryDestinations(access.primaryNavPermissions, 'alert notifications').map((e) => e.id),
+    ['administration'],
+  );
+  assert.equal(demoSearchablePrimaryDestinations(access.primaryNavPermissions, 'backup').length, 0);
   assert.equal(demoSearchableWorkspaces(access.workspacePermissions, 'UI-009').length, 0);
   assert.equal(demoSearchableWorkspaces(access.workspacePermissions, 'UI-062').length, 0);
   assert.equal(demoSearchableWorkspaces(access.workspacePermissions, 'UI-063').length, 0);
@@ -351,6 +362,8 @@ test('rendered screens honor demo mode on and preserve original behavior when de
     'Alert Console',
     'NCM Overview',
     'Device Configuration',
+    'Alert notifications',
+    'Govern',
     'Platform',
   ]) {
     assert.ok(shellOnHtml.includes(label), `demo shell includes ${label}`);

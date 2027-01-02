@@ -41,12 +41,38 @@ test.beforeEach(() => {
   clearSessionMemory();
 });
 
-test('lab config rejects a non-loopback redirect and keeps the Core issuer', () => {
+test('lab config rejects a redirect on another origin and keeps the Core issuer', () => {
   assert.equal(config?.issuer, 'https://keycloak:8443/realms/poc-lab');
   assert.equal(config?.audience, 'platform-core-api');
   assert.equal(parseOidcConfig({
     ...config,
     redirectUri: 'https://ui.example/oidc/callback',
+  }), null);
+});
+
+test('installed config accepts one HTTPS origin and rejects mixed or cleartext endpoints', () => {
+  const installed = {
+    issuer: 'https://keycloak:8443/realms/platform',
+    audience: 'platform-core-api',
+    clientId: 'platform-ui',
+    redirectUri: 'https://ui.example/oidc/callback',
+    postLogoutRedirectUri: 'https://ui.example/',
+    authorizationEndpoint: 'https://ui.example/idp/realms/platform/protocol/openid-connect/auth',
+    tokenEndpoint: 'https://ui.example/idp/realms/platform/protocol/openid-connect/token',
+    endSessionEndpoint: 'https://ui.example/idp/realms/platform/protocol/openid-connect/logout',
+  };
+  assert.equal(parseOidcConfig(installed)?.redirectUri, installed.redirectUri);
+  assert.equal(parseOidcConfig({
+    ...installed,
+    tokenEndpoint: 'https://127.0.0.1/idp/realms/platform/protocol/openid-connect/token',
+  }), null);
+  assert.equal(parseOidcConfig({
+    ...installed,
+    redirectUri: 'http://ui.example:443/oidc/callback',
+  }), null);
+  assert.equal(parseOidcConfig({
+    ...installed,
+    redirectUri: 'https://user:secret@ui.example:443/oidc/callback',
   }), null);
 });
 
