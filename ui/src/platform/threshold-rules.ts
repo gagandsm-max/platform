@@ -16,6 +16,7 @@ export type MetricPresetId =
   | 'system.memory.utilization'
   | 'system.filesystem.utilization'
   | 'system.service.state'
+  | 'system.ssh.reachable'
   | 'system.thermal.zone.temp_c'
   | 'snmp.interface.oper_status';
 
@@ -76,6 +77,14 @@ export const THRESHOLD_METRIC_PRESETS: readonly MetricPreset[] = [
     max: 1,
     needsIfIndex: false,
     unitHint: '1 = running, 0 = not running',
+  },
+  {
+    id: 'system.ssh.reachable',
+    label: 'Server reachable over SSH',
+    min: 0,
+    max: 1,
+    needsIfIndex: false,
+    unitHint: '1 = reachable, 0 = not reachable',
   },
   {
     id: 'system.thermal.zone.temp_c',

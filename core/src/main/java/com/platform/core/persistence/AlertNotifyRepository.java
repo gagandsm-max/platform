@@ -19,7 +19,8 @@ public class AlertNotifyRepository {
      * partial-loss alert comes from a device that still answers, so it neither causes nor holds anything.
      */
     public static final String NOT_RESPONDING_RULE =
-            "(r.metric_id = 'icmp.packet_loss_pct' AND r.operator IN ('GE', 'EQ') AND r.limit_value = 100)";
+            "((r.metric_id = 'icmp.packet_loss_pct' AND r.operator IN ('GE', 'EQ') AND r.limit_value = 100)"
+                    + " OR r.metric_id = 'system.ssh.reachable')";
 
 
     public record Config(
