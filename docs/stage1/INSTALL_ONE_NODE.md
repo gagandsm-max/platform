@@ -81,6 +81,10 @@ Agents use the remote Sensor path below, so set `PLATFORM_INSTALL_SENSOR_HOST` f
    The host creates its own private key. Core registers the Agent, adds a server entity named after the host, and assigns the Agent to the infrastructure Sensor. For many hosts, run the same two commands through your configuration management tool, one token per host.
 3. Agent certificates last 90 days and are not renewed automatically. Before or after expiry, issue `--role AGENT --renew <agent-id>`, run `enroll` again on that host and restart the Agent. The Agent and server entity stay the same.
 
+## Backup and restore, and upgrade
+
+`scripts/install-one-node-lifecycle.py` takes encrypted backups, restores them onto a clean host, and upgrades an install with rollback. Upgrade with that tool from a separate checkout of the new version. See `INSTALL_ONE_NODE_BACKUP_UPGRADE.md`.
+
 ## Remote Sensor path (opt-in)
 
 By default the one-node install publishes only the UI HTTPS port (`443`) and keeps Core's dedicated Sensor connector off and unpublished.
@@ -101,8 +105,6 @@ Before enabling remote Sensors, make sure the installed UI proxy (`ui/nginx.conf
 
 ## Not covered yet
 
-- Backup and restore.
-- Upgrade.
 - Native `.deb` and `.rpm` packages.
 - Core HA and standby failover.
 - Customer Sensor enrollment and polling data in the UI, as described above.
