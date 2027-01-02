@@ -65,6 +65,20 @@ class AuthorizationRouteMapperNcmTest {
         }
     }
 
+    @Test
+    void dependencyRoutesUseTheEntityPermissions() {
+        for (Route route : List.of(
+                route("GET", "/entities/upstreams", PlatformPermissions.ENTITY_READ, ResourceType.ENTITY),
+                route("GET", "/entities/" + ENTITY + "/upstream", PlatformPermissions.ENTITY_READ, ResourceType.ENTITY),
+                route("PUT", "/entities/" + ENTITY + "/upstream", PlatformPermissions.ENTITY_UPDATE,
+                        ResourceType.ENTITY))) {
+            assertTrue(evaluate(route, route.permission(), route.type()).allowed(), route.path());
+        }
+        Route change = route("PUT", "/entities/" + ENTITY + "/upstream", PlatformPermissions.ENTITY_UPDATE,
+                ResourceType.ENTITY);
+        assertFalse(evaluate(change, PlatformPermissions.ENTITY_READ, ResourceType.ENTITY).allowed());
+    }
+
     private AuthorizationDecision evaluate(Route route, Permission permission, ResourceType type) {
         PrincipalContext principal = new PrincipalContext(
                 "subject", AuthenticationState.AUTHENTICATED, Set.of(TENANT),

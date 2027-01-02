@@ -3,6 +3,8 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 
 import {
+  chosenUpstreams,
+  setDeviceUpstreams,
   createPollDevice,
   createSnmpCredential,
   defaultPollSensorId,
@@ -225,4 +227,18 @@ test('switching SNMP version discards typed secrets', () => {
   assert.equal(next.authKind, 'COMMUNITY');
   assert.equal(next.secret, '');
   assert.equal(next.privSecret, '');
+});
+
+test('upstream choices replace, remove and never repeat a device', () => {
+  assert.deepEqual(chosenUpstreams([], 0, 'a'), ['a']);
+  assert.deepEqual(chosenUpstreams(['a'], 1, 'b'), ['a', 'b']);
+  assert.deepEqual(chosenUpstreams(['a', 'b'], 0, ''), ['b']);
+  assert.deepEqual(chosenUpstreams(['a', 'b'], 1, 'a'), ['a']);
+});
+
+test('saving upstreams refuses identifiers that are not UUIDs', async () => {
+  let called = false;
+  const result = await setDeviceUpstreams(CRED, CRED, ['../x'], async () => { called = true; });
+  assert.equal(result.ok, false);
+  assert.equal(called, false);
 });

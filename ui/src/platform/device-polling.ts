@@ -408,3 +408,44 @@ export const setPollDeviceEnabled = (
         `Unable to ${enabled ? 'enable' : 'disable'} device polling.`,
         fetchFn,
       );
+
+export interface DeviceDependency {
+  readonly entityId: string;
+  readonly upstreamEntityId: string;
+}
+
+export const loadDeviceDependencies = (
+  tenantId: string,
+  signal?: AbortSignal,
+  fetchFn: typeof fetch = fetch,
+): Promise<ClientResult<readonly DeviceDependency[]>> =>
+  !isUuid(tenantId)
+    ? Promise.resolve({ ok: false, message: 'Valid tenant selection is required.' })
+    : fetchJson(
+        `/api/v1/tenants/${tenantId}/entities/upstreams`,
+        { method: 'GET', headers: authHeaders(), signal },
+        'Unable to load device dependencies.',
+        fetchFn,
+      );
+
+export const setDeviceUpstreams = (
+  tenantId: string,
+  entityId: string,
+  upstreamEntityIds: readonly string[],
+  fetchFn: typeof fetch = fetch,
+): Promise<ClientResult<unknown>> =>
+  !isUuid(tenantId) || !isUuid(entityId) || !upstreamEntityIds.every(isUuid)
+    ? Promise.resolve({ ok: false, message: 'Valid tenant and devices are required.' })
+    : fetchJson(
+        `/api/v1/tenants/${tenantId}/entities/${entityId}/upstream`,
+        { method: 'PUT', headers: authHeaders(true), body: JSON.stringify({ upstreamEntityIds }) },
+        'Unable to save the upstream device.',
+        fetchFn,
+      );
+
+/** The device's upstreams after one of its two choices changes; an empty choice removes it. */
+export const chosenUpstreams = (current: readonly string[], slot: 0 | 1, chosen: string): readonly string[] => {
+  const next = [current[0] ?? '', current[1] ?? ''];
+  next[slot] = chosen;
+  return [...new Set(next.filter((id) => id !== ''))];
+};
