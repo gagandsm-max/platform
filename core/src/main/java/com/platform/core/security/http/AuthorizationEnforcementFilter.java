@@ -48,6 +48,7 @@ public class AuthorizationEnforcementFilter extends OncePerRequestFilter {
         return path.startsWith("/actuator/")
                 || path.equals("/api/v1/version")
                 || path.startsWith("/api/v1/sensor/")
+                || path.equals("/api/v1/agent/enrollment")
                 || path.equals("/api/v1/telemetry");
     }
 

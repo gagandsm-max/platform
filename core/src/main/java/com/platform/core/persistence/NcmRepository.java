@@ -82,14 +82,15 @@ public class NcmRepository {
     public List<CredentialProfile> listProfiles(UUID tenantId, int limit) {
         return jdbc.query("""
                 SELECT profile_id, tenant_id, profile_type, display_name, username, auth_kind, created_by, created_at
-                  FROM platform.credential_profile WHERE tenant_id = :tenantId
+                  FROM platform.credential_profile WHERE tenant_id = :tenantId AND profile_type = 'SSH'
                  ORDER BY display_name LIMIT :limit
                 """, tenant(tenantId).addValue("limit", limit), PROFILE);
     }
 
     public boolean profileExists(UUID tenantId, UUID profileId) {
         return !jdbc.queryForList("""
-                SELECT 1 FROM platform.credential_profile WHERE tenant_id = :tenantId AND profile_id = :profileId
+                SELECT 1 FROM platform.credential_profile
+                 WHERE tenant_id = :tenantId AND profile_id = :profileId AND profile_type = 'SSH'
                 """, tenant(tenantId).addValue("profileId", profileId)).isEmpty();
     }
 
@@ -293,7 +294,8 @@ public class NcmRepository {
     public Optional<SealedProfile> findSealedProfile(UUID tenantId, UUID profileId) {
         return jdbc.query("""
                 SELECT profile_id, username, auth_kind, secret_nonce, secret_ciphertext, key_id
-                  FROM platform.credential_profile WHERE tenant_id = :tenantId AND profile_id = :profileId
+                  FROM platform.credential_profile
+                 WHERE tenant_id = :tenantId AND profile_id = :profileId AND profile_type = 'SSH'
                 """, tenant(tenantId).addValue("profileId", profileId),
                 (rs, n) -> new SealedProfile(rs.getObject("profile_id", UUID.class), rs.getString("username"),
                         rs.getString("auth_kind"), rs.getBytes("secret_nonce"), rs.getBytes("secret_ciphertext"),

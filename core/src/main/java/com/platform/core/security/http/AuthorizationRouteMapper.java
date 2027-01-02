@@ -27,6 +27,7 @@ public class AuthorizationRouteMapper {
     );
 
     // Any id segment: UUID parsing downstream also accepts short forms, which must not fall through to entity.read.
+    private static final Pattern SSH_MONITOR_ROUTE = Pattern.compile("^/entities/[^/]+/ssh-monitor/?$");
     private static final Pattern NCM_ENTITY_ROUTE = Pattern.compile("^/entities/[^/]+/(ncm|configs)(/[^/]+)?/?$");
 
     private final AuthorizationEvaluator evaluator = new AuthorizationEvaluator();
@@ -149,6 +150,16 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
+        // Configuring an SSH monitor decides which host receives a credential, so it needs credential rights.
+        if (remainder.equals("/ssh-monitors") || SSH_MONITOR_ROUTE.matcher(remainder).matches()) {
+            if (isGet) {
+                return PlatformPermissions.CREDENTIAL_USE;
+            }
+            if (isPut) {
+                return PlatformPermissions.CREDENTIAL_EDIT;
+            }
+            return null;
+        }
         if (remainder.equals("/credential-profiles")) {
             if (isGet) {
                 return PlatformPermissions.CREDENTIAL_USE;
@@ -157,6 +168,37 @@ public class AuthorizationRouteMapper {
                 return PlatformPermissions.CREDENTIAL_EDIT;
             }
             return null;
+        }
+        if (remainder.equals("/snmp-credentials")) {
+            if (isGet) {
+                return PlatformPermissions.CREDENTIAL_USE;
+            }
+            if (isPost) {
+                return PlatformPermissions.CREDENTIAL_EDIT;
+            }
+            return null;
+        }
+        if (SNMP_CREDENTIAL_NAMED.matcher(remainder).matches()) {
+            return HttpMethod.DELETE.matches(method) ? PlatformPermissions.CREDENTIAL_EDIT : null;
+        }
+        if (remainder.equals("/sensors")) {
+            return isGet ? PlatformPermissions.TENANT_READ : null;
+        }
+        if (remainder.equals("/poll-devices")) {
+            if (isGet) {
+                return PlatformPermissions.ENTITY_READ;
+            }
+            if (isPost) {
+                // DevicePollingService also requires credential.use on the profile of an SNMP device.
+                return PlatformPermissions.ENTITY_CREATE;
+            }
+            return null;
+        }
+        if (POLL_DEVICE_NAMED.matcher(remainder).matches()) {
+            return isPut ? PlatformPermissions.ENTITY_UPDATE : null;
+        }
+        if (POLL_DEVICE_TOGGLE.matcher(remainder).matches()) {
+            return isPost ? PlatformPermissions.ENTITY_UPDATE : null;
         }
         if (remainder.startsWith("/entities")) {
             if (remainder.contains("/identifiers")) {
@@ -231,6 +273,12 @@ public class AuthorizationRouteMapper {
             }
             return null;
         }
+        if (remainder.equals("/agent-enrollment-authorities")) {
+            return isPost ? PlatformPermissions.TENANT_UPDATE : null;
+        }
+        if (remainder.equals("/sensor-enrollment-authorities")) {
+            return isPost ? PlatformPermissions.TENANT_UPDATE : null;
+        }
         if (remainder.startsWith("/alerts")) {
             if (isGet) {
                 return PlatformPermissions.ALERTS_READ;
@@ -282,7 +330,16 @@ public class AuthorizationRouteMapper {
             "^/entities/[0-9a-fA-F-]{36}/identifiers/([0-9a-fA-F-]{36})$"
     );
     private static final Pattern NAMED_PARENT = Pattern.compile(
-            "^/(sites|groups|tags|entities)/([0-9a-fA-F-]{36})(?:/.*)?$"
+            "^/(sites|groups|tags|entities|poll-devices)/([0-9a-fA-F-]{36})(?:/.*)?$"
+    );
+    private static final Pattern SNMP_CREDENTIAL_NAMED = Pattern.compile(
+            "^/snmp-credentials/([0-9a-fA-F-]{36})$"
+    );
+    private static final Pattern POLL_DEVICE_NAMED = Pattern.compile(
+            "^/poll-devices/[0-9a-fA-F-]{36}$"
+    );
+    private static final Pattern POLL_DEVICE_TOGGLE = Pattern.compile(
+            "^/poll-devices/[0-9a-fA-F-]{36}/(enable|disable)$"
     );
     private static final Pattern THRESHOLD_RULE_NAMED = Pattern.compile(
             "^/threshold-rules/[0-9a-fA-F-]{36}$"
@@ -302,6 +359,12 @@ public class AuthorizationRouteMapper {
                 return UUID.fromString(identifier.group(1));
             }
             return null;
+        }
+        if (resourceType == ResourceType.CREDENTIAL) {
+            Matcher credential = SNMP_CREDENTIAL_NAMED.matcher(remainder);
+            if (credential.matches()) {
+                return UUID.fromString(credential.group(1));
+            }
         }
         // /sites/{uuid}, /groups/{uuid}, /tags/{uuid}, /entities/{uuid} (parent for nested ops)
         Matcher m = NAMED_PARENT.matcher(remainder);
