@@ -27,6 +27,7 @@ public class AuthorizationRouteMapper {
     );
 
     // Any id segment: UUID parsing downstream also accepts short forms, which must not fall through to entity.read.
+    private static final Pattern SSH_MONITOR_ROUTE = Pattern.compile("^/entities/[^/]+/ssh-monitor/?$");
     private static final Pattern NCM_ENTITY_ROUTE = Pattern.compile("^/entities/[^/]+/(ncm|configs)(/[^/]+)?/?$");
 
     private final AuthorizationEvaluator evaluator = new AuthorizationEvaluator();
@@ -146,6 +147,16 @@ public class AuthorizationRouteMapper {
             }
             if (isPost || isPut) {
                 return PlatformPermissions.NCM_BACKUP;
+            }
+            return null;
+        }
+        // Configuring an SSH monitor decides which host receives a credential, so it needs credential rights.
+        if (remainder.equals("/ssh-monitors") || SSH_MONITOR_ROUTE.matcher(remainder).matches()) {
+            if (isGet) {
+                return PlatformPermissions.CREDENTIAL_USE;
+            }
+            if (isPut) {
+                return PlatformPermissions.CREDENTIAL_EDIT;
             }
             return null;
         }

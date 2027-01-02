@@ -75,11 +75,21 @@ type Options struct {
 // Fetch connects, verifies the host key before authenticating, runs the vendor command without a
 // shell session or PTY, and returns its bounded output.
 func Fetch(ctx context.Context, req Request, opts Options) (Result, error) {
-	var result Result
 	platform, ok := vendors[req.Vendor]
 	if !ok {
-		return result, fail(CodeUnsupported)
+		return Result{}, fail(CodeUnsupported)
 	}
+	return fetch(ctx, req, platform, opts)
+}
+
+// RunCommand is Fetch for another Sensor collector: the same connection, host key and size rules,
+// with a command the caller builds. req.Vendor is ignored.
+func RunCommand(ctx context.Context, req Request, command string, opts Options) (Result, error) {
+	return fetch(ctx, req, vendor{command: command}, opts)
+}
+
+func fetch(ctx context.Context, req Request, platform vendor, opts Options) (Result, error) {
+	var result Result
 	if req.Address == "" || req.Port < 1 || req.Port > 65535 || req.Username == "" || len(req.Secret) == 0 {
 		return result, fail(CodeInvalidRequest)
 	}
