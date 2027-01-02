@@ -47,11 +47,11 @@ public class SensorConnectorConfiguration {
     WebServerFactoryCustomizer<TomcatServletWebServerFactory> sensorTomcatConnectorCustomizer(
             @Value("${platform.sensor-transport.port:9443}") int sensorPort,
             @Value("${server.port:8443}") int mainPort,
-            @Value("${server.ssl.key-store:}") String keyStore,
+            @Value("${platform.sensor-transport.key-store:${server.ssl.key-store:}}") String keyStore,
             @Value("${server.ssl.key-store-password:}") String keyStorePassword,
             @Value("${server.ssl.key-store-type:PKCS12}") String keyStoreType,
             @Value("${server.ssl.key-alias:core}") String keyAlias,
-            @Value("${server.ssl.trust-store:}") String trustStore,
+            @Value("${platform.sensor-transport.trust-store:${server.ssl.trust-store:}}") String trustStore,
             @Value("${server.ssl.trust-store-password:}") String trustStorePassword,
             @Value("${server.ssl.trust-store-type:PKCS12}") String trustStoreType
     ) {

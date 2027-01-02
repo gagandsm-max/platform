@@ -184,45 +184,22 @@ ui_certificate_san() {
 }
 
 validate_sensor_port() {
-  if [[ ! "$SENSOR_PORT" =~ ^[0-9]+$ ]] || (( SENSOR_PORT < 1 || SENSOR_PORT > 65535 )) || [[ "$SENSOR_PORT" == "$UI_PORT" ]]; then
+  local ui_port="$UI_PORT"
+  if [[ -f "${INSTALL_ROOT}/install.env" ]]; then
+    ui_port="$(stored_value "${INSTALL_ROOT}/install.env" PLATFORM_UI_HOST_PORT)"
+  fi
+  if [[ ! "$SENSOR_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( SENSOR_PORT > 65535 )) || [[ "$SENSOR_PORT" == "$ui_port" ]]; then
     err "remote Sensor port must be 1-65535 and distinct from the UI port"
     exit 1
   fi
 }
 
-resolve_sensor_host() {
-  local requested="${PLATFORM_INSTALL_SENSOR_HOST:-}"
-  if [[ -z "$requested" ]]; then
-    SENSOR_HOST=""
-    SENSOR_KIND=""
-    SENSOR_BIND="127.0.0.1"
-    SENSOR_ORIGIN=""
-    return 0
-  fi
-  validate_sensor_port
-  local kind
-  if ! kind="$(classify_ui_host "$requested")"; then
-    err "remote Sensor address or name is not a usable host"
-    exit 1
-  fi
-  SENSOR_HOST="$requested"
-  SENSOR_KIND="$kind"
-  SENSOR_BIND="$(ui_bind_for "$kind" "$requested")"
-  SENSOR_ORIGIN="https://${SENSOR_HOST}:${SENSOR_PORT}"
+stored_value() {
+  awk -v key="$2" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }' "$1"
 }
 
-stored_sensor_host() {
-  awk -F= '$1 == "sensor_host" { print $2; exit }' "${INSTALL_ROOT}/state"
-}
-
-assert_sensor_host_unchanged() {
-  local stored
-  stored="$(stored_sensor_host)"
-  if [[ -n "${PLATFORM_INSTALL_SENSOR_HOST:-}" && "$PLATFORM_INSTALL_SENSOR_HOST" != "$stored" ]]; then
-    err "this install already uses a different remote Sensor configuration; refusing to replace certificates"
-    exit 1
-  fi
-  SENSOR_HOST="$stored"
+set_sensor_host() {
+  SENSOR_HOST="$1"
   if [[ -z "$SENSOR_HOST" ]]; then
     SENSOR_KIND=""
     SENSOR_BIND="127.0.0.1"
@@ -231,23 +208,151 @@ assert_sensor_host_unchanged() {
   fi
   validate_sensor_port
   if ! SENSOR_KIND="$(classify_ui_host "$SENSOR_HOST")"; then
-    err "stored remote Sensor address is not a usable host"
+    err "remote Sensor address or name is not a usable host"
     exit 1
   fi
   SENSOR_BIND="$(ui_bind_for "$SENSOR_KIND" "$SENSOR_HOST")"
   SENSOR_ORIGIN="https://${SENSOR_HOST}:${SENSOR_PORT}"
 }
 
-core_certificate_san() {
-  local san="DNS:core,DNS:localhost"
-  if [[ "$SENSOR_KIND" == "dns" && "$SENSOR_HOST" != "localhost" ]]; then
-    san="${san},DNS:${SENSOR_HOST}"
-  elif [[ "$SENSOR_KIND" == "ipv4" ]]; then
-    san="${san},IP:${SENSOR_HOST}"
-  elif [[ "$SENSOR_HOST" == "127.0.0.1" ]]; then
-    san="${san},IP:127.0.0.1"
+resolve_sensor_host() {
+  set_sensor_host "${PLATFORM_INSTALL_SENSOR_HOST:-}"
+}
+
+# An install without a remote Sensor host may switch one on. Once chosen, it stays fixed.
+assert_sensor_host_unchanged() {
+  local stored stored_port
+  stored="$(stored_value "${INSTALL_ROOT}/state" sensor_host)"
+  if [[ -z "$stored" ]]; then
+    set_sensor_host "${PLATFORM_INSTALL_SENSOR_HOST:-}"
+    return 0
   fi
-  printf '%s' "$san"
+  if [[ -n "${PLATFORM_INSTALL_SENSOR_HOST:-}" && "$PLATFORM_INSTALL_SENSOR_HOST" != "$stored" ]]; then
+    err "this install already uses a different remote Sensor configuration; refusing to replace certificates"
+    exit 1
+  fi
+  stored_port="$(stored_value "${INSTALL_ROOT}/install.env" PLATFORM_SENSOR_HOST_PORT)"
+  if [[ -z "${PLATFORM_SENSOR_HOST_PORT:-}" && -n "$stored_port" ]]; then
+    SENSOR_PORT="$stored_port"
+  fi
+  set_sensor_host "$stored"
+}
+
+sensor_connector_san() {
+  if [[ "$SENSOR_KIND" == "ipv4" || "$SENSOR_HOST" == "127.0.0.1" ]]; then
+    printf 'IP:%s' "$SENSOR_HOST"
+  else
+    printf 'DNS:%s' "$SENSOR_HOST"
+  fi
+}
+
+# Replace the given keys in a private key=value file. Other lines are kept byte for byte.
+set_stored_values() {
+  local file="$1" tmp
+  shift
+  tmp="$(mktemp "${file}.XXXXXX")"
+  chmod 0600 "$tmp"
+  awk -v updates="$*" '
+    BEGIN { n = split(updates, u, " "); for (i = 1; i <= n; i++) { split(u[i], kv, "="); drop[kv[1]] = 1 } }
+    { k = $0; sub(/=.*/, "", k); if (!(k in drop)) print }
+    END { for (i = 1; i <= n; i++) print u[i] }
+  ' "$file" > "$tmp"
+  if cmp -s "$tmp" "$file"; then
+    rm -f "$tmp"
+  else
+    mv -f "$tmp" "$file"
+  fi
+}
+
+# Create the remote Sensor material once. Existing certificates, stores and passwords are not touched.
+ensure_remote_sensor_material() {
+  [[ -n "$SENSOR_HOST" ]] || return 0
+  local cert_dir="${INSTALL_ROOT}/certs"
+  local readers="${cert_dir}/readers/core"
+  local staging="${cert_dir}/.sensor-staging"
+  local recorded
+  recorded="$(stored_value "${INSTALL_ROOT}/state" sensor_host)"
+  rm -rf "$staging"
+  ( umask 077; mkdir -p "$staging" )
+
+  if [[ ! -f "${cert_dir}/sensor-ca.crt" ]]; then
+    if [[ -n "$recorded" ]]; then
+      err "the Sensor enrollment CA of this install is missing; refusing to create a replacement"
+      exit 1
+    fi
+    ( umask 077
+      openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
+        -subj "/CN=platform-sensor-enrollment-ca" \
+        -keyout "${staging}/sensor-ca.key" -out "${staging}/sensor-ca.crt" >/dev/null 2>&1 )
+    chmod 0600 "${staging}/sensor-ca.key"
+    chmod 0644 "${staging}/sensor-ca.crt"
+    rm -f "${readers}/sensor-ca.key" "${readers}/sensor-ca.crt" "${readers}/sensor-connector-truststore.p12"
+    mv -f "${staging}/sensor-ca.key" "${cert_dir}/sensor-ca.key"
+    mv -f "${staging}/sensor-ca.crt" "${cert_dir}/sensor-ca.crt"
+  fi
+  if [[ ! -f "${cert_dir}/sensor-ca.key" ]]; then
+    err "the Sensor enrollment CA key of this install is missing; refusing to create a replacement"
+    exit 1
+  fi
+
+  if [[ -z "$recorded" || ! -f "${cert_dir}/sensor-connector.crt" ]]; then
+    ( umask 077
+      openssl req -newkey rsa:2048 -nodes -sha256 -subj "/CN=sensor-connector" \
+        -keyout "${staging}/sensor-connector.key" -out "${staging}/sensor-connector.csr" >/dev/null 2>&1 )
+    openssl x509 -req -in "${staging}/sensor-connector.csr" -CA "${cert_dir}/ca.crt" -CAkey "${cert_dir}/ca.key" \
+      -set_serial "0x$(openssl rand -hex 16)" -days 825 -sha256 \
+      -extfile <(printf 'subjectAltName=%s\n' "$(sensor_connector_san)") \
+      -out "${staging}/sensor-connector.crt" >/dev/null 2>&1
+    chmod 0600 "${staging}/sensor-connector.key"
+    chmod 0644 "${staging}/sensor-connector.crt"
+    rm -f "${readers}/sensor-connector-keystore.p12"
+    mv -f "${staging}/sensor-connector.key" "${cert_dir}/sensor-connector.key"
+    mv -f "${staging}/sensor-connector.crt" "${cert_dir}/sensor-connector.crt"
+  fi
+  rm -rf "$staging"
+
+  [[ -f "${readers}/sensor-ca.crt" ]] || install -m 0644 "${cert_dir}/sensor-ca.crt" "${readers}/sensor-ca.crt"
+  [[ -f "${readers}/sensor-ca.key" ]] || install -m 0400 "${cert_dir}/sensor-ca.key" "${readers}/sensor-ca.key"
+
+  set_stored_values "${INSTALL_ROOT}/install.env" \
+    "PLATFORM_SENSOR_BIND=${SENSOR_BIND}" "PLATFORM_SENSOR_HOST_PORT=${SENSOR_PORT}"
+  set_stored_values "${INSTALL_ROOT}/state" \
+    "sensor_host=${SENSOR_HOST}" "sensor_origin=${SENSOR_ORIGIN}"
+}
+
+# Connector-only stores. The trust store holds the Sensor enrollment CA alone.
+ensure_remote_sensor_stores() {
+  [[ -n "$SENSOR_HOST" ]] || return 0
+  local cert_dir="${INSTALL_ROOT}/certs"
+  local readers="${cert_dir}/readers/core"
+  set -a
+  # shellcheck disable=SC1091
+  source "${INSTALL_ROOT}/install.env"
+  set +a
+  if [[ ! -f "${readers}/sensor-connector-truststore.p12" ]]; then
+    rm -f "${cert_dir}/sensor-connector-truststore.tmp"
+    docker run --rm --network none \
+      -v "${cert_dir}:/certs" \
+      -e CORE_TRUSTSTORE_PASSWORD \
+      eclipse-temurin:21-jre-alpine \
+      keytool -importcert -noprompt -alias platform-sensor-ca -file /certs/sensor-ca.crt \
+        -keystore /certs/sensor-connector-truststore.tmp -storetype PKCS12 \
+        -storepass:env CORE_TRUSTSTORE_PASSWORD
+    mv -f "${cert_dir}/sensor-connector-truststore.tmp" "${readers}/sensor-connector-truststore.p12"
+  fi
+  if [[ ! -f "${readers}/sensor-connector-keystore.p12" ]]; then
+    ( umask 077
+      openssl pkcs12 -export -name core -inkey "${cert_dir}/sensor-connector.key" -in "${cert_dir}/sensor-connector.crt" \
+        -certfile "${cert_dir}/ca.crt" -out "${cert_dir}/sensor-connector-keystore.tmp" -passout "env:CORE_KEYSTORE_PASSWORD" )
+    mv -f "${cert_dir}/sensor-connector-keystore.tmp" "${readers}/sensor-connector-keystore.p12"
+  fi
+  chmod 0644 "${readers}/sensor-ca.crt"
+  chmod 0400 "${readers}/sensor-ca.key"
+  chmod 0640 "${readers}/sensor-connector-keystore.p12" "${readers}/sensor-connector-truststore.p12"
+  if [[ "$(id -u)" -eq 0 ]]; then
+    chown 100:101 "${readers}/sensor-ca.crt" "${readers}/sensor-ca.key" \
+      "${readers}/sensor-connector-keystore.p12" "${readers}/sensor-connector-truststore.p12"
+  fi
 }
 
 install_volume_names() {
@@ -286,9 +391,6 @@ generate_certs() {
   openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
     -subj "/CN=platform-install-ca" \
     -keyout "${cert_dir}/ca.key" -out "${cert_dir}/ca.crt" >/dev/null 2>&1
-  openssl req -x509 -newkey rsa:2048 -sha256 -days 825 -nodes \
-    -subj "/CN=platform-sensor-enrollment-ca" \
-    -keyout "${cert_dir}/sensor-ca.key" -out "${cert_dir}/sensor-ca.crt" >/dev/null 2>&1
 
   issue_cert() {
     local name="$1"
@@ -302,17 +404,15 @@ generate_certs() {
     chmod 0600 "${cert_dir}/${name}.key"
   }
 
-  issue_cert core "$(core_certificate_san)"
+  issue_cert core "DNS:core,DNS:localhost"
   issue_cert ui "$(ui_certificate_san)"
   issue_cert keycloak "DNS:keycloak"
   issue_cert sensor-net "DNS:sensor-net"
   issue_cert sensor-infra "DNS:sensor-infra"
-  chmod 0600 "${cert_dir}/ca.key" "${cert_dir}/sensor-ca.key"
-  chmod 0644 "${cert_dir}/ca.crt" "${cert_dir}/sensor-ca.crt" "${cert_dir}/core.crt" "${cert_dir}/ui.crt" "${cert_dir}/keycloak.crt" "${cert_dir}/sensor-net.crt" "${cert_dir}/sensor-infra.crt"
+  chmod 0600 "${cert_dir}/ca.key"
+  chmod 0644 "${cert_dir}/ca.crt" "${cert_dir}/core.crt" "${cert_dir}/ui.crt" "${cert_dir}/keycloak.crt" "${cert_dir}/sensor-net.crt" "${cert_dir}/sensor-infra.crt"
 
   install -m 0644 "${cert_dir}/ca.crt" "${cert_dir}/readers/core/ca.crt"
-  install -m 0644 "${cert_dir}/sensor-ca.crt" "${cert_dir}/readers/core/sensor-ca.crt"
-  install -m 0400 "${cert_dir}/sensor-ca.key" "${cert_dir}/readers/core/sensor-ca.key"
   install -m 0644 "${cert_dir}/sensor-net.crt" "${cert_dir}/readers/core/sensor-net.crt"
   install -m 0644 "${cert_dir}/sensor-infra.crt" "${cert_dir}/readers/core/sensor-infra.crt"
   install -m 0644 "${cert_dir}/ui.crt" "${cert_dir}/readers/ui/platform-dev.crt"
@@ -506,10 +606,6 @@ PLATFORM_ENV=production
 PLATFORM_UI_HOST_PORT=${UI_PORT}
 PLATFORM_INSTALL_UI_HOST=${UI_HOST}
 PLATFORM_UI_BIND=${UI_BIND}
-PLATFORM_SENSOR_CONNECTOR_ENABLED=$([[ -n "$SENSOR_HOST" ]] && printf 'true' || printf 'false')
-PLATFORM_SENSOR_CONNECTOR_PORT=9443
-PLATFORM_SENSOR_BIND=${SENSOR_BIND}
-PLATFORM_SENSOR_HOST_PORT=${SENSOR_PORT}
 POSTGRES_DB=platform
 POSTGRES_USER=platform_app
 POSTGRES_PASSWORD=${pg}
@@ -569,8 +665,6 @@ admin_subject=${subject_id}
 admin_external_subject=${keycloak_user_id}
 ui_host=${UI_HOST}
 ui_origin=${UI_ORIGIN}
-sensor_host=${SENSOR_HOST}
-sensor_origin=${SENSOR_ORIGIN}
 EOF
   chmod 0600 "${INSTALL_ROOT}/state"
 }
@@ -583,9 +677,8 @@ prepare_runtime_ownership() {
   chown 1000:0 "${INSTALL_ROOT}/certs/keycloak.key" "${INSTALL_ROOT}/keycloak-realm.json"
   chmod 0400 "${INSTALL_ROOT}/certs/keycloak.key" "${INSTALL_ROOT}/keycloak-realm.json"
   chmod 0644 "${INSTALL_ROOT}/certs/keycloak.crt"
-  chown 100:101 "${INSTALL_ROOT}/core/java.args" "${INSTALL_ROOT}/certs/readers/core/sensor-ca.key"
-  chmod 0400 "${INSTALL_ROOT}/core/java.args" "${INSTALL_ROOT}/certs/readers/core/sensor-ca.key"
-  chmod 0644 "${INSTALL_ROOT}/certs/readers/core/sensor-ca.crt"
+  chown 100:101 "${INSTALL_ROOT}/core/java.args"
+  chmod 0400 "${INSTALL_ROOT}/core/java.args"
   # PostgreSQL runs init scripts and reads its bootstrap password as UID 70 (postgres on Alpine).
   chown 70:70 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh" "${INSTALL_ROOT}/secrets/keycloak-db.password"
   chmod 0500 "${INSTALL_ROOT}/postgres/create-keycloak-db.sh"
@@ -612,13 +705,6 @@ ensure_pkcs12() {
       keytool -importcert -noprompt -alias platform-ca -file /certs/ca.crt \
         -keystore /certs/readers/core/core-truststore.p12 -storetype PKCS12 \
         -storepass:env CORE_TRUSTSTORE_PASSWORD
-    docker run --rm --network none \
-      -v "${cert_dir}:/certs" \
-      -e CORE_TRUSTSTORE_PASSWORD \
-      eclipse-temurin:21-jre-alpine \
-      keytool -importcert -noprompt -alias platform-sensor-ca -file /certs/sensor-ca.crt \
-        -keystore /certs/readers/core/core-truststore.p12 -storetype PKCS12 \
-        -storepass:env CORE_TRUSTSTORE_PASSWORD
   fi
   if [[ ! -f "${cert_dir}/readers/core/core-truststore.jks" ]]; then
     docker run --rm --network none \
@@ -626,13 +712,6 @@ ensure_pkcs12() {
       -e CORE_TRUSTSTORE_PASSWORD \
       eclipse-temurin:21-jre-alpine \
       keytool -importcert -noprompt -alias platform-ca -file /certs/ca.crt \
-        -keystore /certs/readers/core/core-truststore.jks -storetype JKS \
-        -storepass:env CORE_TRUSTSTORE_PASSWORD
-    docker run --rm --network none \
-      -v "${cert_dir}:/certs" \
-      -e CORE_TRUSTSTORE_PASSWORD \
-      eclipse-temurin:21-jre-alpine \
-      keytool -importcert -noprompt -alias platform-sensor-ca -file /certs/sensor-ca.crt \
         -keystore /certs/readers/core/core-truststore.jks -storetype JKS \
         -storepass:env CORE_TRUSTSTORE_PASSWORD
   fi
@@ -643,8 +722,7 @@ ensure_pkcs12() {
   chmod 0640 "${cert_dir}/readers/core/core-keystore.p12" "${cert_dir}/readers/core/core-truststore.p12" "${cert_dir}/readers/core/core-truststore.jks"
   if [[ "$(id -u)" -eq 0 ]]; then
     chown 100:101 "${cert_dir}/readers/core/core-keystore.p12" "${cert_dir}/readers/core/core-truststore.p12" "${cert_dir}/readers/core/core-truststore.jks" \
-      "${cert_dir}/readers/core/ca.crt" "${cert_dir}/readers/core/sensor-ca.crt" "${cert_dir}/readers/core/sensor-ca.key" \
-      "${cert_dir}/readers/core/sensor-net.crt" "${cert_dir}/readers/core/sensor-infra.crt" \
+      "${cert_dir}/readers/core/ca.crt" "${cert_dir}/readers/core/sensor-net.crt" "${cert_dir}/readers/core/sensor-infra.crt" \
       "${cert_dir}/readers/sensor-net/sensor-net.key" "${cert_dir}/readers/sensor-infra/sensor-infra.key"
   fi
 }
@@ -708,12 +786,14 @@ main() {
     write_configuration
     log "Created install configuration under the install root. Secrets were not printed."
   fi
+  ensure_remote_sensor_material
   if [[ "$PREPARE_ONLY" == "1" ]]; then
     log "Prepare-only finished. Services were not started."
     exit 0
   fi
   prepare_runtime_ownership
   ensure_pkcs12
+  ensure_remote_sensor_stores
   start_services
 }
 
