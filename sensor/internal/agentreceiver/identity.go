@@ -14,6 +14,9 @@ import (
 type AuthenticatedAgentIdentity struct {
 	AgentID           string
 	FingerprintSHA256 string
+	// HostID is the host the delivery claims to be from, for Core to check before acceptance.
+	HostID      string
+	RecordCount int
 }
 
 // AgentIdentityVerifier maps a verified mTLS peer certificate chain to an

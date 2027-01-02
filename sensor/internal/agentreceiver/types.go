@@ -53,6 +53,7 @@ const (
 	ErrCodeInvalidField                  = "ERR_INVALID_FIELD"
 	ErrCodeRecordTooLarge                = "ERR_RECORD_TOO_LARGE"
 	ErrCodeReplayConflict                = "ERR_REPLAY_CONFLICT"
+	ErrCodeHostIDConflict                = "ERR_AGENT_IDENTITY_CONFLICT"
 	ErrCodeSinkFailed                    = "ERR_ACCEPTANCE_SINK_FAILED"
 	ErrCodeInternalError                 = "ERR_INTERNAL_ERROR"
 	ErrCodeStreamStaleOrFenced           = "ERR_STREAM_STALE_OR_FENCED"
