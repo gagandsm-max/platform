@@ -76,7 +76,8 @@ create_raw() {
     quality UInt8
 ) ENGINE = ReplacingMergeTree()
 PARTITION BY ${EXPECTED_PARTITION}
-ORDER BY (${EXPECTED_SORT})"
+ORDER BY (${EXPECTED_SORT})
+TTL toDateTime(event_time) + INTERVAL 7 DAY"
 }
 
 create_view() {

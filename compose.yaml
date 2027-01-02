@@ -117,6 +117,8 @@ services:
       CLICKHOUSE_DB: ${CLICKHOUSE_DB:-platform}
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-platform_app}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-platform_dev_ch_password_change_in_prod}
+      # POC default only. Platform_11 leaves exact raw-flow days uncertified and customer-configurable.
+      CLICKHOUSE_FLOW_RAW_TTL_DAYS: ${CLICKHOUSE_FLOW_RAW_TTL_DAYS:-7}
     volumes:
       - ./deploy/docker/clickhouse/migrations:/migrations:ro
     # Image declares VOLUME /var/lib/clickhouse; migrator must not retain an
