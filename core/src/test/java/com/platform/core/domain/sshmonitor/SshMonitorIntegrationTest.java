@@ -104,11 +104,11 @@ class SshMonitorIntegrationTest {
         pg.jdbc().update("""
                 INSERT INTO platform.sensor
                     (sensor_id, tenant_id, role, status, allow_all_tenant_entities, created_at, updated_at)
-                VALUES ('sensor-a', ?, 'NETWORK', 'ACTIVE', TRUE, NOW(), NOW())
+                VALUES ('sensor-a', ?, 'NETWORK', 'ACTIVE', FALSE, NOW(), NOW())
                 """, tenant.tenantId());
         profile = ncm.createProfile(tenant.tenantId(), "linux-ssh", "monitor", "PASSWORD", "pw-MARKER-1")
                 .profileId();
-        scope = new SensorScope("sensor-a", tenant.tenantId(), null, Set.of(), true);
+        scope = new SensorScope("sensor-a", tenant.tenantId(), null, Set.of(server.entityId()), false);
     }
 
     @AfterEach
@@ -131,6 +131,9 @@ class SshMonitorIntegrationTest {
     @Test
     void assignedSensorGetsTheCredentialOnceAndMeasurementsArePublished() {
         configure("ACCEPT_NEW", null, List.of("ssh"));
+        assertEquals(1, pg.jdbc().queryForObject("SELECT COUNT(*) FROM platform.sensor_allowed_entity "
+                + "WHERE sensor_id = 'sensor-a' AND entity_id = ?", Integer.class, server.entityId()),
+                "assignment puts the server in the Sensor's scope");
         Task task = monitors.claim(scope).orElseThrow();
         assertEquals("192.0.2.10", task.address());
         assertEquals(22, task.port());

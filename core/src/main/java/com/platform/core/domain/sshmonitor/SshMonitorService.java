@@ -137,10 +137,19 @@ public class SshMonitorService {
         if (credentials.findSealedProfile(tenantId, settings.credentialProfileId()).isEmpty()) {
             throw new DomainException("CREDENTIAL_PROFILE_NOT_FOUND", "Credential profile not found");
         }
-        require(credentials.sensorMayServe(tenantId, settings.sensorId(), entityId),
-                "Sensor is not active, cannot use SSH or may not serve this entity");
         require(endpoints.resolvePrimaryManagementEndpoint(tenantId, entityId).isPresent(),
                 "The entity needs a primary management address first");
+        // Assigning a server to a Sensor puts it in that Sensor's scope, as SNMP polling assignment does.
+        // A refusal below rolls this back.
+        jdbc.update("""
+                INSERT INTO platform.sensor_allowed_entity (tenant_id, sensor_id, entity_id, created_at)
+                SELECT s.tenant_id, s.sensor_id, :entity, clock_timestamp() FROM platform.sensor s
+                 WHERE s.tenant_id = :tenant AND s.sensor_id = :sensor AND s.status = 'ACTIVE'
+                   AND NOT s.allow_all_tenant_entities
+                ON CONFLICT (tenant_id, sensor_id, entity_id) DO NOTHING
+                """, key(tenantId, entityId).addValue("sensor", settings.sensorId()));
+        require(credentials.sensorMayServe(tenantId, settings.sensorId(), entityId),
+                "Sensor is not active or cannot use SSH");
         jdbc.update("""
                 INSERT INTO platform.ssh_monitor_device
                     (tenant_id, entity_id, ssh_port, credential_profile_id, sensor_id, interval_seconds,
