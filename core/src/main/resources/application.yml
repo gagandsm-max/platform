@@ -1,6 +1,8 @@
 server:
   port: 8443
   shutdown: graceful
+  # Never trust X-Forwarded-For / X-Real-IP on Core: Sensor enrollment limits use direct peer TCP addresses.
+  forward-headers-strategy: none
   ssl:
     enabled: true
     key-store: ${CORE_KEYSTORE_PATH:file:/certs/core-keystore.p12}

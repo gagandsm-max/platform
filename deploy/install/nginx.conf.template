@@ -54,6 +54,12 @@ http {
             try_files $uri $uri/ /index.html;
         }
 
+        # Keep Sensor enrollment and mTLS machine routes off the browser UI reverse proxy
+        # so external or browser callers cannot share or exhaust Core's per-peer limit.
+        location ^~ /api/v1/sensor/ {
+            return 404;
+        }
+
         location /api/ {
             set $core_backend "core:8443";
             proxy_pass https://$core_backend$request_uri;
