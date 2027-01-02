@@ -18,6 +18,7 @@ import org.springframework.kafka.listener.ContainerProperties;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 import org.springframework.util.backoff.FixedBackOff;
 
+import java.util.HashMap;
 import java.util.Map;
 
 @Configuration
@@ -26,6 +27,9 @@ public class IngestionKafkaConfiguration {
 
     @Value("${spring.kafka.producer.transaction-id-prefix:${SPRING_KAFKA_PRODUCER_TRANSACTION_ID_PREFIX:}}")
     private String transactionIdPrefix;
+
+    @Value("${platform.telemetry.flow.consumer.max-batch-size:500}")
+    private int flowMaxBatchSize = 500;
 
     @Bean
     @ConditionalOnMissingBean(ProducerFactory.class)
@@ -79,6 +83,8 @@ public class IngestionKafkaConfiguration {
      * Flow listener container factory: retains unacknowledged offsets indefinitely during
      * ClickHouse outages so valid flow records are never dropped or skipped, while permanent
      * poison records are skipped cleanly in {@link ClickHouseTelemetryConsumer#consumeFlow}.
+     * The listener is a batch listener so one poll becomes one ClickHouse insert, and the
+     * poll is acknowledged only after that insert is accepted.
      */
     @Bean
     @ConditionalOnMissingBean(name = "flowKafkaListenerContainerFactory")
@@ -87,7 +93,8 @@ public class IngestionKafkaConfiguration {
             @Value("${platform.telemetry.flow.consumer.container-retry-backoff-ms:1000}") long containerRetryBackoffMs
     ) {
         ConcurrentKafkaListenerContainerFactory<String, String> factory = new ConcurrentKafkaListenerContainerFactory<>();
-        factory.setConsumerFactory(consumerFactory);
+        factory.setConsumerFactory(boundedFlowConsumerFactory(consumerFactory));
+        factory.setBatchListener(true);
         factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
         long boundedBackoff = Math.max(10L, containerRetryBackoffMs);
         DefaultErrorHandler errorHandler = new DefaultErrorHandler(
@@ -96,5 +103,14 @@ public class IngestionKafkaConfiguration {
         errorHandler.setAckAfterHandle(false);
         factory.setCommonErrorHandler(errorHandler);
         return factory;
+    }
+
+    private ConsumerFactory<String, String> boundedFlowConsumerFactory(ConsumerFactory<String, String> consumerFactory) {
+        if (!(consumerFactory instanceof DefaultKafkaConsumerFactory<?, ?> base)) {
+            return consumerFactory;
+        }
+        Map<String, Object> props = new HashMap<>(base.getConfigurationProperties());
+        props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, ClickHouseTelemetryConsumer.boundFlowBatchSize(flowMaxBatchSize));
+        return new DefaultKafkaConsumerFactory<>(props);
     }
 }

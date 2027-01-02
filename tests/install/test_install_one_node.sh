@@ -185,6 +185,7 @@ fi
 grep -q 'incomplete' "${WORKDIR}/partial.log" || fail "partial state did not fail closed"
 
 grep -q 'Backup and restore' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits backup and restore"
+grep -q 'CLICKHOUSE_FLOW_RAW_TTL_DAYS' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits raw flow retention"
 grep -q 'Upgrade' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits upgrade"
 grep -q 'customer Sensor enrollment API' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the enrollment gap"
 grep -q 'PLATFORM_INSTALL_UI_HOST' "${ROOT_DIR}/docs/stage1/INSTALL_ONE_NODE.md" || fail "guide omits the UI address choice"
