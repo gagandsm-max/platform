@@ -1008,6 +1008,34 @@ public class AgentIngestionValidator {
                 : batchCorrelationId;
 
         JsonNode observations = collection.path("observations");
+        JsonNode errors = collection.path("errors");
+        if (observations.isArray() && observations.isEmpty() && errors.isArray() && !errors.isEmpty()) {
+            // A collection in which every collector failed. Refusing it would block the Sensor queue for
+            // good, and not sending it would leave a sequence gap, so the failure itself is the reading.
+            String metricId = "agent.collection.errors";
+            return new ExtractedDelivery(List.of(new CanonicalObservation(
+                    tenantId.toString(),
+                    entityId,
+                    metricId,
+                    authoritativeSensorId,
+                    requireObservationTimestamp(objectMapper.createObjectNode(), collection),
+                    errors.size(),
+                    1,
+                    0,
+                    tenantId + ":" + authoritativeSensorId + ":" + ingress.agentId().trim() + ":"
+                            + ingress.assignmentGeneration() + ":" + agentSeq + ":0:" + metricId,
+                    SOURCE_PROTOCOL_AGENT_HOST,
+                    SOURCE_TYPE_AGENT,
+                    ingress.agentId().trim(),
+                    ingress.assignmentGeneration(),
+                    null,
+                    agentSeq,
+                    agentRecordId.isBlank() ? null : agentRecordId,
+                    correlation,
+                    ingestTime,
+                    Map.of()
+            )), List.of());
+        }
         if (!observations.isArray() || observations.isEmpty()) {
             throw new IngestionException(
                     HttpStatus.BAD_REQUEST,

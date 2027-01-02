@@ -181,6 +181,14 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hostID, consistent := claimedHostID(env.Records)
+	if !consistent && len(env.Records) > 1 {
+		// Core rejects such a batch and settles only single records, so accepting it would stall the queue.
+		rcv.metrics.MalformedBatches.Add(1)
+		rcv.writeJSONError(w, http.StatusForbidden, ErrCodeHostIDConflict, "Every record of a delivery must name the same host")
+		return
+	}
+	authAgent.HostID, authAgent.RecordCount = hostID, len(env.Records)
 	assignCtx, err := rcv.authorizer.Authorize(r.Context(), authAgent, rcv.cfg.SensorID)
 	if err != nil {
 		if authErr, ok := AsAuthorizerError(err); ok && authErr.IsTransient() {
@@ -409,4 +417,65 @@ func (rcv *Receiver) writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// claimedHostID reads the delivery's host ID the way Core will: from each record's payload, or from
+// its first observation when the payload has none. It is inconsistent when hosts disagree, or when a
+// record names none although the delivery holds Agent collections or names a host elsewhere.
+func claimedHostID(records []DeliveryRecord) (string, bool) {
+	found, missing, collections := "", false, false
+	for _, record := range records {
+		payload := payloadObject(record.Payload)
+		_, isCollection := payload["observations"]
+		collections = collections || isCollection
+		var observations []json.RawMessage
+		_ = json.Unmarshal(payload["observations"], &observations)
+		host := jsonText(payload["hostId"])
+		if host == "" && len(observations) > 0 {
+			host = jsonText(jsonObject(observations[0])["hostId"])
+		}
+		if host == "" {
+			missing = true
+			continue
+		}
+		if found != "" && host != found {
+			return "", false
+		}
+		for _, observation := range observations {
+			if observed := jsonText(jsonObject(observation)["hostId"]); observed != "" && observed != host {
+				return "", false
+			}
+		}
+		found = host
+	}
+	return found, !missing || (found == "" && !collections)
+}
+
+// payloadObject accepts the two forms Core accepts: an object, or a string holding one.
+func payloadObject(raw json.RawMessage) map[string]json.RawMessage {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		raw = json.RawMessage(text)
+	}
+	return jsonObject(raw)
+}
+
+// jsonObject keeps keys case sensitive, unlike decoding into a struct.
+func jsonObject(raw json.RawMessage) map[string]json.RawMessage {
+	var object map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &object)
+	return object
+}
+
+// jsonText matches Core's text reading of a scalar value.
+func jsonText(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return strings.TrimSpace(text)
+	}
+	value := strings.TrimSpace(string(raw))
+	if value == "null" || strings.HasPrefix(value, "{") || strings.HasPrefix(value, "[") {
+		return ""
+	}
+	return value
 }

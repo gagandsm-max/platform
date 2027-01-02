@@ -59,6 +59,11 @@ func (e *AgentAuthorityError) IsTransient() bool {
 // ResolveAgentAuthority calls POST /api/v1/sensor/agent-authority/resolve once.
 // It does not cache authority results.
 func (c *Client) ResolveAgentAuthority(ctx context.Context, fingerprintSHA256 string) (AgentAuthorityView, error) {
+	return c.ResolveAgentAuthorityForHost(ctx, fingerprintSHA256, "", 0)
+}
+
+// ResolveAgentAuthorityForHost also asks Core to refuse a host ID that it would not accept telemetry for.
+func (c *Client) ResolveAgentAuthorityForHost(ctx context.Context, fingerprintSHA256, hostID string, recordCount int) (AgentAuthorityView, error) {
 	if c == nil {
 		return AgentAuthorityView{}, newError(CodeInvalidConfig, "Core client is nil", nil, false)
 	}
@@ -82,7 +87,12 @@ func (c *Client) ResolveAgentAuthority(ctx context.Context, fingerprintSHA256 st
 
 	endpoint := *c.baseURL
 	endpoint.Path = strings.TrimRight(c.baseURL.Path, "/") + agentAuthorityResolvePath
-	payload, err := json.Marshal(map[string]string{"fingerprint_sha256": fp})
+	request := map[string]any{"fingerprint_sha256": fp}
+	if hostID != "" {
+		request["host_id"] = hostID
+		request["record_count"] = recordCount
+	}
+	payload, err := json.Marshal(request)
 	if err != nil {
 		return AgentAuthorityView{}, newError(CodeProtocol, "failed to encode agent authority request", err, false)
 	}
