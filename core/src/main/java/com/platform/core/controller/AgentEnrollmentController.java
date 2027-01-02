@@ -42,7 +42,7 @@ public class AgentEnrollmentController {
     public record IssueRequest(UUID siteId, String renewAgentId, Integer count, Integer ttlSeconds) {
     }
 
-    public record EnrollRequest(String token, String csrPem, String hostName, String osName, String osVersion) {
+    public record EnrollRequest(String token, String csrPem, String hostId, String hostName, String osName, String osVersion) {
     }
 
     @PostMapping("/api/v1/tenants/{tenantId}/agent-enrollment-authorities")
@@ -71,7 +71,7 @@ public class AgentEnrollmentController {
             }
             rateLimiter.check(request.getRemoteAddr());
             return ResponseEntity.ok().header("Cache-Control", "no-store").body(enrollment.enroll(
-                    body.token(), body.csrPem(), body.hostName(), body.osName(), body.osVersion()));
+                    body.token(), body.csrPem(), body.hostId(), body.hostName(), body.osName(), body.osVersion()));
         } catch (AgentEnrollmentService.Refused e) {
             log.info("Agent enrollment refused code={}", e.code());
             return error(e.httpStatus(), e.code(), e.getMessage());

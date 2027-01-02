@@ -96,11 +96,14 @@ class AgentEnrollmentServiceIntegrationTest {
         }
     }
 
+    private static final String HOST_A = "host-00000000000000aa";
+    private static final String HOST_B = "host-00000000000000bb";
+
     @Test
     void enrolledAgentHasACredentialAServerBindingAndASensorAssignment() throws Exception {
         String token = issue(null);
 
-        var result = enrollment.enroll(token, csr("a"), "web-01", "Linux", "6.8");
+        var result = enrollment.enroll(token, csr("a"), HOST_A, "web-01", "Linux", "6.8");
 
         var credential = agentRepository.findCredentialByFingerprint(fingerprint(result.certificatePem()))
                 .orElseThrow();
@@ -115,10 +118,10 @@ class AgentEnrollmentServiceIntegrationTest {
     @Test
     void anAuthorityWorksOnce() throws Exception {
         String token = issue(null);
-        enrollment.enroll(token, csr("a"), "web-01", null, null);
+        enrollment.enroll(token, csr("a"), HOST_A, "web-01", null, null);
 
         var again = assertThrows(AgentEnrollmentService.Refused.class,
-                () -> enrollment.enroll(token, csr("b"), "web-02", null, null));
+                () -> enrollment.enroll(token, csr("b"), HOST_B, "web-02", null, null));
         assertEquals(403, again.httpStatus());
     }
 
@@ -126,23 +129,23 @@ class AgentEnrollmentServiceIntegrationTest {
     void badRequestAndUnknownOrExpiredTokenAreRefused() throws Exception {
         String token = issue(null);
         assertEquals(400, assertThrows(AgentEnrollmentService.Refused.class,
-                () -> enrollment.enroll(token, "not a request", "web-01", null, null)).httpStatus());
+                () -> enrollment.enroll(token, "not a request", HOST_A, "web-01", null, null)).httpStatus());
         assertEquals(400, assertThrows(AgentEnrollmentService.Refused.class,
-                () -> enrollment.enroll(token, csr("a"), "bad host;name", null, null)).httpStatus());
+                () -> enrollment.enroll(token, csr("a"), HOST_A, "bad host;name", null, null)).httpStatus());
         assertEquals(403, assertThrows(AgentEnrollmentService.Refused.class,
-                () -> enrollment.enroll("unknown-token", csr("a"), "web-01", null, null)).httpStatus());
+                () -> enrollment.enroll("unknown-token", csr("a"), HOST_A, "web-01", null, null)).httpStatus());
         pg.namedJdbc().getJdbcTemplate().update("UPDATE platform.agent_enrollment_authority "
                 + "SET created_at = now() - interval '2 hours', expires_at = now() - interval '1 hour' "
                 + "WHERE tenant_id = ?", tenant.tenantId());
         assertEquals(403, assertThrows(AgentEnrollmentService.Refused.class,
-                () -> enrollment.enroll(token, csr("a"), "web-01", null, null)).httpStatus());
+                () -> enrollment.enroll(token, csr("a"), HOST_A, "web-01", null, null)).httpStatus());
     }
 
     @Test
     void renewalReplacesTheCertificateOfTheSameAgentAndServer() throws Exception {
-        var first = enrollment.enroll(issue(null), csr("a"), "web-01", null, null);
+        var first = enrollment.enroll(issue(null), csr("a"), HOST_A, "web-01", null, null);
 
-        var renewed = enrollment.enroll(issue(first.agentId()), csr("b"), "web-01", null, null);
+        var renewed = enrollment.enroll(issue(first.agentId()), csr("b"), HOST_A, "web-01", null, null);
 
         assertEquals(first.agentId(), renewed.agentId());
         assertEquals(first.entityId(), renewed.entityId());
@@ -151,6 +154,23 @@ class AgentEnrollmentServiceIntegrationTest {
         assertNotEquals(fingerprint(first.certificatePem()), active.get(0).fingerprintSha256());
         assertEquals(active.get(0).fingerprintSha256(), agentRepository
                 .findActiveEntityBinding(tenant.tenantId(), first.agentId()).orElseThrow().certificateIdentity());
+    }
+
+    @Test
+    void registersTheHostIdAndRefusesASecondMachineThatClaimsIt() throws Exception {
+        var first = enrollment.enroll(issue(null), csr("a"), HOST_A, "web-01", null, null);
+        assertEquals(first.entityId().toString(), pg.namedJdbc().getJdbcTemplate().queryForObject(
+                "SELECT entity_id::text FROM platform.entity_identifier WHERE namespace = 'platform.agent' "
+                        + "AND identifier_type = 'HOST_ID' AND identifier_value = ?", String.class, HOST_A));
+
+        // A cloned image reports the same machine ID: refused, never merged into the first server.
+        String token = issue(null);
+        assertEquals(403, assertThrows(AgentEnrollmentService.Refused.class,
+                () -> enrollment.enroll(token, csr("b"), HOST_A, "web-02", null, null)).httpStatus());
+        // A renewal from a machine with another ID is refused as well.
+        String renewal = issue(first.agentId());
+        assertEquals(403, assertThrows(AgentEnrollmentService.Refused.class,
+                () -> enrollment.enroll(renewal, csr("c"), HOST_B, "web-01", null, null)).httpStatus());
     }
 
     @Test

@@ -21,6 +21,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"platform/agent/common/identity"
 )
 
 // Options says where to enroll and where to write the result.
@@ -95,6 +97,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	body, err := json.Marshal(map[string]string{
 		"token":     strings.TrimSpace(opts.Token),
 		"csrPem":    string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr})),
+		"hostId":    identity.HostID(opts.StateDir),
 		"hostName":  opts.HostName,
 		"osName":    opts.OSName,
 		"osVersion": opts.OSVersion,

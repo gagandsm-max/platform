@@ -5,10 +5,13 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.platform.core.agentcontrol.AgentControlException;
 import com.platform.core.agentcontrol.AgentControlRepository;
 import com.platform.core.agentcontrol.AgentControlService;
+import com.platform.core.domain.DomainException;
 import com.platform.core.domain.inventory.Entity;
+import com.platform.core.domain.inventory.EntityIdentifier;
 import com.platform.core.domain.inventory.EntityService;
 import com.platform.core.domain.inventory.LifecycleState;
 import com.platform.core.id.UuidV7;
+import com.platform.core.ingestion.agentingress.AgentIngestionValidator;
 import com.platform.core.security.audit.AuditActions;
 import com.platform.core.security.audit.AuditCategory;
 import com.platform.core.security.audit.AuditOutcome;
@@ -21,6 +24,7 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -50,6 +54,8 @@ public class AgentEnrollmentService {
 
     private static final Logger log = LoggerFactory.getLogger(AgentEnrollmentService.class);
     private static final Pattern HOST_NAME = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._-]{0,252}");
+    /** The form the Agent derives from its machine ID; Core accepts telemetry only for a registered one. */
+    private static final Pattern HOST_ID = Pattern.compile("host-[0-9a-f]{16}");
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final NamedParameterJdbcTemplate jdbc;
@@ -177,9 +183,13 @@ public class AgentEnrollmentService {
 
     /** Consumes the authority and does all registration in one transaction: a failure leaves it unused. */
     @Transactional("transactionManager")
-    public Enrollment enroll(String token, String csrPem, String hostName, String osName, String osVersion) {
+    public Enrollment enroll(String token, String csrPem, String hostId, String hostName, String osName,
+                             String osVersion) {
         if (hostName == null || !HOST_NAME.matcher(hostName).matches()) {
             throw invalid("hostName is required and may contain letters, digits, '.', '_' and '-'");
+        }
+        if (hostId == null || !HOST_ID.matcher(hostId).matches()) {
+            throw invalid("hostId is required, in the form host- followed by 16 hex characters");
         }
         SensorCsrVerifier.VerifiedCsr csr;
         try {
@@ -212,10 +222,12 @@ public class AgentEnrollmentService {
         UUID entityId;
         try {
             entityId = renew != null
-                    ? renewCertificate(tenantId, agentId, issued)
+                    ? renewCertificate(tenantId, agentId, issued, hostId)
                     : register(tenantId, (UUID) authority.get("site_id"), agentId, issued,
-                            hostName, osName, osVersion);
-        } catch (AgentControlException e) {
+                            hostId, hostName, osName, osVersion);
+        } catch (DomainException e) {
+            // IDENTIFIER_CONFLICT here means this host ID is already registered: a reinstalled or cloned
+            // host, which needs a renewal authority or a deliberate reconciliation, never a silent merge.
             log.warn("Agent enrollment failed authorityId={} code={}", authorityId, e.getCode());
             throw rejected();
         }
@@ -230,11 +242,14 @@ public class AgentEnrollmentService {
 
     private UUID register(UUID tenantId, UUID siteId, String agentId,
                           SensorCertificateSigner.IssuedSensorCertificate issued,
-                          String hostName, String osName, String osVersion) {
+                          String hostId, String hostName, String osName, String osVersion) {
         agents.enrollAgent(agentId, tenantId, siteId);
         var credential = agents.bindCertificate(agentId, issued.certificate());
         Entity server = entities.create(tenantId, "server", hostName, null, hostName, LifecycleState.ACTIVE,
                 siteId, null, null, null, null, "agent-enrollment", null);
+        entities.addIdentifier(tenantId, server.entityId(), new EntityService.IdentifierInput(
+                AgentIngestionValidator.AGENT_HOST_ID_TYPE, AgentIngestionValidator.AGENT_ENTITY_NAMESPACE,
+                hostId, BigDecimal.ONE, null, null));
         agents.establishEntityBinding(tenantId, agentId, server.entityId(), credential.fingerprintSha256(),
                 hostName, osIdentity(osName, osVersion), true);
         agents.assignToSensor(tenantId, agentId, sensorId);
@@ -242,12 +257,18 @@ public class AgentEnrollmentService {
     }
 
     private UUID renewCertificate(UUID tenantId, String agentId,
-                                  SensorCertificateSigner.IssuedSensorCertificate issued) {
+                                  SensorCertificateSigner.IssuedSensorCertificate issued, String hostId) {
         agents.rotateCertificate(agentId, issued.certificate());
-        return agentRepository.findActiveEntityBinding(tenantId, agentId)
+        UUID entityId = agentRepository.findActiveEntityBinding(tenantId, agentId)
                 .orElseThrow(() -> new AgentControlException("ERR_AGENT_BINDING_INVALID",
                         "Agent has no active server binding"))
                 .entityId();
+        EntityIdentifier registered = entities.resolveIdentifier(tenantId,
+                AgentIngestionValidator.AGENT_ENTITY_NAMESPACE, AgentIngestionValidator.AGENT_HOST_ID_TYPE, hostId);
+        if (!entityId.equals(registered.entityId())) {
+            throw new AgentControlException("ERR_AGENT_BINDING_INVALID", "Host ID belongs to another server");
+        }
+        return entityId;
     }
 
     private static String osIdentity(String osName, String osVersion) {
