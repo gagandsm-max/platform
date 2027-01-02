@@ -195,6 +195,10 @@ public class AuthorizationRouteMapper {
                 }
                 return null;
             }
+            if (remainder.endsWith("/flow-exporter")) {
+                // Widens what a Sensor may report for: tenant administration.
+                return isPut ? PlatformPermissions.TENANT_UPDATE : null;
+            }
             if (remainder.contains("/management-endpoints")) {
                 // Read uses entity.read; mutations use entity.update (no new permissions).
                 if (isGet) {

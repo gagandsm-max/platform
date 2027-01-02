@@ -59,6 +59,15 @@ class AuthorizationRouteMapperFlowTest {
         assertDenied(principal, "POST", "/api/v1/tenants/" + TENANT + "/flows/top-talkers");
     }
 
+    @Test
+    void enablingAFlowExporterNeedsTenantAdministrationNotEntityUpdate() {
+        String path = "/api/v1/tenants/" + TENANT + "/entities/" + OTHER + "/flow-exporter";
+        assertAllowed(principal(TENANT, new PermissionGrant(TENANT, PlatformPermissions.TENANT_UPDATE,
+                ResourceScope.tenantWide(ResourceType.TENANT))), "PUT", path);
+        assertDenied(principal(TENANT, new PermissionGrant(TENANT, PlatformPermissions.ENTITY_UPDATE,
+                ResourceScope.tenantWide(ResourceType.ENTITY))), "PUT", path);
+    }
+
     private void assertAllowed(PrincipalContext principal, String method, String path) {
         Optional<AuthorizationDecision> decision = mapper.evaluate(principal, method, path);
         assertTrue(decision.isPresent());
