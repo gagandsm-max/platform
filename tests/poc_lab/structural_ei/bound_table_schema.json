@@ -1,0 +1,36 @@
+{
+  "schema": "POC_STRUCTURAL_EI_BOUND_TABLE_V1",
+  "product_head": "de25af591b50813aff31f8fd2465034cf59d570c",
+  "dependency_485_head": "42075413c1e7b5255ad359c7d165a38ce1318591",
+  "ceiling_chosen": "NONE",
+  "families": [
+    "F1_ICMPv4",
+    "F2_SNMPv2c_GET",
+    "F3_SNMPv3_GET",
+    "F4_SNMPv2c_BULKWALK",
+    "F5_SNMPv3_BULKWALK"
+  ],
+  "row_required_keys": [
+    "family_id",
+    "field",
+    "source_file",
+    "source_lines",
+    "domain_method",
+    "write_branch",
+    "bound_status",
+    "E_or_M_bytes",
+    "notes"
+  ],
+  "bound_status_enum": [
+    "PROVEN",
+    "BLOCKED",
+    "NOT_APPLICABLE"
+  ],
+  "codex_fold": [
+    "E3-01",
+    "E3-02",
+    "E3-03",
+    "E3-04",
+    "E3-05"
+  ]
+}
