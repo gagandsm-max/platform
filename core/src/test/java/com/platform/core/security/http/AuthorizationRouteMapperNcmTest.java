@@ -42,6 +42,9 @@ class AuthorizationRouteMapperNcmTest {
             route("GET", "/ncm/diffs", PlatformPermissions.NCM_READ, ResourceType.TENANT),
             route("GET", "/credential-profiles", PlatformPermissions.CREDENTIAL_USE, ResourceType.CREDENTIAL),
             route("GET", "/ssh-monitors", PlatformPermissions.CREDENTIAL_USE, ResourceType.CREDENTIAL),
+            route("GET", "/hypervisor-sources", PlatformPermissions.CREDENTIAL_USE, ResourceType.CREDENTIAL),
+            route("PUT", "/entities/" + ENTITY + "/hypervisor-source", PlatformPermissions.CREDENTIAL_EDIT,
+                    ResourceType.CREDENTIAL),
             route("PUT", "/entities/" + ENTITY + "/ssh-monitor", PlatformPermissions.CREDENTIAL_EDIT,
                     ResourceType.CREDENTIAL),
             route("POST", "/credential-profiles", PlatformPermissions.CREDENTIAL_EDIT, ResourceType.CREDENTIAL));
