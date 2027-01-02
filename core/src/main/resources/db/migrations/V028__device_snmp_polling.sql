@@ -4,7 +4,7 @@
 ALTER TABLE platform.credential_profile
     DROP CONSTRAINT IF EXISTS chk_credential_profile_type,
     ADD CONSTRAINT chk_credential_profile_type CHECK (
-        profile_type IN ('SSH', 'SNMP_V2C', 'SNMP_V3')
+        profile_type IN ('SSH', 'SNMP_V1', 'SNMP_V2C', 'SNMP_V3')
     );
 
 ALTER TABLE platform.credential_profile
@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS platform.poll_device_config (
     snmp_port INTEGER NOT NULL DEFAULT 161,
     interval_seconds INTEGER NOT NULL DEFAULT 30,
     credential_profile_id UUID NULL,
+    icmp_enabled BOOLEAN NOT NULL DEFAULT TRUE,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
     updated_by VARCHAR(256) NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
@@ -65,6 +66,7 @@ CREATE TABLE IF NOT EXISTS platform.poll_device_config (
     CONSTRAINT chk_pdc_protocol CHECK (protocol IN ('SNMP', 'ICMP')),
     CONSTRAINT chk_pdc_port CHECK (snmp_port BETWEEN 1 AND 65535),
     CONSTRAINT chk_pdc_interval CHECK (interval_seconds BETWEEN 10 AND 86400),
+    CONSTRAINT chk_pdc_icmp_required CHECK (protocol = 'SNMP' OR icmp_enabled = TRUE),
     CONSTRAINT chk_pdc_cred_required CHECK (
         (protocol = 'ICMP' AND credential_profile_id IS NULL)
         OR (protocol = 'SNMP' AND credential_profile_id IS NOT NULL)
