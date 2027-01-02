@@ -108,7 +108,8 @@ import xml.etree.ElementTree as ET
 required = {
     "com.platform.core.ingestion.FlowBatchClickHouseIT": {
         "batchOverHundredEventDaysIsStored",
-        "partitionLimitCodeIsPermanentAndBadClocksAreSkipped",
+        "partitionLimitCodeIsRetryableAndBadClocksAreSkipped",
+        "tooManyPartsHoldsOffsetUntilClickHouseRecovers",
     },
     "com.platform.core.telemetry.read.FlowTopTalkersClickHouseIT": {
         "everyDimensionAndMetricRanksNumerically",

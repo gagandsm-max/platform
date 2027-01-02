@@ -20,6 +20,7 @@ PLATFORM_UI_HOST_PORT=443 \
 grep -q 'Prepare-only finished' "${WORKDIR}/first.log" || fail "prepare-only did not finish"
 grep -E 'platform_dev_|change_in_prod|poc-lab-override-before-up' "${WORKDIR}/install/install.env" && fail "development default present"
 grep -q 'PLATFORM_ENV=production' "${WORKDIR}/install/install.env" || fail "production env missing"
+grep -q '^VITE_DEMO_MODE=true$' "${WORKDIR}/install/install.env" || fail "installed UI demo mode flag missing"
 test -f "${WORKDIR}/install/secrets/secret.key" || fail "sealing key missing"
 mode="$(stat -c '%a' "${WORKDIR}/install/secrets/secret.key")"
 test "$mode" = "400" || fail "sealing key mode is ${mode}"
@@ -39,6 +40,13 @@ assert client["attributes"]["post.logout.redirect.uris"] == "https://127.0.0.1/"
 PY
 grep -q 'listen 443 ssl' "${WORKDIR}/install/ui/nginx.conf" || fail "HTTPS listener missing"
 grep -q 'listen 80' "${WORKDIR}/install/ui/nginx.conf" && fail "port 80 listener present"
+python3 - "${WORKDIR}/install/ui/nginx.conf" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+match = re.search(r"location\s+\^~\s+/api/v1/sensor/\s*\{\s*return\s+404;\s*\}", text)
+if not match:
+    raise SystemExit("installed nginx.conf does not block /api/v1/sensor/ with 404")
+PY
 grep -q 'administrator' "${WORKDIR}/install/keycloak-realm.json" || fail "administrator missing"
 python3 - "${WORKDIR}/install/keycloak-realm.json" "${WORKDIR}/install/admin/password" <<'PY'
 import json, sys
@@ -46,6 +54,11 @@ realm = json.load(open(sys.argv[1], encoding="utf-8"))
 password = open(sys.argv[2], encoding="utf-8").read().strip()
 users = realm["users"]
 assert users[0]["username"] == "administrator"
+assert users[0]["enabled"] is True
+assert users[0]["emailVerified"] is True
+assert users[0]["firstName"] == "Platform"
+assert users[0]["lastName"] == "Administrator"
+assert users[0]["email"] == "administrator@example.invalid"
 assert users[0]["credentials"][0]["value"] == password
 assert "platform_dev_" not in password
 assert len(password) >= 24
@@ -131,6 +144,32 @@ test "$(sha256sum "${WORKDIR}/install/secrets/secret.key" | awk '{print $1}')" =
 test "$(sha256sum "${WORKDIR}/install/install.env" | awk '{print $1}')" = "$env_before" || fail "passwords changed"
 test "$(sha256sum "${WORKDIR}/install/certs/ca.crt" | awk '{print $1}')" = "$cert_before" || fail "certificate changed"
 test "$(sha256sum "${WORKDIR}/install/admin/password" | awk '{print $1}')" = "$pass_before" || fail "administrator password changed"
+
+# An install made before flow.read existed gets the grant on re-run, exactly once.
+DIRECTORY="${WORKDIR}/install/admin/directory.sql"
+rerun_install() {
+  PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT" > "${WORKDIR}/rerun.log" 2>&1
+}
+grep -q 'Added the flow read permission' "${WORKDIR}/second.log" && fail "re-run changed a current directory seed"
+sed -i "/'flow.read'/d" "$DIRECTORY"
+cp "$DIRECTORY" "${WORKDIR}/legacy.sql"
+cp "${WORKDIR}/install/state" "${WORKDIR}/state.saved"
+sed -i "s/^admin_subject=.*/admin_subject=x'; DROP/" "${WORKDIR}/install/state"
+if rerun_install; then
+  fail "an invalid administrator subject was accepted"
+fi
+cmp -s "$DIRECTORY" "${WORKDIR}/legacy.sql" || fail "refused re-run changed the directory seed"
+cp "${WORKDIR}/state.saved" "${WORKDIR}/install/state"
+rerun_install || fail "re-run over an older directory seed failed"
+admin_subject="$(awk -F= '$1 == "admin_subject" { print $2 }' "${WORKDIR}/install/state")"
+cmp -n "$(stat -c %s "${WORKDIR}/legacy.sql")" "$DIRECTORY" "${WORKDIR}/legacy.sql" || fail "re-run rewrote the existing directory seed"
+grep -q "'flow.read', 'TENANT', 'TENANT_WIDE'" "$DIRECTORY" || fail "re-run did not add flow.read"
+grep -q "scope.subject_id = '${admin_subject}'::uuid" "$DIRECTORY" || fail "flow.read is not bound to the installed administrator"
+grep -q "scope.tenant_id = '018f0e0a-0000-7000-8000-000000000001'::uuid" "$DIRECTORY" || fail "flow.read is not bound to the installed tenant"
+test "$(stat -c '%a' "$DIRECTORY")" = "600" || fail "directory seed mode changed"
+cp "$DIRECTORY" "${WORKDIR}/upgraded.sql"
+rerun_install || fail "second re-run failed"
+cmp -s "$DIRECTORY" "${WORKDIR}/upgraded.sql" || fail "flow.read was added twice"
 
 rm -f "${WORKDIR}/install/state"
 if PLATFORM_INSTALL_ROOT="$WORKDIR/install" PLATFORM_INSTALL_PREPARE_ONLY=1 PLATFORM_INSTALL_TEST=1 bash "$SCRIPT" > "${WORKDIR}/partial.log" 2>&1; then
@@ -254,6 +293,8 @@ for needle in ("published: \"25432\"", "published: \"28123\"", "published: \"263
         raise SystemExit("internal service port is published: " + needle)
 if "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: \"false\"" not in text and "PLATFORM_SENSOR_CONTROL_DEV_BOOTSTRAP_ENROLLMENT: false" not in text:
     raise SystemExit("rendered install compose does not keep development bootstrap off")
+if "VITE_DEMO_MODE: \"true\"" not in text and "VITE_DEMO_MODE: true" not in text:
+    raise SystemExit("rendered install UI build does not enable VITE_DEMO_MODE")
 if "requirepass" in text or "valkey-cli -a" in text or "trustStorePassword=" in text:
     raise SystemExit("rendered compose still places a secret on a process command line")
 if "KC_DB: postgres" not in text and "KC_DB: \"postgres\"" not in text:
