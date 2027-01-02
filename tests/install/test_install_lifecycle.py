@@ -184,6 +184,23 @@ class Lifecycle(unittest.TestCase):
         self.ok("verify", path)
         self.refused("KEY_EXISTS", "keygen")
 
+    def test_image_built_by_another_service_is_never_pulled(self):
+        spec = importlib.util.spec_from_file_location(
+            "lifecycle_images", os.path.join(HERE, "..", "..", "scripts", "install-one-node-lifecycle.py"))
+        lifecycle = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lifecycle)
+        pulled, builds = [], []
+        stack = lifecycle.Stack.__new__(lifecycle.Stack)
+        stack.compose = lambda *args, **kw: builds.append(args)
+        config = {"services": {"sensor-net": {"image": "platform-sensor:dev", "build": {"context": "."}},
+                               "sensor-infra": {"image": "platform-sensor:dev"},
+                               "kafka": {"image": "apache/kafka:3.8.0"}}}
+        with mock.patch.object(lifecycle, "run", return_value=subprocess.CompletedProcess([], 1, "", "")), \
+                mock.patch.object(lifecycle, "docker", side_effect=lambda *args, **kw: pulled.append(args[-1])):
+            stack.prepare_images(config)
+        self.assertEqual(pulled, ["apache/kafka:3.8.0"])
+        self.assertEqual(builds, [("build",)])
+
     def test_restore_to_clean_host_at_new_path(self):
         path = self.ok("backup")
         self.refused("TARGET_NOT_CLEAN", "restore", path)

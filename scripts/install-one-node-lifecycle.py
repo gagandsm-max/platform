@@ -419,7 +419,9 @@ class Stack:
         return json.loads(self.compose("config", "--format", "json", code="COMPOSE_CONFIG"))
 
     def prepare_images(self, config):
-        for image in sorted({s["image"] for s in config["services"].values() if not s.get("build")}):
+        # A service may run an image that another one builds; no registry has it.
+        built = {s["image"] for s in config["services"].values() if s.get("build")}
+        for image in sorted({s["image"] for s in config["services"].values()} - built):
             if run(["docker", "image", "inspect", image], check=False).returncode != 0:
                 docker("pull", "-q", image, code="IMAGE_PULL_FAILED")
         log("BUILD_STARTED")
