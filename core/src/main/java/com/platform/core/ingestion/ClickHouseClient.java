@@ -42,11 +42,15 @@ public class ClickHouseClient {
     static final Duration MAX_FLOW_CLOCK_LEAD = Duration.ofDays(1);
     /** ClickHouse codes caused by the inserted data, whatever HTTP status carries them. */
     private static final Set<Integer> FLOW_DATA_CODES = Set.of(
-            6, 26, 27, 38, 41, 53, 69, 70, 72, 117, 131, 252, 321, 349, 376, 407, 469);
-    /** ClickHouse codes caused by server, schema, access or capacity state. These always keep retrying. */
+            6, 26, 27, 38, 41, 53, 69, 70, 72, 117, 131, 321, 349, 376, 407, 469);
+    /**
+     * ClickHouse codes caused by server, schema, access or capacity state. These always keep retrying.
+     * 252 (TOO_MANY_PARTS) is here because ClickHouse also uses it to refuse every insert while merges
+     * lag. The consumer's event-day split keeps inserts under the partitions-per-insert limit.
+     */
     private static final Set<Integer> FLOW_SERVER_CODES = Set.of(
             16, 47, 60, 62, 75, 76, 81, 159, 164, 192, 193, 194, 202, 203, 209, 210, 225, 226, 236,
-            241, 242, 243, 246, 285, 286, 319, 394, 425, 439, 473, 497, 516, 999, 1000, 1001, 1002);
+            241, 242, 243, 246, 252, 285, 286, 319, 394, 425, 439, 473, 497, 516, 999, 1000, 1001, 1002);
 
     /** A coded ClickHouse error on a flow insert that is neither known data nor known server trouble. */
     public static final class ClickHouseUnclassifiedFlowException extends RuntimeException {

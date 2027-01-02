@@ -352,6 +352,10 @@ realm = {
     "id": user_id,
     "username": "administrator",
     "enabled": True,
+    "emailVerified": True,
+    "firstName": "Platform",
+    "lastName": "Administrator",
+    "email": "administrator@example.invalid",
     "credentials": [{"type": "password", "temporary": False, "value": password}]
   }]
 }
@@ -427,6 +431,7 @@ EOF
 COMPOSE_PROJECT_NAME=${PROJECT}
 COMPOSE_PROFILES=dev
 PLATFORM_ENV=production
+VITE_DEMO_MODE=true
 PLATFORM_UI_HOST_PORT=${UI_PORT}
 PLATFORM_INSTALL_UI_HOST=${UI_HOST}
 PLATFORM_UI_BIND=${UI_BIND}
