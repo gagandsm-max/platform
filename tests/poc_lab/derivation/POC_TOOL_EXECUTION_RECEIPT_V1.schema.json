@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:platform:poc:tool-execution-receipt:v1",
+  "$comment": "Design-only schema for new offline tool receipts. Schema validity is not producer authentication, author independence or workbook acceptance.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["receipt_id", "test_or_job_id", "candidate_commit", "candidate_tree", "command", "cwd", "started_utc", "ended_utc", "exit_code", "product_outcome", "expected_outcome", "output_sha256", "executor_family", "code_author_family", "independent"],
+  "properties": {
+    "receipt_id": {"type": "string", "minLength": 1, "maxLength": 256},
+    "test_or_job_id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "candidate_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "candidate_tree": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "command": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"type": "string", "maxLength": 16384}},
+    "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "started_utc": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+    "ended_utc": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+    "exit_code": {"type": "integer", "minimum": 0, "maximum": 255},
+    "product_outcome": {"enum": ["PASS", "FAIL", "BLOCKED", "NOT_RUN"]},
+    "expected_outcome": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "output_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "executor_family": {"enum": ["codex", "cursor", "antigravity", "claude", "github-ci"]},
+    "code_author_family": {"enum": ["codex", "cursor", "antigravity", "claude", "mixed", "unknown"]},
+    "independent": {"type": "boolean"},
+    "stage": {"enum": ["DEV_TEST", "INTEG_TEST", "VERIFY", "DEMO", "FOUNDER"]}
+  }
+}
