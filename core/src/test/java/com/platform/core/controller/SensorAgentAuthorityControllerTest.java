@@ -194,6 +194,22 @@ class SensorAgentAuthorityControllerTest {
     }
 
     @Test
+    void deliveryHostAndRecordCountReachTheCheck() {
+        AgentAuthorityView view = new AgentAuthorityView("agent-01", TENANT, null, 2L, "sensor-infra-01");
+        when(queryService.resolveForSensor(any(), eq(FP), isNull())).thenReturn(view);
+        org.mockito.Mockito.doThrow(new IllegalStateException("refused"))
+                .when(queryService).requireAcceptableHost(view, "host-b", 3);
+        MockHttpServletRequest request = new MockHttpServletRequest();
+        request.setAttribute(CERT_ATTR, new X509Certificate[]{sensorCert});
+
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> controller.resolve(
+                Map.of("fingerprint_sha256", FP, "host_id", " host-b ", "record_count", 3), request));
+        controller.resolve(Map.of("fingerprint_sha256", FP, "host_id", "host-a", "record_count", 1), request);
+
+        verify(queryService).requireAcceptableHost(view, "host-a", 1);
+    }
+
+    @Test
     void missingFingerprintReturnsUnknown() {
         when(queryService.resolveForSensor(any(), eq(null), isNull())).thenThrow(
                 new IngestionException(HttpStatus.FORBIDDEN, "ERR_AGENT_CREDENTIAL_UNKNOWN", "missing"));
