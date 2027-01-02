@@ -401,13 +401,26 @@ func TestControlDirectoryCoexistsWithSpoolRecovery(t *testing.T) {
 		t.Fatalf("spool records broken: %#v err=%v", st, err)
 	}
 	add(t, s2, "after-recovery")
+	identityDir := filepath.Join(dir, "identity")
+	if err := os.MkdirAll(identityDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(identityDir, "identity.json"), []byte(`{"sensorId":"s1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s2.ReconcileAckedCleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(identityDir, "identity.json")); err != nil {
+		t.Fatalf("identity dir/metadata lost during reconcile: %v", err)
+	}
 	entries, err := os.ReadDir(filepath.Join(dir, quarantineDirName))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if strings.Contains(e.Name(), "applied-state") || strings.Contains(e.Name(), "control") {
-			t.Fatalf("control artifact quarantined: %s", e.Name())
+		if strings.Contains(e.Name(), "applied-state") || strings.Contains(e.Name(), "control") || strings.Contains(e.Name(), "identity") {
+			t.Fatalf("control/identity artifact quarantined: %s", e.Name())
 		}
 	}
 }

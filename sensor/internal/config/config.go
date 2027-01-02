@@ -14,6 +14,9 @@ import (
 // RuntimeConfig is the sole authority for BUILD-004-controlled shared runtime fields.
 // Remaining fields are local-only process settings not represented by RuntimeConfig.
 type Config struct {
+	// PersistedIdentity is set at startup when the identity was loaded from the enrollment store.
+	PersistedIdentity bool
+
 	Runtime RuntimeConfig
 
 	Environment  string
@@ -41,6 +44,10 @@ type Config struct {
 
 	// Capability Pack durable staging directory (local process setting).
 	CapabilityPackDir string
+
+	// IdentityDir overrides the local identity store directory (SENSOR_IDENTITY_DIR).
+	// When empty, resolves to <PLATFORM_SENSOR_SPOOL_PATH>/identity inside the durable volume.
+	IdentityDir string
 
 	// ControlReconcileInterval is the local control-plane reconciliation cadence.
 	// It is distinct from SENSOR_POLL_INTERVAL_SECONDS monitoring cadence.
@@ -128,6 +135,14 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	return LoadConfigWithRuntime(rt)
+}
+
+// LoadConfigWithRuntime loads local-only process settings around an already-validated RuntimeConfig.
+func LoadConfigWithRuntime(rt RuntimeConfig) (*Config, error) {
+	if err := rt.Validate(); err != nil {
+		return nil, err
+	}
 	cfg := &Config{
 		Runtime:     rt,
 		Environment: getEnv("PLATFORM_ENV", "development"),
@@ -152,6 +167,7 @@ func LoadConfig() (*Config, error) {
 		AgentDrainShutdownGrace:        getEnvDurationSeconds("SENSOR_AGENT_DRAIN_SHUTDOWN_GRACE_SECONDS", 10*time.Second),
 
 		CapabilityPackDir: getEnv("SENSOR_CAPABILITY_PACK_DIR", ""),
+		IdentityDir:       getEnv("SENSOR_IDENTITY_DIR", ""),
 	}
 	interval, err := parseControlReconcileIntervalSeconds()
 	if err != nil {
@@ -206,6 +222,25 @@ func ApplyLogLevel(levelVar *slog.LevelVar, level string) error {
 	}
 	levelVar.Set(parsed)
 	return nil
+}
+
+func ResolveIdentityDir(explicit, spoolDir string) (string, error) {
+	explicit = strings.TrimSpace(explicit)
+	spoolClean := filepath.Clean(strings.TrimSpace(spoolDir))
+	if explicit != "" {
+		clean := filepath.Clean(explicit)
+		if !filepath.IsAbs(clean) {
+			return "", fmt.Errorf("SENSOR_IDENTITY_PATH_INVALID: SENSOR_IDENTITY_DIR must be absolute")
+		}
+		if spoolClean != "" && clean == spoolClean {
+			return "", fmt.Errorf("SENSOR_IDENTITY_PATH_CONFLICT: SENSOR_IDENTITY_DIR must not match PLATFORM_SENSOR_SPOOL_PATH")
+		}
+		return clean, nil
+	}
+	if spoolClean == "" || !filepath.IsAbs(spoolClean) {
+		return "", fmt.Errorf("SENSOR_IDENTITY_PATH_INVALID: spool path must be absolute")
+	}
+	return filepath.Join(spoolClean, "identity"), nil
 }
 
 // ValidateAgentReceiverConfig returns a non-nil error when Agent Receiver is
