@@ -46,6 +46,11 @@ realm = json.load(open(sys.argv[1], encoding="utf-8"))
 password = open(sys.argv[2], encoding="utf-8").read().strip()
 users = realm["users"]
 assert users[0]["username"] == "administrator"
+assert users[0]["enabled"] is True
+assert users[0]["emailVerified"] is True
+assert users[0]["firstName"] == "Platform"
+assert users[0]["lastName"] == "Administrator"
+assert users[0]["email"] == "administrator@example.invalid"
 assert users[0]["credentials"][0]["value"] == password
 assert "platform_dev_" not in password
 assert len(password) >= 24
