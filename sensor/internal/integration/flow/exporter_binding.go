@@ -56,6 +56,21 @@ type BindingResolution struct {
 type BindingRegistry struct {
 	mu       sync.RWMutex
 	bindings []ExporterBinding
+	synced   []ExporterBinding // from Core; static configuration takes precedence
+}
+
+// ReplaceSynced swaps the Core-supplied bindings. Invalid entries are left out.
+func (r *BindingRegistry) ReplaceSynced(bindings []ExporterBinding) {
+	valid := make([]ExporterBinding, 0, len(bindings))
+	for _, b := range bindings {
+		if b.validate() == nil {
+			b.ExporterAddr = b.ExporterAddr.Unmap()
+			valid = append(valid, b)
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.synced = valid
 }
 
 func NewBindingRegistry(bindings ...ExporterBinding) (*BindingRegistry, error) {
@@ -109,6 +124,13 @@ func (r *BindingRegistry) Resolve(key BindingLookup) (BindingResolution, error) 
 			continue
 		}
 		matches = append(matches, b)
+	}
+	if len(matches) == 0 {
+		for _, b := range r.synced {
+			if bindingMatches(b, key) {
+				matches = append(matches, b)
+			}
+		}
 	}
 	if len(matches) == 0 {
 		return BindingResolution{}, &Error{Code: CodeExporterUnbound, Message: "no configured exporter binding matches transport provenance"}

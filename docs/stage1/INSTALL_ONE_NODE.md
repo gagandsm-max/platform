@@ -84,3 +84,7 @@ Until that contract exists, an installed system cannot securely enroll further S
 - IPv6 UI addresses.
 
 This slice was not executed on a live machine as part of its authoring checks. Those checks prepare configuration only and do not start containers. Live install, browser sign-in from another machine, Sensor enrollment, polling data in the UI, and a Keycloak restart after an administrator password change are untested.
+
+## Flow records
+
+The network Sensor receives NetFlow v5 and v9, IPFIX and sFlow v5 on UDP 2055, 4739 and 6343. Allow these ports from your network devices. A device's exports are accepted when the address they come from is the device's primary management address and the network Sensor serves the device, for example because it polls it over SNMP. Other senders are dropped and counted. A change reaches the Sensor within a minute. To listen on one address only, add `PLATFORM_FLOW_BIND=<address>` to `install.env` and run the installer again.

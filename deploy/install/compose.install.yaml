@@ -115,6 +115,12 @@ services:
     container_name: platform-install-sensor-net
     environment:
       PLATFORM_ENV: production
+      PLATFORM_SENSOR_ENABLED_CAPABILITIES: SNMP,ICMP,FLOW
+    # NetFlow, IPFIX and sFlow share one listener. Only devices known to this installation are accepted.
+    ports:
+      - "${PLATFORM_FLOW_BIND:-0.0.0.0}:2055:2055/udp"
+      - "${PLATFORM_FLOW_BIND:-0.0.0.0}:4739:2055/udp"
+      - "${PLATFORM_FLOW_BIND:-0.0.0.0}:6343:2055/udp"
     volumes:
       - platform_sensor_net_spool:/var/lib/platform/sensor/spool
       - ${PLATFORM_INSTALL_CERT_DIR:?PLATFORM_INSTALL_CERT_DIR is required}/readers/sensor-net/sensor-net.crt:/certs/sensor-net.crt:ro
