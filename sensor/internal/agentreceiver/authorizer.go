@@ -86,6 +86,11 @@ type CoreBackedAuthorizer struct {
 	receivingSensorID string
 }
 
+// hostAwareAuthorityClient lets Core check the delivery's host ID along with the assignment.
+type hostAwareAuthorityClient interface {
+	ResolveAgentAuthorityForHost(ctx context.Context, fingerprintSHA256, hostID string, recordCount int) (coreclient.AgentAuthorityView, error)
+}
+
 func NewCoreBackedAuthorizer(client AgentAuthorityClient, receivingSensorID string) (*CoreBackedAuthorizer, error) {
 	if client == nil {
 		return nil, errors.New("ERR_INVALID_CONFIG: Core agent authority client is required")
@@ -118,7 +123,13 @@ func (a *CoreBackedAuthorizer) Authorize(ctx context.Context, authAgent Authenti
 		}
 	}
 
-	view, err := a.client.ResolveAgentAuthority(ctx, fp)
+	var view coreclient.AgentAuthorityView
+	var err error
+	if hostAware, ok := a.client.(hostAwareAuthorityClient); ok {
+		view, err = hostAware.ResolveAgentAuthorityForHost(ctx, fp, authAgent.HostID, authAgent.RecordCount)
+	} else {
+		view, err = a.client.ResolveAgentAuthority(ctx, fp)
+	}
 	if err != nil {
 		return AssignmentContext{}, mapCoreAuthorityError(err)
 	}

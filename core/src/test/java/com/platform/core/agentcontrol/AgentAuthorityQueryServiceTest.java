@@ -276,4 +276,32 @@ class AgentAuthorityQueryServiceTest {
         assertEquals(HttpStatus.FORBIDDEN, ex.getStatus());
         assertEquals(1, metrics.getReasonCount(AgentAuthorityMetrics.REASON_DB_ERROR));
     }
+
+    @Test
+    void hostEvidenceIsAcceptedOnlyForTheRegisteredHostOfThisServer() {
+        var identifiers = mock(com.platform.core.persistence.EntityIdentifierRepository.class);
+        service.setIdentifiers(identifiers);
+        stubHappyPath();
+        AgentAuthorityView view = service.resolveForSensor(callingSensor, FP);
+        UUID server = UUID.randomUUID();
+        var binding = mock(EntityAgentBinding.class);
+        when(binding.entityId()).thenReturn(server);
+        when(repository.findActiveEntityBinding(TENANT, "agent-01")).thenReturn(Optional.of(binding));
+        var own = new com.platform.core.domain.inventory.EntityIdentifier(
+                UUID.randomUUID(), TENANT, server, "HOST_ID", "platform.agent", "host-own", null, NOW, NOW);
+        var other = new com.platform.core.domain.inventory.EntityIdentifier(
+                UUID.randomUUID(), TENANT, UUID.randomUUID(), "HOST_ID", "platform.agent", "host-other", null, NOW, NOW);
+        when(identifiers.findByResolutionKey(TENANT, "platform.agent", "HOST_ID", "host-own"))
+                .thenReturn(Optional.of(own));
+        when(identifiers.findByResolutionKey(TENANT, "platform.agent", "HOST_ID", "host-other"))
+                .thenReturn(Optional.of(other));
+
+        service.requireAcceptableHost(view, "host-own", 5);
+        // One record: ingestion settles the conflict terminally, so the Sensor must be able to accept it.
+        service.requireAcceptableHost(view, "host-other", 1);
+        assertEquals("ERR_AGENT_ENTITY_IDENTIFIER_UNPROVEN", assertThrows(IngestionException.class,
+                () -> service.requireAcceptableHost(view, "host-new", 1)).getCode());
+        assertEquals("ERR_AGENT_IDENTITY_CONFLICT", assertThrows(IngestionException.class,
+                () -> service.requireAcceptableHost(view, "host-other", 2)).getCode());
+    }
 }

@@ -181,6 +181,14 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hostID, consistent := claimedHostID(env.Records)
+	if !consistent && len(env.Records) > 1 {
+		// Core rejects such a batch and settles only single records, so accepting it would stall the queue.
+		rcv.metrics.MalformedBatches.Add(1)
+		rcv.writeJSONError(w, http.StatusForbidden, ErrCodeHostIDConflict, "Delivery names more than one host")
+		return
+	}
+	authAgent.HostID, authAgent.RecordCount = hostID, len(env.Records)
 	assignCtx, err := rcv.authorizer.Authorize(r.Context(), authAgent, rcv.cfg.SensorID)
 	if err != nil {
 		if authErr, ok := AsAuthorizerError(err); ok && authErr.IsTransient() {
@@ -409,4 +417,36 @@ func (rcv *Receiver) writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// claimedHostID returns the one host ID named by the delivery's records, if any. Core reads it from
+// each record's payload, or from the first observation when the payload has none.
+func claimedHostID(records []DeliveryRecord) (string, bool) {
+	found := ""
+	for _, record := range records {
+		var payload struct {
+			HostID       string `json:"hostId"`
+			Observations []struct {
+				HostID string `json:"hostId"`
+			} `json:"observations"`
+		}
+		if json.Unmarshal(record.Payload, &payload) != nil {
+			continue
+		}
+		ids := []string{payload.HostID}
+		for _, observation := range payload.Observations {
+			ids = append(ids, observation.HostID)
+		}
+		for _, id := range ids {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if found != "" && id != found {
+				return "", false
+			}
+			found = id
+		}
+	}
+	return found, true
 }
