@@ -87,21 +87,22 @@ test('demo mode off leaves menu, search, routes and the post-sign-in path unchan
   assert.deepEqual(workspace('ui-009').tabs[0], 'Overview');
 });
 
-test('demo mode on limits menu and command search to the six live screens including Top Talkers and NCM', () => {
+test('demo mode on limits menu and command search to the seven live screens including incidents, Top Talkers and NCM', () => {
   const menu = demoMenuWorkspaces(access.workspacePermissions).map((entry) => entry.label);
   assert.deepEqual(menu, [
     'Network Health Overview',
     'Network Device Detail',
     'Alert Console',
+    'Incident Console',
     'Network Flow / Traffic Analytics',
     'NCM Overview',
     'Device Configuration',
   ]);
   const search = demoSearchableWorkspaces(access.workspacePermissions, '').map((entry) => entry.id);
-  assert.deepEqual(search, ['ui-009', 'ui-010', 'ui-055', 'ui-017', 'ui-062', 'ui-063']);
+  assert.deepEqual(search, ['ui-009', 'ui-010', 'ui-055', 'ui-056', 'ui-017', 'ui-062', 'ui-063']);
   assert.deepEqual(
     demoSearchableWorkspaces(access.workspacePermissions, 'alert').map((entry) => entry.id),
-    ['ui-055'],
+    ['ui-055', 'ui-056'],
   );
   assert.deepEqual(
     demoSearchableWorkspaces(access.workspacePermissions, 'ncm overview').map((entry) => entry.id),
@@ -146,6 +147,7 @@ test('demo mode on hides tabs that have no live read and lands on Devices', () =
     'Destinations',
     'Protocols',
   ]);
+  assert.deepEqual(demoVisibleTabs('ui-056', workspace('ui-056').tabs), ['Open', 'Resolved']);
   assert.deepEqual(demoVisibleTabs('ui-062', workspace('ui-062').tabs), ['Overview']);
   assert.deepEqual(demoVisibleTabs('ui-063', workspace('ui-063').tabs), [
     'Current Configuration',
@@ -371,6 +373,7 @@ test('rendered screens honor demo mode on and preserve original behavior when de
     'Network Health Overview',
     'Network Device Detail',
     'Alert Console',
+    'Incident Console',
     'Network Flow / Traffic Analytics',
     'NCM Overview',
     'Device Configuration',
