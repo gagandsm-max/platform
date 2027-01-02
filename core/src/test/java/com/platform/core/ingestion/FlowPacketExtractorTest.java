@@ -145,8 +145,44 @@ class FlowPacketExtractorTest {
     }
 
     @Test
+    void decodedNetFlowV9IpfixAndSflowAreStoredWithTheirSampling() throws Exception {
+        String[][] formats = {{"NETFLOW_V9_PACKET", "NETFLOW_V9", "0"}, {"IPFIX_PACKET", "IPFIX", "1"},
+                {"SFLOW_V5_PACKET", "SFLOW_V5", "512"}};
+        for (String[] format : formats) {
+            String envelope = "{\"schemaVersion\":1,\"protocol\":\"" + format[1] + "\",\"tenantId\":\"" + tenantId
+                    + "\",\"exporterEntityId\":\"" + exporterEntityId + "\",\"receivedAt\":\"2027-01-02T00:00:00Z\","
+                    + "\"observationDomain\":7,\"exporterSequence\":\"1:2\",\"flows\":["
+                    + "{\"srcIp\":\"10.0.0.1\",\"dstIp\":\"2001:db8::2\",\"srcPort\":40000,\"dstPort\":443,"
+                    + "\"proto\":6,\"bytes\":1500,\"packets\":1,\"samplingRate\":" + format[2] + "}]}";
+            byte[] raw = signedBatchJson("b-" + format[1], 1L, format[0], "FLOW", envelope);
+            TelemetryBatchRequest req = objectMapper.readValue(raw, TelemetryBatchRequest.class);
+
+            CanonicalFlowRecord flow = validator.validateAndExtractTyped(raw, req, scope).flows().get(0);
+
+            assertEquals(format[1], flow.protocol());
+            assertEquals("2001:db8:0:0:0:0:0:2", flow.dstIp());
+            assertEquals(443, flow.dstPort());
+            assertEquals(1500L, flow.observedBytes());
+            assertEquals("512".equals(format[2]) ? Long.valueOf(768_000L) : null, flow.estimatedBytes());
+            assertTrue(flow.sequenceId().endsWith(format[1] + ":7:1:2:0"), flow.sequenceId());
+        }
+    }
+
+    @Test
+    void decodedFlowWithAHostNameOrAMismatchedTypeIsRejected() throws Exception {
+        String envelope = "{\"schemaVersion\":1,\"protocol\":\"IPFIX\",\"tenantId\":\"" + tenantId
+                + "\",\"exporterEntityId\":\"" + exporterEntityId + "\",\"receivedAt\":\"2027-01-02T00:00:00Z\","
+                + "\"exporterSequence\":\"1\",\"flows\":[{\"srcIp\":\"example.com\",\"dstIp\":\"10.0.0.2\"}]}";
+        for (String type : new String[]{"IPFIX_PACKET", "NETFLOW_V9_PACKET"}) {
+            byte[] raw = signedBatchJson("b-bad", 1L, type, "FLOW", envelope);
+            TelemetryBatchRequest req = objectMapper.readValue(raw, TelemetryBatchRequest.class);
+            assertThrows(IngestionException.class, () -> validator.validateAndExtractTyped(raw, req, scope));
+        }
+    }
+
+    @Test
     void testQuarantineUnauthorizedAndUnimplementedFlowTypesFailClosed() throws Exception {
-        for (String rejectedType : new String[]{"FLOW_QUARANTINE_UNBOUND", "IPFIX_PACKET", "SFLOW_V5_PACKET", "NETFLOW_V9_PACKET"}) {
+        for (String rejectedType : new String[]{"FLOW_QUARANTINE_UNBOUND", "FLOW_QUARANTINE_AMBIGUOUS", "JFLOW_PACKET"}) {
             byte[] raw = signedBatchJson("b-rej", 1L, rejectedType, "FLOW", "{\"schemaVersion\":1}");
             TelemetryBatchRequest req = objectMapper.readValue(raw, TelemetryBatchRequest.class);
             IngestionException ex = assertThrows(IngestionException.class,

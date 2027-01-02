@@ -45,6 +45,7 @@ public final class AuditActions {
 
     /** Entity management endpoint (authoritative poll host; no credentials). */
     public static final AuditAction NCM_CREDENTIAL_PROFILE_CREATE = new AuditAction("ncm.credential_profile.create");
+    public static final AuditAction FLOW_EXPORTER_ENABLE = new AuditAction("flow.exporter.enable");
     public static final AuditAction NCM_DEVICE_CONFIGURE = new AuditAction("ncm.device.configure");
     public static final AuditAction NCM_JOB_CREATE = new AuditAction("ncm.job.create");
     public static final AuditAction NCM_CREDENTIAL_RELEASE = new AuditAction("ncm.credential.release");

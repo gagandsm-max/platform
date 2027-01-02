@@ -115,3 +115,7 @@ Before enabling remote Sensors, make sure the installed UI proxy (`ui/nginx.conf
 - IPv6 UI addresses.
 
 This slice was not executed on a live machine as part of its authoring checks. Those checks prepare configuration only and do not start containers. Live install, browser sign-in from another machine, Sensor enrollment, polling data in the UI, and a Keycloak restart after an administrator password change are untested.
+
+## Flow records
+
+The network Sensor receives NetFlow v5 and v9, IPFIX and sFlow v5 on UDP 2055, 4739 and 6343. Allow these ports from your network devices. Enable each exporting device with `PUT /api/v1/tenants/{tenantId}/entities/{entityId}/flow-exporter` and the body `{"sensorId":"sensor-net-01"}`, as an administrator. The exports must come from the device's primary IPv4 management address. Other senders are dropped and counted. A change reaches the Sensor within a minute. To listen on one address only, add `PLATFORM_FLOW_BIND=<address>` to `install.env` and run the installer again.

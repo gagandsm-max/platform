@@ -17,6 +17,7 @@ import (
 	"platform/sensor/internal/control"
 	"platform/sensor/internal/coreclient"
 	"platform/sensor/internal/discovery"
+	flowintegration "platform/sensor/internal/integration/flow"
 	"platform/sensor/internal/health"
 	"platform/sensor/internal/ncm"
 	"platform/sensor/internal/observation"
@@ -254,6 +255,11 @@ func main() {
 	discoveryService.Start(ctx)
 	ncmService := ncm.NewService(client, cfg.PollInterval, logger)
 	ncmService.Start(ctx)
+	var exporterSync *flowintegration.ExporterSync
+	if bootstrap.Flow != nil {
+		exporterSync = flowintegration.NewExporterSync(client, bootstrap.Flow.Bindings(), time.Minute, logger)
+		exporterSync.Start(ctx)
+	}
 	sshMonitorService := sshmon.NewService(client, cfg.PollInterval, logger)
 	sshMonitorService.Start(ctx)
 
@@ -435,6 +441,9 @@ func main() {
 	}
 	discoveryService.Stop()
 	ncmService.Stop()
+	if exporterSync != nil {
+		exporterSync.Stop()
+	}
 	sshMonitorService.Stop()
 	if packSyncer != nil {
 		packCtx, packCancel := context.WithTimeout(context.Background(), 5*time.Second)

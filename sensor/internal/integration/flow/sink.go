@@ -124,7 +124,7 @@ func (s *DurableSink) AcceptV9(ctx context.Context, pkt *protocolflow.V9RecordPa
 	for _, set := range pkt.Sets {
 		recordCount += set.Count
 	}
-	return s.acceptResolved(ctx, string(protocolflow.ProtocolNetFlowV9), RecordTypeNetFlowV9Packet, recordCount, pkt.ReceivedAt, lookupFromV9(pkt, s.cfg.SensorID, s.cfg.IngressContext), pkt)
+	return s.acceptResolved(ctx, string(protocolflow.ProtocolNetFlowV9), RecordTypeNetFlowV9Packet, recordCount, pkt.ReceivedAt, lookupFromV9(pkt, s.cfg.SensorID, s.cfg.IngressContext), decodeV9(pkt))
 }
 
 func (s *DurableSink) AcceptIPFIX(ctx context.Context, pkt *protocolflow.IPFIXRecordPacket) error {
@@ -140,7 +140,7 @@ func (s *DurableSink) AcceptIPFIX(ctx context.Context, pkt *protocolflow.IPFIXRe
 			recordCount += len(set.Records)
 		}
 	}
-	return s.acceptResolved(ctx, string(protocolflow.ProtocolIPFIX), RecordTypeIPFIXPacket, recordCount, pkt.ReceivedAt, lookupFromIPFIX(pkt, s.cfg.SensorID, s.cfg.IngressContext), pkt)
+	return s.acceptResolved(ctx, string(protocolflow.ProtocolIPFIX), RecordTypeIPFIXPacket, recordCount, pkt.ReceivedAt, lookupFromIPFIX(pkt, s.cfg.SensorID, s.cfg.IngressContext), decodeIPFIX(pkt))
 }
 
 func (s *DurableSink) AcceptSFlow(ctx context.Context, obs *protocolflow.SFlowV5Observation) error {
@@ -150,7 +150,7 @@ func (s *DurableSink) AcceptSFlow(ctx context.Context, obs *protocolflow.SFlowV5
 	if obs == nil || obs.Datagram == nil {
 		return &Error{Code: CodeInvalidConfig, Message: "sFlow v5 observation is required"}
 	}
-	return s.acceptResolved(ctx, string(protocolflow.ProtocolSFlowV5), RecordTypeSFlowV5Packet, len(obs.Datagram.Samples), time.Now().UTC(), lookupFromSFlow(obs, s.cfg.SensorID, s.cfg.IngressContext), obs)
+	return s.acceptResolved(ctx, string(protocolflow.ProtocolSFlowV5), RecordTypeSFlowV5Packet, len(obs.Datagram.Samples), time.Now().UTC(), lookupFromSFlow(obs, s.cfg.SensorID, s.cfg.IngressContext), decodeSFlow(obs))
 }
 
 func (s *DurableSink) acceptResolved(ctx context.Context, protocol, recordType string, recordCount int, createdAt time.Time, lookup BindingLookup, packet any) error {
@@ -239,7 +239,17 @@ func (s *DurableSink) appendNormalized(ctx context.Context, protocol, recordType
 	if err := contextError(ctx); err != nil {
 		return err
 	}
-	wire, err := json.Marshal(packet)
+	// NetFlow v5 is sent as the packet; the other formats as their decoded flows. A packet that
+	// decodes to no flow is kept as evidence, which Core reads as zero flows.
+	body := packet
+	flows, isDecoded := packet.(decoded)
+	if isDecoded {
+		body = flows.packet
+		if len(flows.flows) > 0 {
+			body = flows.flows
+		}
+	}
+	wire, err := json.Marshal(body)
 	if err != nil {
 		return &Error{Code: CodeInternal, Message: "Flow packet could not be encoded", Cause: err}
 	}
@@ -258,7 +268,18 @@ func (s *DurableSink) appendNormalized(ctx context.Context, protocol, recordType
 		"exporterEntityId": resolution.ExporterEntityID,
 		"receivedAt":       createdAt.UTC().Format(time.RFC3339Nano),
 		"recordCount":      recordCount,
-		"packet":           json.RawMessage(wire),
+	}
+	if isDecoded {
+		env["flows"] = []Tuple{}
+		if len(flows.flows) > 0 {
+			env["flows"] = json.RawMessage(wire)
+		} else {
+			env["packet"] = json.RawMessage(wire)
+		}
+		env["observationDomain"] = flows.domain
+		env["exporterSequence"] = flows.sequence
+	} else {
+		env["packet"] = json.RawMessage(wire)
 	}
 	encoded, err := json.Marshal(env)
 	if err != nil {
