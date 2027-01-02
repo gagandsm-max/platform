@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { UpstreamPicker } from './UpstreamPicker';
 import {
   createPollDevice,
   createSnmpCredential,
@@ -8,6 +9,9 @@ import {
   emptyPollDeviceDraft,
   emptySnmpCredentialDraft,
   loadPollDevices,
+  loadDeviceDependencies,
+  setDeviceUpstreams,
+  type DeviceDependency,
   loadSnmpCredentials,
   loadTenantSensors,
   pollDeviceStatus,
@@ -34,6 +38,7 @@ type PanelState =
       readonly credentials: readonly SnmpCredentialRecord[];
       readonly sensors: readonly TenantSensorRecord[];
       readonly devices: readonly PollDeviceRecord[];
+      readonly dependencies: readonly DeviceDependency[] | null;
       readonly credentialsError: string | null;
       readonly sensorsError: string | null;
     };
@@ -57,10 +62,11 @@ export const DevicePollingPanel: React.FC<{
     const controller = new AbortController();
     setState({ kind: 'loading' });
     const run = async () => {
-      const [creds, sensors, devices] = await Promise.all([
+      const [creds, sensors, devices, links] = await Promise.all([
         loadSnmpCredentials(tenantId, controller.signal),
         loadTenantSensors(tenantId, controller.signal),
         loadPollDevices(tenantId, controller.signal),
+        loadDeviceDependencies(tenantId, controller.signal),
       ]);
       if (controller.signal.aborted) return;
       if (!devices.ok) {
@@ -72,6 +78,7 @@ export const DevicePollingPanel: React.FC<{
         credentials: creds.ok ? creds.value : [],
         sensors: sensors.ok ? sensors.value : [],
         devices: devices.value,
+        dependencies: links.ok ? links.value : null,
         credentialsError: creds.ok ? null : creds.message,
         sensorsError: sensors.ok ? null : sensors.message,
       });
@@ -160,6 +167,33 @@ export const DevicePollingPanel: React.FC<{
     refreshAll();
   };
 
+  const handleUpstreams = async (device: PollDeviceRecord, upstreams: readonly string[]) => {
+    setBusy(true);
+    setErrorMsg(null);
+    setNotice(null);
+    const result = await setDeviceUpstreams(tenantId, device.entityId, upstreams);
+    setBusy(false);
+    if (!result.ok) {
+      setErrorMsg(result.message);
+      return false;
+    }
+    setNotice(`Saved what "${device.displayName}" depends on.`);
+    // Changed in place: reloading would rebuild the whole table.
+    setState((current) =>
+      current.kind !== 'ready' || current.dependencies === null
+        ? current
+        : {
+            ...current,
+            dependencies: [
+              ...current.dependencies.filter((link) => link.entityId !== device.entityId),
+              ...upstreams.map((upstreamEntityId) => ({ entityId: device.entityId, upstreamEntityId })),
+            ],
+          },
+    );
+    onUpdated?.();
+    return true;
+  };
+
   const handleToggleDevice = async (device: PollDeviceRecord) => {
     setBusy(true);
     setErrorMsg(null);
@@ -195,6 +229,12 @@ export const DevicePollingPanel: React.FC<{
         </button>
       </section>
     );
+  }
+
+  const deviceNames = new Map(state.devices.map((d) => [d.entityId, d.displayName]));
+  const upstreamsByDevice = new Map<string, string[]>();
+  for (const link of state.dependencies ?? []) {
+    upstreamsByDevice.set(link.entityId, [...(upstreamsByDevice.get(link.entityId) ?? []), link.upstreamEntityId]);
   }
 
   return (
@@ -581,6 +621,7 @@ export const DevicePollingPanel: React.FC<{
               <th scope="col">Interval</th>
               <th scope="col">Sensor</th>
               <th scope="col">Credential</th>
+              <th scope="col">Upstream</th>
               <th scope="col">Status</th>
               <th scope="col">Actions</th>
             </tr>
@@ -588,7 +629,7 @@ export const DevicePollingPanel: React.FC<{
           <tbody>
             {state.devices.length === 0 ? (
               <tr>
-                <td colSpan={8}>No devices configured for polling yet.</td>
+                <td colSpan={9}>No devices configured for polling yet.</td>
               </tr>
             ) : (
               state.devices.map((device) => (
@@ -602,6 +643,20 @@ export const DevicePollingPanel: React.FC<{
                   <td>{device.intervalSeconds}s</td>
                   <td>{device.sensorId}</td>
                   <td>{device.credentialDisplayName ?? 'None'}</td>
+                  <td>
+                    {state.dependencies === null ? (
+                      'Unavailable'
+                    ) : (
+                      <UpstreamPicker
+                        device={device}
+                        devices={state.devices}
+                        names={deviceNames}
+                        upstreams={upstreamsByDevice.get(device.entityId) ?? []}
+                        disabled={busy}
+                        onSave={(next) => handleUpstreams(device, next)}
+                      />
+                    )}
+                  </td>
                   <td>{pollDeviceStatus(device)}</td>
                   <td>
                     <div className="threshold-rules__actions">
