@@ -123,6 +123,14 @@ func (s *Service) PollOnce(ctx context.Context) (busy bool, err error) {
 }
 
 func collect(ctx context.Context, task coreclient.SSHMonitorTask) ([]coreclient.SSHMeasurement, string, string) {
+	// No recorded key yet: read it and stop. Core records it and the next run logs in.
+	if task.HostKeySHA256 == "" {
+		fingerprint, err := ncm.ProbeHostKey(ctx, task.Address, task.Port, ncm.Options{})
+		if err != nil {
+			return nil, "", errorCode(err)
+		}
+		return nil, fingerprint, ""
+	}
 	script, err := command(task.Services)
 	if err != nil {
 		return nil, "", err.Error()
@@ -133,16 +141,20 @@ func collect(ctx context.Context, task coreclient.SSHMonitorTask) ([]coreclient.
 	}, script, ncm.Options{MaxBytes: maxOutput})
 	defer clear(out.Output)
 	if err != nil {
-		code := ncm.CodeConnectFailed
-		var classified *ncm.Error
-		if errors.As(err, &classified) {
-			code = classified.Code
-		}
-		return nil, out.HostKeySHA256, "SSHMON_" + strings.TrimPrefix(code, "NCM_")
+		return nil, out.HostKeySHA256, errorCode(err)
 	}
 	measurements, err := parse(string(out.Output))
 	if err != nil {
 		return nil, out.HostKeySHA256, err.Error()
 	}
 	return measurements, out.HostKeySHA256, ""
+}
+
+func errorCode(err error) string {
+	code := ncm.CodeConnectFailed
+	var classified *ncm.Error
+	if errors.As(err, &classified) {
+		code = classified.Code
+	}
+	return "SSHMON_" + strings.TrimPrefix(code, "NCM_")
 }

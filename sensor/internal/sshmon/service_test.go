@@ -191,6 +191,16 @@ func TestPollOnceReadsAServerOverSSHAndChecksItsHostKey(t *testing.T) {
 		}
 	}
 
+	// Without a recorded key only the key is read: no credential is needed or offered.
+	core = &fakeCore{task: task}
+	core.task.HostKeyPolicy, core.task.HostKeySHA256 = "ACCEPT_NEW", ""
+	if _, err := NewService(core, time.Second, nil).PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if core.result.ErrorCode != "" || core.result.HostKeySHA256 != fingerprint || len(core.result.Measurements) != 0 {
+		t.Fatalf("probe result = %+v", core.result)
+	}
+
 	core = &fakeCore{task: task}
 	core.task.Secret = []byte("pw-test")
 	core.task.HostKeySHA256 = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"

@@ -173,6 +173,43 @@ func fetch(ctx context.Context, req Request, platform vendor, opts Options) (Res
 	return result, nil
 }
 
+// ProbeHostKey reads a server's host key fingerprint and disconnects before any authentication, so a
+// server that is not yet trusted receives no credential.
+func ProbeHostKey(ctx context.Context, host string, port int, opts Options) (string, error) {
+	if host == "" || port < 1 || port > 65535 {
+		return "", fail(CodeInvalidRequest)
+	}
+	if opts.ConnectTimeout <= 0 {
+		opts.ConnectTimeout = defaultConnectTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, opts.ConnectTimeout)
+	defer cancel()
+	address := net.JoinHostPort(host, strconv.Itoa(port))
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", address)
+	if err != nil {
+		return "", classify(ctx, CodeConnectFailed)
+	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	defer conn.Close()
+
+	fingerprint := ""
+	sshConn, _, _, err := ssh.NewClientConn(conn, address, &ssh.ClientConfig{
+		User: "probe",
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			fingerprint = ssh.FingerprintSHA256(key)
+			return errors.New("host key read")
+		},
+	})
+	if err == nil {
+		_ = sshConn.Close()
+	}
+	if fingerprint == "" {
+		return "", classify(ctx, CodeConnectFailed)
+	}
+	return fingerprint, nil
+}
+
 func run(ctx context.Context, client *ssh.Client, platform vendor, maxBytes int) ([]byte, error) {
 	session, err := client.NewSession()
 	if err != nil {

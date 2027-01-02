@@ -5,6 +5,8 @@
 CREATE TABLE IF NOT EXISTS platform.ssh_monitor_device (
     tenant_id UUID NOT NULL,
     entity_id UUID NOT NULL,
+    -- The address approved when the monitor was configured. A changed address gets no credential.
+    address VARCHAR(255) NOT NULL,
     ssh_port INT NOT NULL,
     credential_profile_id UUID NOT NULL,
     sensor_id VARCHAR(128) NOT NULL,
@@ -13,6 +15,7 @@ CREATE TABLE IF NOT EXISTS platform.ssh_monitor_device (
     host_key_sha256 VARCHAR(64) NULL,
     services VARCHAR(2000) NOT NULL DEFAULT '',
     enabled BOOLEAN NOT NULL,
+    consecutive_failures INT NOT NULL DEFAULT 0,
     next_run_at TIMESTAMPTZ NOT NULL,
     lease_id UUID NULL,
     lease_until TIMESTAMPTZ NULL,

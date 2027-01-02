@@ -48,6 +48,9 @@ public class SshMonitorService {
     static final Duration LEASE = Duration.ofSeconds(120);
     static final int MAX_SERVICES = 32;
     static final int MAX_MEASUREMENTS = 500;
+    /** Failed logins with one credential before its other failing servers wait. Protects accounts from lockout. */
+    static final int AUTH_FAILURE_LIMIT = 3;
+    static final Duration AUTH_FAILURE_WINDOW = Duration.ofMinutes(15);
     private static final Pattern FINGERPRINT = Pattern.compile("SHA256:[A-Za-z0-9+/]{43}");
     /** A systemd unit name. Also enforced by the Sensor, because it becomes part of a remote command. */
     private static final Pattern SERVICE = Pattern.compile("[A-Za-z0-9][A-Za-z0-9@_.:-]{0,127}");
@@ -83,7 +86,7 @@ public class SshMonitorService {
         this.audit = Objects.requireNonNull(audit, "audit");
     }
 
-    public record Monitor(UUID entityId, int sshPort, UUID credentialProfileId, String sensorId, int intervalSeconds,
+    public record Monitor(UUID entityId, String address, int sshPort, UUID credentialProfileId, String sensorId, int intervalSeconds,
                           String hostKeyPolicy, String hostKeySha256, List<String> services, boolean enabled,
                           String lastStatus, String lastErrorCode, Instant lastRunAt) {
     }
@@ -137,8 +140,16 @@ public class SshMonitorService {
         if (credentials.findSealedProfile(tenantId, settings.credentialProfileId()).isEmpty()) {
             throw new DomainException("CREDENTIAL_PROFILE_NOT_FOUND", "Credential profile not found");
         }
-        require(endpoints.resolvePrimaryManagementEndpoint(tenantId, entityId).isPresent(),
-                "The entity needs a primary management address first");
+        String address = primaryAddress(tenantId, entityId).orElse(null);
+        require(address != null, "The entity needs a primary management address first");
+        // A recorded key stays with the address and port it was seen on; moving either forgets it.
+        String previousKey = find(tenantId, entityId).map(Monitor::hostKeySha256).orElse(null);
+        String keptKey = find(tenantId, entityId)
+                .filter(m -> m.address().equals(address) && m.sshPort() == port)
+                .map(Monitor::hostKeySha256).orElse(null);
+        String pin = fingerprint != null ? fingerprint : keptKey;
+        String pinChange = pin == null ? (previousKey == null ? "NONE" : "CLEARED")
+                : pin.equals(previousKey) ? "KEPT" : "SET";
         // Assigning a server to a Sensor puts it in that Sensor's scope, as SNMP polling assignment does.
         // A refusal below rolls this back.
         jdbc.update("""
@@ -152,26 +163,28 @@ public class SshMonitorService {
                 "Sensor is not active or cannot use SSH");
         jdbc.update("""
                 INSERT INTO platform.ssh_monitor_device
-                    (tenant_id, entity_id, ssh_port, credential_profile_id, sensor_id, interval_seconds,
+                    (tenant_id, entity_id, address, ssh_port, credential_profile_id, sensor_id, interval_seconds,
                      host_key_policy, host_key_sha256, services, enabled, next_run_at, updated_by, updated_at)
-                VALUES (:tenant, :entity, :port, :profile, :sensor, :interval,
+                VALUES (:tenant, :entity, :address, :port, :profile, :sensor, :interval,
                         :policy, :fingerprint, :services, :enabled, :now, :actor, :now)
                 ON CONFLICT (tenant_id, entity_id) DO UPDATE SET
-                    ssh_port = :port, credential_profile_id = :profile, sensor_id = :sensor,
+                    address = :address, ssh_port = :port, consecutive_failures = 0, last_status = NULL,
+                    last_error_code = NULL, credential_profile_id = :profile, sensor_id = :sensor,
                     interval_seconds = :interval, host_key_policy = :policy, host_key_sha256 = :fingerprint,
                     services = :services, enabled = :enabled, next_run_at = :now, lease_id = NULL,
                     lease_until = NULL, updated_by = :actor, updated_at = :now
                 """, key(tenantId, entityId)
-                .addValue("port", port).addValue("profile", settings.credentialProfileId())
+                .addValue("address", address).addValue("port", port).addValue("profile", settings.credentialProfileId())
                 .addValue("sensor", settings.sensorId()).addValue("interval", interval)
-                .addValue("policy", policy).addValue("fingerprint", fingerprint)
+                .addValue("policy", policy).addValue("fingerprint", pin)
                 .addValue("services", String.join(",", services))
                 .addValue("enabled", settings.enabled() == null || settings.enabled())
                 .addValue("actor", actor).addValue("now", Timestamp.from(now())));
-        audit.emitControlEvent(AuditCategory.SECURITY_ADMINISTRATION, AuditActions.SSH_MONITOR_CONFIGURE,
-                AuditOutcome.SUCCESS, tenantId, "SSH_MONITOR_CONFIGURED",
-                Map.of("entity_id", entityId.toString(), "sensor_id", settings.sensorId(),
-                        "credential_profile_id", settings.credentialProfileId().toString()));
+        auditConfigured(tenantId, actor, Map.of(
+                "entity_id", entityId.toString(), "sensor_id", settings.sensorId(),
+                "credential_profile_id", settings.credentialProfileId().toString(),
+                "ssh_port", Integer.toString(port), "host_key_policy", policy, "host_key_pin", pinChange,
+                "enabled", Boolean.toString(settings.enabled() == null || settings.enabled())));
         return find(tenantId, entityId).orElseThrow();
     }
 
@@ -186,14 +199,26 @@ public class SshMonitorService {
                    SET lease_id = :lease, lease_until = :until,
                        next_run_at = CAST(:now AS timestamptz) + make_interval(secs => d.interval_seconds)
                  WHERE (d.tenant_id, d.entity_id) = (
-                        SELECT tenant_id, entity_id FROM platform.ssh_monitor_device
+                        SELECT tenant_id, entity_id FROM platform.ssh_monitor_device q
                          WHERE tenant_id = :tenant AND sensor_id = :sensor AND enabled AND next_run_at <= :now
                            AND (lease_until IS NULL OR lease_until < :now)
+                           -- A credential that keeps failing, with no success since, waits.
+                           AND (SELECT COUNT(*) FROM platform.ssh_monitor_device f
+                                 WHERE f.tenant_id = q.tenant_id
+                                   AND f.credential_profile_id = q.credential_profile_id
+                                   AND f.last_error_code = 'SSHMON_AUTH_FAILED' AND f.last_run_at > :recent
+                                   AND f.last_run_at > COALESCE((SELECT MAX(s.last_run_at)
+                                         FROM platform.ssh_monitor_device s
+                                        WHERE s.tenant_id = q.tenant_id
+                                          AND s.credential_profile_id = q.credential_profile_id
+                                          AND s.last_status = 'OK'), '-infinity')) < :limit
                          ORDER BY next_run_at LIMIT 1 FOR UPDATE SKIP LOCKED)
                 RETURNING d.entity_id
                 """, new MapSqlParameterSource("tenant", tenantId).addValue("sensor", scope.sensorId())
                         .addValue("lease", lease).addValue("now", Timestamp.from(now))
-                        .addValue("until", Timestamp.from(now.plus(LEASE))),
+                        .addValue("until", Timestamp.from(now.plus(LEASE)))
+                        .addValue("recent", Timestamp.from(now.minus(AUTH_FAILURE_WINDOW)))
+                        .addValue("limit", AUTH_FAILURE_LIMIT),
                 (rs, n) -> rs.getObject("entity_id", UUID.class));
         if (claimed.isEmpty()) {
             return Optional.empty();
@@ -205,22 +230,34 @@ public class SshMonitorService {
             finish(tenantId, monitor.entityId(), "SSHMON_SENSOR_NOT_ALLOWED", now);
             return Optional.empty();
         }
-        Optional<EntityManagementEndpoint> endpoint =
-                endpoints.resolvePrimaryManagementEndpoint(tenantId, monitor.entityId());
-        if (endpoint.isEmpty()) {
-            finish(tenantId, monitor.entityId(), "SSHMON_NO_ENDPOINT", now);
+        String addressError = addressError(tenantId, monitor);
+        if (addressError != null) {
+            finish(tenantId, monitor.entityId(), addressError, now);
             return Optional.empty();
         }
         NcmRepository.SealedProfile profile = credentials
                 .findSealedProfile(tenantId, monitor.credentialProfileId())
                 .orElseThrow(() -> new DomainException("CREDENTIAL_PROFILE_NOT_FOUND", "Credential profile not found"));
-        byte[] secret = sealer.open(new SecretSealer.Sealed(profile.nonce(), profile.ciphertext(), profile.keyId()),
-                NcmService.secretAssociatedData(tenantId, profile.profileId()));
+        // Without a recorded host key the Sensor only reads the key: no credential leaves Core.
+        if (monitor.hostKeySha256() == null) {
+            return Optional.of(new Task(lease, monitor.entityId(), monitor.address(), monitor.sshPort(),
+                    profile.username(), profile.authKind(), new byte[0], monitor.hostKeyPolicy(), null,
+                    monitor.services()));
+        }
+        byte[] secret;
+        try {
+            secret = sealer.open(new SecretSealer.Sealed(profile.nonce(), profile.ciphertext(), profile.keyId()),
+                    NcmService.secretAssociatedData(tenantId, profile.profileId()));
+        } catch (RuntimeException ex) {
+            // One unreadable profile must not stop the other servers.
+            finish(tenantId, monitor.entityId(), "SSHMON_CREDENTIAL_UNAVAILABLE", now);
+            return Optional.empty();
+        }
         audit.emitControlEvent(AuditCategory.SECURITY_ADMINISTRATION, AuditActions.SSH_MONITOR_CREDENTIAL_RELEASE,
                 AuditOutcome.SUCCESS, tenantId, "SSH_MONITOR_CREDENTIAL_RELEASED",
                 Map.of("entity_id", monitor.entityId().toString(), "sensor_id", scope.sensorId(),
                         "credential_profile_id", profile.profileId().toString()));
-        return Optional.of(new Task(lease, monitor.entityId(), endpoint.get().address(), monitor.sshPort(),
+        return Optional.of(new Task(lease, monitor.entityId(), monitor.address(), monitor.sshPort(),
                 profile.username(), profile.authKind(), secret, monitor.hostKeyPolicy(), monitor.hostKeySha256(),
                 monitor.services()));
     }
@@ -245,12 +282,23 @@ public class SshMonitorService {
         }
         String error = result.errorCode() == null || result.errorCode().isBlank() ? null : result.errorCode();
         require(error == null || ERROR_CODE.matcher(error).matches(), "error_code is not recognised");
-        // As SSH clients do, a first key is pinned once seen. A different key never replaces it.
-        if (!"SSHMON_HOST_KEY_MISMATCH".equals(error) && result.hostKeySha256() != null
-                && FINGERPRINT.matcher(result.hostKeySha256()).matches()) {
-            jdbc.update("UPDATE platform.ssh_monitor_device SET host_key_sha256 = :fingerprint "
-                            + "WHERE tenant_id = :tenant AND entity_id = :entity AND host_key_sha256 IS NULL",
-                    key(tenantId, result.entityId()).addValue("fingerprint", result.hostKeySha256()));
+        Monitor monitor = find(tenantId, result.entityId()).orElseThrow();
+        String addressError = addressError(tenantId, monitor);
+        if (addressError != null) {
+            finish(tenantId, result.entityId(), addressError, now());
+            return;
+        }
+        if (monitor.hostKeySha256() == null && error == null) {
+            // As SSH clients do, a first key is pinned once seen. The next run uses it.
+            require(result.hostKeySha256() != null && FINGERPRINT.matcher(result.hostKeySha256()).matches(),
+                    "host_key_sha256 is required");
+            jdbc.update("""
+                    UPDATE platform.ssh_monitor_device
+                       SET host_key_sha256 = :fingerprint, lease_id = NULL, lease_until = NULL, next_run_at = :now
+                     WHERE tenant_id = :tenant AND entity_id = :entity
+                    """, key(tenantId, result.entityId()).addValue("fingerprint", result.hostKeySha256())
+                    .addValue("now", Timestamp.from(now())));
+            return;
         }
         if (error == null) {
             telemetry.publishBatchTransactionally(observations(scope, result));
@@ -302,10 +350,47 @@ public class SshMonitorService {
         jdbc.update("""
                 UPDATE platform.ssh_monitor_device
                    SET lease_id = NULL, lease_until = NULL, last_status = :status,
-                       last_error_code = :error, last_run_at = :now
+                       last_error_code = :error, last_run_at = :now,
+                       consecutive_failures = CASE WHEN CAST(:error AS varchar) IS NULL THEN 0
+                                                   ELSE LEAST(consecutive_failures + 1, 10) END,
+                       next_run_at = CASE
+                           WHEN CAST(:error AS varchar) IS NULL THEN next_run_at
+                           -- 15, 30, then 60 minutes between failed logins.
+                           WHEN :error = 'SSHMON_AUTH_FAILED' THEN CAST(:now AS timestamptz)
+                                + make_interval(secs => LEAST(3600, 900 * power(2, consecutive_failures)))
+                           ELSE CAST(:now AS timestamptz) + make_interval(secs => GREATEST(interval_seconds,
+                                LEAST(900, interval_seconds * power(2, consecutive_failures))))
+                       END
                  WHERE tenant_id = :tenant AND entity_id = :entity
                 """, key(tenantId, entityId).addValue("status", error == null ? "OK" : "FAILED")
                 .addValue("error", error).addValue("now", Timestamp.from(now)));
+    }
+
+    private Optional<String> primaryAddress(UUID tenantId, UUID entityId) {
+        return endpoints.resolvePrimaryManagementEndpoint(tenantId, entityId)
+                .map(EntityManagementEndpoint::address);
+    }
+
+    /** Null when the entity still has the address approved for this monitor. */
+    private String addressError(UUID tenantId, Monitor monitor) {
+        String current = primaryAddress(tenantId, monitor.entityId()).orElse(null);
+        if (current == null) {
+            return "SSHMON_NO_ENDPOINT";
+        }
+        return current.equals(monitor.address()) ? null : "SSHMON_ADDRESS_CHANGED";
+    }
+
+    private void auditConfigured(UUID tenantId, String actor, Map<String, String> metadata) {
+        UUID subject;
+        try {
+            subject = UUID.fromString(actor);
+        } catch (IllegalArgumentException ex) {
+            audit.emitControlEvent(AuditCategory.SECURITY_ADMINISTRATION, AuditActions.SSH_MONITOR_CONFIGURE,
+                    AuditOutcome.SUCCESS, tenantId, "SSH_MONITOR_CONFIGURED", metadata);
+            return;
+        }
+        audit.emitUserEvent(AuditCategory.SECURITY_ADMINISTRATION, AuditActions.SSH_MONITOR_CONFIGURE,
+                AuditOutcome.SUCCESS, subject, tenantId, "SSH_MONITOR_CONFIGURED", metadata);
     }
 
     private Optional<Monitor> find(UUID tenantId, UUID entityId) {
@@ -317,7 +402,7 @@ public class SshMonitorService {
     private static Monitor monitor(ResultSet rs) throws SQLException {
         String services = rs.getString("services");
         Timestamp lastRun = rs.getTimestamp("last_run_at");
-        return new Monitor(rs.getObject("entity_id", UUID.class), rs.getInt("ssh_port"),
+        return new Monitor(rs.getObject("entity_id", UUID.class), rs.getString("address"), rs.getInt("ssh_port"),
                 rs.getObject("credential_profile_id", UUID.class), rs.getString("sensor_id"),
                 rs.getInt("interval_seconds"), rs.getString("host_key_policy"), rs.getString("host_key_sha256"),
                 services.isEmpty() ? List.of() : List.of(services.split(",")), rs.getBoolean("enabled"),

@@ -52,7 +52,10 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 @Tag("postgres")
@@ -68,6 +71,7 @@ class SshMonitorIntegrationTest {
     private KafkaTelemetryProducer telemetry;
     private SshMonitorService monitors;
     private NcmService ncm;
+    private EntityManagementEndpointService endpoints;
     private Tenant tenant;
     private Entity server;
     private UUID profile;
@@ -85,7 +89,7 @@ class SshMonitorIntegrationTest {
                 new EntityAttributeRepository(named), new MembershipRepository(named), new SiteRepository(named),
                 new EntityGroupService(new EntityGroupRepository(named), tenants),
                 new TagService(new TagRepository(named), tenants), tenants);
-        EntityManagementEndpointService endpoints = new EntityManagementEndpointService(
+        endpoints = new EntityManagementEndpointService(
                 entityRepo, new EntityManagementEndpointRepository(named), mock(SecurityAuditEmitter.class));
         Path key = dir.resolve("key");
         Files.write(key, "0123456789abcdef0123456789abcdef".getBytes(StandardCharsets.US_ASCII));
@@ -134,6 +138,11 @@ class SshMonitorIntegrationTest {
         assertEquals(1, pg.jdbc().queryForObject("SELECT COUNT(*) FROM platform.sensor_allowed_entity "
                 + "WHERE sensor_id = 'sensor-a' AND entity_id = ?", Integer.class, server.entityId()),
                 "assignment puts the server in the Sensor's scope");
+        Task probe = monitors.claim(scope).orElseThrow();
+        assertEquals(0, probe.secret().length, "no credential before a host key is recorded");
+        monitors.submit(scope, new Result(probe.leaseId(), server.entityId(), null, FINGERPRINT, null));
+        verify(telemetry, never()).publishBatchTransactionally(any());
+
         Task task = monitors.claim(scope).orElseThrow();
         assertEquals("192.0.2.10", task.address());
         assertEquals(22, task.port());
@@ -176,7 +185,7 @@ class SshMonitorIntegrationTest {
         assertThrows(DomainException.class, () -> configure("ACCEPT_NEW", null, List.of("a'; reboot")));
         assertThrows(DomainException.class, () -> monitors.configure(tenant.tenantId(), server.entityId(),
                 new Settings(null, UUID.randomUUID(), "sensor-a", null, "ACCEPT_NEW", null, null, null), "t"));
-        configure("ACCEPT_NEW", null, null);
+        configure("ACCEPT_NEW", FINGERPRINT, null);
         Task task = monitors.claim(scope).orElseThrow();
         for (Measurement bad : List.of(
                 new Measurement("system.uptime", null, 1.0, null),
@@ -185,6 +194,44 @@ class SshMonitorIntegrationTest {
                 new Measurement("system.network.rx.bytes", "eth0", null, "18446744073709551616"))) {
             assertThrows(DomainException.class, () -> monitors.submit(scope,
                     new Result(task.leaseId(), server.entityId(), null, null, List.of(bad))), bad.metric());
+        }
+    }
+
+    @Test
+    void aChangedAddressGetsNoCredentialUntilTheMonitorIsConfiguredAgain() {
+        configure("ACCEPT_NEW", FINGERPRINT, null);
+        Task task = monitors.claim(scope).orElseThrow();
+        endpoints.createManual(tenant.tenantId(), server.entityId(), ManagementEndpointAddressType.IPV4,
+                "192.0.2.99", true);
+        monitors.submit(scope, new Result(task.leaseId(), server.entityId(), null, FINGERPRINT, List.of(
+                new Measurement("system.cpu.utilization", null, 1.0, null))));
+        verify(telemetry, never()).publishBatchTransactionally(any());
+        pg.jdbc().update("UPDATE platform.ssh_monitor_device SET next_run_at = NOW() - INTERVAL '1 second'");
+        assertTrue(monitors.claim(scope).isEmpty());
+        assertEquals("SSHMON_ADDRESS_CHANGED", monitors.list(tenant.tenantId()).get(0).lastErrorCode());
+
+        configure("ACCEPT_NEW", null, null);
+        assertNull(monitors.list(tenant.tenantId()).get(0).hostKeySha256(), "a new address forgets the key");
+        assertEquals(0, monitors.claim(scope).orElseThrow().secret().length);
+    }
+
+    @Test
+    void reconfiguringTheSameEndpointKeepsTheRecordedKey() {
+        configure("ACCEPT_NEW", FINGERPRINT, null);
+        configure("ACCEPT_NEW", null, List.of("ssh"));
+        assertEquals(FINGERPRINT, monitors.list(tenant.tenantId()).get(0).hostKeySha256());
+    }
+
+    @Test
+    void failedLoginsBackOff() {
+        configure("ACCEPT_NEW", FINGERPRINT, null);
+        for (int expectedMinutes : new int[] {15, 30, 60, 60}) {
+            Task task = claimAgain();
+            monitors.submit(scope, new Result(task.leaseId(), server.entityId(), "SSHMON_AUTH_FAILED",
+                    FINGERPRINT, null));
+            assertTrue(monitors.claim(scope).isEmpty());
+            assertEquals(expectedMinutes, pg.jdbc().queryForObject("SELECT ROUND(EXTRACT(EPOCH FROM "
+                    + "next_run_at - last_run_at) / 60) FROM platform.ssh_monitor_device", Integer.class));
         }
     }
 
