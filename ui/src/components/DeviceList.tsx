@@ -13,6 +13,7 @@ import {
   type ReadFailureKind,
   type TenantChoice,
 } from '../platform/entity-read';
+import { DevicePollingPanel } from './DevicePollingPanel';
 
 type ListState =
   | { readonly kind: 'loading' }
@@ -61,6 +62,7 @@ export const DeviceList: React.FC<{
   const demoMode = demoModeEnabled();
   const [tenantId, setTenantId] = useState<string>('');
   const [page, setPage] = useState(1);
+  const [reloadKey, setReloadKey] = useState(0);
   const [state, setState] = useState<ListState>({ kind: 'loading' });
 
   const chooseTenant = (nextTenantId: string) => {
@@ -144,7 +146,7 @@ export const DeviceList: React.FC<{
       });
     });
     return () => controller.abort();
-  }, [tenantId, page]);
+  }, [tenantId, page, reloadKey]);
 
   if (state.kind === 'loading') {
     return (
@@ -252,6 +254,12 @@ export const DeviceList: React.FC<{
           </tbody>
         </table>
       </div>
+      {state.tenantId !== '' ? (
+        <DevicePollingPanel
+          tenantId={state.tenantId}
+          onUpdated={() => setReloadKey((k) => k + 1)}
+        />
+      ) : null}
     </div>
   );
 };
