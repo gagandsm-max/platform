@@ -281,7 +281,7 @@ public class ThresholdRuleService {
         return switch (metricId) {
             case "icmp.packet_loss_pct", "system.cpu.utilization", "system.memory.utilization",
                     "system.filesystem.utilization" -> new MetricBounds(0.0, 100.0);
-            case "system.service.state" -> new MetricBounds(0.0, 1.0);
+            case "system.service.state", "system.ssh.reachable" -> new MetricBounds(0.0, 1.0);
             case "system.thermal.zone.temp_c" -> new MetricBounds(-50.0, 200.0);
             case "icmp.rtt_avg_micros" -> new MetricBounds(0.0, 60_000_000.0);
             default -> {

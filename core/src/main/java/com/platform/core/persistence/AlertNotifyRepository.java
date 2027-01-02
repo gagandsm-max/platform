@@ -204,7 +204,8 @@ public class AlertNotifyRepository {
                                     THEN LEAST(120, MAX(2 * COALESCE(p.interval_seconds, 30))) END AS seconds
                           FROM platform.alert_current a
                           JOIN platform.threshold_rule r
-                            ON r.rule_id = a.policy_id AND r.metric_id LIKE 'icmp.%'
+                            ON r.rule_id = a.policy_id
+                           AND (r.metric_id LIKE 'icmp.%' OR r.metric_id = 'system.ssh.reachable')
                           JOIN platform.entity_dependency d
                             ON d.tenant_id = a.tenant_id AND d.entity_id = a.entity_id AND d.valid_to IS NULL
                           LEFT JOIN platform.poll_device_config p

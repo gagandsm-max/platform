@@ -1,5 +1,7 @@
 package com.platform.core.domain.sshmonitor;
 
+import com.platform.core.domain.alert.ThresholdAlertService;
+import com.platform.core.persistence.ThresholdAlertRepository;
 import com.platform.core.domain.DomainException;
 import com.platform.core.domain.inventory.Entity;
 import com.platform.core.domain.inventory.EntityGroupService;
@@ -130,6 +132,28 @@ class SshMonitorIntegrationTest {
     private Task claimAgain() {
         pg.jdbc().update("UPDATE platform.ssh_monitor_device SET next_run_at = NOW() - INTERVAL '1 second'");
         return monitors.claim(scope).orElseThrow();
+    }
+
+    @Test
+    void aServerThatCannotBeConnectedToAlertsAfterTwoTriesAndClearsWhenItAnswers() {
+        monitors.setThresholdAlerts(new ThresholdAlertService(new ThresholdAlertRepository(pg.namedJdbc())));
+        configure("ACCEPT_NEW", null, List.of("ssh"));
+        report("SSHMON_CONNECT_FAILED");
+        assertEquals(0, openAlerts());
+        report("SSHMON_CONNECT_FAILED");
+        assertEquals(1, openAlerts());
+        report("SSHMON_AUTH_FAILED");
+        assertEquals(0, openAlerts(), "a refused login is an answer");
+    }
+
+    private void report(String error) {
+        Task task = claimAgain();
+        monitors.submit(scope, new Result(task.leaseId(), server.entityId(), error, null, null));
+    }
+
+    private int openAlerts() {
+        return pg.jdbc().queryForObject("SELECT COUNT(*) FROM platform.alert_current "
+                + "WHERE lifecycle_state <> 'CLOSED'", Integer.class);
     }
 
     @Test

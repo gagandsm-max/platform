@@ -309,6 +309,7 @@ public class SshMonitorService {
                     .addValue("now", Timestamp.from(now())));
             return;
         }
+        evaluateReachability(scope, result, error);
         if (error == null) {
             TelemetryObservationBatch batch = observations(scope, result);
             telemetry.publishBatchTransactionally(batch);
@@ -317,6 +318,23 @@ public class SshMonitorService {
             }
         }
         finish(tenantId, result.entityId(), error, now());
+    }
+
+    /**
+     * Only a failed connection means the server cannot be reached. A refused login or a changed host key
+     * means it answered; anything else says nothing either way.
+     */
+    private void evaluateReachability(SensorScope scope, Result result, String error) {
+        boolean down = "SSHMON_CONNECT_FAILED".equals(error);
+        boolean up = error == null || "SSHMON_AUTH_FAILED".equals(error)
+                || "SSHMON_HOST_KEY_MISMATCH".equals(error);
+        if (thresholdAlerts == null || !(down || up)) {
+            return;
+        }
+        thresholdAlerts.evaluate(List.of(new CanonicalObservation(scope.tenantId().toString(),
+                result.entityId().toString(), "system.ssh.reachable", scope.sensorId(), now(), down ? 0 : 1,
+                QUALITY_GOOD, 0, "ssh:" + result.leaseId() + ":reach", "ssh", null, null, null, null, null, null,
+                null, null, Map.of())));
     }
 
     private static TelemetryObservationBatch observations(SensorScope scope, Result result) {

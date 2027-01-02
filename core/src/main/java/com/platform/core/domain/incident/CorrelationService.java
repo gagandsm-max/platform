@@ -97,7 +97,7 @@ public class CorrelationService {
         jdbc.query("SELECT a.entity_id, a.alert_id, a.first_fired_at, a.last_evaluated_at, "
                         + "COALESCE(p.interval_seconds, 30) "
                         + "FROM platform.alert_current a "
-                        + "JOIN platform.threshold_rule r ON r.rule_id = a.policy_id AND r.metric_id LIKE 'icmp.%' "
+                        + "JOIN platform.threshold_rule r ON r.rule_id = a.policy_id AND (r.metric_id LIKE 'icmp.%' OR r.metric_id = 'system.ssh.reachable') "
                         + "LEFT JOIN platform.poll_device_config p "
                         + "  ON p.tenant_id = a.tenant_id AND p.entity_id = a.entity_id "
                         + "WHERE a.tenant_id = :tenant AND a.lifecycle_state <> 'CLOSED' "
@@ -109,7 +109,7 @@ public class CorrelationService {
                 });
         Map<UUID, Instant> recovered = new HashMap<>();
         jdbc.query("SELECT a.entity_id, MAX(a.last_evaluated_at) FROM platform.alert_current a "
-                        + "JOIN platform.threshold_rule r ON r.rule_id = a.policy_id AND r.metric_id LIKE 'icmp.%' "
+                        + "JOIN platform.threshold_rule r ON r.rule_id = a.policy_id AND (r.metric_id LIKE 'icmp.%' OR r.metric_id = 'system.ssh.reachable') "
                         + "WHERE a.tenant_id = :tenant AND a.lifecycle_state = 'CLOSED' "
                         + "AND a.last_evaluated_at > :since GROUP BY a.entity_id",
                 tenant.addValue("since", Timestamp.from(now.minus(RECOVERY_LOOKBACK))),
