@@ -88,7 +88,7 @@ class G0IamMigrationIntegrationTest {
 
         List<Map<String, Object>> history = jdbc.queryForList(
                 "SELECT version FROM platform.schema_history ORDER BY version");
-        assertEquals(27, history.size());
+        assertEquals(30, history.size());
         assertEquals("V015", history.get(14).get("version"));
         assertEquals("V016", history.get(15).get("version"));
         assertEquals("V017", history.get(16).get("version"));
@@ -102,6 +102,9 @@ class G0IamMigrationIntegrationTest {
         assertEquals("V025", history.get(24).get("version"));
         assertEquals("V026", history.get(25).get("version"));
         assertEquals("V027", history.get(26).get("version"));
+        assertEquals("V028", history.get(27).get("version"));
+        assertEquals("V029", history.get(28).get("version"));
+        assertEquals("V030", history.get(29).get("version"));
 
         assertEquals(44, countNamedPlatformTables(jdbc, COMBINED_PLATFORM_TABLES));
         assertEquals(6, countNamedPlatformTables(jdbc, IAM_TABLES));
@@ -143,7 +146,7 @@ class G0IamMigrationIntegrationTest {
         assertEquals(12, countNamedConstraints(jdbc, IAM_CONSTRAINTS));
 
         pg.migrate();
-        assertEquals(27, jdbc.queryForObject(
+        assertEquals(30, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(44, countNamedPlatformTables(jdbc, COMBINED_PLATFORM_TABLES));
     }
@@ -202,7 +205,7 @@ class G0IamMigrationIntegrationTest {
 
         pg.migrate();
 
-        assertEquals(27, jdbc.queryForObject(
+        assertEquals(30, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V016'", Integer.class));
@@ -245,11 +248,11 @@ class G0IamMigrationIntegrationTest {
     void combinedCatalogueRepeatAndV016ChecksumMismatch_remainIdempotentAndFailClosed() {
         pg.migrate();
         JdbcTemplate jdbc = pg.jdbc();
-        assertEquals(27, jdbc.queryForObject(
+        assertEquals(30, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
 
         pg.migrate();
-        assertEquals(27, jdbc.queryForObject(
+        assertEquals(30, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V015'", Integer.class));
@@ -263,7 +266,7 @@ class G0IamMigrationIntegrationTest {
         jdbc.update("UPDATE platform.schema_history SET checksum='deadbeef' WHERE version='V016'");
         MigrationException ex = assertThrows(MigrationException.class, pg::migrate);
         assertEquals("MIGRATION_CHECKSUM_MISMATCH", ex.getCode());
-        assertEquals(27, jdbc.queryForObject(
+        assertEquals(30, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
                 "Checksum mismatch must not invent additional history rows");
     }
@@ -307,7 +310,7 @@ class G0IamMigrationIntegrationTest {
 
         // Documented forward recovery: re-run the real combined catalogue; do not claim success from the failed probe.
         pg.migrate();
-        assertEquals(27, jdbc.queryForObject(
+        assertEquals(30, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V016'", Integer.class));
@@ -452,7 +455,7 @@ class G0IamMigrationIntegrationTest {
         assertEquals(0, countZeroArgTrustRetargetFunctions(jdbc));
 
         pg.migrate();
-        assertEquals(27, jdbc.queryForObject(
+        assertEquals(30, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class));
         assertEquals(1, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history WHERE version='V016'", Integer.class));
@@ -486,9 +489,9 @@ class G0IamMigrationIntegrationTest {
                 "SELECT COUNT(*) FROM platform.permission_grant", Integer.class));
 
         pg.migrate();
-        assertEquals(27, jdbc.queryForObject(
+        assertEquals(30, jdbc.queryForObject(
                 "SELECT COUNT(*) FROM platform.schema_history", Integer.class),
-                "Successful repeat must remain idempotent at twenty-one history rows");
+                "Successful repeat must remain idempotent at twenty-eight history rows");
         assertEquals(44, countNamedPlatformTables(jdbc, COMBINED_PLATFORM_TABLES));
         assertEquals("trigger", queryZeroArgTrustRetargetFunction(jdbc).get("return_type"));
     }
